@@ -53,6 +53,7 @@ pub struct MiniTimer {
     dot: gtk::Box,
     dot_color: RefCell<Option<String>>,
     title_label: gtk::Label,
+    overflow_badge: gtk::Label,
     phase_pill: gtk::Label,
     phase_css: RefCell<&'static str>,
     countdown_label: gtk::Label,
@@ -101,6 +102,14 @@ impl MiniTimer {
         title_label.add_css_class("mini-timer-title");
         a11y::set_label(&title_label, "DeepWork");
 
+        let overflow_badge = gtk::Label::builder()
+            .valign(gtk::Align::Center)
+            .visible(false)
+            .build();
+        overflow_badge.add_css_class("pill-label");
+        overflow_badge.add_css_class("mini-timer-overflow");
+        overflow_badge.add_css_class("numeric");
+
         let phase_pill = gtk::Label::builder()
             .label("Idle")
             .valign(gtk::Align::Center)
@@ -115,6 +124,7 @@ impl MiniTimer {
             .build();
         title_group.append(&dot);
         title_group.append(&title_label);
+        title_group.append(&overflow_badge);
 
         let title_box = adw::WrapBox::builder()
             .child_spacing(6)
@@ -232,6 +242,7 @@ impl MiniTimer {
             dot,
             dot_color: RefCell::new(None),
             title_label,
+            overflow_badge,
             phase_pill,
             phase_css: RefCell::new(""),
             countdown_label,
@@ -436,9 +447,27 @@ impl MiniTimer {
             }
         }
 
-        self.apply_break_control(&state.break_control);
+        if state.overflow_count > 0 {
+            let badge_text = format!("+{}", state.overflow_count);
+            self.overflow_badge.set_label(&badge_text);
+            self.overflow_badge
+                .set_tooltip_text(state.overflow_tooltip.as_deref());
+            let a11y_text = state
+                .overflow_tooltip
+                .as_deref()
+                .map(|tip| tip.replace('\n', "; "))
+                .unwrap_or(badge_text);
+            a11y::set_label(&self.overflow_badge, &a11y_text);
+            self.overflow_badge.set_visible(true);
+        } else {
+            self.overflow_badge.set_visible(false);
+            self.overflow_badge.set_tooltip_text(None);
+        }
+
+        let is_multi = state.overflow_count > 0;
+        self.apply_break_control(&state.break_control, is_multi);
         self.apply_add_time_control(&state);
-        self.apply_stop_control(&state.stop_control);
+        self.apply_stop_control(&state.stop_control, is_multi);
 
         self.sync_announcement(&state);
         *self.current_state.borrow_mut() = state;
@@ -473,7 +502,7 @@ impl MiniTimer {
         }
     }
 
-    fn apply_break_control(&self, control: &MiniTimerBreakControl) {
+    fn apply_break_control(&self, control: &MiniTimerBreakControl, is_multi: bool) {
         match control {
             MiniTimerBreakControl::None => {
                 self.break_btn.set_visible(false);
@@ -481,7 +510,12 @@ impl MiniTimer {
             MiniTimerBreakControl::EndBreak { block_name, .. } => {
                 self.break_btn.set_icon_name("");
                 self.break_btn.set_label("End");
-                self.break_btn.set_tooltip_text(Some("End break"));
+                let tip = if is_multi {
+                    format!("End break for {block_name}")
+                } else {
+                    "End break".into()
+                };
+                self.break_btn.set_tooltip_text(Some(&tip));
                 a11y::set_label(&self.break_btn, &format!("End break for {block_name}"));
                 self.break_btn.set_visible(true);
             }
@@ -511,20 +545,21 @@ impl MiniTimer {
     fn apply_add_time_control(&self, state: &MiniTimerState) {
         self.add_time_btn.set_visible(state.can_add_time);
         if state.can_add_time {
+            let target_name = state.primary_block_name.as_deref().unwrap_or(&state.title);
             let tip = if state.add_time_needs_confirm {
-                "Add 15 minutes…"
+                format!("Add 15 minutes to {target_name}…")
             } else {
-                "Add 15 minutes"
+                format!("Add 15 minutes to {target_name}")
             };
-            self.add_time_btn.set_tooltip_text(Some(tip));
+            self.add_time_btn.set_tooltip_text(Some(&tip));
             a11y::set_label(
                 &self.add_time_btn,
-                &format!("Add 15 minutes to {}", state.title),
+                &format!("Add 15 minutes to {target_name}"),
             );
         }
     }
 
-    fn apply_stop_control(&self, control: &MiniTimerStopControl) {
+    fn apply_stop_control(&self, control: &MiniTimerStopControl, is_multi: bool) {
         match control {
             MiniTimerStopControl::None => {
                 self.stop_btn.set_visible(false);
@@ -536,13 +571,22 @@ impl MiniTimer {
             } => {
                 self.stop_btn.set_icon_name("media-playback-stop-symbolic");
                 self.stop_btn.add_css_class("error");
-                let tip = if *undo_grace {
+                let action = if *undo_grace {
                     "Undo start"
                 } else {
                     "Stop block"
                 };
-                self.stop_btn.set_tooltip_text(Some(tip));
-                a11y::set_label(&self.stop_btn, &format!("{tip} {block_name}"));
+                let tip = if is_multi {
+                    if *undo_grace {
+                        format!("Undo start {block_name}")
+                    } else {
+                        format!("Stop {block_name}")
+                    }
+                } else {
+                    action.into()
+                };
+                self.stop_btn.set_tooltip_text(Some(&tip));
+                a11y::set_label(&self.stop_btn, &format!("{action} {block_name}"));
                 self.stop_btn.set_visible(true);
             }
             MiniTimerStopControl::Unlock {
@@ -550,19 +594,37 @@ impl MiniTimer {
             } => {
                 self.stop_btn.set_icon_name("changes-prevent-symbolic");
                 self.stop_btn.remove_css_class("error");
-                let tip = match state {
+                let action = match state {
                     UnlockActionState::CooldownClaim => "Confirm unlock",
                     UnlockActionState::CooldownPending => "Cooldown pending",
                     UnlockActionState::Ready => "Unlock block",
                 };
-                self.stop_btn.set_tooltip_text(Some(tip));
-                a11y::set_label(&self.stop_btn, &format!("{tip} for {block_name}"));
+                let tip = if is_multi {
+                    match state {
+                        UnlockActionState::CooldownClaim => {
+                            format!("Confirm unlock for {block_name}")
+                        }
+                        UnlockActionState::CooldownPending => {
+                            format!("Cooldown pending for {block_name}")
+                        }
+                        UnlockActionState::Ready => format!("Unlock {block_name}"),
+                    }
+                } else {
+                    action.into()
+                };
+                self.stop_btn.set_tooltip_text(Some(&tip));
+                a11y::set_label(&self.stop_btn, &format!("{action} for {block_name}"));
                 self.stop_btn.set_visible(true);
             }
             MiniTimerStopControl::Locked { block_name, .. } => {
                 self.stop_btn.set_icon_name("changes-prevent-symbolic");
                 self.stop_btn.remove_css_class("error");
-                self.stop_btn.set_tooltip_text(Some("Locked"));
+                let tip = if is_multi {
+                    format!("{block_name} is locked")
+                } else {
+                    "Locked".into()
+                };
+                self.stop_btn.set_tooltip_text(Some(&tip));
                 a11y::set_label(&self.stop_btn, &format!("{block_name} is locked"));
                 self.stop_btn.set_visible(true);
             }

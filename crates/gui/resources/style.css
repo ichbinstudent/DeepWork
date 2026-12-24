@@ -227,6 +227,10 @@ scrolledwindow:focus:focus-visible {
   padding: 2px 8px;
   font-size: 0.72em;
 }
+.mini-timer-overflow {
+  padding: 1px 6px;
+  font-size: 0.72em;
+}
 .mini-timer-clock {
   font-size: 1.55em;
   font-weight: 800;
