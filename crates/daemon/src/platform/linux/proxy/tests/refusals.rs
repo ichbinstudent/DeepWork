@@ -203,9 +203,9 @@ fn blocked_tls_and_http_enqueue_throttled_refusals() {
     let resp = String::from_utf8(drain(&browser)).unwrap();
     done.join().unwrap().unwrap();
     assert!(resp.starts_with("HTTP/1.1 403 Forbidden\r\n"));
-    assert!(resp.contains("news.example"));
+    assert!(resp.contains("news.<wbr>example"));
     assert!(resp.contains("Deep Focus"));
-    assert!(resp.contains("break is available in DeepWork"));
+    assert!(resp.contains("take a break in DeepWork"));
 
     let events = shared.drain_refusals();
     assert_eq!(events.len(), 1);
@@ -683,10 +683,10 @@ fn allowlist_http_tls_and_keepalive_refusals_include_metadata_and_throttle_by_ru
     let resp = String::from_utf8(drain(&browser)).unwrap();
     done.join().unwrap().unwrap();
     assert!(resp.starts_with("HTTP/1.1 403 Forbidden\r\n"));
-    assert!(resp.contains("docs.rs"));
+    assert!(resp.contains("docs.<wbr>rs"));
     assert!(resp.contains("Research Only"));
     assert!(!resp.contains("Docs Focus"));
-    assert!(!resp.contains("break is available"));
+    assert!(!resp.contains("take a break"));
 
     let events = shared.drain_refusals();
     assert_eq!(events.len(), 1);
@@ -750,7 +750,7 @@ fn allowlist_http_tls_and_keepalive_refusals_include_metadata_and_throttle_by_ru
     let deny_resp = String::from_utf8(drain(&browser)).unwrap();
     done.join().unwrap().unwrap();
     assert!(deny_resp.contains("Deny Social"));
-    assert!(deny_resp.contains("break is available in DeepWork"));
+    assert!(deny_resp.contains("take a break in DeepWork"));
 
     let events = shared.drain_refusals();
     assert_eq!(events.len(), 1);
