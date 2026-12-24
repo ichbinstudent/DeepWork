@@ -58,6 +58,7 @@ pub fn build_with_hotkeys(
         .width_request(320)
         .height_request(480)
         .build();
+    crate::util::remove_window_shadow(&window);
     let toasts = adw::ToastOverlay::new();
     let (narrow, compact) = build_breakpoints(&window);
     let ctx = Ctx::new(

@@ -8,8 +8,8 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ### Changed
 
-- **No window shadow on Windows**: The drop shadow GTK draws around the app's windows is gone on
-  Windows.
+- **No window shadow**: GTK's drop shadow is disabled on every platform. The main and mini-timer
+  windows also drop its invisible click/resize margin, so their edge-resize grips are gone.
 
 ## [0.4.3] - 2026-12-24
 
