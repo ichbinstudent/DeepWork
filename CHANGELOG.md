@@ -6,6 +6,11 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ## [Unreleased]
 
+### Changed
+
+- **No window shadow on Windows**: The drop shadow GTK draws around the app's windows is gone on
+  Windows.
+
 ## [0.4.3] - 2026-12-24
 
 ### Added

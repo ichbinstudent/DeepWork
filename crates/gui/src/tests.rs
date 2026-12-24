@@ -9,10 +9,10 @@ use crate::platform::NotificationUrgency;
 use crate::platform::tray_menu::test_util::block;
 
 use super::{
-    APP_ACCELERATORS, TraySkipScheduleDecision, TrayStartDecision, about_version,
-    build_notification, event_urgency, is_cooldown_error, notification_default_action,
-    notification_id, notification_priority, toast_message, tray_skip_schedule_decision,
-    tray_start_decision,
+    APP_ACCELERATORS, NO_WINDOW_SHADOW_CSS, TraySkipScheduleDecision, TrayStartDecision,
+    about_version, build_notification, event_urgency, is_cooldown_error,
+    notification_default_action, notification_id, notification_priority, toast_message,
+    tray_skip_schedule_decision, tray_start_decision,
 };
 
 fn event(seq: u64, kind: &str) -> Event {
@@ -229,6 +229,18 @@ fn toast_message_formats_errors_and_alerts() {
             "Hardcore mode resumes after 15:00."
         ),
         "Administrator rights are back for an hour — Hardcore mode resumes after 15:00."
+    );
+}
+
+#[test]
+fn no_window_shadow_css_targets_window_decoration() {
+    assert!(
+        NO_WINDOW_SHADOW_CSS.contains("window decoration"),
+        "must target the decoration node of windows"
+    );
+    assert!(
+        NO_WINDOW_SHADOW_CSS.contains("box-shadow: none"),
+        "must clear the decoration's box-shadow"
     );
 }
 
