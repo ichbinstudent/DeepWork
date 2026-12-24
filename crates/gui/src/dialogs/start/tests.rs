@@ -221,3 +221,103 @@ fn summarize_checklist_selection_tracks_visible_unchecked_and_hidden_selected() 
     assert!(!s6.can_select_all());
     assert!(s6.can_clear());
 }
+
+#[test]
+fn session_checklist_preserves_focus_and_announces_selection_updates() {
+    use std::rc::Rc;
+
+    use adw::prelude::*;
+
+    if !crate::util::tests::has_display() {
+        return;
+    }
+    crate::util::tests::run_on_gtk_thread(|| {
+        let blocks = Rc::new(vec![
+            make_block("b1", "Work", LockKind::None),
+            make_block("b2", "Social", LockKind::None),
+        ]);
+        let checklist = Rc::new(super::session::SessionChecklist::new(
+            &blocks,
+            1_800_000_000.0,
+        ));
+        assert_eq!(
+            checklist.selection_label.accessible_role(),
+            gtk::AccessibleRole::Status
+        );
+
+        let container = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        checklist.append_to(&container);
+        let win = adw::Window::builder()
+            .default_width(480)
+            .default_height(480)
+            .content(&container)
+            .build();
+        {
+            let cl = checklist.clone();
+            checklist.connect_selection(Rc::new(move || cl.update_controls(true)));
+        }
+        checklist.update_controls(false);
+        win.present();
+        crate::util::tests::pump_events();
+
+        // 1. Activating Select all while focused disables it and moves focus to Clear,
+        //    recording a polite status announcement.
+        assert!(checklist.select_all_btn.grab_focus());
+        crate::util::tests::pump_events();
+        let recorded = crate::announce::capture_announcements(|| {
+            checklist.select_all_btn.emit_clicked();
+            crate::util::tests::pump_events();
+        });
+        assert!(!checklist.select_all_btn.is_sensitive());
+        assert!(checklist.clear_sel_btn.is_sensitive());
+        assert!(
+            crate::util::has_focus_within(&checklist.clear_sel_btn),
+            "focus should move to Clear when Select all becomes insensitive"
+        );
+        assert!(
+            recorded.iter().any(|r| {
+                r.widget == checklist.selection_label.clone().upcast::<gtk::Widget>()
+                    && r.message == "2 of 2 selected"
+                    && r.priority == gtk::AccessibleAnnouncementPriority::Medium
+            }),
+            "Select all should politely announce updated selection count: {recorded:?}"
+        );
+
+        // 2. Activating Clear while focused disables it and moves focus back to Select all,
+        //    recording a polite status announcement.
+        let recorded = crate::announce::capture_announcements(|| {
+            checklist.clear_sel_btn.emit_clicked();
+            crate::util::tests::pump_events();
+        });
+        assert!(checklist.select_all_btn.is_sensitive());
+        assert!(!checklist.clear_sel_btn.is_sensitive());
+        assert!(
+            crate::util::has_focus_within(&checklist.select_all_btn),
+            "focus should move to Select all when Clear becomes insensitive"
+        );
+        assert!(
+            recorded.iter().any(|r| {
+                r.widget == checklist.selection_label.clone().upcast::<gtk::Widget>()
+                    && r.message == "0 of 2 selected"
+                    && r.priority == gtk::AccessibleAnnouncementPriority::Medium
+            }),
+            "Clear should politely announce updated selection count: {recorded:?}"
+        );
+
+        // 3. Filtering to zero matches disables both buttons and falls back to filter_entry.
+        assert!(checklist.select_all_btn.grab_focus());
+        crate::util::tests::pump_events();
+        checklist.filter_entry.set_text("zzzz");
+        crate::util::tests::pump_events();
+        assert!(!checklist.select_all_btn.is_sensitive());
+        assert!(!checklist.clear_sel_btn.is_sensitive());
+        assert!(
+            RootExt::focus(&win).is_some(),
+            "root focus must never drop to None when both bulk buttons become insensitive"
+        );
+        assert!(crate::util::has_focus_within(&checklist.filter_entry));
+
+        win.close();
+        crate::util::tests::pump_events();
+    });
+}

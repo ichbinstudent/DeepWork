@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use adw::prelude::*;
 
+use crate::util::present_alert_dialog_with_focus;
 use crate::window::Ctx;
 
 pub use apps::choose_app;
@@ -128,7 +129,9 @@ pub(super) fn big_button(label: &str, class: &str) -> gtk::Button {
 pub(super) fn explain(ctx: &Rc<Ctx>, heading: &str, body: &str) {
     let d = adw::AlertDialog::new(Some(heading), Some(body));
     d.add_response("ok", "OK");
-    d.present(Some(&ctx.window));
+    d.set_default_response(Some("ok"));
+    d.set_close_response("ok");
+    present_alert_dialog_with_focus(&d, &ctx.window, &[], |_| {});
 }
 
 pub(super) fn loading_view(label: &str) -> gtk::Widget {

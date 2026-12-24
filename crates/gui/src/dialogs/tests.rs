@@ -1482,3 +1482,175 @@ fn dialog_shell_wraps_plain_content_once_and_preserves_existing_scroller() {
         );
     });
 }
+
+#[test]
+fn choose_app_pagination_preserves_focus_and_announces_loaded_count() {
+    if !crate::util::tests::has_display() {
+        return;
+    }
+    crate::util::tests::run_on_gtk_thread(|| {
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_enable_animations(false);
+        }
+        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+        ctx.window.present();
+        pump_gtk_events();
+
+        let make_app = |idx: usize, allow_path: Option<&str>| crate::apps::AppEntry {
+            name: format!("App {idx:03}"),
+            icon: crate::apps::LazyIcon::none(),
+            rules: vec![format!("app-{idx:03}")],
+            allow_path: allow_path.map(str::to_string),
+            detail: format!("app-{idx:03}"),
+        };
+        let count = super::apps::APP_CHOOSER_PAGE_SIZE + 5;
+        let installed: Vec<_> = (0..count).map(|i| make_app(i, None)).collect();
+        let dialog = super::choose_app_with_lists(
+            &ctx,
+            &installed,
+            &[],
+            deepwork_core::model::AppMode::Block,
+            vec![],
+            vec![],
+            |_, _| Ok(vec![]),
+        );
+        pump_gtk_events();
+
+        fn find_by_key(root: &gtk::Widget, key: &str) -> Option<adw::ButtonRow> {
+            if let Some(row) = root.downcast_ref::<adw::ButtonRow>()
+                && crate::util::row_key(row.upcast_ref()).as_deref() == Some(key)
+            {
+                return Some(row.clone());
+            }
+            let mut child = root.first_child();
+            while let Some(c) = child {
+                if let Some(found) = find_by_key(&c, key) {
+                    return Some(found);
+                }
+                child = c.next_sibling();
+            }
+            None
+        }
+
+        let more_row = find_by_key(dialog.upcast_ref(), "__more__")
+            .expect("Show more row should exist when apps exceed page size");
+        assert!(more_row.grab_focus());
+        pump_gtk_events();
+        assert!(crate::util::has_focus_within(&more_row));
+
+        let recorded = crate::announce::capture_announcements(|| {
+            more_row.emit_by_name::<()>("activated", &[]);
+            pump_gtk_events();
+        });
+        assert!(
+            RootExt::focus(&ctx.window).is_some(),
+            "activating Show more must not drop root focus to None"
+        );
+        assert!(
+            recorded.iter().any(|r| {
+                r.priority == gtk::AccessibleAnnouncementPriority::Medium
+                    && r.message.contains("Loaded 5 more apps")
+            }),
+            "activating Show more should record a polite announcement: {recorded:?}"
+        );
+        dialog.force_close();
+        pump_gtk_events();
+
+        // Linux allow-only mode: unavailable section rows are insensitive, so activating
+        // Show more should move focus back to the ExpanderRow and announce the loaded count.
+        if cfg!(target_os = "linux") {
+            let allow_dialog = super::choose_app_with_lists(
+                &ctx,
+                &installed,
+                &[],
+                deepwork_core::model::AppMode::Allow,
+                vec![],
+                vec![],
+                |_, _| Ok(vec![]),
+            );
+            pump_gtk_events();
+
+            fn find_expander(root: &gtk::Widget) -> Option<adw::ExpanderRow> {
+                if let Some(exp) = root.downcast_ref::<adw::ExpanderRow>() {
+                    return Some(exp.clone());
+                }
+                let mut child = root.first_child();
+                while let Some(c) = child {
+                    if let Some(found) = find_expander(&c) {
+                        return Some(found);
+                    }
+                    child = c.next_sibling();
+                }
+                None
+            }
+
+            let expander =
+                find_expander(allow_dialog.upcast_ref()).expect("unavailable ExpanderRow");
+            expander.set_expanded(true);
+            pump_gtk_events();
+
+            let more_unavail = find_by_key(allow_dialog.upcast_ref(), "__more_unavailable__")
+                .expect("unavailable Show more row");
+            assert!(more_unavail.grab_focus());
+            pump_gtk_events();
+
+            let recorded = crate::announce::capture_announcements(|| {
+                more_unavail.emit_by_name::<()>("activated", &[]);
+                pump_gtk_events();
+            });
+            assert!(
+                crate::util::has_focus_within(&expander),
+                "activating unavailable Show more should move focus to the expander"
+            );
+            assert!(
+                recorded.iter().any(|r| {
+                    r.priority == gtk::AccessibleAnnouncementPriority::Medium
+                        && r.message.contains("Loaded 5 more unavailable apps")
+                }),
+                "activating unavailable Show more should record a polite announcement: {recorded:?}"
+            );
+            allow_dialog.force_close();
+            pump_gtk_events();
+        }
+
+        ctx.window.close();
+        pump_gtk_events();
+    });
+}
+
+#[test]
+fn explain_alert_dialog_restores_focus_on_dismiss() {
+    if !crate::util::tests::has_display() {
+        return;
+    }
+    crate::util::tests::run_on_gtk_thread(|| {
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_enable_animations(false);
+        }
+        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+        let trigger = gtk::Button::with_label("Trigger Explain");
+        ctx.window.set_content(Some(&trigger));
+        ctx.window.present();
+        pump_gtk_events();
+
+        assert!(trigger.grab_focus());
+        pump_gtk_events();
+        assert!(crate::util::has_focus_within(&trigger));
+
+        super::explain(&ctx, "Heads up", "Details");
+        pump_gtk_events();
+        let dialog = ctx
+            .window
+            .visible_dialog()
+            .expect("explain AlertDialog should be visible");
+        dialog.force_close();
+        pump_gtk_events();
+
+        assert!(
+            crate::util::has_focus_within(&trigger),
+            "dismissing explain AlertDialog should restore focus to the trigger control"
+        );
+        ctx.window.close();
+        pump_gtk_events();
+    });
+}

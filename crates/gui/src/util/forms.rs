@@ -196,6 +196,7 @@ impl FormStatus {
             .orientation(gtk::Orientation::Horizontal)
             .spacing(8)
             .visible(false)
+            .accessible_role(gtk::AccessibleRole::Status)
             .css_classes(["form-status"])
             .build();
         container.append(&icon);
