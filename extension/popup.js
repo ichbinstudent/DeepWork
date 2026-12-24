@@ -1,4 +1,4 @@
-const api = globalThis.browser ?? globalThis.chrome;
+import { hasRuntimeMessaging, sendRuntimeMessage } from "./src/messaging.js";
 
 const badgeEl = document.getElementById("status-badge");
 const activeEl = document.getElementById("active-state");
@@ -27,12 +27,12 @@ function render(status) {
     "Read-only companion extension. Manage blocks in the DeepWork desktop app.";
 }
 
-if (api?.runtime?.sendMessage) {
-  try {
-    api.runtime.sendMessage({ type: "get_status" }, (reply) => {
+if (hasRuntimeMessaging()) {
+  sendRuntimeMessage({ type: "get_status" })
+    .then((reply) => {
       render(reply);
+    })
+    .catch(() => {
+      render(null);
     });
-  } catch {
-    render(null);
-  }
 }
