@@ -256,6 +256,15 @@ struct App {
 
 impl App {
     fn show(self: &Rc<Self>, page: Option<&str>) -> Rc<Ctx> {
+        if self
+            .ui
+            .borrow()
+            .as_ref()
+            .is_some_and(|ctx| !ctx.window.is_realized())
+        {
+            let stale = self.ui.borrow_mut().take();
+            drop(stale);
+        }
         let ctx = self
             .ui
             .borrow_mut()
