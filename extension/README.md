@@ -5,17 +5,25 @@ The DeepWork Companion extension renders DeepWork's in-tab block page (with the 
 ## Security & Architecture
 
 - **Strictly read-only**: The extension communicates with `deepwork-daemon --native-host` over WebExtension Native Messaging (`io.github.ichbinstudent.deepwork`). The native host enforces an explicit read-only allowlist (`ping`, `get_state`, `block_rendered`) and rejects any mutating daemon commands (such as `stop_block`, `unlock`, `set_settings`, or `delete_block`).
-- **No TLS decryption**: Navigations are intercepted inside the browser via Manifest V3 `declarativeNetRequest` dynamic rules, with automatic fallback to `webNavigation.onBeforeNavigate` when blocklists exceed browser rule quotas or use multi-allowlist intersections.
-- **Fail-safe enforcement**: While the extension is connected and sending heartbeats, `deepwork-daemon` defers browser-policy URL blocklists (`URLBlocklist`/`WebsiteFilter`) so the extension renders DeepWork's block page instead of generic browser error pages, while keeping DoH disabled. If the extension is disabled, uninstalled, or stops heartbeating, `deepwork-daemon` automatically restores full browser enterprise policies, hosts-file blocking, and Linux proxy filtering.
+- **No TLS decryption**: The browser reports each page that a tab opens (`webNavigation.onBeforeNavigate`), and the extension shows its own page instead of a blocked one. In Firefox, Manifest V3 `declarativeNetRequest` rules stop the blocked page as well.
+- **No access to websites in Chrome, Edge and Brave**: There, DeepWork's browser policy does the blocking, so the extension can't read or change any page.
+- **Fail-safe enforcement**: In Chrome, Edge and Brave the browser policy (`URLBlocklist`) stays on, so private windows and browsers without the extension are blocked as before; the extension replaces the browser's own message with DeepWork's page. In Firefox, `deepwork-daemon` takes `WebsiteFilter` out while the extension is connected and restores it when the extension is disabled, removed or stops sending heartbeats. DoH stays disabled in all of them.
 
 ## Installing the Extension
+
+### Windows, with DeepWork installed
+
+The installer includes the extension for Chrome, Edge and Brave and registers its connection to the
+service. Chrome and Brave only add extensions from the Chrome Web Store by themselves, so until this
+one is published ([listing](STORE.md)), load it by hand as described below, from
+`C:\Program Files\DeepWork\browser-extension`.
 
 ### Chromium-based browsers (Chrome, Edge, Brave)
 
 1. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`).
 2. Enable **Developer mode**.
-3. Click **Load unpacked** and select this `extension/` directory.
-4. Copy the generated Extension ID.
+3. Click **Load unpacked** and select this `extension/` directory. Its ID is always
+   `affbhkbblidmmbokjacjjbeglikdnmmf`.
 
 ### Firefox (128+)
 
@@ -33,7 +41,7 @@ Native messaging manifests point to `deepwork-native-host.sh` (Linux/macOS) or `
    ```sh
    sudo install -Dm755 extension/native-messaging/deepwork-native-host.sh /usr/local/lib/deepwork/deepwork-native-host.sh
    ```
-2. Copy the manifest template to your browser's native messaging host directory (replace `REPLACE_WITH_EXTENSION_ID` for Chromium):
+2. Copy the manifest template to your browser's native messaging host directory:
    - **Chrome**: `~/.config/google-chrome/NativeMessagingHosts/io.github.ichbinstudent.deepwork.json`
    - **Chromium**: `~/.config/chromium/NativeMessagingHosts/io.github.ichbinstudent.deepwork.json`
    - **Brave**: `~/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts/io.github.ichbinstudent.deepwork.json`
@@ -50,6 +58,8 @@ Native messaging manifests point to `deepwork-native-host.sh` (Linux/macOS) or `
    - **Firefox**: `~/Library/Application Support/Mozilla/NativeMessagingHosts/io.github.ichbinstudent.deepwork.json`
 
 ### Windows
+
+The installer does this. By hand:
 
 1. Place `deepwork-native-host.cmd` alongside `deepwork-daemon.exe` and update `"path"` in the manifest JSON to its full Windows path (e.g. `C:\\Program Files\\DeepWork\\deepwork-native-host.cmd`).
 2. Register the manifest path in the Windows Registry:

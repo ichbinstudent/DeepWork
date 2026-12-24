@@ -21,7 +21,7 @@ function render(status) {
   badgeEl.textContent = "Connected";
   badgeEl.className = "badge connected";
   activeEl.textContent = status.active ? "Active" : "Idle";
-  ruleCountEl.textContent = String(status.dnrRuleCount ?? status.blockedRuleCount ?? 0);
+  ruleCountEl.textContent = String(status.dnrRuleCount || status.blockedRuleCount || 0);
   fallbackRowEl.hidden = !status.needsWebNavigationFallback;
   hintEl.textContent =
     "Read-only companion extension. Manage blocks in the DeepWork desktop app.";

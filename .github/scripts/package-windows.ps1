@@ -78,6 +78,17 @@ Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $stage | Out-Null
 Copy-Item "$App/*" $stage -Recurse
 Copy-Item "$Bin/deepwork-daemon.exe", "$Bin/deepworkctl.exe", README.md, LICENSE $stage
+# The browser extension, and the files that let browsers start its connection to
+# the service (registered in windows\deepwork.iss).
+$extension = Join-Path $stage 'browser-extension'
+New-Item -ItemType Directory $extension | Out-Null
+Copy-Item extension/manifest.json, extension/block.*, extension/popup.*, extension/icons, extension/src $extension -Recurse
+Copy-Item extension/native-messaging/deepwork-native-host.cmd $stage
+foreach ($family in 'chromium', 'firefox') {
+    $hostManifest = Get-Content "extension/native-messaging/io.github.ichbinstudent.deepwork.$family.json" -Raw | ConvertFrom-Json
+    $hostManifest.path = 'deepwork-native-host.cmd' # next to the manifest
+    $hostManifest | ConvertTo-Json | Set-Content -Encoding ascii (Join-Path $stage "native-host-$family.json")
+}
 # Version information, icon and manifest in every program (file properties,
 # Task Manager, SmartScreen).
 $rcedit = Join-Path $cacheDir 'rcedit-x64.exe'
@@ -114,9 +125,11 @@ try {
         [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_SIGN_PFX))
         $sign = @('sign', '/f', $pfx, '/p', $env:WINDOWS_SIGN_PASSWORD, '/fd', 'sha256',
             '/tr', 'http://timestamp.digicert.com', '/td', 'sha256', '/d', 'DeepWork')
-        foreach ($p in $programs) {
-            & $signtool @sign (Join-Path $stage $p.File)
-            if ($LASTEXITCODE -ne 0) { throw "signing $($p.File) failed" }
+        $layer = 'vulkan\deepwork_vulkan_layer.dll' # only on ARM
+        $files = @($programs.File) + @($layer | Where-Object { Test-Path (Join-Path $stage $_) })
+        foreach ($file in $files) {
+            & $signtool @sign (Join-Path $stage $file)
+            if ($LASTEXITCODE -ne 0) { throw "signing $file failed" }
         }
     } else {
         Write-Host 'Not signing: no certificate configured (WINDOWS_SIGN_PFX).'

@@ -1,16 +1,17 @@
 {
   "manifest_version": 3,
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1PFr14OVjcPcHTG3Rn/pe1K1r+eqmokKwxJcsoJfzV9kWICIjjNtM1ES5PAGCfXFfgot+Y/sLgHdycomv5SnXe6+ZK6xs8DpEBZazXxaz+4gRLumQfxfPV42mLm3+coNPa6NzWmkO3V23Od3fHm63o7I98e52f9K5HV5C5XG92B3PbKBmwaNBaBx6npylqommoNT3nqu/ATp7uQcVAIpxpCgOts6KkiWElEljPTHI93oK8qOWh+iLGtT8l5Xt67EQopYPc3XH3HDS7F3+46+JNSnxfKT8r44Xvi/chDWEVPJLERaq7Yy1LY3l7UDSwWLBPx+M5+6mxpcsqnPzO+nHwIDAQAB",
   "name": "DeepWork Companion",
-  "version": "0.1.0",
-  "description": "Displays DeepWork's in-tab block page or redirect URL for blocked HTTPS and HTTP websites without TLS interception.",
+  "version": "0.2.2",
+  "description": "Shows DeepWork's own page, with a countdown, when you open a website you've blocked. Needs the DeepWork app.",
   "icons": {
-    "128": "icons/icon.svg"
+    "128": "icons/icon.png"
   },
   "action": {
     "default_title": "DeepWork Companion",
     "default_popup": "popup.html",
     "default_icon": {
-      "128": "icons/icon.svg"
+      "128": "icons/icon.png"
     }
   },
   "background": {
@@ -18,27 +19,8 @@
     "type": "module"
   },
   "permissions": [
-    "declarativeNetRequest",
     "webNavigation",
     "nativeMessaging",
-    "alarms",
-    "tabs"
-  ],
-  "host_permissions": [
-    "http://*/*",
-    "https://*/*"
-  ],
-  "web_accessible_resources": [
-    {
-      "resources": [
-        "block.html",
-        "block.css",
-        "block.js",
-        "icons/icon.svg"
-      ],
-      "matches": [
-        "<all_urls>"
-      ]
-    }
+    "alarms"
   ]
 }

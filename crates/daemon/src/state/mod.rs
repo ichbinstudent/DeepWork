@@ -194,10 +194,6 @@ pub struct Plan {
     pub block_tunnels: bool,
     /// Keep administrator rights away until this time (0 = not now).
     pub hardcore_until: f64,
-    /// Companion Chromium extension is actively heartbeating: keep DoH off in
-    /// Chromium enterprise policies but defer `URLBlocklist` so the extension
-    /// can render in-tab block pages and redirects.
-    pub defer_chromium_url_filter: bool,
     /// Companion Firefox extension is actively heartbeating: keep DoH off in
     /// Firefox `policies.json` but defer `WebsiteFilter` so the extension can
     /// render in-tab block pages and redirects.

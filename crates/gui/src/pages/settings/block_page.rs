@@ -38,18 +38,12 @@ impl BlockPageSection {
                 "Default message, rotating motivational quotes, and redirect URL for blocked \
                  websites. With the DeepWork companion browser extension installed, both HTTPS \
                  and HTTP visits show the in-tab block page or redirect. Without the extension, \
-                 plain HTTP visits show the block page or redirect and HTTPS visits fall back to \
-                 desktop notifications.",
+                 plain HTTP visits show the block page or redirect and HTTPS visits show \
+                 the browser's own error page.",
             )
             .build();
 
-        let extension_row = adw::ActionRow::builder()
-            .title("Browser extension")
-            .subtitle(
-                "Not connected · Install the DeepWork Manifest V3 browser extension for Chrome, \
-                 Edge, Brave, or Firefox to show in-tab block pages and redirects on HTTPS sites",
-            )
-            .build();
+        let extension_row = adw::ActionRow::builder().title("Browser extension").build();
         extension_row.add_css_class("property");
         let extension_icon = decorative_image();
         extension_icon.set_icon_name(Some("security-low-symbolic"));

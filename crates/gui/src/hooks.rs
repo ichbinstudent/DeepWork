@@ -310,6 +310,8 @@ fn build_shell_command(command: &str) -> Command {
     // it takes off the outer quotes and runs the rest exactly as written.
     cmd.raw_arg(format!("/S /C \"{command}\""))
         .creation_flags(CREATE_NO_WINDOW);
+    #[cfg(target_arch = "aarch64")]
+    crate::platform::windows::gpu::keep_from(&mut cmd);
     cmd
 }
 

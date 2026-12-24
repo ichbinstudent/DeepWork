@@ -9,8 +9,8 @@ use std::collections::HashSet;
 #[cfg(test)]
 use std::io::{self, Read};
 
+use deepwork_core::format_time;
 use deepwork_core::model::{redirect_url_host, validate_redirect_url};
-use deepwork_core::{format_duration, format_time};
 
 const MAX_HELLO: usize = 64 * 1024;
 const MAX_HTTP_HEAD: usize = 16 * 1024;
@@ -776,88 +776,83 @@ fn escape_html(s: &str) -> String {
     out
 }
 
+/// The browser extension's block page has the same style.
+const BLOCK_PAGE_STYLE: &str = include_str!("../../../extension/block.css");
+
+/// This page doesn't count down, so it shows no seconds.
+fn format_remaining(secs: f64) -> String {
+    let minutes = (secs / 60.0).ceil() as u64;
+    let hours = minutes / 60;
+    if hours == 0 {
+        format!("{minutes} min")
+    } else if hours < 48 {
+        format!("{hours}h {}m", minutes % 60)
+    } else {
+        format!("{}d {}h", hours / 24, hours % 24)
+    }
+}
+
 pub fn block_page(host: &str, meta: Option<&BlockMeta>, now: f64) -> String {
     let sanitized_host: String = host
         .trim_end_matches('.')
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
         .collect();
-    let host_display = if sanitized_host.is_empty() {
-        "this site".to_string()
-    } else {
-        escape_html(&sanitized_host)
+    let host = match sanitized_host
+        .strip_prefix("www.")
+        .unwrap_or(&sanitized_host)
+    {
+        "" => "This site".to_string(),
+        // Long names break after a dot.
+        name => name.replace('.', ".<wbr>"),
     };
 
-    let details_html = match meta {
-        Some(m) => {
-            let block_name = escape_html(&m.block_name);
-            let time_row = match m.unblock_at.filter(|&until| until > now) {
-                Some(until) => {
-                    let remaining = escape_html(&format_duration(until - now));
-                    let at = format_time(until);
-                    let time_text = if at.is_empty() {
-                        format!("in {remaining}")
-                    } else {
-                        format!("in {remaining} (at {})", escape_html(&at))
-                    };
-                    format!(
-                        "<div class=row><dt class=label>Unblocks</dt><dd class=val>{time_text}</dd></div>"
-                    )
-                }
-                None => String::new(),
-            };
-            let break_html = if m.break_available {
-                "<p class=hint>Need a short pause? A break is available in DeepWork.</p>"
-            } else {
-                ""
+    let remaining = meta
+        .and_then(|m| m.unblock_at)
+        .map(|until| (until, until - now))
+        .filter(|(_, left)| *left > 0.0);
+    // The ring is full until the last hour.
+    let ring = remaining.map_or(100.0, |(_, left)| (left / 36.0).min(100.0));
+    let dial = match remaining {
+        Some((until, left)) => {
+            let at = match format_time(until) {
+                at if at.is_empty() => at,
+                at => format!("<span class=until>until {}</span>", escape_html(&at)),
             };
             format!(
-                "<dl class=card><div class=row><dt class=label>Active block</dt><dd class=val>{block_name}</dd></div>{time_row}</dl>{break_html}"
+                "</svg><p class=clock><span class=remaining>{}</span>{at}</p>",
+                format_remaining(left)
             )
         }
-        None => String::new(),
+        None => "<circle class=dot cx=120 cy=120 r=30 /></svg>".to_string(),
     };
 
-    let quote_html = match meta
+    let message = meta
         .and_then(|m| m.message.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        Some(msg) => escape_html(msg),
-        None => "Stay focused &mdash; it&rsquo;ll still be there when your block ends.".to_string(),
+        .map_or_else(
+            || "It&rsquo;ll still be there when your block ends.".to_string(),
+            escape_html,
+        );
+    let hint = if meta.is_some_and(|m| m.break_available) {
+        "<p class=hint>Need a pause? You can take a break in DeepWork.</p>"
+    } else {
+        ""
     };
+    let block = meta.map_or_else(String::new, |m| {
+        format!(" &middot; <b>{}</b>", escape_html(&m.block_name))
+    });
 
     let body = format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=utf-8><meta name=viewport content=\"width=device-width\">\
-         <title>Blocked &mdash; DeepWork</title><style>\
-         :root{{color-scheme:light dark}}\
-         body{{font:16px/1.5 system-ui,-apple-system,sans-serif;display:grid;place-items:center;\
-         min-height:92vh;margin:0;padding:1.5em;box-sizing:border-box;background:#f6f5f4;color:#2e3436}}\
-         main{{text-align:center;max-width:30em;width:100%}}\
-         .icon{{font-size:3em;line-height:1;margin-bottom:.25em}}\
-         h1{{font-size:1.75em;margin:.2em 0 .4em;letter-spacing:-.01em}}\
-         .host{{display:inline-block;padding:.2em .65em;border-radius:999px;background:rgba(0,0,0,.06);\
-         font-weight:600;word-break:break-all;margin:.25em 0 1em}}\
-         .card{{background:#fff;border:1px solid rgba(0,0,0,.08);border-radius:12px;padding:.75em 1.1em;\
-         margin:.5em 0 1.25em;text-align:left;box-shadow:0 1px 3px rgba(0,0,0,.05)}}\
-         .row{{display:flex;justify-content:space-between;gap:1em;padding:.35em 0}}\
-         .row+.row{{border-top:1px solid rgba(0,0,0,.07)}}\
-         dd{{margin:0}}\
-         .label{{opacity:.72;font-size:.92em}}\
-         .val{{font-weight:600;text-align:right;word-break:break-word}}\
-         .quote{{opacity:.8;margin:.75em 0 0}}\
-         .hint{{margin:1em 0 0;padding:.65em .9em;border-radius:10px;background:rgba(53,132,228,.12);\
-         color:#1a5fb4;font-size:.93em;font-weight:500}}\
-         @media(prefers-color-scheme:dark){{\
-         body{{background:#222226;color:#eee}}\
-         .host{{background:rgba(255,255,255,.09)}}\
-         .card{{background:#2e2e33;border-color:rgba(255,255,255,.1)}}\
-         .row+.row{{border-top-color:rgba(255,255,255,.08)}}\
-         .hint{{background:rgba(98,160,234,.16);color:#99c1f1}}}}\
-         </style></head><body><main><div class=icon aria-hidden=\"true\">&#x1F6E1;</div><h1>Blocked by DeepWork</h1>\
-         <div class=host>{host_display}</div>{details_html}\
-         <p class=quote>{quote_html}</p>\
-         </main></body></html>"
+        "<!doctype html><html lang=\"en\"><head><meta charset=utf-8>\
+         <meta name=viewport content=\"width=device-width,initial-scale=1\">\
+         <title>Blocked &mdash; DeepWork</title><style>{BLOCK_PAGE_STYLE}</style></head><body><main>\
+         <div class=dial><svg viewBox=\"0 0 240 240\" aria-hidden=\"true\">\
+         <circle class=halo cx=120 cy=120 r=111 /><circle class=track cx=120 cy=120 r=104 />\
+         <circle class=left cx=120 cy=120 r=104 pathLength=100 style=\"--left:{ring:.1}\" />{dial}</div>\
+         <div class=text><h1><span class=host>{host}</span> can wait.</h1><p class=quote>{message}</p>{hint}</div></main>\
+         <footer>Blocked by DeepWork{block}</footer></body></html>"
     );
     format!(
         "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n\

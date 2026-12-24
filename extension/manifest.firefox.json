@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "DeepWork Companion",
-  "version": "0.1.0",
-  "description": "Displays DeepWork's in-tab block page or redirect URL for blocked HTTPS and HTTP websites without TLS interception.",
+  "version": "0.2.2",
+  "description": "Shows DeepWork's own page, with a countdown, when you open a website you've blocked. Needs the DeepWork app.",
   "icons": {
     "128": "icons/icon.svg"
   },
@@ -23,8 +23,7 @@
     "declarativeNetRequest",
     "webNavigation",
     "nativeMessaging",
-    "alarms",
-    "tabs"
+    "alarms"
   ],
   "host_permissions": [
     "http://*/*",

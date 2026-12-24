@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "deepwork"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-channel",
  "deepwork-core",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "deepwork-core"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "jiff",
  "pbkdf2",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "deepwork-daemon"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "deepwork-core",
  "libc",
@@ -177,6 +177,13 @@ dependencies = [
  "serde_json",
  "socket2",
  "windows-sys",
+]
+
+[[package]]
+name = "deepwork-vulkan-layer"
+version = "0.4.3"
+dependencies = [
+ "windows",
 ]
 
 [[package]]

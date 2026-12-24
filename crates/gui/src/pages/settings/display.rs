@@ -541,9 +541,9 @@ pub(super) fn extension_status_display(ext: &ExtensionStatus) -> ExtensionStatus
     } else {
         ExtensionStatusDisplay {
             icon: "security-low-symbolic",
-            subtitle: "Not connected · Install the DeepWork Manifest V3 browser extension for \
-                       Chrome, Edge, Brave, or Firefox to show in-tab block pages and redirects \
-                       on HTTPS sites"
+            subtitle: "Not connected · Blocked HTTPS sites show the browser's own message. \
+                       With DeepWork's extension for Chrome, Edge, Brave or Firefox they \
+                       show your block page or redirect"
                 .to_string(),
         }
     }

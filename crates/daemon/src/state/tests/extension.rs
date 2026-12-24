@@ -26,7 +26,6 @@ fn extension_state_exposes_rules_meta_and_updates_connection_status() {
     );
     assert!(r.ok);
     let plan = d.tick(T, 0.0, 0.0);
-    assert!(!plan.defer_chromium_url_filter);
     assert!(!plan.defer_firefox_url_filter);
     assert!(!d.status(T).extension.connected);
 
@@ -56,23 +55,53 @@ fn extension_state_exposes_rules_meta_and_updates_connection_status() {
     assert!(meta.unblock_at.is_some());
     assert!(state.rule_meta.contains_key("youtube.com/shorts"));
 
-    // Status reflects connected Chromium extension, and next tick defers Chromium URLBlocklist only.
+    // Status reflects the connected Chromium extension; Firefox's filter stays.
     let status = d.status(T + 2.0);
     assert!(status.extension.connected);
     assert_eq!(status.extension.browsers, vec!["Chromium".to_string()]);
     assert_eq!(status.extension.version.as_deref(), Some("0.4.0"));
 
     let plan2 = d.tick(T + 2.0, 0.0, 0.0);
-    assert!(plan2.defer_chromium_url_filter);
     assert!(!plan2.defer_firefox_url_filter);
 
-    // Once heartbeat expires, deferral turns off and fallback policies are restored.
+    // The connection ends with the heartbeat. Only a Firefox one defers its filter.
     let expired = T + 1.0 + EXTENSION_HEARTBEAT_TTL + 1.0;
     let status_expired = d.status(expired);
     assert!(!status_expired.extension.connected);
     assert!(status_expired.extension.browsers.is_empty());
     let plan3 = d.tick(expired, 0.0, 0.0);
-    assert!(!plan3.defer_chromium_url_filter);
+    assert!(!plan3.defer_firefox_url_filter);
+    let resp = d.handle(
+        Request::ExtensionState {
+            browser: Some("firefox".into()),
+            version: None,
+        },
+        expired,
+    );
+    assert!(resp.ok);
+    assert!(d.tick(expired, 0.0, 0.0).defer_firefox_url_filter);
+}
+
+#[test]
+fn extension_status_names_each_connected_browser() {
+    let (mut d, _) = daemon_with(BlockConfig::default(), None);
+    let mut report = |browser: Option<&str>, at: f64| {
+        let request = Request::ExtensionState {
+            browser: browser.map(Into::into),
+            version: None,
+        };
+        assert!(d.handle(request, at).ok);
+        d.status(at).extension
+    };
+    // An unknown browser is connected, but has no name to show.
+    let unknown = report(None, T);
+    assert!(unknown.connected && unknown.browsers.is_empty());
+    report(Some("edge"), T + 1.0);
+    assert_eq!(report(Some("chrome"), T + 2.0).browsers, ["Chrome", "Edge"]);
+    let later = T + 2.0 + EXTENSION_HEARTBEAT_TTL;
+    let status = report(Some("Chrome"), later);
+    assert_eq!(status.browsers, ["Chrome"]);
+    assert_eq!(status.last_seen_secs, later as u64);
 }
 
 #[test]

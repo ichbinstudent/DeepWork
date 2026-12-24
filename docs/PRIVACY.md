@@ -19,14 +19,25 @@ DeepWork doesn't record which websites you visit. The HTTPS filter (Linux, off b
 at the name of each site a connection goes to, to refuse blocked ones; it doesn't keep it, and it
 never decrypts anything.
 
+## Browser extension
+
+The optional extension *DeepWork Companion* compares the address of each page you open with the blocks
+you started, to show DeepWork's page instead of a blocked one. It does this inside the browser and
+keeps no list of the pages. When it replaces a blocked page, it tells the DeepWork service on the same
+computer the name of that site, so that you don't get a notification about it as well. The service
+remembers the name for a few seconds.
+
+The extension sends nothing over the network, and nobody else gets this information. Its use of
+information complies with the Chrome Web Store
+[User Data Policy](https://developer.chrome.com/docs/webstore/program-policies/user-data-faq),
+including the Limited Use requirements.
+
 ## Network
 
 DeepWork makes DNS lookups for sites you block, so it can close connections that are already open to
 them. If you give a custom list a web address, DeepWork downloads the list from there when you fetch
 or refresh it, and that server sees your IP address as with any download. It does nothing else on the
 network, and it doesn't check for updates.
-
-The optional browser extension talks only to the DeepWork service on your computer.
 
 Uninstalling with "delete my data" (Linux: `--purge`, Windows: the uninstaller's question or
 `/PURGE=1`) removes everything listed above.
