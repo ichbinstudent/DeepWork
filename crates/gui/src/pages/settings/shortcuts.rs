@@ -18,9 +18,114 @@ use crate::window::Ctx;
 
 /// Ordered block options for the target block ComboRow.
 /// Index 0 is always `None` ("Last used block").
+#[derive(Debug, PartialEq, Eq)]
 struct TargetBlockOption {
     id: Option<String>,
     label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BindingRowView {
+    visible: bool,
+    title: &'static str,
+    subtitle: &'static str,
+    badge_label: String,
+    button_label: &'static str,
+    button_sensitive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatusRowView {
+    title: &'static str,
+    subtitle: String,
+    icon_name: &'static str,
+    is_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShortcutsStatusView {
+    enable_sensitive: bool,
+    binding: BindingRowView,
+    status_row: Option<StatusRowView>,
+}
+
+fn build_status_view(status: &HotkeyStatus, prefs: &GlobalShortcutPrefs) -> ShortcutsStatusView {
+    let binding = match status.backend {
+        HotkeyBackendKind::Portal => {
+            let (badge_label, subtitle) = match status.trigger_description.as_deref() {
+                Some(trigger) => (trigger.to_string(), "Managed by your desktop environment"),
+                None => (
+                    "Not assigned".to_string(),
+                    "Assign a key combination in your desktop's shortcut dialog",
+                ),
+            };
+            BindingRowView {
+                visible: status.available,
+                title: "System shortcut",
+                subtitle,
+                badge_label,
+                button_label: "Configure…",
+                button_sensitive: status.available && prefs.enabled,
+            }
+        }
+        HotkeyBackendKind::InAppRecorder => {
+            let badge_label = status
+                .trigger_description
+                .clone()
+                .unwrap_or_else(|| display_accelerator(&prefs.accelerator));
+            BindingRowView {
+                visible: status.available,
+                title: "Shortcut keys",
+                subtitle: "Press Record and choose a modifier + key combo",
+                badge_label,
+                button_label: "Record…",
+                button_sensitive: status.available && prefs.enabled,
+            }
+        }
+        HotkeyBackendKind::Unsupported => BindingRowView {
+            visible: false,
+            title: "System shortcut",
+            subtitle: "",
+            badge_label: String::new(),
+            button_label: "Configure…",
+            button_sensitive: false,
+        },
+    };
+
+    let status_row = if !status.available {
+        Some(StatusRowView {
+            title: "Global shortcuts unavailable",
+            subtitle: status
+                .detail
+                .clone()
+                .unwrap_or_else(|| "Not supported in this session.".to_string()),
+            icon_name: "dialog-information-symbolic",
+            is_error: false,
+        })
+    } else if status.is_error {
+        Some(StatusRowView {
+            title: "Shortcut registration failed",
+            subtitle: status
+                .detail
+                .clone()
+                .unwrap_or_else(|| "Could not register the global shortcut.".to_string()),
+            icon_name: "dialog-warning-symbolic",
+            is_error: true,
+        })
+    } else {
+        status.detail.as_deref().map(|detail| StatusRowView {
+            title: "Shortcut status",
+            subtitle: detail.to_string(),
+            icon_name: "dialog-information-symbolic",
+            is_error: false,
+        })
+    };
+
+    ShortcutsStatusView {
+        enable_sensitive: status.available,
+        binding,
+        status_row,
+    }
 }
 
 fn build_target_options(
@@ -65,6 +170,221 @@ fn display_accelerator(accel: &str) -> String {
         .unwrap_or_else(|_| accel.to_string())
 }
 
+fn update_shortcut_prefs(
+    ctx: &Ctx,
+    state: &Rc<RefCell<GlobalShortcutPrefs>>,
+    mutate: impl FnOnce(&mut GlobalShortcutPrefs) -> bool,
+) -> bool {
+    let next = {
+        let mut guard = state.borrow_mut();
+        if !mutate(&mut guard) {
+            return false;
+        }
+        guard.clone()
+    };
+    ctx.hotkeys.update_prefs(next);
+    true
+}
+
+struct StatusWidgets {
+    enable_row: adw::SwitchRow,
+    binding_row: adw::ActionRow,
+    shortcut_badge: gtk::Label,
+    bind_btn: gtk::Button,
+    status_row: adw::ActionRow,
+    status_icon: gtk::Image,
+}
+
+impl StatusWidgets {
+    fn new(initial_enabled: bool) -> Rc<Self> {
+        let enable_row = adw::SwitchRow::builder()
+            .title("Global quick-start shortcut")
+            .subtitle("Listen for a system-wide shortcut to start a focus block")
+            .active(initial_enabled)
+            .build();
+
+        let binding_row = adw::ActionRow::builder().build();
+        let shortcut_badge = gtk::Label::builder()
+            .valign(gtk::Align::Center)
+            .css_classes(["muted-text"])
+            .build();
+        let bind_btn = gtk::Button::builder().valign(gtk::Align::Center).build();
+        binding_row.add_suffix(&shortcut_badge);
+        binding_row.add_suffix(&bind_btn);
+
+        let status_row = adw::ActionRow::builder()
+            .title("Shortcut status")
+            .visible(false)
+            .build();
+        let status_icon = gtk::Image::builder().valign(gtk::Align::Center).build();
+        status_row.add_prefix(&status_icon);
+
+        Rc::new(Self {
+            enable_row,
+            binding_row,
+            shortcut_badge,
+            bind_btn,
+            status_row,
+            status_icon,
+        })
+    }
+
+    fn apply(&self, status: &HotkeyStatus, state: &RefCell<GlobalShortcutPrefs>) {
+        // Drop the RefCell borrow before updating GTK widgets.
+        let view = build_status_view(status, &state.borrow());
+        self.apply_view(&view);
+    }
+
+    fn apply_view(&self, view: &ShortcutsStatusView) {
+        self.enable_row.set_sensitive(view.enable_sensitive);
+
+        self.binding_row.set_visible(view.binding.visible);
+        self.binding_row.set_title(view.binding.title);
+        self.binding_row.set_subtitle(view.binding.subtitle);
+        self.shortcut_badge.set_label(&view.binding.badge_label);
+        self.bind_btn.set_label(view.binding.button_label);
+        self.bind_btn.set_sensitive(view.binding.button_sensitive);
+
+        match &view.status_row {
+            Some(row) => {
+                self.status_row.set_visible(true);
+                self.status_row.set_title(row.title);
+                self.status_row.set_subtitle(&row.subtitle);
+                self.status_icon.set_icon_name(Some(row.icon_name));
+                if row.is_error {
+                    self.status_icon.add_css_class("error");
+                } else {
+                    self.status_icon.remove_css_class("error");
+                }
+            }
+            None => {
+                self.status_row.set_visible(false);
+            }
+        }
+    }
+}
+
+fn build_duration_row(initial_minutes: u32) -> adw::SpinRow {
+    let duration_row = adw::SpinRow::with_range(
+        MIN_DURATION_MINUTES as f64,
+        MAX_DURATION_MINUTES as f64,
+        5.0,
+    );
+    duration_row.set_title("Session duration (minutes)");
+    duration_row.set_subtitle("Length of the focus block started by the global shortcut");
+    duration_row.set_value(initial_minutes as f64);
+    duration_row
+}
+
+fn build_overlay_row(window: &adw::ApplicationWindow) -> adw::ActionRow {
+    let overlay_row = adw::ActionRow::builder()
+        .title("View all keyboard shortcuts")
+        .subtitle("Open the shortcuts reference (Ctrl+?)")
+        .activatable(true)
+        .build();
+    overlay_row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+    let window = window.clone();
+    overlay_row.connect_activated(move |_| {
+        if let Some(app) = window.application() {
+            app.activate_action("shortcuts", None);
+        }
+    });
+    overlay_row
+}
+
+fn wire_status_handlers(
+    ctx: &Rc<Ctx>,
+    state: &Rc<RefCell<GlobalShortcutPrefs>>,
+    status_widgets: &Rc<StatusWidgets>,
+) {
+    {
+        let status_widgets = status_widgets.clone();
+        let state = state.clone();
+        ctx.hotkeys
+            .subscribe(move |status| status_widgets.apply(status, &state));
+    }
+
+    {
+        let state = state.clone();
+        let ctx = ctx.clone();
+        let widgets = status_widgets.clone();
+        status_widgets.enable_row.connect_active_notify(move |row| {
+            let active = row.is_active();
+            update_shortcut_prefs(&ctx, &state, |prefs| {
+                prefs.enabled = active;
+                true
+            });
+            widgets.apply(&ctx.hotkeys.status(), &state);
+        });
+    }
+
+    {
+        let state = state.clone();
+        let ctx = ctx.clone();
+        let widgets = status_widgets.clone();
+        status_widgets
+            .bind_btn
+            .connect_clicked(move |_| match ctx.hotkeys.status().backend {
+                HotkeyBackendKind::Portal => {
+                    ctx.hotkeys.configure(Some(ctx.window.upcast_ref()));
+                }
+                HotkeyBackendKind::InAppRecorder => {
+                    open_recorder_dialog(&ctx, &state, &widgets);
+                }
+                HotkeyBackendKind::Unsupported => {}
+            });
+    }
+}
+
+fn wire_block_row_handler(
+    ctx: &Rc<Ctx>,
+    state: &Rc<RefCell<GlobalShortcutPrefs>>,
+    syncing: &Rc<Cell<bool>>,
+    block_options: &Rc<RefCell<Vec<TargetBlockOption>>>,
+    block_row: &adw::ComboRow,
+) {
+    let state = state.clone();
+    let syncing = syncing.clone();
+    let block_options = block_options.clone();
+    let ctx = ctx.clone();
+    block_row.connect_selected_notify(move |row| {
+        if syncing.get() {
+            return;
+        }
+        let idx = row.selected() as usize;
+        let selected_id = block_options
+            .borrow()
+            .get(idx)
+            .and_then(|opt| opt.id.clone());
+        update_shortcut_prefs(&ctx, &state, |prefs| {
+            if prefs.block_id == selected_id {
+                return false;
+            }
+            prefs.block_id = selected_id;
+            true
+        });
+    });
+}
+
+fn wire_duration_row_handler(
+    ctx: &Rc<Ctx>,
+    state: &Rc<RefCell<GlobalShortcutPrefs>>,
+    duration_row: &adw::SpinRow,
+) {
+    let state = state.clone();
+    let ctx = ctx.clone();
+    duration_row.connect_value_notify(move |row| {
+        let minutes = (row.value() as u32).clamp(MIN_DURATION_MINUTES, MAX_DURATION_MINUTES);
+        update_shortcut_prefs(&ctx, &state, |prefs| {
+            if prefs.duration_minutes == Some(minutes) {
+                return false;
+            }
+            prefs.duration_minutes = Some(minutes);
+            true
+        });
+    });
+}
+
 pub(super) struct ShortcutsSection {
     group: adw::PreferencesGroup,
     state: Rc<RefCell<GlobalShortcutPrefs>>,
@@ -91,237 +411,26 @@ impl ShortcutsSection {
         let syncing = Rc::new(Cell::new(false));
         let block_options: Rc<RefCell<Vec<TargetBlockOption>>> = Rc::new(RefCell::new(Vec::new()));
 
-        let enable_row = adw::SwitchRow::builder()
-            .title("Global quick-start shortcut")
-            .subtitle("Listen for a system-wide shortcut to start a focus block")
-            .active(initial_prefs.enabled)
-            .build();
-        group.add(&enable_row);
-
-        let binding_row = adw::ActionRow::builder()
-            .title(match initial_status.backend {
-                HotkeyBackendKind::Portal => "System shortcut",
-                HotkeyBackendKind::InAppRecorder => "Shortcut keys",
-                HotkeyBackendKind::Unsupported => "System shortcut",
-            })
-            .build();
-        let shortcut_badge = gtk::Label::builder()
-            .valign(gtk::Align::Center)
-            .css_classes(["muted-text"])
-            .build();
-        let bind_btn = gtk::Button::builder()
-            .valign(gtk::Align::Center)
-            .label(match initial_status.backend {
-                HotkeyBackendKind::Portal => "Configure…",
-                HotkeyBackendKind::InAppRecorder => "Record…",
-                HotkeyBackendKind::Unsupported => "Configure…",
-            })
-            .build();
-        binding_row.add_suffix(&shortcut_badge);
-        binding_row.add_suffix(&bind_btn);
-        group.add(&binding_row);
-
+        let status_widgets = StatusWidgets::new(initial_prefs.enabled);
         let block_row = adw::ComboRow::builder()
             .title("Target block")
             .subtitle("Which focus block the global shortcut starts")
             .build();
+        let duration_row =
+            build_duration_row(initial_prefs.effective_duration_minutes(last_duration));
+        let overlay_row = build_overlay_row(&ctx.window);
+
+        group.add(&status_widgets.enable_row);
+        group.add(&status_widgets.binding_row);
         group.add(&block_row);
-
-        let duration_row = adw::SpinRow::with_range(
-            MIN_DURATION_MINUTES as f64,
-            MAX_DURATION_MINUTES as f64,
-            5.0,
-        );
-        duration_row.set_title("Session duration (minutes)");
-        duration_row.set_subtitle("Length of the focus block started by the global shortcut");
-        duration_row.set_value(initial_prefs.effective_duration_minutes(last_duration) as f64);
         group.add(&duration_row);
-
-        let status_row = adw::ActionRow::builder()
-            .title("Shortcut status")
-            .visible(false)
-            .build();
-        let status_icon = gtk::Image::builder().valign(gtk::Align::Center).build();
-        status_row.add_prefix(&status_icon);
-        group.add(&status_row);
-
-        let overlay_row = adw::ActionRow::builder()
-            .title("View all keyboard shortcuts")
-            .subtitle("Open the shortcuts reference (Ctrl+?)")
-            .activatable(true)
-            .build();
-        overlay_row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
-        {
-            let window = ctx.window.clone();
-            overlay_row.connect_activated(move |_| {
-                if let Some(app) = window.application() {
-                    app.activate_action("shortcuts", None);
-                }
-            });
-        }
+        group.add(&status_widgets.status_row);
         group.add(&overlay_row);
 
-        // Helper to refresh status-dependent UI rows.
-        let apply_status: Rc<dyn Fn(&HotkeyStatus)> = {
-            let enable_row = enable_row.clone();
-            let binding_row = binding_row.clone();
-            let shortcut_badge = shortcut_badge.clone();
-            let bind_btn = bind_btn.clone();
-            let status_row = status_row.clone();
-            let status_icon = status_icon.clone();
-            let state = state.clone();
-            Rc::new(move |status: &HotkeyStatus| {
-                let prefs_now = state.borrow().clone();
-                enable_row.set_sensitive(status.available);
-
-                match status.backend {
-                    HotkeyBackendKind::Portal => {
-                        binding_row.set_visible(status.available);
-                        binding_row.set_title("System shortcut");
-                        bind_btn.set_label("Configure…");
-                        bind_btn.set_sensitive(status.available && prefs_now.enabled);
-                        if let Some(trigger) = status.trigger_description.as_deref() {
-                            shortcut_badge.set_label(trigger);
-                            binding_row.set_subtitle("Managed by your desktop environment");
-                        } else {
-                            shortcut_badge.set_label("Not assigned");
-                            binding_row.set_subtitle(
-                                "Assign a key combination in your desktop's shortcut dialog",
-                            );
-                        }
-                    }
-                    HotkeyBackendKind::InAppRecorder => {
-                        binding_row.set_visible(status.available);
-                        binding_row.set_title("Shortcut keys");
-                        bind_btn.set_label("Record…");
-                        bind_btn.set_sensitive(status.available && prefs_now.enabled);
-                        let label = status
-                            .trigger_description
-                            .clone()
-                            .unwrap_or_else(|| display_accelerator(&prefs_now.accelerator));
-                        shortcut_badge.set_label(&label);
-                        binding_row.set_subtitle("Press Record and choose a modifier + key combo");
-                    }
-                    HotkeyBackendKind::Unsupported => {
-                        binding_row.set_visible(false);
-                    }
-                }
-
-                if !status.available {
-                    status_row.set_visible(true);
-                    status_row.set_title("Global shortcuts unavailable");
-                    status_row.set_subtitle(
-                        status
-                            .detail
-                            .as_deref()
-                            .unwrap_or("Not supported in this session."),
-                    );
-                    status_icon.set_icon_name(Some("dialog-information-symbolic"));
-                    status_icon.remove_css_class("error");
-                } else if status.is_error {
-                    status_row.set_visible(true);
-                    status_row.set_title("Shortcut registration failed");
-                    status_row.set_subtitle(
-                        status
-                            .detail
-                            .as_deref()
-                            .unwrap_or("Could not register the global shortcut."),
-                    );
-                    status_icon.set_icon_name(Some("dialog-warning-symbolic"));
-                    status_icon.add_css_class("error");
-                } else if let Some(detail) = status.detail.as_deref() {
-                    status_row.set_visible(true);
-                    status_row.set_title("Shortcut status");
-                    status_row.set_subtitle(detail);
-                    status_icon.set_icon_name(Some("dialog-information-symbolic"));
-                    status_icon.remove_css_class("error");
-                } else {
-                    status_row.set_visible(false);
-                }
-            })
-        };
-
-        apply_status(&initial_status);
-        {
-            let apply_status = apply_status.clone();
-            ctx.hotkeys.subscribe(move |status| apply_status(status));
-        }
-
-        // Toggle switch handler.
-        {
-            let state = state.clone();
-            let ctx = ctx.clone();
-            let apply_status = apply_status.clone();
-            enable_row.connect_active_notify(move |row| {
-                let mut guard = state.borrow_mut();
-                guard.enabled = row.is_active();
-                let next = guard.clone();
-                drop(guard);
-                ctx.hotkeys.update_prefs(next);
-                apply_status(&ctx.hotkeys.status());
-            });
-        }
-
-        // Configure / Record button handler.
-        {
-            let state = state.clone();
-            let ctx = ctx.clone();
-            let apply_status = apply_status.clone();
-            bind_btn.connect_clicked(move |_| {
-                let status = ctx.hotkeys.status();
-                match status.backend {
-                    HotkeyBackendKind::Portal => {
-                        ctx.hotkeys.configure(Some(ctx.window.upcast_ref()));
-                    }
-                    HotkeyBackendKind::InAppRecorder => {
-                        open_recorder_dialog(&ctx, &state, &apply_status);
-                    }
-                    HotkeyBackendKind::Unsupported => {}
-                }
-            });
-        }
-
-        // Target block ComboRow handler.
-        {
-            let state = state.clone();
-            let syncing = syncing.clone();
-            let block_options = block_options.clone();
-            let ctx = ctx.clone();
-            block_row.connect_selected_notify(move |row| {
-                if syncing.get() {
-                    return;
-                }
-                let idx = row.selected() as usize;
-                let selected_id = block_options
-                    .borrow()
-                    .get(idx)
-                    .and_then(|opt| opt.id.clone());
-                let mut guard = state.borrow_mut();
-                if guard.block_id != selected_id {
-                    guard.block_id = selected_id;
-                    let next = guard.clone();
-                    drop(guard);
-                    ctx.hotkeys.update_prefs(next);
-                }
-            });
-        }
-
-        // Duration SpinRow handler.
-        {
-            let state = state.clone();
-            let ctx = ctx.clone();
-            duration_row.connect_value_notify(move |row| {
-                let minutes =
-                    (row.value() as u32).clamp(MIN_DURATION_MINUTES, MAX_DURATION_MINUTES);
-                let mut guard = state.borrow_mut();
-                if guard.duration_minutes != Some(minutes) {
-                    guard.duration_minutes = Some(minutes);
-                    let next = guard.clone();
-                    drop(guard);
-                    ctx.hotkeys.update_prefs(next);
-                }
-            });
-        }
+        status_widgets.apply(&initial_status, &state);
+        wire_status_handlers(ctx, &state, &status_widgets);
+        wire_block_row_handler(ctx, &state, &syncing, &block_options, &block_row);
+        wire_duration_row_handler(ctx, &state, &duration_row);
 
         let section = Self {
             group,
@@ -354,11 +463,14 @@ impl ShortcutsSection {
     }
 }
 
-fn open_recorder_dialog(
-    ctx: &Rc<Ctx>,
-    state: &Rc<RefCell<GlobalShortcutPrefs>>,
-    apply_status: &Rc<dyn Fn(&HotkeyStatus)>,
-) {
+struct RecorderDialogWidgets {
+    dialog: adw::Dialog,
+    feedback: gtk::Label,
+    reset_btn: gtk::Button,
+    cancel_btn: gtk::Button,
+}
+
+fn build_recorder_dialog(current_accel: &str) -> RecorderDialogWidgets {
     let content = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(16)
@@ -375,7 +487,7 @@ fn open_recorder_dialog(
         .build();
     content.append(&prompt);
 
-    let current = display_accelerator(&state.borrow().accelerator);
+    let current = display_accelerator(current_accel);
     let preview = gtk::Label::builder()
         .label(format!("Current: {current}"))
         .css_classes(["title-3"])
@@ -410,76 +522,108 @@ fn open_recorder_dialog(
         .child(&tv)
         .build();
 
-    {
-        let dialog = dialog.clone();
-        cancel_btn.connect_clicked(move |_| {
-            dialog.close();
-        });
+    RecorderDialogWidgets {
+        dialog,
+        feedback,
+        reset_btn,
+        cancel_btn,
     }
+}
 
-    {
-        let dialog = dialog.clone();
-        let state = state.clone();
-        let ctx = ctx.clone();
-        let apply_status = apply_status.clone();
-        reset_btn.connect_clicked(move |_| {
-            let mut guard = state.borrow_mut();
-            guard.accelerator = DEFAULT_GLOBAL_SHORTCUT_ACCEL.to_string();
-            let next = guard.clone();
-            drop(guard);
-            ctx.hotkeys.update_prefs(next);
-            apply_status(&ctx.hotkeys.status());
-            dialog.close();
-        });
-    }
-
+fn wire_recorder_key_controller(
+    ctx: &Rc<Ctx>,
+    state: &Rc<RefCell<GlobalShortcutPrefs>>,
+    status_widgets: &Rc<StatusWidgets>,
+    dialog: &adw::Dialog,
+    feedback: &gtk::Label,
+) {
     let key_ctrl = gtk::EventControllerKey::new();
     key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
-    {
-        let dialog = dialog.clone();
-        let state = state.clone();
-        let ctx = ctx.clone();
-        let apply_status = apply_status.clone();
-        let feedback = feedback.clone();
-        key_ctrl.connect_key_pressed(move |_, key, _, mods| {
-            if key == gdk::Key::Escape && mods.is_empty() {
-                dialog.close();
-                return glib::Propagation::Stop;
-            }
-            match hotkey_from_gdk(key, mods) {
-                Ok(parsed) => {
-                    let mut guard = state.borrow_mut();
-                    guard.accelerator = parsed.to_gtk_accel();
-                    let next = guard.clone();
-                    drop(guard);
-                    ctx.hotkeys.update_prefs(next);
-                    let status = ctx.hotkeys.status();
-                    apply_status(&status);
-                    if status.is_error {
-                        feedback.set_label(
-                            status
-                                .detail
-                                .as_deref()
-                                .unwrap_or("Could not register shortcut."),
-                        );
-                        feedback.set_visible(true);
-                    } else {
-                        ctx.toast(&format!(
-                            "Global shortcut set to {}",
-                            parsed.to_display_label()
-                        ));
-                        dialog.close();
-                    }
-                    glib::Propagation::Stop
-                }
-                Err(err) => {
-                    feedback.set_label(&err.to_string());
+
+    let dialog_clone = dialog.clone();
+    let state = state.clone();
+    let ctx = ctx.clone();
+    let status_widgets = status_widgets.clone();
+    let feedback = feedback.clone();
+    key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+        if key == gdk::Key::Escape && mods.is_empty() {
+            dialog_clone.close();
+            return glib::Propagation::Stop;
+        }
+        match hotkey_from_gdk(key, mods) {
+            Ok(parsed) => {
+                let accel = parsed.to_gtk_accel();
+                update_shortcut_prefs(&ctx, &state, |prefs| {
+                    prefs.accelerator = accel;
+                    true
+                });
+                let status = ctx.hotkeys.status();
+                status_widgets.apply(&status, &state);
+                if status.is_error {
+                    feedback.set_label(
+                        status
+                            .detail
+                            .as_deref()
+                            .unwrap_or("Could not register shortcut."),
+                    );
                     feedback.set_visible(true);
-                    glib::Propagation::Stop
+                } else {
+                    ctx.toast(&format!(
+                        "Global shortcut set to {}",
+                        parsed.to_display_label()
+                    ));
+                    dialog_clone.close();
                 }
+                glib::Propagation::Stop
             }
+            Err(err) => {
+                feedback.set_label(&err.to_string());
+                feedback.set_visible(true);
+                glib::Propagation::Stop
+            }
+        }
+    });
+    dialog.add_controller(key_ctrl);
+}
+
+fn open_recorder_dialog(
+    ctx: &Rc<Ctx>,
+    state: &Rc<RefCell<GlobalShortcutPrefs>>,
+    status_widgets: &Rc<StatusWidgets>,
+) {
+    let widgets = build_recorder_dialog(&state.borrow().accelerator);
+
+    {
+        let dialog = widgets.dialog.clone();
+        widgets.cancel_btn.connect_clicked(move |_| {
+            dialog.close();
         });
     }
-    dialog.add_controller(key_ctrl);
-    dialog.present(Some(&ctx.window));
+
+    {
+        let dialog = widgets.dialog.clone();
+        let state = state.clone();
+        let ctx = ctx.clone();
+        let status_widgets = status_widgets.clone();
+        widgets.reset_btn.connect_clicked(move |_| {
+            update_shortcut_prefs(&ctx, &state, |prefs| {
+                prefs.accelerator = DEFAULT_GLOBAL_SHORTCUT_ACCEL.to_string();
+                true
+            });
+            status_widgets.apply(&ctx.hotkeys.status(), &state);
+            dialog.close();
+        });
+    }
+
+    wire_recorder_key_controller(
+        ctx,
+        state,
+        status_widgets,
+        &widgets.dialog,
+        &widgets.feedback,
+    );
+    widgets.dialog.present(Some(&ctx.window));
 }
+
+#[cfg(test)]
+mod tests;
