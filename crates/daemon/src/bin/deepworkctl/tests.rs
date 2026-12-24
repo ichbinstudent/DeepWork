@@ -831,6 +831,26 @@ fn status_lines_up_names_and_states() {
 }
 
 #[test]
+fn status_shows_how_much_of_a_usage_limit_is_left() {
+    let now = 1_000.0;
+    let mut b = sample_block("id1", "Videos");
+    b.usage_left = 1_800.0;
+    assert!(!format_status_line(&b, now).contains("usage limit"));
+
+    b.config.usage_limit_enabled = true;
+    b.config.usage_limit_minutes = 60;
+    let line = format_status_line(&b, now);
+    assert!(line.contains("off (usage limit: 30 min left)"), "{line}");
+
+    b.active = true;
+    b.window_end = Some(now + 7_800.0);
+    b.usage_left = 0.0;
+    b.usage_exhausted = true;
+    let line = format_status_line(&b, now);
+    assert!(line.contains("left (usage limit reached)"), "{line}");
+}
+
+#[test]
 fn filter_lists_line_up_with_custom_ones() {
     let built_in = format_filter_lists(&[]);
     assert_eq!(built_in.len(), deepwork_core::lists::LISTS.len());

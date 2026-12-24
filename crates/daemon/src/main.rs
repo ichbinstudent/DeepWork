@@ -451,6 +451,12 @@ fn check_cleanup_allowed(
 }
 
 fn main() {
+    // Only root may write to the folders it creates, however it is started.
+    // SAFETY: umask only sets this process's file mode mask and can't fail.
+    #[cfg(unix)]
+    unsafe {
+        libc::umask(0o022);
+    }
     // Started by the Windows service control manager.
     #[cfg(windows)]
     if std::env::args().nth(1).as_deref() == Some("--service") {

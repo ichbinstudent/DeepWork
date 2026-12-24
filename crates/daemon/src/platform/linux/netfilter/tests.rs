@@ -34,7 +34,7 @@ fn ruleset_shapes() {
             ..Default::default()
         },
     );
-    assert!(tunnels.contains("meta oiftype { 0xfffe"));
+    assert!(tunnels.contains("meta oiftype { 0xfffe, ipip, ipip6, ipgre, 0x337, sit } reject"));
     assert!(tunnels.contains("meta skuid < 1000 return"));
     assert!(!tunnels.contains("redirect"));
     let doh = ruleset(

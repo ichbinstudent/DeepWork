@@ -127,6 +127,19 @@ fn format_break_allowance_badge(b: &BlockStatus, now: f64) -> Option<String> {
     }
 }
 
+fn format_usage_limit_badge(b: &BlockStatus) -> Option<String> {
+    if !b.config.usage_limit_enabled || b.config.usage_limit_minutes == 0 {
+        None
+    } else if b.usage_exhausted {
+        Some(" (usage limit reached)".to_string())
+    } else {
+        Some(format!(
+            " (usage limit: {} left)",
+            format_duration(b.usage_left)
+        ))
+    }
+}
+
 /// "1 app", "3 apps", or nothing for none.
 fn count(n: usize, noun: &str) -> Option<String> {
     match n {
@@ -279,6 +292,7 @@ fn format_state(b: &BlockStatus, now: f64) -> String {
         format_upcoming_sessions_badge(b, now),
         format_grace_or_cooldown_badge(b, now),
         format_break_allowance_badge(b, now),
+        format_usage_limit_badge(b),
     ]
     .into_iter()
     .flatten()

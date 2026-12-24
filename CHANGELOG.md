@@ -45,7 +45,8 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
 - **Statistics count in hours** ("28h 10m" instead of "1d 4h").
 - **New blocks get a colour of their own** as long as there's one left.
 - **`deepworkctl status` and `lists`** keep their columns lined up and leave out what a block doesn't
-  use. Commands in hints can be pasted, also for blocks with spaces in their names.
+  use. Commands in hints can be pasted, also for blocks with spaces in their names. `status` shows how
+  much of a usage limit is left.
 - **Block page**: "Hide countdown" replaces "Pause countdown", which sounded like it pauses the block.
 
 ### Fixed
@@ -67,6 +68,12 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
   and the old blocks. DeepWork no longer asks to restart Firefox while the extension blocks there
   already.
 - **Settings can't get lost** any more when the app or the computer stops while they're saved.
+- **Tray menu on Linux**: In GNOME, entries got mixed up after a block started or ended: old names
+  stood between the entries, and some couldn't be clicked. In KDE Plasma, submenus could open outside
+  the screen. *Show timer in top bar* is gone where the desktop can't show it (KDE Plasma and Xfce).
+- **Hardcore mode** also refuses GRE tunnels over IPv6.
+- **Missing icons on Debian and Ubuntu** when recommended packages aren't installed: the package now
+  asks for the library that draws them.
 - **Tray icon on Windows**: It opens the app again after the window was closed from outside, for
   example by *End task*.
 - **Window titles in Store apps** (Windows) are found, also in programs that run as administrator.

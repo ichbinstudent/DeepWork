@@ -27,6 +27,8 @@ overrides:
       - libgtk-4-1 (>= 4.14)
       - libadwaita-1-0 (>= 1.7)
       - libasound2t64
+      # Draws the app's own icons, which are SVG files.
+      - librsvg2-common | glycin-loaders
       - systemd
     recommends:
       - nftables
@@ -41,6 +43,8 @@ overrides:
       - systemd
     recommends:
       - nftables
+      # Draws the app's own icons (from Fedora 43 on, gtk4 brings a loader).
+      - rsvg-pixbuf-loader
       # Refreshes custom lists from their web address.
       - curl
 

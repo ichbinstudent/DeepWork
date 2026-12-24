@@ -22,8 +22,9 @@ pub const TABLE: &str = "deepwork";
 
 /// Interface types of VPN and tunnel devices: `none` (0xfffe) covers tun
 /// devices (OpenVPN, Tailscale, most VPN apps) and WireGuard; the others are
-/// IP-in-IP and GRE tunnels. Ethernet, Wi-Fi, PPP and loopback stay open.
-const TUNNEL_TYPES: &str = "0xfffe, ipip, ipip6, ipgre, sit";
+/// IP-in-IP and GRE tunnels. nft has no name for GRE over IPv6 (0x337,
+/// `ARPHRD_IP6GRE`). Ethernet, Wi-Fi, PPP and loopback stay open.
+const TUNNEL_TYPES: &str = "0xfffe, ipip, ipip6, ipgre, 0x337, sit";
 
 #[derive(Debug, Clone)]
 pub struct Config {
