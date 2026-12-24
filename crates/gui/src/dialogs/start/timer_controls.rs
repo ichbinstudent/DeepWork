@@ -13,7 +13,7 @@ use crate::a11y;
 use crate::announce::format_duration_announcement;
 use crate::dialogs::bind_spin_activate;
 use crate::dialogs::timers::DebounceTimer;
-use crate::util::{FormError, MODE_DURATION, MODE_UNTIL, UntilPicker, WrapToggleGroup};
+use crate::util::{FormError, MODE_DURATION, MODE_UNTIL, ModeSwitch, UntilPicker, WrapToggleGroup};
 use crate::window::Ctx;
 
 pub(super) const PRESETS: &[(u32, &str)] = &[
@@ -37,7 +37,7 @@ pub(super) struct PreviewOptions {
 
 #[derive(Clone)]
 pub(super) struct TimerControls {
-    mode_toggles: WrapToggleGroup,
+    mode_switch: ModeSwitch,
     big: gtk::Label,
     ends: gtk::Label,
     big_box: gtk::Box,
@@ -59,12 +59,7 @@ impl TimerControls {
         init_now: f64,
         min_end: Option<f64>,
     ) -> Self {
-        let mode_toggles = WrapToggleGroup::new(mode_choices);
-        a11y::set_label(
-            mode_toggles.widget.upcast_ref::<gtk::Widget>(),
-            "Timer mode",
-        );
-        mode_toggles.set_active(Some(MODE_DURATION));
+        let mode_switch = ModeSwitch::new("Timer mode", mode_choices);
 
         let big = gtk::Label::builder()
             .css_classes(["duration-big"])
@@ -107,7 +102,7 @@ impl TimerControls {
         let until = UntilPicker::new("Target date", None, init_now, init_target);
 
         Self {
-            mode_toggles,
+            mode_switch,
             big,
             ends,
             big_box,
@@ -124,7 +119,7 @@ impl TimerControls {
     }
 
     pub(super) fn append_to(&self, content: &gtk::Box, after_preview: Option<&gtk::Widget>) {
-        content.append(&self.mode_toggles.widget);
+        content.append(&self.mode_switch.widget);
         content.append(&self.big_box);
         if let Some(extra) = after_preview {
             content.append(extra);
@@ -202,7 +197,7 @@ impl TimerControls {
     }
 
     pub(super) fn connect_mode_changed(&self, f: impl Fn(u32) + 'static) {
-        self.mode_toggles.connect_changed(f);
+        self.mode_switch.connect_changed(f);
     }
 
     pub(super) fn connect_inputs(
@@ -255,7 +250,7 @@ impl TimerControls {
         {
             let timer = self.clone();
             let on_refresh = on_refresh.clone();
-            self.mode_toggles.connect_changed(move |next_mode| {
+            self.mode_switch.connect_changed(move |next_mode| {
                 timer.set_mode(next_mode);
                 let is_until = next_mode == MODE_UNTIL;
                 timer.set_duration_visible(!is_until);

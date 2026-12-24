@@ -4386,7 +4386,7 @@ fn stats_page_stats_version_bump_updates_summary_tiles() {
         stats_v2.insert(
             today,
             DayStats {
-                focus_seconds: 3600.0, // 1h 00m
+                focus_seconds: 3600.0, // 1h
                 ..Default::default()
             },
         );
@@ -4396,8 +4396,8 @@ fn stats_page_stats_version_bump_updates_summary_tiles() {
             "stats_version should increment when focus_seconds changes"
         );
         assert!(
-            has_label("1h 00m"),
-            "expected summary tile to update to 1h 00m after stats_version bump"
+            has_label("1h"),
+            "expected summary tile to update to 1h after stats_version bump"
         );
     });
 }

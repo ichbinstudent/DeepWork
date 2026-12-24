@@ -94,15 +94,15 @@ pub fn log_and_format_json_serialize_error(err: &impl std::fmt::Display) -> Stri
     "Couldn't prepare the export file. Try again.".to_string()
 }
 
-/// Compact duration for tiles and the ring: "0m", "45m", "2h 05m".
+/// Compact duration for tiles and the ring: "0m", "45m", "2h", "2h 5m".
 pub fn short_duration(secs: f64) -> String {
     if secs < 60.0 {
         return "0m".into();
     }
     deepwork_core::format_duration(secs)
         .replace(" min", "m")
-        .replace(" h ", "h ")
-        .replace(" d ", "d ")
+        .replace(" h", "h")
+        .replace(" d", "d")
 }
 
 pub fn plural(n: usize, one: &str, many: &str) -> String {

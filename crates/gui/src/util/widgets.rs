@@ -8,9 +8,11 @@ use gtk::gdk;
 ///
 /// Libadwaita windows keep their real header bars in the content and use an
 /// invisible titlebar placeholder. Disabling decorations hides only that
-/// placeholder, while also removing the invisible edge-resize grips.
+/// placeholder. It also removes the grips in the invisible margin, so the
+/// window gets its own along the inside of its edges.
 pub fn remove_window_shadow(window: &impl IsA<gtk::Window>) {
     window.set_decorated(false);
+    super::resize_edges::add_resize_edges(window.upcast_ref());
 }
 
 pub fn color_rgba_for_theme(name: &str, dark: bool) -> gdk::RGBA {
@@ -296,6 +298,42 @@ impl WrapToggleGroup {
                 }
             });
         }
+    }
+}
+
+/// A segmented switch between the modes of a form ("Duration", "Until"), set
+/// apart from the pills that pick a value within a mode.
+#[derive(Clone)]
+pub struct ModeSwitch {
+    pub widget: adw::ToggleGroup,
+    modes: std::rc::Rc<[u32]>,
+}
+
+impl ModeSwitch {
+    /// The first of `choices` starts out active.
+    pub fn new(accessible_name: &str, choices: &[(u32, &str)]) -> Self {
+        let widget = adw::ToggleGroup::builder()
+            .halign(gtk::Align::Center)
+            .css_classes(["round"])
+            .build();
+        crate::a11y::set_label(widget.upcast_ref::<gtk::Widget>(), accessible_name);
+        for (_, label) in choices {
+            widget.add(adw::Toggle::builder().label(*label).build());
+        }
+        widget.set_active(0);
+        Self {
+            widget,
+            modes: choices.iter().map(|(mode, _)| *mode).collect(),
+        }
+    }
+
+    pub fn connect_changed(&self, f: impl Fn(u32) + 'static) {
+        let modes = self.modes.clone();
+        self.widget.connect_active_notify(move |group| {
+            if let Some(mode) = modes.get(group.active() as usize) {
+                f(*mode);
+            }
+        });
     }
 }
 

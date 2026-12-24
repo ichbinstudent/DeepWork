@@ -39,7 +39,10 @@ fn schedule_descriptions() {
 
 #[test]
 fn durations() {
-    assert_eq!(format_duration(3900.0), "1 h 05 min");
+    assert_eq!(format_duration(3900.0), "1 h 5 min");
+    assert_eq!(format_duration(3600.0), "1 h");
+    assert_eq!(format_duration(2.0 * 86_400.0), "2 d");
+    assert_eq!(format_duration(2.0 * 86_400.0 + 3600.0), "2 d 1 h");
     assert_eq!(format_duration(59.0), "59 s");
     assert_eq!(format_clock(3725.0), "1:02:05");
     assert_eq!(format_clock(65.0), "01:05");

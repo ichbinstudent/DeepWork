@@ -5,6 +5,10 @@
 .muted-text {
   color: var(--dw-muted-fg-color);
 }
+/* libadwaita already fades row subtitles; don't fade them twice. */
+row label.subtitle.muted-text {
+  opacity: 1;
+}
 
 /* ---------- block colour dots ---------- */
 .dot {

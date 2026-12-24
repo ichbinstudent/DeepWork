@@ -1458,6 +1458,26 @@ fn dialog_shell_wraps_plain_content_once_and_preserves_existing_scroller() {
             .expect("non-scrolled content should be wrapped in gtk::ScrolledWindow");
         assert_eq!(scroller.hscrollbar_policy(), gtk::PolicyType::Never);
         assert!(scroller.propagates_natural_height());
+        assert!(
+            dialog.follows_content_size(),
+            "content that grows later must not be cut off"
+        );
+
+        // A footer sits below the scroller, so it's always in view.
+        let button = gtk::Button::with_label("Start");
+        let dialog = super::dialog_shell_with_footer(
+            "Footer",
+            420,
+            &super::vbox(12),
+            &[button.upcast_ref()],
+        );
+        let shell = dialog.child().expect("dialog_shell sets a child");
+        assert!(button.is_ancestor(&shell));
+        assert!(
+            button
+                .ancestor(gtk::ScrolledWindow::static_type())
+                .is_none()
+        );
 
         // Existing gtk::ScrolledWindow is mounted directly without nesting another ScrolledWindow.
         let inner = super::vbox(12);

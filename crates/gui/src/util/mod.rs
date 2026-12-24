@@ -5,6 +5,7 @@ mod focus;
 mod format;
 mod forms;
 mod lists;
+mod resize_edges;
 mod until;
 mod widgets;
 
@@ -26,9 +27,9 @@ pub use lists::{
 };
 pub use until::{MODE_CHOICES, MODE_DURATION, MODE_UNTIL, UntilPicker, UntilPickerConfig};
 pub use widgets::{
-    WrapToggleGroup, WrappingActionRow, action_button_row, color_rgba, decorative_gicon,
-    decorative_icon, decorative_image, decorative_lock_icon, dot, icon_button, icon_button_labeled,
-    pill, remove_window_shadow, text_button, text_button_labeled,
+    ModeSwitch, WrapToggleGroup, WrappingActionRow, action_button_row, color_rgba,
+    decorative_gicon, decorative_icon, decorative_image, decorative_lock_icon, dot, icon_button,
+    icon_button_labeled, pill, remove_window_shadow, text_button, text_button_labeled,
 };
 
 /// Groups of the current user that give root-equivalent access (e.g.

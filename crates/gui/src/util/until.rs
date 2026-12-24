@@ -101,6 +101,11 @@ impl UntilPicker {
         hour.set_title(config.hour_title);
         let minute = adw::SpinRow::with_range(0.0, 59.0, 5.0);
         minute.set_title(config.minute_title);
+        // Read like a clock: 18:04, not 18:4.
+        minute.connect_output(|row| {
+            row.set_text(&format!("{:02}", row.value() as u32));
+            true
+        });
         let date_row = adw::ActionRow::builder().title(config.date_title).build();
         let calendar = gtk::Calendar::new();
         a11y::set_label(&calendar, config.calendar_label);

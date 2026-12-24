@@ -383,3 +383,15 @@ fn idle_block_summary_and_live_line_summarize_queued_sessions() {
         "break live_line: {break_line}"
     );
 }
+
+#[test]
+fn short_duration_leaves_out_zero_units() {
+    let short = |secs: f64| short_duration(secs);
+    assert_eq!(short(0.0), "0m");
+    assert_eq!(short(59.0), "0m");
+    assert_eq!(short(45.0 * 60.0), "45m");
+    assert_eq!(short(3600.0), "1h");
+    assert_eq!(short(3900.0), "1h 5m");
+    assert_eq!(short(2.0 * 86_400.0), "2d");
+    assert_eq!(short(2.0 * 86_400.0 + 3.0 * 3600.0), "2d 3h");
+}

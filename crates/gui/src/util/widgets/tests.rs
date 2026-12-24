@@ -201,3 +201,21 @@ fn wrapping_action_row_exposes_a11y_relations_and_triggers_activation() {
         assert!(!static_row.subtitle.is_visible());
     });
 }
+
+#[test]
+fn mode_switch_starts_on_the_first_mode_and_reports_changes() {
+    run_on_gtk_thread(|| {
+        let switch = ModeSwitch::new("Timer mode", &[(7, "Duration"), (3, "Until")]);
+        assert_eq!(switch.widget.n_toggles(), 2);
+        assert_eq!(switch.widget.active(), 0);
+
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        switch.connect_changed({
+            let seen = seen.clone();
+            move |mode| seen.borrow_mut().push(mode)
+        });
+        switch.widget.set_active(1);
+        switch.widget.set_active(0);
+        assert_eq!(*seen.borrow(), [3, 7]);
+    });
+}

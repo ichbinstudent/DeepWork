@@ -47,18 +47,17 @@ pub fn now() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// "1 h 05 min", "12 min", "45 s"
+/// "2 d 3 h", "1 h 5 min", "1 h", "12 min", "45 s"
 pub fn format_duration(secs: f64) -> String {
     let s = secs.max(0.0).round() as u64;
     let (d, h, m) = (s / 86_400, (s % 86_400) / 3600, (s % 3600) / 60);
-    if d > 0 {
-        format!("{d} d {h} h")
-    } else if h > 0 {
-        format!("{h} h {m:02} min")
-    } else if m > 0 {
-        format!("{m} min")
-    } else {
-        format!("{s} s")
+    match (d, h, m) {
+        (0, 0, 0) => format!("{s} s"),
+        (0, 0, m) => format!("{m} min"),
+        (0, h, 0) => format!("{h} h"),
+        (0, h, m) => format!("{h} h {m} min"),
+        (d, 0, _) => format!("{d} d"),
+        (d, h, _) => format!("{d} d {h} h"),
     }
 }
 

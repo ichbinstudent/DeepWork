@@ -719,7 +719,7 @@ mod tests {
         let s = summarize_bars(&bars);
         assert_eq!(
             s,
-            "2h 00m total across 3 days. Peak: 1h 30m on Tue. Expand the daily focus table below for daily values."
+            "2h total across 3 days. Peak: 1h 30m on Tue. Expand the daily focus table below for daily values."
         );
     }
 
@@ -736,7 +736,7 @@ mod tests {
         let s = summarize_bars(&bars);
         assert_eq!(
             s,
-            "17h 00m total across 14 days. Peak: 3h 15m on Thu. Expand the daily focus table below for daily values."
+            "17h total across 14 days. Peak: 3h 15m on Thu. Expand the daily focus table below for daily values."
         );
     }
 
