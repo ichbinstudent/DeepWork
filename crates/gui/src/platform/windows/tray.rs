@@ -30,9 +30,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, GetCursorPos, HICON, HMENU, ICONINFO, MF_CHECKED, MF_GRAYED,
     MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassExW, RegisterWindowMessageW,
-    SM_CXSMICON, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_HOTKEY, WM_NULL,
-    WM_SETTINGCHANGE, WNDCLASSEXW, WS_OVERLAPPED,
+    SM_CXSMICON, SW_HIDE, SetForegroundWindow, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_HOTKEY, WM_NULL,
+    WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 use windows::core::PCWSTR;
 
@@ -151,7 +151,7 @@ impl Tray {
             // A top-level window (never shown): message-only windows don't
             // get TaskbarCreated.
             CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
+                WS_EX_TOOLWINDOW,
                 PCWSTR(class.as_ptr()),
                 PCWSTR(wide("DeepWork").as_ptr()),
                 WS_OVERLAPPED,
@@ -375,6 +375,10 @@ impl Tray {
             }
             SHOW => {
                 self.act(Action::Open(None));
+                true
+            }
+            WM_CLOSE => {
+                let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
                 true
             }
             WM_HOTKEY => {
