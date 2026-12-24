@@ -5,13 +5,19 @@
   "version": "0.2.2",
   "description": "Shows DeepWork's own page, with a countdown, when you open a website you've blocked. Needs the DeepWork app.",
   "icons": {
-    "128": "icons/icon.png"
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
   },
   "action": {
     "default_title": "DeepWork Companion",
     "default_popup": "popup.html",
     "default_icon": {
-      "128": "icons/icon.png"
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
     }
   },
   "background": {

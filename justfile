@@ -81,7 +81,7 @@ test-extension:
     #!/bin/sh
     set -eu
     if command -v node >/dev/null 2>&1; then
-        node --test extension/tests/rules.test.mjs
+        node --test extension/tests/*.test.mjs
     else
         echo "warning: 'node' not installed; skipping browser extension tests." >&2
     fi

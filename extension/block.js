@@ -1,3 +1,4 @@
+import { hasRuntimeMessaging, sendRuntimeMessage } from "./src/messaging.js";
 import {
   DEFAULT_QUOTE,
   formatCountdown,
@@ -8,8 +9,6 @@ import {
   createCountdownController,
   formatBlockStatusAnnouncement,
 } from "./src/countdown.js";
-
-const api = globalThis.browser ?? globalThis.chrome;
 
 const byId = (id) => document.getElementById(id);
 
@@ -97,27 +96,24 @@ render(initial.host, initial.meta);
 
 // Notify the background worker so the daemon suppresses duplicate desktop
 // notifications, and refresh live metadata when available.
-if (api?.runtime?.sendMessage) {
-  if (initial.host && initial.host !== "this site") {
-    try {
-      api.runtime.sendMessage({
-        type: "report_block_rendered",
-        host: initial.host,
-      });
-    } catch {
-      // Ignore if opened outside an extension context (e.g. local preview).
-    }
-    try {
-      api.runtime.sendMessage(
-        { type: "get_block_context", host: initial.host },
-        (reply) => {
-          if (reply && reply.meta) {
-            render(initial.host, reply.meta, { announceUpdate: true });
-          }
-        },
-      );
-    } catch {
+if (hasRuntimeMessaging() && initial.host && initial.host !== "this site") {
+  sendRuntimeMessage({
+    type: "report_block_rendered",
+    host: initial.host,
+  }).catch(() => {
+    // Ignore if opened outside an extension context (e.g. local preview).
+  });
+
+  sendRuntimeMessage({
+    type: "get_block_context",
+    host: initial.host,
+  })
+    .then((reply) => {
+      if (reply && reply.meta) {
+        render(initial.host, reply.meta, { announceUpdate: true });
+      }
+    })
+    .catch(() => {
       // Ignore outside extension context.
-    }
-  }
+    });
 }
