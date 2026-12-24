@@ -5736,3 +5736,94 @@ fn app_and_list_chooser_checkbuttons_expose_contextual_accessible_labels() {
         }
     });
 }
+
+#[test]
+fn editor_queued_one_off_sessions_section_syncs_live_and_handles_locks() {
+    run_on_gtk_thread(|| {
+        let s1 = deepwork_core::now() + 3600.0;
+        let s2 = s1 + 7200.0;
+        let block = make_block("blk-queued", "Deep Focus", false, false);
+        let (_app, store, ctx) = build_test_ctx(vec![block.clone()]);
+
+        crate::editor::open(&ctx, Some(&block));
+        ctx.window.present();
+        crate::util::tests::pump_events();
+        let page = ctx.blocks_nav.visible_page().expect("editor page");
+        let root = page.upcast_ref::<gtk::Widget>();
+
+        let find_section_heading = |w: &gtk::Widget| -> Option<gtk::Label> {
+            let mut found = None;
+            walk_widgets(w, &mut |child| {
+                if found.is_none()
+                    && let Some(lbl) = child.downcast_ref::<gtk::Label>()
+                    && lbl.label().starts_with("Scheduled one-off sessions")
+                {
+                    found = Some(lbl.clone());
+                }
+            });
+            found
+        };
+
+        let count_cancel_buttons = |section: &gtk::Widget| -> usize {
+            let mut count = 0;
+            walk_widgets(section, &mut |child| {
+                if let Some(btn) = child.downcast_ref::<gtk::Button>()
+                    && btn.label().as_deref() == Some("Cancel")
+                {
+                    count += 1;
+                }
+            });
+            count
+        };
+
+        let count_locked_pills = |section: &gtk::Widget| -> usize {
+            let mut count = 0;
+            walk_widgets(section, &mut |child| {
+                if let Some(lbl) = child.downcast_ref::<gtk::Label>()
+                    && lbl.has_css_class("pill-label")
+                    && lbl.has_css_class("locked")
+                    && lbl.label() == "Locked"
+                {
+                    count += 1;
+                }
+            });
+            count
+        };
+
+        let heading = find_section_heading(root).expect("queued sessions heading exists");
+        let section = heading.parent().expect("queued sessions section box");
+
+        // 1. Starts hidden when there are 0 queued one-off sessions.
+        assert!(!section.is_visible());
+
+        // 2. Live status update with 2 queued sessions shows section with 2 Cancel buttons.
+        let mut with_two = block.clone();
+        with_two.upcoming_sessions = vec![[s1, s1 + 1800.0], [s2, s2 + 3600.0]];
+        store.set_status(Ok(make_status(2, vec![with_two.clone()])), false);
+        assert_eq!(
+            heading.label().as_str(),
+            "Scheduled one-off sessions (2)",
+            "heading did not update; section visible={}",
+            section.is_visible()
+        );
+        assert!(section.is_visible());
+        assert_eq!(count_cancel_buttons(&section), 2);
+        assert_eq!(count_locked_pills(&section), 0);
+
+        // 3. Strict lock keeps sessions visible and replaces Cancel buttons with Locked pills.
+        let mut strict_locked = with_two.clone();
+        strict_locked.config.lock = deepwork_core::model::LockKind::Strict;
+        strict_locked.settings_locked = true;
+        store.set_status(Ok(make_status(3, vec![strict_locked])), false);
+        assert!(section.is_visible());
+        assert_eq!(count_cancel_buttons(&section), 0);
+        assert_eq!(count_locked_pills(&section), 2);
+
+        // 4. Removing all queued sessions hides the section immediately.
+        store.set_status(Ok(make_status(4, vec![block])), false);
+        assert!(!section.is_visible());
+
+        ctx.window.close();
+        crate::util::tests::pump_events();
+    });
+}
