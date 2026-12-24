@@ -47,6 +47,10 @@ fn formats_helper_command_lines() {
         r#""C:\Program Files\DeepWork\deepwork-daemon.exe" --close-windows 10,20"#
     );
     assert_eq!(
+        format_helper_command_line(exe, &[CLOSE_WINDOW_TITLES, "deadbeef"]),
+        r#""C:\Program Files\DeepWork\deepwork-daemon.exe" --close-window-titles deadbeef"#
+    );
+    assert_eq!(
         format_helper_command_line(exe, &[SESSION_GUARD]),
         r#""C:\Program Files\DeepWork\deepwork-daemon.exe" --session-guard"#
     );
@@ -54,6 +58,83 @@ fn formats_helper_command_lines() {
         format_helper_command_line(exe, &[]),
         r#""C:\Program Files\DeepWork\deepwork-daemon.exe""#
     );
+}
+
+#[test]
+fn session_helper_security_descriptor_restricts_to_system_and_admins() {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
+
+    let sd = session_helper_security_descriptor().unwrap();
+    let sa = sd.security_attributes(false);
+    assert_eq!(sa.nLength, size_of::<SECURITY_ATTRIBUTES>() as u32);
+    assert!(!sa.lpSecurityDescriptor.is_null());
+    assert_eq!(sa.bInheritHandle, 0);
+
+    let mut text: *mut u16 = null_mut();
+    // SAFETY: `sd` is alive and `sa.lpSecurityDescriptor` is a valid
+    // self-relative security descriptor; `text` is freed with LocalFree.
+    let sddl = unsafe {
+        assert_ne!(
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sa.lpSecurityDescriptor,
+                SDDL_REVISION_1,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut text,
+                null_mut(),
+            ),
+            0
+        );
+        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text.cast());
+        s
+    };
+
+    assert!(sddl.starts_with("O:SYD:P"), "{sddl}");
+    assert_eq!(sddl.matches("(A;").count(), 2, "{sddl}");
+    assert!(sddl.contains("(A;;GA;;;SY)"), "{sddl}");
+    assert!(sddl.contains("(A;;GA;;;BA)"), "{sddl}");
+    assert!(
+        !sddl.contains(";BU)") && !sddl.contains(";WD)") && !sddl.contains(";AU)"),
+        "standard users must not be granted access: {sddl}"
+    );
+}
+
+#[test]
+fn encodes_and_batches_one_shot_window_title_rules() {
+    assert_eq!(
+        decode_hex(&encode_hex(b"hello world")).unwrap(),
+        b"hello world"
+    );
+    assert_eq!(decode_hex("abc"), None);
+    assert_eq!(decode_hex("zz"), None);
+    assert!(encode_title_rule_batches(&[], MAX_ONE_SHOT_TITLE_HEX_LEN).is_empty());
+
+    let rules: Vec<(String, String)> = (0..deepwork_core::model::MAX_WINDOW_TITLES)
+        .map(|i| {
+            (
+                format!("distracting-site-pattern-{i:04}-example-subdomain"),
+                format!("Focus Block {i:04}"),
+            )
+        })
+        .collect();
+    let batches = encode_title_rule_batches(&rules, MAX_ONE_SHOT_TITLE_HEX_LEN);
+    assert!(
+        batches.len() >= 2,
+        "expected 500 rules to split into multiple batches"
+    );
+    let mut decoded = Vec::new();
+    for batch in batches {
+        assert!(batch.len() <= MAX_ONE_SHOT_TITLE_HEX_LEN);
+        let bytes = decode_hex(&batch).unwrap();
+        let part: Vec<(String, String)> = serde_json::from_slice(&bytes).unwrap();
+        decoded.extend(part);
+    }
+    assert_eq!(decoded, rules);
 }
 
 #[test]
