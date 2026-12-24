@@ -17,6 +17,8 @@ let connected = false;
 let lastError = null;
 let lastSyncAt = 0;
 let currentState = null;
+// Pages opened before the app has said what is blocked, by tab.
+const early = new Map();
 let appliedGeneration = null;
 let needsWebNavigationFallback = false;
 let dnrRuleCount = 0;
@@ -25,7 +27,8 @@ let pollTimer = null;
 let reconnectTimer = null;
 let reconnectDelayMs = 2_000;
 
-function detectBrowserFamily() {
+// DeepWork's setup guide waits for the browser it is about, so tell them apart.
+function detectBrowser() {
   try {
     const base = api.runtime.getURL("");
     if (base.startsWith("moz-extension://")) {
@@ -37,7 +40,14 @@ function detectBrowserFamily() {
   if (typeof navigator !== "undefined" && /firefox/i.test(navigator.userAgent || "")) {
     return "firefox";
   }
-  return "chromium";
+  const brands = (globalThis.navigator?.userAgentData?.brands ?? []).map((b) => b.brand);
+  if (brands.includes("Microsoft Edge")) {
+    return "edge";
+  }
+  if (brands.includes("Brave")) {
+    return "brave";
+  }
+  return brands.includes("Google Chrome") ? "chrome" : "chromium";
 }
 
 function extensionVersion() {
@@ -48,7 +58,7 @@ function extensionVersion() {
   }
 }
 
-const BROWSER_FAMILY = detectBrowserFamily();
+const BROWSER = detectBrowser();
 const EXTENSION_VERSION = extensionVersion();
 
 function blockPageBaseUrl() {
@@ -80,8 +90,9 @@ async function clearDynamicRules() {
 }
 
 async function syncDynamicRules(state) {
+  // Only Firefox has the rules. They need access to all websites; in Chromium,
+  // the policy already blocks the site and replacePage() is enough.
   if (!api.declarativeNetRequest?.updateDynamicRules) {
-    needsWebNavigationFallback = Boolean(state?.active);
     return;
   }
 
@@ -133,7 +144,7 @@ function sendNative(msg) {
 function requestState() {
   sendNative({
     cmd: "get_state",
-    browser: BROWSER_FAMILY,
+    browser: BROWSER,
     version: EXTENSION_VERSION,
   });
 }
@@ -145,7 +156,7 @@ function reportBlockRendered(host) {
   sendNative({
     cmd: "block_rendered",
     host,
-    browser: BROWSER_FAMILY,
+    browser: BROWSER,
     version: EXTENSION_VERSION,
   });
 }
@@ -166,6 +177,7 @@ function handleDisconnect() {
   nativePort = null;
   connected = false;
   currentState = null;
+  early.clear();
   clearDynamicRules().catch(() => {});
   scheduleReconnect();
 }
@@ -193,6 +205,8 @@ function connectNative() {
       // `get_state` replies carry `data` with `plan_generation` and `active`.
       if (msg.data && typeof msg.data === "object" && "plan_generation" in msg.data) {
         currentState = msg.data;
+        early.forEach(replacePage);
+        early.clear();
         syncDynamicRules(currentState).catch((err) => {
           lastError = String(err?.message || err);
           needsWebNavigationFallback = Boolean(currentState?.active);
@@ -236,13 +250,26 @@ api.alarms?.onAlarm.addListener((alarm) => {
   }
 });
 
-// Top-level navigation fallback (handles DNR quota overflow, multi-allowlist
-// intersections, wildcard host rules, and deduplication reporting).
+// Replace every blocked top-level page. The browser's own policy stays on, and
+// its error page would win over the redirect rules. This also covers what the
+// rules can't (quota overflow, several allowlists, wildcard hosts).
 api.webNavigation?.onBeforeNavigate.addListener((details) => {
   if (!details || details.frameId !== 0 || !details.url) {
     return;
   }
-  if (!currentState || !currentState.active) {
+  // A page preloaded while typing isn't in the tab yet.
+  if (details.documentLifecycle === "prerender") {
+    return;
+  }
+  if (currentState) {
+    replacePage(details);
+  } else if (nativePort) {
+    early.set(details.tabId, details);
+  }
+});
+
+function replacePage(details) {
+  if (!currentState.active) {
     return;
   }
   const decision = evaluateNavigation(details.url, currentState);
@@ -253,12 +280,12 @@ api.webNavigation?.onBeforeNavigate.addListener((details) => {
   // Always notify the daemon so duplicate desktop notifications are suppressed.
   reportBlockRendered(decision.host);
 
-  if (needsWebNavigationFallback && typeof details.tabId === "number" && details.tabId >= 0) {
+  if (typeof details.tabId === "number" && details.tabId >= 0) {
     const targetUrl =
       decision.redirectUrl || buildBlockPageUrl(blockPageBaseUrl(), decision.host, decision.meta);
     api.tabs?.update(details.tabId, { url: targetUrl }).catch?.(() => {});
   }
-});
+}
 
 api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || typeof msg !== "object") {
@@ -267,7 +294,7 @@ api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "get_status") {
     sendResponse({
       connected,
-      browser: BROWSER_FAMILY,
+      browser: BROWSER,
       version: EXTENSION_VERSION,
       active: Boolean(currentState?.active),
       blockedRuleCount: currentState?.blocked_rules?.length || 0,

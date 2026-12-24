@@ -74,6 +74,32 @@ RestartApplications=no
 [Files]
 Source: "{#Source}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+; The extension's ID in the Chrome Web Store: the only place that Chrome and Brave add
+; extensions from by themselves. Leave it empty while the extension isn't published.
+#ifndef StoreExtension
+  #define StoreExtension ""
+#endif
+#if StoreExtension != ""
+[Tasks]
+Name: browserextension; Description: "Show DeepWork's own page on blocked sites (adds DeepWork's extension to Chrome and Brave)"
+#endif
+
+[Registry]
+#if StoreExtension != ""
+  #define AddExtension(str Browser) \
+    "Root: HKLM64; Subkey: ""Software\Policies\" + Browser + "\ExtensionInstallForcelist""; ValueName: ""7301""; "
+; Lists in policies have numbers as names. This one is unlikely to be taken.
+{#AddExtension("Google\Chrome")} ValueType: string; ValueData: "{#StoreExtension};https://clients2.google.com/service/update2/crx"; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: browserextension
+{#AddExtension("BraveSoftware\Brave")} ValueType: string; ValueData: "{#StoreExtension};https://clients2.google.com/service/update2/crx"; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: browserextension
+{#AddExtension("Google\Chrome")} ValueType: none; Flags: deletevalue; Tasks: not browserextension
+{#AddExtension("BraveSoftware\Brave")} ValueType: none; Flags: deletevalue; Tasks: not browserextension
+#endif
+; Lets the browser extension reach the service. Brave and Vivaldi use Chrome's or Chromium's entry.
+Root: HKLM64; Subkey: "Software\Google\Chrome\NativeMessagingHosts\io.github.ichbinstudent.deepwork"; ValueType: string; ValueData: "{app}\native-host-chromium.json"; Flags: uninsdeletekey
+Root: HKLM64; Subkey: "Software\Chromium\NativeMessagingHosts\io.github.ichbinstudent.deepwork"; ValueType: string; ValueData: "{app}\native-host-chromium.json"; Flags: uninsdeletekey
+Root: HKLM64; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\io.github.ichbinstudent.deepwork"; ValueType: string; ValueData: "{app}\native-host-chromium.json"; Flags: uninsdeletekey
+Root: HKLM64; Subkey: "Software\Mozilla\NativeMessagingHosts\io.github.ichbinstudent.deepwork"; ValueType: string; ValueData: "{app}\native-host-firefox.json"; Flags: uninsdeletekey
+
 [Icons]
 Name: "{autoprograms}\DeepWork"; Filename: "{app}\deepwork.exe"; IconFilename: "{app}\deepwork.ico"; Comment: "Block distracting websites and apps"; AppUserModelID: "io.github.ichbinstudent.DeepWork"
 ; The tray icon at every sign-in.

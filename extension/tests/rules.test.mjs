@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
   buildBlockPageUrl,
   buildDynamicRules,
   evaluateNavigation,
-  formatDuration,
+  formatCountdown,
+  formatEnd,
   formatTime,
   normalizeHost,
   parseBlockPageParams,
@@ -252,12 +255,85 @@ test("buildBlockPageUrl and parseBlockPageParams round-trip metadata", () => {
   });
 });
 
-test("formatDuration and formatTime format readable countdowns", () => {
-  assert.equal(formatDuration(45), "45s");
-  assert.equal(formatDuration(120), "2m");
-  assert.equal(formatDuration(125), "2m 5s");
-  assert.equal(formatDuration(3600), "1h");
-  assert.equal(formatDuration(4500), "1h 15m");
+test("formatCountdown and formatTime format readable times", () => {
+  assert.equal(formatCountdown(-1), "0:00");
+  assert.equal(formatCountdown(44.2), "0:45");
+  assert.equal(formatCountdown(3599), "59:59");
+  assert.equal(formatCountdown(4500), "1h 15m");
+  assert.equal(formatCountdown(6 * 86400 + 7200), "6d 2h");
+  const noon = new Date(2026, 11, 24, 12, 0).getTime() / 1000;
+  assert.equal(formatEnd(noon, noon - 3600), "12:00");
+  assert.equal(formatEnd(noon, noon - 2 * 86400), "24 Dec");
   assert.match(formatTime(1700000000), /^\d{2}:\d{2}$/);
   assert.equal(formatTime(0), "");
+});
+
+test("the native host and the installer know the extension's ID", () => {
+  const text = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
+  const read = (path) => JSON.parse(text(path));
+  const { key, icons } = read("../manifest.json");
+  const id = createHash("sha256").update(Buffer.from(key, "base64")).digest("hex").slice(0, 32)
+    .replace(/./g, (c) => String.fromCharCode(97 + parseInt(c, 16)));
+  const host = read("../native-messaging/io.github.ichbinstudent.deepwork.chromium.json");
+  assert.deepEqual(host.allowed_origins, [`chrome-extension://${id}/`]);
+  // Empty until the extension is in the Chrome Web Store.
+  const [, storeId] = /#define StoreExtension "(\w*)"/.exec(text("../../windows/deepwork.iss"));
+  assert.ok(["", id].includes(storeId));
+  // Chrome doesn't show SVG icons.
+  assert.match(icons["128"], /\.png$/);
+});
+
+test("the background script replaces blocked pages, but not preloaded ones", async () => {
+  const listeners = {};
+  const event = (name) => ({ addListener: (f) => (listeners[name] = f) });
+  const updates = [];
+  const sent = [];
+  globalThis.chrome = {
+    runtime: {
+      getURL: (path) => `chrome-extension://id/${path}`,
+      getManifest: () => ({ version: "1" }),
+      connectNative: () => ({
+        onMessage: event("native"),
+        onDisconnect: event("disconnect"),
+        postMessage: (msg) => sent.push([msg.cmd, msg.browser]),
+      }),
+      onMessage: event("message"),
+    },
+    webNavigation: { onBeforeNavigate: event("navigate") },
+    tabs: { update: async (id, { url }) => updates.push([id, url]) },
+  };
+  const { setInterval, navigator } = globalThis;
+  globalThis.setInterval = () => 0;
+  const brands = [{ brand: "Chromium" }, { brand: "Google Chrome" }];
+  Object.defineProperty(globalThis, "navigator", { value: { userAgentData: { brands } }, configurable: true });
+  try {
+    await import("../src/background.js");
+  } finally {
+    globalThis.setInterval = setInterval;
+    Object.defineProperty(globalThis, "navigator", { value: navigator, configurable: true });
+  }
+  const visit = (details) => listeners.navigate({ frameId: 0, tabId: 7, ...details });
+  // Opened before the app has answered. Tab 5 has moved on since.
+  visit({ url: "https://example.com/", tabId: 4 });
+  visit({ url: "https://example.com/", tabId: 5 });
+  visit({ url: "https://other.org/", tabId: 5 });
+  assert.deepEqual(updates, []);
+  listeners.native({ ok: true, data: { active: true, plan_generation: 1, blocked_rules: ["example.com"] } });
+  assert.deepEqual(updates.splice(0), [[4, "chrome-extension://id/block.html?host=example.com"]]);
+
+  visit({ url: "https://other.org/" });
+  visit({ url: "https://example.com/", documentLifecycle: "prerender" });
+  visit({ url: "https://example.com/", frameId: 3 });
+  assert.deepEqual(updates, []);
+  visit({ url: "https://www.example.com/", documentLifecycle: "active" });
+  assert.deepEqual(updates, [[7, "chrome-extension://id/block.html?host=www.example.com"]]);
+  assert.deepEqual(sent, [["get_state", "chrome"], ["block_rendered", "chrome"], ["block_rendered", "chrome"]]);
+});
+
+// More would mean a longer store review and a frightening message for users.
+test("the Chromium extension asks for no access to websites", () => {
+  const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
+  assert.deepEqual(manifest.permissions, ["webNavigation", "nativeMessaging", "alarms"]);
+  assert.equal(manifest.host_permissions, undefined);
+  assert.equal(manifest.content_scripts, undefined);
 });

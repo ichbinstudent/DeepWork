@@ -4,30 +4,31 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Blocked — DeepWork</title>
+  <link rel="icon" href="icons/icon.png">
   <link rel="stylesheet" href="block.css">
 </head>
 <body>
   <main>
-    <div class="icon" aria-hidden="true">&#x1F6E1;</div>
-    <h1>Blocked by DeepWork</h1>
-    <div id="host" class="host">this site</div>
-    <dl id="card" class="card" hidden>
-      <div id="block-row" class="row">
-        <dt class="label">Active block</dt>
-        <dd id="block-name" class="val"></dd>
-      </div>
-      <div id="time-row" class="row" hidden>
-        <dt class="label">Unblocks</dt>
-        <dd id="unblock-time" class="val"></dd>
-      </div>
-    </dl>
-    <p id="break-hint" class="hint" hidden>
-      Need a short pause? A break is available in DeepWork.
-    </p>
-    <p id="quote" class="quote">
-      Stay focused &mdash; it&rsquo;ll still be there when your block ends.
-    </p>
+    <div class="dial">
+      <svg viewBox="0 0 240 240" aria-hidden="true">
+        <circle class="halo" cx="120" cy="120" r="111"></circle>
+        <circle class="track" cx="120" cy="120" r="104"></circle>
+        <circle id="left" class="left" cx="120" cy="120" r="104" pathLength="100"></circle>
+        <circle id="dot" class="dot" cx="120" cy="120" r="30"></circle>
+      </svg>
+      <p id="clock" class="clock" hidden>
+        <span id="remaining" class="remaining"></span>
+        <span id="until" class="until"></span>
+      </p>
+    </div>
+    <div class="text">
+      <h1><span id="host" class="host">This site</span> <span id="verdict">can wait.</span></h1>
+      <p id="quote" class="quote">It&rsquo;ll still be there when your block ends.</p>
+      <p id="break-hint" class="hint" hidden>Need a pause? You can take a break in DeepWork.</p>
+      <a id="open" class="button" hidden>Open it now</a>
+    </div>
   </main>
+  <footer>Blocked by DeepWork<span id="block" hidden> &middot; <b id="block-name"></b></span></footer>
   <script type="module" src="block.js"></script>
 </body>
 </html>

@@ -6,7 +6,7 @@
  */
 
 export const DEFAULT_MAX_DYNAMIC_RULES = 4500;
-export const DEFAULT_QUOTE = "Stay focused — it’ll still be there when your block ends.";
+export const DEFAULT_QUOTE = "It’ll still be there when your block ends.";
 
 /**
  * Normalize a hostname: lowercase, trim whitespace, strip trailing dots and
@@ -510,20 +510,26 @@ export function buildDynamicRules(state, blockPageBaseUrl, maxRules = DEFAULT_MA
 }
 
 /**
- * Format a remaining duration in seconds, matching `deepwork-core::format_duration`.
+ * Format seconds for the block page's ring: `59:59` in the last hour, then hours and days.
  */
-export function formatDuration(totalSeconds) {
-  const secs = Math.max(0, Math.round(totalSeconds));
+export function formatCountdown(totalSeconds) {
+  const secs = Math.max(0, Math.ceil(totalSeconds));
+  if (secs < 3600) {
+    return `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
+  }
   const hours = Math.floor(secs / 3600);
-  const mins = Math.floor((secs % 3600) / 60);
-  const rem = secs % 60;
-  if (hours > 0) {
-    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
-  }
-  if (mins > 0) {
-    return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
-  }
-  return `${rem}s`;
+  return hours < 48
+    ? `${hours}h ${Math.floor((secs % 3600) / 60)}m`
+    : `${Math.floor(hours / 24)}d ${hours % 24}h`;
+}
+
+/**
+ * Format when a block ends: the time, or the day if that is more than a day away.
+ */
+export function formatEnd(unixSeconds, now = Date.now() / 1000) {
+  return unixSeconds - now < 86_400
+    ? formatTime(unixSeconds)
+    : new Date(unixSeconds * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
 }
 
 /**

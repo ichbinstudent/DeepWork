@@ -1,123 +1,191 @@
+/* The block page. The service uses this file too, for its page on plain HTTP sites. */
 :root {
-  color-scheme: light dark;
+  color-scheme: dark;
+  --top: #4b46cc;
+  --middle: #352c9c;
+  --bottom: #171142;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --top: #37329f;
+    --middle: #1f1a63;
+    --bottom: #0b0823;
+  }
+}
+
+* {
+  box-sizing: border-box;
 }
 
 body {
-  font: 16px/1.5 system-ui, -apple-system, sans-serif;
   display: grid;
-  place-items: center;
-  min-height: 92vh;
+  grid-template-rows: 1fr auto;
+  min-height: 100vh;
   margin: 0;
-  padding: 1.5em;
-  box-sizing: border-box;
-  background: #f6f5f4;
-  color: #2e3436;
+  padding: 32px clamp(24px, 6vw, 96px);
+  background: var(--bottom) linear-gradient(var(--top), var(--middle) 50%, var(--bottom)) fixed;
+  color: #fff;
+  font: 18px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
 }
 
 main {
-  text-align: center;
-  max-width: 30em;
-  width: 100%;
-}
-
-.icon {
-  font-size: 3em;
-  line-height: 1;
-  margin-bottom: 0.25em;
-}
-
-h1 {
-  font-size: 1.75em;
-  margin: 0.2em 0 0.4em;
-  letter-spacing: -0.01em;
-}
-
-.host {
-  display: inline-block;
-  padding: 0.2em 0.65em;
-  border-radius: 999px;
-  background: rgba(0, 0, 0, 0.06);
-  font-weight: 600;
-  word-break: break-all;
-  margin: 0.25em 0 1em;
-}
-
-.card {
-  background: #fff;
-  border: 1px solid rgba(0, 0, 0, 0.08);
-  border-radius: 12px;
-  padding: 0.75em 1.1em;
-  margin: 0.5em 0 1.25em;
-  text-align: left;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
-}
-
-.row {
   display: flex;
-  justify-content: space-between;
-  gap: 1em;
-  padding: 0.35em 0;
+  align-items: center;
+  justify-content: center;
+  gap: clamp(32px, 6vw, 88px);
+  padding: 24px 0;
 }
 
-.row + .row {
-  border-top: 1px solid rgba(0, 0, 0, 0.07);
+.dial {
+  position: relative;
+  flex: none;
+  width: clamp(200px, 30vw, 340px);
+  aspect-ratio: 1;
 }
 
-dd {
+svg {
+  display: block;
+  width: 100%;
+  overflow: visible;
+}
+
+circle {
+  fill: none;
+  stroke: #fff;
+  stroke-width: 15;
+}
+
+.track {
+  stroke-opacity: 0.18;
+}
+
+/* Starts at the top and runs out clockwise. */
+.left {
+  stroke-linecap: round;
+  stroke-dasharray: var(--left, 100) 200;
+  transform: rotate(-90deg) scaleY(-1);
+  transform-origin: center;
+  transition: stroke-dasharray 1s linear;
+}
+
+.dot {
+  fill: #fff;
+  stroke: none;
+}
+
+/* A slow breath: four seconds in, four seconds out. */
+.halo {
+  fill: #fff;
+  fill-opacity: 0.06;
+  stroke: none;
+  transform-origin: center;
+  animation: breathe 8s ease-in-out infinite;
+}
+
+@keyframes breathe {
+  50% {
+    transform: scale(1.16);
+  }
+}
+
+.clock {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
   margin: 0;
 }
 
-.label {
-  opacity: 0.72;
-  font-size: 0.92em;
+.remaining {
+  font: 700 clamp(38px, 5.8vw, 66px) / 1.1 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.03em;
 }
 
-.val {
-  font-weight: 600;
-  text-align: right;
-  word-break: break-word;
+.until {
+  color: #e4e2ff;
+}
+
+.text {
+  max-width: 30rem;
+  min-width: 0;
+}
+
+h1 {
+  margin: 0;
+  font: 700 clamp(34px, 4.6vw, 58px) / 1.08 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  letter-spacing: -0.03em;
+  overflow-wrap: break-word;
+  text-wrap: balance;
+}
+
+/* A long name wraps only if it doesn't fit on a line. */
+.host {
+  display: inline-block;
+  max-width: 100%;
 }
 
 .quote {
-  opacity: 0.8;
-  margin: 0.75em 0 0;
+  margin: 18px 0 0;
+  color: #e4e2ff;
+  font-size: 20px;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
 }
 
 .hint {
-  margin: 1em 0 0;
-  padding: 0.65em 0.9em;
-  border-radius: 10px;
-  background: rgba(53, 132, 228, 0.12);
-  color: #1a5fb4;
-  font-size: 0.93em;
-  font-weight: 500;
+  margin: 18px 0 0;
+  color: #e4e2ff;
+  font-size: 16px;
+}
+
+.button {
+  display: inline-block;
+  margin-top: 26px;
+  padding: 10px 24px;
+  border-radius: 999px;
+  background: #fff;
+  color: #352c9c;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.button:hover {
+  background: #e4e2ff;
+}
+
+.button:focus-visible {
+  outline: 3px solid #fff;
+  outline-offset: 3px;
+}
+
+footer {
+  color: #c3bfff;
+  font-size: 15px;
+  text-align: center;
+  overflow-wrap: anywhere;
 }
 
 [hidden] {
   display: none !important;
 }
 
-@media (prefers-color-scheme: dark) {
-  body {
-    background: #222226;
-    color: #eee;
+@media (max-width: 720px) {
+  main {
+    flex-direction: column;
+    text-align: center;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .halo {
+    animation: none;
   }
 
-  .host {
-    background: rgba(255, 255, 255, 0.09);
-  }
-
-  .card {
-    background: #2e2e33;
-    border-color: rgba(255, 255, 255, 0.1);
-  }
-
-  .row + .row {
-    border-top-color: rgba(255, 255, 255, 0.08);
-  }
-
-  .hint {
-    background: rgba(98, 160, 234, 0.16);
-    color: #99c1f1;
+  .left {
+    transition: none;
   }
 }

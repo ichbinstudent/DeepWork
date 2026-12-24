@@ -125,6 +125,7 @@ fn notification_default_action(kind: &str) -> &'static str {
     }
 }
 
+#[cfg(any(not(windows), test))]
 fn notification_priority(urgency: NotificationUrgency) -> gio::NotificationPriority {
     match urgency {
         NotificationUrgency::Info => gio::NotificationPriority::Normal,
@@ -144,6 +145,7 @@ fn toast_message(title: &str, body: &str) -> String {
     }
 }
 
+#[cfg(any(not(windows), test))]
 fn build_notification(
     title: &str,
     body: &str,
@@ -356,19 +358,21 @@ impl App {
         urgency: NotificationUrgency,
         default_action: &str,
     ) {
+        // GLib's own notifications don't work here, and trying holds up the
+        // app for five seconds.
         #[cfg(windows)]
         {
-            if crate::platform::tray::notify(title, body, urgency) {
-                return;
-            }
-            if urgency.is_urgent() {
+            let _ = (id, default_action);
+            if !crate::platform::tray::notify(title, body, urgency) && urgency.is_urgent() {
                 let ctx = self.show(None);
                 ctx.toast(&toast_message(title, body));
-                return;
             }
         }
-        let n = build_notification(title, body, urgency, default_action);
-        self.app.send_notification(Some(id), &n);
+        #[cfg(not(windows))]
+        {
+            let n = build_notification(title, body, urgency, default_action);
+            self.app.send_notification(Some(id), &n);
+        }
     }
 
     fn notify(self: &Rc<Self>, events: Vec<deepwork_core::protocol::Event>) {
@@ -775,6 +779,8 @@ fn start_background_services(gapp: &adw::Application, app: &Rc<App>) {
 fn main() -> glib::ExitCode {
     #[cfg(windows)]
     use_bundled_image_loaders();
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    platform::windows::gpu::turn_on();
     gio::resources_register_include!("deepwork.gresource").expect("embedded resources");
 
     if std::env::args().any(|a| a == "--version") {

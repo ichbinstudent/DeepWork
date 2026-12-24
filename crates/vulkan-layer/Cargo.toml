@@ -1,0 +1,15 @@
+[package]
+name = "deepwork-vulkan-layer"
+description = "Keeps DeepWork's windows from flickering while they are resized on Windows on ARM"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_UI_WindowsAndMessaging"] }

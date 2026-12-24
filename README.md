@@ -101,7 +101,7 @@ limitations](docs/PLATFORMS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) ·
 - **Floating mini-timer** and a **global shortcut** to start a block from anywhere.
 - **Automation hooks**: run your own commands when a block or a break starts or ends.
 - **[Browser extension](extension/README.md)** (optional): shows DeepWork's own block page on HTTPS
-  sites too, with your message or a redirect.
+  sites too, with your message or a redirect. The Windows installer includes it.
 - **Notifications** when an app is blocked or a block starts or ends.
 - **Clock-change protection**: changing the system clock doesn't end blocks early.
 - **CLI**: `deepworkctl status | start <block> <min> | stop <block> | unlock <block> | freeze <min> | locked`,
@@ -268,6 +268,8 @@ Both packages are native builds, app included. DeepWork has had little testing o
 - `crates/gui`: the libadwaita app and the top-bar indicator. It polls the daemon and never touches
   the system itself. While the indicator is up, closing the window keeps DeepWork running in the top
   bar; *Quit* in the menu exits it. Blocking carries on either way.
+- `crates/vulkan-layer`: on Windows on ARM, sits between GTK and the graphics driver and keeps windows
+  from flickering while they are resized.
 
 ### Platforms
 

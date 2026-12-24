@@ -21,6 +21,15 @@ mkdir -p "$out-symbols"
 (cd "$out-symbols" && "$objcopy" --add-gnu-debuglink=deepwork.exe.debug "../$out/deepwork.exe") ||
     echo "no debug link"
 
+# On ARM the app draws with the graphics chip, through a small layer of ours
+# (crates/vulkan-layer; crates/gui/src/platform/windows/gpu.rs looks for it).
+if [ "${MSYSTEM:-}" = CLANGARM64 ]; then
+    cargo build --release --locked -p deepwork-vulkan-layer
+    mkdir -p "$out/vulkan"
+    cp crates/vulkan-layer/deepwork-layer.json "$out/vulkan/"
+    "$strip" --strip-debug -o "$out/vulkan/deepwork_vulkan_layer.dll" \
+        "${CARGO_TARGET_DIR:-target}/release/deepwork_vulkan_layer.dll"
+fi
 
 # The SVG loader (icons are SVG) and a template of its loader list; the app
 # fills in the absolute path at start-up.

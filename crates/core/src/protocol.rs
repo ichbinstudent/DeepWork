@@ -717,7 +717,7 @@ pub struct BrowserPolicyStatus {
 pub struct ExtensionStatus {
     /// Whether any companion browser extension has recently checked in.
     pub connected: bool,
-    /// Connected browser families (e.g. `"Chromium"`, `"Firefox"`).
+    /// Connected browsers (e.g. `"Chrome"`, `"Firefox"`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub browsers: Vec<String>,
     /// Extension version reported on the most recent heartbeat, if any.

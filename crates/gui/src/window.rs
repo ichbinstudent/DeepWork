@@ -85,6 +85,9 @@ pub fn build_with_hotkeys(
     column.append(&top);
     top.set_vexpand(true);
     toasts.set_child(Some(&column));
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    window.set_content(Some(&crate::platform::windows::gpu::warmed_up(&toasts)));
+    #[cfg(not(all(windows, target_arch = "aarch64")))]
     window.set_content(Some(&toasts));
 
     let updater = ShellUpdater {

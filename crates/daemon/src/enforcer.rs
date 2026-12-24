@@ -393,7 +393,6 @@ impl Enforcer {
         let browser_exceptions_changed =
             self.policies.last_browser_exceptions.as_ref() != Some(&plan.browser_exceptions);
         let policy_options = PolicyOptions {
-            defer_chromium_url_filter: plan.defer_chromium_url_filter,
             defer_firefox_url_filter: plan.defer_firefox_url_filter,
         };
         let browser_options_changed = self.policies.last_policy_options != Some(policy_options);
@@ -572,7 +571,6 @@ impl Enforcer {
         let periodic_policies = (!browser_priority.is_empty() || allow_active)
             && self.policies.last_policies_check.elapsed() > Duration::from_secs(5);
         let policy_options = PolicyOptions {
-            defer_chromium_url_filter: plan.defer_chromium_url_filter,
             defer_firefox_url_filter: plan.defer_firefox_url_filter,
         };
         if let Some(p) = &self.policies.policies

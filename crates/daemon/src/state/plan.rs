@@ -205,7 +205,7 @@ impl Daemon {
         }
 
         let foreground_app_metering = self.p.settings.foreground_app_metering;
-        let (defer_chromium_url_filter, defer_firefox_url_filter) = self.extension_defer_flags(now);
+        let defer_firefox_url_filter = self.defers_firefox_url_filter(now);
         let needs_rebuild = self.plan_dirty
             || snap.enforcing_now != self.was_enforcing
             || snap.locked_now != self.was_locked
@@ -214,7 +214,6 @@ impl Daemon {
                 p.hardcore_until != hardcore_until
                     || p.block_tunnels != snap.block_tunnels
                     || p.foreground_app_metering != foreground_app_metering
-                    || p.defer_chromium_url_filter != defer_chromium_url_filter
                     || p.defer_firefox_url_filter != defer_firefox_url_filter
             });
 
@@ -233,7 +232,6 @@ impl Daemon {
             hardcore_until,
             frozen,
             foreground_app_metering,
-            defer_chromium_url_filter,
             defer_firefox_url_filter,
             ..Plan::default()
         };

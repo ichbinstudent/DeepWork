@@ -1,6 +1,8 @@
 //! Windows: a notification-area icon, and one copy of the app per user.
 
 pub mod apps;
+#[cfg(target_arch = "aarch64")]
+pub mod gpu;
 pub mod hotkeys;
 mod start_apps;
 pub mod tray;

@@ -17,23 +17,35 @@ pub(crate) const EXTENSION_HEARTBEAT_TTL: f64 = 20.0;
 /// suppresses duplicate `site_blocked` desktop notifications for the same host.
 pub(crate) const EXTENSION_RENDER_DEDUP_WINDOW: f64 = 15.0;
 
+const FIREFOX: &str = "Firefox";
+
 /// Upper bound on tracked recent extension block-page renders.
 const MAX_RECENT_RENDERS: usize = 128;
 
 #[derive(Debug, Default)]
 pub(super) struct ExtensionTracker {
-    chromium_last_seen: Option<f64>,
-    firefox_last_seen: Option<f64>,
-    other_last_seen: Option<f64>,
+    /// Latest heartbeat by browser name (empty for an unknown browser).
+    last_seen: BTreeMap<&'static str, f64>,
     version: Option<String>,
     recent_renders: HashMap<String, f64>,
 }
 
-fn is_fresh(last_seen: Option<f64>, now: f64, ttl: f64) -> bool {
-    let Some(ts) = last_seen else {
-        return false;
-    };
+fn is_fresh(ts: f64, now: f64, ttl: f64) -> bool {
     now.is_finite() && ts.is_finite() && (now - ts).abs() <= ttl
+}
+
+fn browser_name(reported: Option<&str>) -> &'static str {
+    let reported = reported.unwrap_or_default().trim().to_ascii_lowercase();
+    match reported.as_str() {
+        "chrome" => "Chrome",
+        "edge" => "Edge",
+        "brave" => "Brave",
+        "vivaldi" => "Vivaldi",
+        "opera" => "Opera",
+        "chromium" => "Chromium",
+        "firefox" | "gecko" | "librewolf" | "zen" => FIREFOX,
+        _ => "",
+    }
 }
 
 fn normalize_host(host: &str) -> String {
@@ -65,17 +77,7 @@ impl ExtensionTracker {
         if !now.is_finite() {
             return;
         }
-        match browser.map(|b| b.trim().to_ascii_lowercase()).as_deref() {
-            Some("chromium" | "chrome" | "edge" | "brave" | "vivaldi" | "opera") => {
-                self.chromium_last_seen = Some(now);
-            }
-            Some("firefox" | "gecko" | "librewolf" | "zen") => {
-                self.firefox_last_seen = Some(now);
-            }
-            _ => {
-                self.other_last_seen = Some(now);
-            }
-        }
+        self.last_seen.insert(browser_name(browser), now);
         if let Some(v) = version.map(str::trim).filter(|s| !s.is_empty()) {
             let trimmed: String = v.chars().take(32).collect();
             self.version = Some(trimmed);
@@ -127,40 +129,29 @@ impl ExtensionTracker {
         self.recent_renders.keys().any(|k| strip_www(k) == bare)
     }
 
-    pub(super) fn defer_flags(&self, now: f64) -> (bool, bool) {
-        (
-            is_fresh(self.chromium_last_seen, now, EXTENSION_HEARTBEAT_TTL),
-            is_fresh(self.firefox_last_seen, now, EXTENSION_HEARTBEAT_TTL),
-        )
+    /// Only Firefox needs its filter out of the way. In Chromium the extension
+    /// replaces the browser's own message, so the policy keeps protecting
+    /// private windows and browsers without the extension.
+    pub(super) fn defers_firefox_url_filter(&self, now: f64) -> bool {
+        self.last_seen
+            .get(FIREFOX)
+            .is_some_and(|ts| is_fresh(*ts, now, EXTENSION_HEARTBEAT_TTL))
     }
 
     pub(super) fn status(&self, now: f64) -> ExtensionStatus {
-        let mut browsers = Vec::new();
-        let mut latest: Option<f64> = None;
-        let mut consider = |ts: Option<f64>, label: Option<&str>| {
-            if is_fresh(ts, now, EXTENSION_HEARTBEAT_TTL) {
-                if let Some(name) = label {
-                    browsers.push(name.to_string());
-                }
-                if let Some(t) = ts {
-                    latest = Some(latest.map_or(t, |cur| cur.max(t)));
-                }
-            }
-        };
-        consider(self.chromium_last_seen, Some("Chromium"));
-        consider(self.firefox_last_seen, Some("Firefox"));
-        consider(self.other_last_seen, None);
-
-        let connected = latest.is_some();
-        let last_seen_secs = [
-            self.chromium_last_seen,
-            self.firefox_last_seen,
-            self.other_last_seen,
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|t| t.is_finite() && *t > 0.0)
-        .fold(0.0_f64, f64::max) as u64;
+        let fresh: Vec<&str> = self
+            .last_seen
+            .iter()
+            .filter(|(_, ts)| is_fresh(**ts, now, EXTENSION_HEARTBEAT_TTL))
+            .map(|(name, _)| *name)
+            .collect();
+        let connected = !fresh.is_empty();
+        let browsers = fresh
+            .into_iter()
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect();
+        let last_seen_secs = self.last_seen.values().copied().fold(0.0_f64, f64::max) as u64;
 
         ExtensionStatus {
             connected,
@@ -176,16 +167,16 @@ impl ExtensionTracker {
 
     fn prune_renders(&mut self, now: f64) {
         self.recent_renders
-            .retain(|_, ts| is_fresh(Some(*ts), now, EXTENSION_RENDER_DEDUP_WINDOW));
+            .retain(|_, ts| is_fresh(*ts, now, EXTENSION_RENDER_DEDUP_WINDOW));
     }
 }
 
 impl Daemon {
-    pub(super) fn extension_defer_flags(&self, now: f64) -> (bool, bool) {
+    pub(super) fn defers_firefox_url_filter(&self, now: f64) -> bool {
         self.extension
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .defer_flags(now)
+            .defers_firefox_url_filter(now)
     }
 
     pub(super) fn extension_status(&self, now: f64) -> ExtensionStatus {

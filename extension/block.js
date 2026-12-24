@@ -1,63 +1,58 @@
 import {
   DEFAULT_QUOTE,
-  formatDuration,
-  formatTime,
+  formatCountdown,
+  formatEnd,
   parseBlockPageParams,
 } from "./src/rules.js";
 
 const api = globalThis.browser ?? globalThis.chrome;
 
-const hostEl = document.getElementById("host");
-const cardEl = document.getElementById("card");
-const blockNameEl = document.getElementById("block-name");
-const timeRowEl = document.getElementById("time-row");
-const unblockTimeEl = document.getElementById("unblock-time");
-const breakHintEl = document.getElementById("break-hint");
-const quoteEl = document.getElementById("quote");
+const byId = (id) => document.getElementById(id);
 
-let activeUnblockAt = null;
+let unblockAt = null;
 let countdownTimer = null;
 
 function renderCountdown() {
-  if (typeof activeUnblockAt !== "number" || !Number.isFinite(activeUnblockAt)) {
-    timeRowEl.hidden = true;
-    return;
+  const remaining = unblockAt === null ? null : unblockAt - Date.now() / 1000;
+  const running = remaining !== null && remaining > 0;
+  byId("clock").hidden = !running;
+  byId("dot").toggleAttribute("hidden", running);
+  if (running) {
+    byId("remaining").textContent = formatCountdown(remaining);
+    byId("until").textContent = `until ${formatEnd(unblockAt)}`;
+    // The ring is full until the last hour.
+    byId("left").style.setProperty("--left", Math.min(remaining / 36, 100));
+  } else if (remaining !== null) {
+    renderEnd();
   }
-  const nowSecs = Date.now() / 1000;
-  const remainingSecs = activeUnblockAt - nowSecs;
-  if (remainingSecs <= 0) {
-    timeRowEl.hidden = true;
-    if (countdownTimer !== null) {
-      clearInterval(countdownTimer);
-      countdownTimer = null;
-    }
-    return;
+}
+
+function renderEnd() {
+  clearInterval(countdownTimer);
+  countdownTimer = null;
+  byId("verdict").textContent = "is open again.";
+  byId("quote").textContent = "Your block has ended.";
+  byId("break-hint").hidden = true;
+  if (initial.host && initial.host !== "this site") {
+    byId("open").href = `https://${initial.host}/`;
+    byId("open").hidden = false;
   }
-  const remaining = formatDuration(remainingSecs);
-  const at = formatTime(activeUnblockAt);
-  unblockTimeEl.textContent = at ? `in ${remaining} (at ${at})` : `in ${remaining}`;
-  timeRowEl.hidden = false;
 }
 
 function render(host, meta) {
-  hostEl.textContent = host || "this site";
-
-  if (meta && meta.block_name) {
-    blockNameEl.textContent = meta.block_name;
-    cardEl.hidden = false;
-    activeUnblockAt = typeof meta.unblock_at === "number" ? meta.unblock_at : null;
-    renderCountdown();
-    if (activeUnblockAt !== null && countdownTimer === null) {
-      countdownTimer = setInterval(renderCountdown, 1_000);
-    }
-    breakHintEl.hidden = !meta.break_available;
-  } else {
-    cardEl.hidden = true;
-    breakHintEl.hidden = true;
+  const known = host && host !== "this site";
+  // Long names break after a dot.
+  const parts = known ? host.replace(/^www\./, "").split(/(?<=\.)/) : ["This site"];
+  byId("host").replaceChildren(...parts.flatMap((part) => [part, document.createElement("wbr")]));
+  byId("block-name").textContent = meta?.block_name || "";
+  byId("block").hidden = !meta?.block_name;
+  byId("break-hint").hidden = !meta?.break_available;
+  byId("quote").textContent = meta?.message?.trim() || DEFAULT_QUOTE;
+  unblockAt = Number.isFinite(meta?.unblock_at) ? meta.unblock_at : null;
+  renderCountdown();
+  if (unblockAt !== null && countdownTimer === null) {
+    countdownTimer = setInterval(renderCountdown, 1_000);
   }
-
-  const customMsg = meta?.message?.trim();
-  quoteEl.textContent = customMsg || DEFAULT_QUOTE;
 }
 
 const initial = parseBlockPageParams(window.location.search);

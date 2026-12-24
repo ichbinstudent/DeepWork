@@ -6,6 +6,36 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-24
+
+### Added
+
+- **Browser extension on Windows**: The installer includes the extension for Chrome, Edge and Brave
+  and connects it to the service, so blocked HTTPS sites can show DeepWork's page instead of the
+  browser's own message.
+
+### Changed
+
+- **New block page**: A large ring counts down to the end of the block, next to the blocked site and
+  your message. When the block ends, the page offers to open the site.
+- **Extension without access to websites**: In Chrome, Edge and Brave the extension no longer asks to
+  read and change data on all websites. DeepWork's browser policy blocks the sites, and the extension
+  only shows the page.
+- **Smoother app on Windows on ARM**: The app draws with the graphics chip instead of the
+  processor, so scrolling and animations no longer stutter.
+
+### Fixed
+
+- **No standstill without the tray icon**: On Windows the app could stop for five seconds when it
+  had a message to show and its icon wasn't in the taskbar.
+
+### Security
+
+- **Browser policy stays on with the extension**: While the extension was connected in one browser,
+  Chrome, Edge and Brave lost DeepWork's website policy, so private windows and browsers without the
+  extension could open sites outside an *allow only* list. The extension now replaces the browser's
+  message, and the policy stays.
+
 ## [0.4.2] - 2026-12-23
 
 ### Fixed
@@ -394,7 +424,8 @@ First release, in beta.
 - An administrator can always end a block by stopping the service; see the
   [known limitations](https://github.com/ichbinstudent/DeepWork/blob/main/docs/PLATFORMS.md#known-limitations).
 
-[Unreleased]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/ichbinstudent/DeepWork/compare/v0.3.1...v0.4.0

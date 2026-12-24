@@ -285,6 +285,19 @@ foreach ($exe in 'deepwork.exe', 'deepwork-daemon.exe', 'deepworkctl.exe') {
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 Check ((Get-Content "$data\config.json" -Raw) -match [regex]::Escape($me)) 'the installing user may control DeepWork (full SID)'
 Check (Test-Path (Join-Path $dir 'LICENSE')) 'license installed'
+Check (Test-Path (Join-Path $dir 'browser-extension\manifest.json')) 'browser extension installed'
+$nativeHostKeys = 'Google\Chrome', 'Chromium', 'Microsoft\Edge', 'Mozilla' | ForEach-Object { "HKLM:\Software\$_\NativeMessagingHosts\io.github.ichbinstudent.deepwork" }
+foreach ($key in $nativeHostKeys) {
+    $file = (Get-ItemProperty $key -ErrorAction SilentlyContinue).'(default)'
+    Check ($file -and (Test-Path (Join-Path $dir (Get-Content $file -Raw | ConvertFrom-Json).path))) "browser extension connection registered: $key"
+}
+$storeExtension = [regex]::Match((Get-Content windows/deepwork.iss -Raw), '#define StoreExtension "(\w*)"').Groups[1].Value
+$extensionLists = 'Google\Chrome', 'BraveSoftware\Brave' | ForEach-Object { "HKLM:\Software\Policies\$_\ExtensionInstallForcelist" }
+if ($storeExtension) {
+    foreach ($key in $extensionLists) {
+        Check ((Get-ItemProperty $key -ErrorAction SilentlyContinue).'7301' -like "$storeExtension;*") "browser adds the extension: $key"
+    }
+}
 # Signed packages: every program we build, the installer and the uninstaller.
 if ((Get-AuthenticodeSignature $Setup).SignerCertificate) {
     foreach ($exe in 'deepwork.exe', 'deepwork-daemon.exe', 'deepworkctl.exe', 'unins000.exe') {
@@ -600,6 +613,8 @@ if (-not $noLingeringDaemons) {
 }
 Check $noLingeringDaemons 'no deepwork-daemon or --session-guard processes left after uninstall'
 Check (-not (Test-Path $uninstallKey)) 'Settings > Apps entry removed'
+Check (-not ($nativeHostKeys | Where-Object { Test-Path $_ })) 'browser extension connection removed'
+Check (-not ($extensionLists | Where-Object { Test-Path $_ })) 'browsers no longer add the extension'
 Check (-not (Test-Path (Join-Path $programs 'DeepWork.lnk'))) 'Start menu shortcut removed'
 Check (-not (Test-Path (Join-Path $programs 'StartUp\DeepWork.lnk'))) 'sign-in shortcut removed'
 $hostsClean = Wait-Until {

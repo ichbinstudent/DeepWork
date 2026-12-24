@@ -1130,19 +1130,9 @@ fn firefox_cache_reloads_backup_when_backup_stamp_changes_on_disk() {
 }
 
 #[test]
-fn chromium_and_firefox_defer_url_filter_while_keeping_doh_off() {
+fn firefox_defers_url_filter_while_keeping_doh_off() {
     let domains = vec!["reddit.com".to_string(), "youtube.com/shorts".to_string()];
     let exceptions = vec!["reddit.com/r/rust".to_string()];
-
-    let deferred_chromium = chromium_policy_with_options(&domains, None, &exceptions, true);
-    assert_eq!(deferred_chromium["DnsOverHttpsMode"], json!("off"));
-    assert_eq!(deferred_chromium["BuiltInDnsClientEnabled"], json!(false));
-    assert!(deferred_chromium.get("URLBlocklist").is_none());
-    assert!(deferred_chromium.get("URLAllowlist").is_none());
-
-    let enforced_chromium = chromium_policy_with_options(&domains, None, &exceptions, false);
-    assert!(enforced_chromium.get("URLBlocklist").is_some());
-    assert!(enforced_chromium.get("URLAllowlist").is_some());
 
     let orig_ff = json!({
         "policies": {
@@ -1202,30 +1192,28 @@ fn policies_apply_with_options_toggles_deferral_and_restores_fallback() {
     let ff_file = root.join("etc/firefox/policies/policies.json");
     let domains = vec!["reddit.com".to_string()];
 
-    // Start with Chromium deferred (extension connected) and Firefox enforcing (extension absent).
+    // Firefox's extension is connected: only Firefox's filter is deferred.
     p.apply_with_options(
         &domains,
         None,
         &[],
         PolicyOptions {
-            defer_chromium_url_filter: true,
-            defer_firefox_url_filter: false,
+            defer_firefox_url_filter: true,
         },
     )
     .unwrap();
     let chrome_val: Value =
         serde_json::from_str(&fs::read_to_string(&chrome_file).unwrap()).unwrap();
     assert_eq!(chrome_val["DnsOverHttpsMode"], json!("off"));
-    assert!(chrome_val.get("URLBlocklist").is_none());
+    assert_eq!(chrome_val["URLBlocklist"], json!(["reddit.com"]));
     let ff_val: Value = serde_json::from_str(&fs::read_to_string(&ff_file).unwrap()).unwrap();
-    assert!(ff_val.pointer("/policies/WebsiteFilter/Block").is_some());
+    assert!(ff_val.pointer("/policies/WebsiteFilter/Block").is_none());
 
-    // Extension disconnects: fallback URLBlocklist is immediately restored.
+    // The extension disconnects: Firefox's filter is restored.
     p.apply_with_options(&domains, None, &[], PolicyOptions::default())
         .unwrap();
-    let chrome_val2: Value =
-        serde_json::from_str(&fs::read_to_string(&chrome_file).unwrap()).unwrap();
-    assert_eq!(chrome_val2["URLBlocklist"], json!(["reddit.com"]));
+    let ff_val2: Value = serde_json::from_str(&fs::read_to_string(&ff_file).unwrap()).unwrap();
+    assert!(ff_val2.pointer("/policies/WebsiteFilter/Block").is_some());
 
     let _ = fs::remove_dir_all(&root);
 }

@@ -507,25 +507,19 @@ fn block_page_renders_metadata_and_escapes_dynamic_text() {
     let (headers, body) = resp.split_once("\r\n\r\n").unwrap();
     let expected_len = format!("Content-Length: {}", body.len());
     assert!(headers.contains(&expected_len));
-    assert!(body.contains("old.reddit.com.script"));
+    assert!(
+        body.contains("<span class=host>old.<wbr>reddit.<wbr>com.<wbr>script</span> can wait.")
+    );
     assert!(!body.contains("<script>"));
-    assert!(body.contains("Deep &lt;Focus&gt; &amp; &quot;Work&quot; &#39;24"));
+    assert!(body.contains("<b>Deep &lt;Focus&gt; &amp; &quot;Work&quot; &#39;24</b>"));
     assert!(!body.contains("Deep <Focus>"));
-    assert!(body.contains("45 min"));
-    assert!(body.contains("break is available in DeepWork"));
-    assert!(body.contains("Stay focused"));
-    // WCAG 2.2 accessibility assertions (SC 3.1.1, 1.1.1, 1.3.1, 1.4.3).
+    assert!(body.contains("<span class=remaining>45 min</span><span class=until>until "));
+    assert!(body.contains("--left:75.0"));
+    assert!(body.contains("take a break in DeepWork"));
+    assert!(body.contains("still be there when your block ends"));
+    // Accessible: a language, and a drawing that screen readers skip.
     assert!(body.contains("<html lang=\"en\">"));
-    assert!(body.contains("<div class=icon aria-hidden=\"true\">&#x1F6E1;</div>"));
-    assert!(body.contains("<dl class=card>"));
-    assert!(body.contains("</dl>"));
-    assert!(body.contains("<dt class=label>Active block</dt>"));
-    assert!(body.contains("<dd class=val>Deep &lt;Focus&gt; &amp; &quot;Work&quot; &#39;24</dd>"));
-    assert!(body.contains("<dt class=label>Unblocks</dt><dd class=val>"));
-    assert!(body.contains("dd{margin:0}"));
-    assert!(body.contains(".label{opacity:.72;"));
-    assert!(body.contains("color:#1a5fb4;"));
-    assert!(body.contains("color:#99c1f1"));
+    assert!(body.contains("<svg viewBox=\"0 0 240 240\" aria-hidden=\"true\">"));
 }
 
 #[test]
@@ -538,21 +532,27 @@ fn block_page_omits_break_hint_when_unavailable_and_falls_back_without_meta() {
         ..BlockMeta::default()
     };
     let with_meta = block_page("news.ycombinator.com", Some(&meta), now);
-    assert!(with_meta.contains("<dl class=card>"));
-    assert!(with_meta.contains("<dt class=label>Active block</dt><dd class=val>Strict Focus</dd>"));
-    assert!(with_meta.contains("<dt class=label>Unblocks</dt><dd class=val>"));
-    assert!(with_meta.contains("2 min"));
-    assert!(!with_meta.contains("break is available"));
+    assert!(with_meta.contains("Blocked by DeepWork &middot; <b>Strict Focus</b>"));
+    assert!(with_meta.contains("<span class=remaining>2 min</span>"));
+    assert!(!with_meta.contains("take a break"));
 
-    let fallback = block_page("example.com", None, now);
+    let fallback = block_page("www.example.com", None, now);
     assert!(fallback.starts_with("HTTP/1.1 403 Forbidden\r\n"));
-    assert!(fallback.contains("<html lang=\"en\">"));
-    assert!(fallback.contains("<div class=icon aria-hidden=\"true\">&#x1F6E1;</div>"));
-    assert!(fallback.contains("example.com"));
-    assert!(fallback.contains("Blocked by DeepWork"));
-    assert!(!fallback.contains("<dl class=card>"));
-    assert!(!fallback.contains("Active block"));
-    assert!(!fallback.contains("break is available"));
+    assert!(fallback.contains("<span class=host>example.<wbr>com</span> can wait."));
+    assert!(fallback.contains("Blocked by DeepWork</footer>"));
+    assert!(fallback.contains("<circle class=dot"));
+    assert!(!fallback.contains("<span class=remaining>"));
+    assert!(!fallback.contains("take a break"));
+    assert!(block_page("", None, now).contains("<span class=host>This site</span> can wait."));
+}
+
+#[test]
+fn the_block_page_ring_shows_hours_and_days_briefly() {
+    let hour = 3600.0;
+    assert_eq!(format_remaining(1.0), "1 min");
+    assert_eq!(format_remaining(1.5 * hour), "1h 30m");
+    assert_eq!(format_remaining(47.0 * hour), "47h 0m");
+    assert_eq!(format_remaining(50.0 * hour), "2d 2h");
 }
 
 fn allowlist_rule(id: &str, domains: &[&str], meta: BlockMeta) -> AllowlistRule {
@@ -617,10 +617,10 @@ fn block_page_renders_single_and_merged_allowlist_metadata() {
         ..BlockMeta::default()
     };
     let page = block_page("news.example", Some(&single), now);
-    assert!(page.contains("news.example"));
-    assert!(page.contains("<dt class=label>Active block</dt><dd class=val>Study Allowlist</dd>"));
+    assert!(page.contains("news.<wbr>example"));
+    assert!(page.contains("<b>Study Allowlist</b>"));
     assert!(page.contains("30 min"));
-    assert!(page.contains("break is available in DeepWork"));
+    assert!(page.contains("take a break in DeepWork"));
 
     let strict_longer = BlockMeta {
         block_name: "Exam Allowlist".into(),
@@ -630,11 +630,9 @@ fn block_page_renders_single_and_merged_allowlist_metadata() {
     };
     single.merge(&strict_longer);
     let merged_page = block_page("news.example", Some(&single), now);
-    assert!(
-        merged_page.contains("<dt class=label>Active block</dt><dd class=val>Exam Allowlist</dd>")
-    );
-    assert!(merged_page.contains("1 h 30 min"));
-    assert!(!merged_page.contains("break is available"));
+    assert!(merged_page.contains("<b>Exam Allowlist</b>"));
+    assert!(merged_page.contains("1h 30m"));
+    assert!(!merged_page.contains("take a break"));
 }
 
 #[test]
@@ -698,7 +696,7 @@ fn block_page_renders_escaped_custom_message_and_falls_back_to_default() {
     let html = block_page("reddit.com", Some(&custom), now);
     assert!(html.starts_with("HTTP/1.1 403 Forbidden\r\n"));
     assert!(html.contains("<p class=quote>Ship &lt;v2&gt; &amp; stay &quot;sharp&quot;</p>"));
-    assert!(!html.contains("Stay focused"));
+    assert!(!html.contains("still be there"));
 
     let blank = BlockMeta {
         block_name: "Milestone".into(),
@@ -706,7 +704,7 @@ fn block_page_renders_escaped_custom_message_and_falls_back_to_default() {
         ..BlockMeta::default()
     };
     let fallback = block_page("reddit.com", Some(&blank), now);
-    assert!(fallback.contains("Stay focused"));
+    assert!(fallback.contains("still be there"));
 }
 
 #[test]
