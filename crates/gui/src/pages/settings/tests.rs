@@ -437,7 +437,7 @@ fn extension_status_display_shows_install_guidance_and_connected_browsers() {
     assert_eq!(disconnected.icon, "security-low-symbolic");
     assert!(disconnected.subtitle.contains("Not connected"));
     assert!(disconnected.subtitle.contains("extension"));
-    assert!(disconnected.subtitle.contains("HTTPS"));
+    assert!(disconnected.subtitle.contains("block page"));
     assert!(!disconnected.subtitle.contains("Manifest V3"));
 
     let connected = extension_status_display(&ExtensionStatus {

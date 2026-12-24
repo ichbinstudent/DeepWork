@@ -162,6 +162,7 @@ fn make_time_spin(
         .update_policy(gtk::SpinButtonUpdatePolicy::IfValid)
         .width_chars(5)
         .build();
+    crate::util::ignore_wheel(&spin);
     let state = Rc::new(RefCell::new(TimeSpinState::new(initial)));
     {
         let state = state.clone();

@@ -246,6 +246,7 @@ fn build_volume_row(
     scale.set_width_request(150);
     scale.set_valign(gtk::Align::Center);
     scale.set_value(f64::from(initial_volume));
+    crate::util::ignore_wheel(&scale);
     a11y::set_label(&scale, title);
     a11y::set_progress_range(&scale, 0.0, 100.0);
     let pct_text = format!("{initial_volume}%");

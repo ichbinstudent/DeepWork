@@ -1108,6 +1108,9 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     header.pack_end(&mini_timer_btn);
     header.pack_end(&audio_btn);
     header.pack_end(&search.search_btn);
+    // On a phone-sized window, the buttons alone fill the bar.
+    ctx.compact
+        .add_setter(&header, "show-title", Some(&false.to_value()));
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 28);
 

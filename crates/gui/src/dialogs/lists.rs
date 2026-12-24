@@ -499,6 +499,7 @@ pub(super) fn build_website_editor(
         .child(&text_view)
         .min_content_height(220)
         .vexpand(true)
+        .overflow(gtk::Overflow::Hidden)
         .css_classes(["card"])
         .build();
 
@@ -771,7 +772,7 @@ pub fn edit_custom_list(
         .text(existing.as_ref().map_or("", |l| l.name.as_str()))
         .build();
     let url_entry = adw::EntryRow::builder()
-        .title("Optional HTTPS list URL (hosts, adblock, or plain domains)")
+        .title("HTTPS address of a list (optional)")
         .text(
             existing
                 .as_ref()
@@ -781,7 +782,7 @@ pub fn edit_custom_list(
         .build();
 
     let fetch_btn = gtk::Button::builder()
-        .label("Fetch URL")
+        .label("Fetch")
         .valign(gtk::Align::Center)
         .css_classes(["flat"])
         .build();

@@ -10,7 +10,7 @@ use gtk::{gio, glib};
 
 use crate::apps::{self, AppEntry};
 use crate::prefs::{self, HookSet};
-use crate::util::{FormError, FormStatus, has_focus_within};
+use crate::util::{FormError, FormStatus, has_focus_within, wire_search_escape};
 use crate::window::{Ctx, EditorReturnTarget, EditorTarget};
 
 mod banner;
@@ -118,12 +118,14 @@ impl Editor {
             .hexpand(true)
             .margin_top(12)
             .build();
+        wire_search_escape(&sites_search, || {});
+        wire_search_escape(&exceptions_search, || {});
         let add_exception = adw::EntryRow::builder()
             .title("Add exception or path, e.g. youtube.com/@mitocw")
             .show_apply_button(true)
             .build();
         let add_url_pattern = adw::EntryRow::builder()
-            .title("Add regex or keyword wildcard, e.g. /reddit\\.com\\/r\\/news/ or *gambling*")
+            .title("Add pattern, e.g. /reddit\\.com\\/r\\/news/ or *gambling*")
             .show_apply_button(true)
             .build();
         let add_url_pattern_exception = adw::EntryRow::builder()
@@ -150,6 +152,7 @@ impl Editor {
             password.set_text(&p.password);
         }
         let import_sites = gtk::Button::builder()
+            .valign(gtk::Align::Center)
             .child(
                 &adw::ButtonContent::builder()
                     .label("Import…")
@@ -239,6 +242,7 @@ impl Editor {
             app_error,
             window_title_error,
             choose_app: gtk::Button::builder()
+                .valign(gtk::Align::Center)
                 .child(
                     &adw::ButtonContent::builder()
                         .label("Choose apps")
@@ -247,6 +251,7 @@ impl Editor {
                 )
                 .build(),
             add_lists: gtk::Button::builder()
+                .valign(gtk::Align::Center)
                 .child(
                     &adw::ButtonContent::builder()
                         .label("Add lists")
@@ -335,6 +340,7 @@ fn group(title: &str, description: &str) -> adw::PreferencesGroup {
 fn boxed_list() -> gtk::ListBox {
     let l = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
+        .overflow(gtk::Overflow::Hidden)
         .margin_top(12)
         .build();
     l.add_css_class("boxed-list");

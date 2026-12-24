@@ -51,11 +51,9 @@ impl BlockPageSection {
         let group = adw::PreferencesGroup::builder()
             .title("Block page")
             .description(
-                "Default message, rotating motivational quotes, and redirect URL for blocked \
-                 websites. With the DeepWork browser extension installed, both HTTPS and HTTP \
-                 visits show the in-tab block page or redirect. Without the extension, plain \
-                 HTTP visits show the block page or redirect and HTTPS visits show the browser's \
-                 own error page.",
+                "What you see when you open a blocked website: a message, one of your quotes, or \
+                 another page. Without the DeepWork browser extension, secure (HTTPS) websites \
+                 show the browser's own error page.",
             )
             .build();
 

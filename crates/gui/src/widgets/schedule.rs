@@ -1374,6 +1374,7 @@ impl ScheduleGrid {
             .propagate_natural_height(true)
             .hexpand(true)
             .build();
+        crate::util::pass_on_vertical_scroll(&widget);
         let grid = Self {
             widget,
             area,

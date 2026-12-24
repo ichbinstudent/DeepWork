@@ -534,16 +534,14 @@ pub(crate) fn extension_status_display(ext: &ExtensionStatus) -> ExtensionStatus
         ExtensionStatusDisplay {
             icon: "security-high-symbolic",
             subtitle: format!(
-                "Connected ({browsers}){version_suffix} · Showing in-tab block pages and \
-                 redirects for HTTPS and HTTP sites"
+                "Connected ({browsers}){version_suffix} · Blocked websites show your block page"
             ),
         }
     } else {
         ExtensionStatusDisplay {
             icon: "security-low-symbolic",
-            subtitle: "Not connected · Blocked HTTPS sites show the browser's own message. \
-                       With DeepWork's extension for Chrome, Edge, Brave or Firefox they \
-                       show your block page or redirect"
+            subtitle: "Not connected · With the optional DeepWork extension, blocked websites \
+                       show your block page instead of a browser error"
                 .to_string(),
         }
     }

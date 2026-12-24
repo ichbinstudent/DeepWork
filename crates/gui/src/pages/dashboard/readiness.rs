@@ -46,10 +46,7 @@ impl SetupReadinessCard {
         title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
 
         let description = gtk::Label::builder()
-            .label(
-                "Check browser policy status and optional network protections before your first \
-                 session.",
-            )
+            .label("What DeepWork can protect on this computer.")
             .xalign(0.0)
             .wrap(true)
             .wrap_mode(gtk::pango::WrapMode::WordChar)

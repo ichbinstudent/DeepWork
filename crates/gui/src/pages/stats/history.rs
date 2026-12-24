@@ -12,7 +12,7 @@ use deepwork_core::protocol::{MAX_SESSION_NOTE_CHARS, SessionRecord, SessionTrig
 use crate::a11y;
 use crate::util::{
     AsyncFocusGuard, focus_total, plural, rebuild_listbox, set_control_name, set_row_key,
-    set_visible_with_fallback,
+    set_visible_with_fallback, wire_search_escape,
 };
 use crate::window::Ctx;
 
@@ -127,6 +127,7 @@ impl SessionHistorySection {
             .margin_bottom(8)
             .build();
         a11y::set_label(&search, "Search session history");
+        wire_search_escape(&search, || {});
         group.add(&search);
 
         let list = gtk::ListBox::builder()

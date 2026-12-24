@@ -219,3 +219,39 @@ fn mode_switch_starts_on_the_first_mode_and_reports_changes() {
         assert_eq!(*seen.borrow(), [3, 7]);
     });
 }
+
+#[test]
+fn inputs_leave_the_wheel_to_the_page() {
+    run_on_gtk_thread(|| {
+        let spin = gtk::SpinButton::with_range(0.0, 10.0, 1.0);
+        let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 10.0, 1.0);
+        for input in [spin.upcast_ref::<gtk::Widget>(), scale.upcast_ref()] {
+            assert!(
+                !scroll_controllers(input).is_empty(),
+                "GTK scrolls {}",
+                input.type_()
+            );
+            ignore_wheel(input);
+            assert!(
+                scroll_controllers(input)
+                    .iter()
+                    .all(|c| c.propagation_phase() == gtk::PropagationPhase::None)
+            );
+        }
+    });
+}
+
+#[test]
+fn escape_clears_a_search_before_it_closes() {
+    run_on_gtk_thread(|| {
+        let search = gtk::SearchEntry::new();
+        let closed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = closed.clone();
+        wire_search_escape(&search, move || count.set(count.get() + 1));
+        search.set_text("steam");
+        search.emit_stop_search();
+        assert_eq!((search.text().as_str(), closed.get()), ("", 0));
+        search.emit_stop_search();
+        assert_eq!(closed.get(), 1);
+    });
+}

@@ -43,6 +43,7 @@ pub(super) struct ScheduleSection {
     guard_icon: gtk::Image,
     pub(super) guard_label: gtk::Label,
     grid: ScheduleGrid,
+    grid_card: gtk::Box,
     pub(super) cooldown_box: gtk::Box,
     cooldown_label: gtk::Label,
     cooldown_until: Rc<Cell<f64>>,
@@ -51,6 +52,7 @@ pub(super) struct ScheduleSection {
     sched_error: FormError,
     save_btn: gtk::Button,
     reset_btn: gtk::Button,
+    action_bar: adw::WrapBox,
     undo_toast: Rc<RefCell<Option<gtk::glib::WeakRef<adw::Toast>>>>,
 }
 
@@ -186,6 +188,7 @@ impl ScheduleSection {
             guard_icon,
             guard_label,
             grid,
+            grid_card: grid_card.clone(),
             cooldown_box: cooldown_box.clone(),
             cooldown_label,
             cooldown_until: Rc::new(Cell::new(0.0)),
@@ -194,6 +197,7 @@ impl ScheduleSection {
             sched_error: sched_error.clone(),
             save_btn,
             reset_btn,
+            action_bar: action_bar.clone(),
             undo_toast: Rc::default(),
         };
 
@@ -213,6 +217,7 @@ impl ScheduleSection {
         root.add(&action_bar);
 
         section.connect_signals(ctx);
+        section.refresh_draft_ui();
         section
     }
 
@@ -430,11 +435,20 @@ impl ScheduleSection {
     }
 
     fn refresh_draft_ui(&self) {
-        let (subtitle, can_act, saving) = {
+        let (subtitle, can_act, saving, enabled) = {
             let st = self.state.borrow();
-            (st.subtitle(), st.can_save_or_reset(), st.is_saving())
+            (
+                st.subtitle(),
+                st.can_save_or_reset(),
+                st.is_saving(),
+                st.draft_enabled(),
+            )
         };
         self.sched_switch.set_subtitle(&subtitle);
+        let switch: [&gtk::Widget; 1] = [self.sched_switch.upcast_ref()];
+        set_visible_with_fallback(&self.grid_card, enabled, &switch);
+        // While the schedule is off, there is only something to save after a change.
+        set_visible_with_fallback(&self.action_bar, enabled || can_act || saving, &switch);
         if saving {
             self.save_btn.set_sensitive(false);
             self.reset_btn.set_sensitive(false);

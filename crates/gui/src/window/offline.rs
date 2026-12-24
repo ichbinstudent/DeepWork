@@ -174,7 +174,7 @@ pub(super) fn offline_page(ctx: &Rc<Ctx>) -> OfflinePage {
         .selectable(true)
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::WordChar)
-        .css_classes(["monospace", "card"])
+        .css_classes(["monospace", "card", "command-line"])
         .build();
     let copy_cmd = gtk::Button::builder()
         .label("Copy command")

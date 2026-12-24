@@ -2236,8 +2236,8 @@ fn choose_app_shows_empty_placeholder_syncs_tabs_and_respects_locks() {
         // Clearing search restores empty-list placeholder text.
         search.set_text("");
         search.emit_by_name::<()>("search-changed", &[]);
-        assert_eq!(installed_ph.label().as_str(), "Nothing here");
-        assert_eq!(running_ph.label().as_str(), "Nothing here");
+        assert_eq!(installed_ph.label().as_str(), "No installed apps found");
+        assert_eq!(running_ph.label().as_str(), "No running apps found");
 
         dialog.close();
     });
@@ -4875,7 +4875,8 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
             .into_iter()
             .find(|r| {
                 r.upcast_ref::<gtk::Widget>() != usage_switch.upcast_ref::<gtk::Widget>()
-                    && r.title() != "Allowed time (minutes)"
+                    && !r.is::<adw::SpinRow>()
+                    && !r.is::<adw::ComboRow>()
             })
             .expect("usage notice row exists");
 
@@ -4915,19 +4916,20 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
                 .is_some_and(|s| s.contains("window title"))
         );
 
-        // 5. Add bare domain -> switch immediately enabled, mixed notice shown.
+        // 5. Add bare domain -> switch immediately enabled, mixed notice shown once it's on.
         add_site.set_text("reddit.com");
         add_site.emit_by_name::<()>("apply", &[]);
         assert!(usage_switch.is_sensitive());
+        assert!(!is_visible(usage_notice.upcast_ref()));
+        usage_switch.set_active(true);
+        assert!(usage_switch.is_active());
         assert!(is_visible(usage_notice.upcast_ref()));
         assert!(usage_notice.subtitle().is_some_and(|s| {
             s.contains("Whole websites count toward the daily limit")
                 && s.contains("blocked only once the limit is reached")
         }));
 
-        // Enable toggle, then remove bare domain -> toggle automatically turns off and disables.
-        usage_switch.set_active(true);
-        assert!(usage_switch.is_active());
+        // Remove bare domain -> toggle automatically turns off and disables.
         let reddit_row = find_row_by_key(root, "reddit.com").expect("reddit.com row exists");
         find_remove_button_in_row(&reddit_row)
             .expect("remove button exists")
@@ -4941,6 +4943,7 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
         add_app.set_text("discord");
         add_app.emit_by_name::<()>("apply", &[]);
         assert!(usage_switch.is_sensitive());
+        usage_switch.set_active(true);
         assert!(
             usage_notice
                 .subtitle()

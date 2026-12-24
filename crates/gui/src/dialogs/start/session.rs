@@ -17,7 +17,7 @@ use crate::pages::dashboard::block_matches_search;
 use crate::util::{
     AsyncFocusGuard, MODE_CHOICES, decorative_icon, decorative_lock_icon, dot, glib_escape,
     idle_block_summary, plural, present_dialog_with_focus, row_key, set_row_key,
-    set_sensitive_with_fallback, text_button,
+    set_sensitive_with_fallback, text_button, wire_search_escape,
 };
 use crate::window::Ctx;
 
@@ -131,6 +131,7 @@ impl SessionChecklist {
         let checklist = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .valign(gtk::Align::Start)
+            .overflow(gtk::Overflow::Hidden)
             .build();
         checklist.add_css_class("boxed-list");
         let empty_placeholder = gtk::Label::builder()
@@ -527,6 +528,14 @@ pub fn start_session(ctx: &Rc<Ctx>, blocks: &[BlockStatus]) {
     let go = big_button("Start session", "suggested-action");
     let dialog = dialog_shell_with_footer("Start session", 480, &content, &[go.upcast_ref()]);
     let debounce = DebounceTimer::new(&dialog, DEBOUNCE);
+    {
+        let dialog = dialog.downgrade();
+        wire_search_escape(&checklist.filter_entry, move || {
+            if let Some(dialog) = dialog.upgrade() {
+                dialog.close();
+            }
+        });
+    }
 
     let ctrl = Rc::new(SessionDialog {
         ctx: ctx.clone(),

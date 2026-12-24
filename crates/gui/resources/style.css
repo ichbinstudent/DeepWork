@@ -126,6 +126,26 @@ row label.subtitle.muted-text {
   box-shadow: 0 0 0 1px var(--card-shade-color);
 }
 
+.command-line {
+  padding: 8px 12px;
+}
+
+calendar {
+  border-radius: 12px;
+}
+
+/* Line the quick-start cards up with the other cards. */
+flowbox.starters {
+  margin: -3px;
+}
+
+/* The search field stands on the page itself, not in a bar of its own. */
+searchbar > revealer > box {
+  padding: 0;
+  background: none;
+  box-shadow: none;
+}
+
 .schedule-range-builder {
   padding: 12px 16px;
   border-radius: 12px;
@@ -198,6 +218,9 @@ row label.subtitle.muted-text {
 scrolledwindow:focus:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--accent-color) 80%, transparent);
   outline-offset: -2px;
+}
+floating-sheet scrolledwindow:focus:focus-visible {
+  border-radius: 0 0 15px 15px;
 }
 
 /* ---------- shortcut recorder focus target ---------- */

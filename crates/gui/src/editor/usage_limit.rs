@@ -114,8 +114,8 @@ impl UsageLimitControls {
         let grp = group("Daily usage limit", "");
         grp.add(&usage_switch);
         grp.add(&usage_minutes);
-        grp.add(&usage_notice);
         grp.add(&usage_period);
+        grp.add(&usage_notice);
 
         Self {
             group: grp,
@@ -181,8 +181,11 @@ pub(super) fn build_usage_limit_group(ed: &Rc<Editor>) -> adw::PreferencesGroup 
         }
     };
     {
-        let f = sync_usage.clone();
-        usage_switch.connect_active_notify(move |_| f());
+        let (ed, f) = (ed.clone(), sync_usage.clone());
+        usage_switch.connect_active_notify(move |_| {
+            f();
+            refresh_usage_limit(&ed);
+        });
     }
     {
         let f = sync_usage.clone();
@@ -260,7 +263,7 @@ pub(super) fn refresh_usage_limit(ed: &Editor) {
             notice.remove_css_class("warning");
         }
         notice.set_visible(true);
-    } else if let Some(mixed) = meterability.mixed_notice(&caps.os) {
+    } else if let Some(mixed) = meterability.mixed_notice(&caps.os).filter(|_| active) {
         notice.set_title("Only some rules count toward the daily limit");
         notice.set_subtitle(&mixed);
         icon.set_icon_name(Some("dialog-information-symbolic"));

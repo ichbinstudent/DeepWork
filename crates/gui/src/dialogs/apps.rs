@@ -13,7 +13,7 @@ use crate::announce::{announce_widget, count_search_matches, format_search_annou
 use crate::apps::{self, AppEntry};
 use crate::util::{
     FormError, decorative_gicon, glib_escape, has_focus_within, plural, present_dialog_with_focus,
-    set_row_key,
+    set_row_key, wire_search_escape,
 };
 use crate::window::Ctx;
 
@@ -205,7 +205,7 @@ pub(crate) fn entry_effective_rules(entry: &AppEntry, mode: AppMode) -> Option<V
 
 pub(crate) fn app_list_placeholder_text(query: &str, tab_label: &str) -> String {
     if query.is_empty() {
-        "Nothing here".to_string()
+        format!("No {tab_label} apps found")
     } else {
         format_search_announcement(0, tab_label)
     }
@@ -736,6 +736,9 @@ fn app_list(
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .valign(gtk::Align::Start)
+        // The placeholder counts as the last child, so the last row keeps its
+        // separator, which would stick out of the rounded corners.
+        .overflow(gtk::Overflow::Hidden)
         .build();
     list.add_css_class("boxed-list");
 
@@ -1126,6 +1129,14 @@ fn build_choose_app_dialog(
         });
     }
 
+    {
+        let dialog = dialog.downgrade();
+        wire_search_escape(&search, move || {
+            if let Some(dialog) = dialog.upgrade() {
+                dialog.close();
+            }
+        });
+    }
     attach_choose_app_layout(&dialog, &tabs.stack, &search, &error);
     present_dialog_with_focus(&dialog, &ctx.window, Some(&search));
     dialog

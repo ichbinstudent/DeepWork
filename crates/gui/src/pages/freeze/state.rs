@@ -135,7 +135,6 @@ impl ScheduleDraftState {
         &self.draft_ranges
     }
 
-    #[cfg(test)]
     pub(super) fn draft_enabled(&self) -> bool {
         self.draft_enabled
     }

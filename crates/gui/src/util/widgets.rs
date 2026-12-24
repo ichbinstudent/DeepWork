@@ -2,7 +2,7 @@
 
 use adw::prelude::*;
 use deepwork_core::model::LockKind;
-use gtk::gdk;
+use gtk::{gdk, glib};
 
 /// Remove GTK's CSD shadow margin from a libadwaita window.
 ///
@@ -302,6 +302,68 @@ impl WrapToggleGroup {
             });
         }
     }
+}
+
+/// Escape in `search` clears it, or calls `when_empty`. GTK's search entry keeps
+/// the key to itself, so a dialog around it wouldn't close.
+pub fn wire_search_escape(search: &gtk::SearchEntry, when_empty: impl Fn() + 'static) {
+    search.connect_stop_search(move |search| {
+        if search.text().is_empty() {
+            when_empty();
+        } else {
+            search.set_text("");
+        }
+    });
+}
+
+/// Whether a scroll event moves up or down rather than sideways. Shift turns
+/// the wheel sideways.
+fn scrolls_vertically(event: &gdk::ScrollEvent) -> bool {
+    let (dx, dy) = match event.direction() {
+        gdk::ScrollDirection::Up | gdk::ScrollDirection::Down => (0.0, 1.0),
+        gdk::ScrollDirection::Smooth => event.deltas(),
+        _ => (1.0, 0.0),
+    };
+    dy.abs() > dx.abs()
+        && !event
+            .modifier_state()
+            .contains(gdk::ModifierType::SHIFT_MASK)
+}
+
+fn scroll_controllers(widget: &gtk::Widget) -> Vec<gtk::EventControllerScroll> {
+    widget
+        .observe_controllers()
+        .iter::<glib::Object>()
+        .filter_map(|c| c.ok()?.downcast().ok())
+        .collect()
+}
+
+/// Let the page scroll while the pointer is over `input` (a time field or a
+/// slider), instead of changing its value on the way past.
+pub fn ignore_wheel(input: &impl IsA<gtk::Widget>) {
+    for scroll in scroll_controllers(input.upcast_ref()) {
+        scroll.set_propagation_phase(gtk::PropagationPhase::None);
+    }
+}
+
+/// Let the page scroll while the pointer is over `scrolled`, which only scrolls
+/// sideways. GTK would swallow the wheel there.
+pub fn pass_on_vertical_scroll(scrolled: &gtk::ScrolledWindow) {
+    let both = gtk::EventControllerScrollFlags::BOTH_AXES;
+    let own = scroll_controllers(scrolled.upcast_ref());
+    let watcher = gtk::EventControllerLegacy::new();
+    watcher.set_propagation_phase(gtk::PropagationPhase::Capture);
+    watcher.connect_event(move |_, event| {
+        if let Some(event) = event.downcast_ref::<gdk::ScrollEvent>() {
+            let vertical = scrolls_vertically(event);
+            for scroll in &own {
+                let flags = scroll.flags().difference(both);
+                scroll.set_flags(if vertical { flags } else { flags | both });
+            }
+        }
+        glib::Propagation::Proceed
+    });
+    scrolled.add_controller(watcher);
 }
 
 /// A segmented switch between the modes of a form ("Duration", "Until"), set
