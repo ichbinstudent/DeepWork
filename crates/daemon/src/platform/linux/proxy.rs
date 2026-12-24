@@ -39,8 +39,8 @@ use std::time::{Duration, Instant};
 use deepwork_core::doh::is_doh_host;
 
 use self::lookup::LookupPool;
-use self::reactor::EventFd;
 use self::sites::{Names, is_name};
+use super::epoll::EventFd;
 use super::netfilter::FilterPorts;
 use crate::platform::{AttributedBlockedWebsiteCounts, BlockedWebsiteCounts};
 #[cfg(test)]

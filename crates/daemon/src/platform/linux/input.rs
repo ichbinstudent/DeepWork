@@ -20,6 +20,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::super::UserActivity;
+use super::epoll::{Epoll, EventFd};
 use super::monotonic_micros;
 
 /// Default directory containing Linux evdev character devices.
@@ -34,6 +35,9 @@ const VIRTUAL_UINPUT_PREFIX: &str = "/sys/devices/virtual/input/";
 const RESCAN_INTERVAL: Duration = Duration::from_secs(5);
 /// Maximum `epoll_wait` timeout in milliseconds.
 const EPOLL_TIMEOUT_MS: i32 = 5_000;
+/// `epoll` interest mask for watched input, inotify, and wakeup descriptors.
+const INPUT_EPOLL_EVENTS: u32 =
+    (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLERR | libc::EPOLLHUP) as u32;
 
 /// Linux input event types (`<linux/input-event-codes.h>`).
 pub(super) const EV_KEY: u16 = 0x01;
@@ -115,7 +119,7 @@ struct SharedInputState {
 /// Background monitor for root-readable `/dev/input/event*` devices.
 pub(super) struct InputMonitor {
     shared: Arc<SharedInputState>,
-    wake_fd: Option<OwnedFd>,
+    wake_fd: Option<EventFd>,
     worker: Option<JoinHandle<()>>,
     #[cfg(test)]
     live_workers: Arc<AtomicUsize>,
@@ -142,12 +146,28 @@ impl InputMonitor {
             shutdown: AtomicBool::new(false),
         });
 
-        let Some((epoll_fd, wake_fd, wake_dup)) = create_epoll_and_wake() else {
+        let Ok(epoll) = Epoll::new() else {
             return Self::disabled(shared);
         };
+        let Ok(wake_fd) = EventFd::new() else {
+            return Self::disabled(shared);
+        };
+        let Ok(wake_dup) = wake_fd.try_clone() else {
+            return Self::disabled(shared);
+        };
+        if epoll
+            .add(
+                wake_dup.as_raw_fd(),
+                INPUT_EPOLL_EVENTS,
+                wake_dup.as_raw_fd() as u64,
+            )
+            .is_err()
+        {
+            return Self::disabled(shared);
+        }
 
         let mut watcher = DeviceWatcher::new(
-            epoll_fd,
+            epoll,
             wake_dup,
             input_dir,
             sysfs_input_dir,
@@ -168,11 +188,21 @@ impl InputMonitor {
             shutdown: AtomicBool::new(false),
         });
 
-        let (epoll_fd, wake_fd, wake_dup) =
-            create_epoll_and_wake().expect("epoll/eventfd must succeed on Linux");
+        let epoll = Epoll::new().expect("epoll_create1 must succeed on Linux");
+        let wake_fd = EventFd::new().expect("eventfd must succeed on Linux");
+        let wake_dup = wake_fd
+            .try_clone()
+            .expect("eventfd try_clone must succeed on Linux");
+        epoll
+            .add(
+                wake_dup.as_raw_fd(),
+                INPUT_EPOLL_EVENTS,
+                wake_dup.as_raw_fd() as u64,
+            )
+            .expect("epoll_ctl ADD wake_fd must succeed on Linux");
         let (tx, rx) = std::sync::mpsc::channel();
 
-        let mut watcher = DeviceWatcher::new_synthetic(epoll_fd, wake_dup, Arc::clone(&shared), rx);
+        let mut watcher = DeviceWatcher::new_synthetic(epoll, wake_dup, Arc::clone(&shared), rx);
         for fd in initial_fds {
             watcher.add_synthetic_fd(fd);
         }
@@ -194,7 +224,7 @@ impl InputMonitor {
 
     fn spawn_worker(
         shared: Arc<SharedInputState>,
-        wake_fd: OwnedFd,
+        wake_fd: EventFd,
         mut watcher: DeviceWatcher,
         #[cfg(test)] test_inject_tx: Option<std::sync::mpsc::Sender<OwnedFd>>,
         #[cfg(not(test))] _test_inject_tx: Option<()>,
@@ -277,8 +307,8 @@ impl InputMonitor {
 
     #[cfg(test)]
     pub(super) fn wake_for_test(&self) {
-        if let Some(ref fd) = self.wake_fd {
-            signal_eventfd(fd.as_raw_fd());
+        if let Some(ref wake) = self.wake_fd {
+            wake.notify();
         }
     }
 
@@ -300,83 +330,11 @@ impl Drop for InputMonitor {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::Release);
         if let Some(ref wake) = self.wake_fd {
-            signal_eventfd(wake.as_raw_fd());
+            wake.notify();
         }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
-    }
-}
-
-fn create_epoll_and_wake() -> Option<(OwnedFd, OwnedFd, OwnedFd)> {
-    // SAFETY: epoll_create1 with EPOLL_CLOEXEC takes no pointers.
-    let ep_raw = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-    if ep_raw < 0 {
-        return None;
-    }
-    // SAFETY: ep_raw is a valid newly created file descriptor.
-    let epoll_fd = unsafe { OwnedFd::from_raw_fd(ep_raw) };
-
-    // SAFETY: eventfd with EFD_NONBLOCK | EFD_CLOEXEC takes no pointers.
-    let wake_raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-    if wake_raw < 0 {
-        return None;
-    }
-    // SAFETY: wake_raw is a valid newly created file descriptor.
-    let wake_fd = unsafe { OwnedFd::from_raw_fd(wake_raw) };
-    let wake_dup = wake_fd.try_clone().ok()?;
-
-    if !epoll_add(epoll_fd.as_raw_fd(), wake_dup.as_raw_fd()) {
-        return None;
-    }
-
-    Some((epoll_fd, wake_fd, wake_dup))
-}
-
-fn signal_eventfd(fd: RawFd) {
-    let val: u64 = 1;
-    // SAFETY: writing an 8-byte u64 to an eventfd is well-defined.
-    let _ = unsafe {
-        libc::write(
-            fd,
-            (&val as *const u64).cast::<libc::c_void>(),
-            size_of::<u64>(),
-        )
-    };
-}
-
-fn drain_eventfd(fd: RawFd) {
-    let mut val: u64 = 0;
-    loop {
-        // SAFETY: reading an 8-byte u64 from a non-blocking eventfd.
-        let n = unsafe {
-            libc::read(
-                fd,
-                (&mut val as *mut u64).cast::<libc::c_void>(),
-                size_of::<u64>(),
-            )
-        };
-        if n <= 0 {
-            break;
-        }
-    }
-}
-
-fn epoll_add(epoll_fd: RawFd, fd: RawFd) -> bool {
-    let mut ev = libc::epoll_event {
-        events: (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLERR | libc::EPOLLHUP) as u32,
-        u64: fd as u64,
-    };
-    // SAFETY: epoll_fd and fd are valid file descriptors and ev is initialized.
-    unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, fd, &mut ev) == 0 }
-}
-
-fn epoll_del(epoll_fd: RawFd, fd: RawFd) {
-    // SAFETY: EPOLL_CTL_DEL ignores the event pointer on Linux >= 2.6.9,
-    // pass a stack-initialized dummy struct to avoid null pointers.
-    let mut dummy = libc::epoll_event { events: 0, u64: 0 };
-    unsafe {
-        libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_DEL, fd, &mut dummy);
     }
 }
 
@@ -387,8 +345,8 @@ struct WatchedDevice {
 }
 
 struct DeviceWatcher {
-    epoll_fd: OwnedFd,
-    wake_fd: OwnedFd,
+    epoll: Epoll,
+    wake_fd: EventFd,
     inotify_fd: Option<OwnedFd>,
     inotify_wd: libc::c_int,
     input_dir: PathBuf,
@@ -402,14 +360,14 @@ struct DeviceWatcher {
 
 impl DeviceWatcher {
     fn new(
-        epoll_fd: OwnedFd,
-        wake_fd: OwnedFd,
+        epoll: Epoll,
+        wake_fd: EventFd,
         input_dir: PathBuf,
         sysfs_input_dir: PathBuf,
         shared: Arc<SharedInputState>,
     ) -> Self {
         let mut watcher = Self {
-            epoll_fd,
+            epoll,
             wake_fd,
             inotify_fd: None,
             inotify_wd: -1,
@@ -427,13 +385,13 @@ impl DeviceWatcher {
 
     #[cfg(test)]
     fn new_synthetic(
-        epoll_fd: OwnedFd,
-        wake_fd: OwnedFd,
+        epoll: Epoll,
+        wake_fd: EventFd,
         shared: Arc<SharedInputState>,
         rx: std::sync::mpsc::Receiver<OwnedFd>,
     ) -> Self {
         Self {
-            epoll_fd,
+            epoll,
             wake_fd,
             inotify_fd: None,
             inotify_wd: -1,
@@ -457,7 +415,7 @@ impl DeviceWatcher {
                 libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK);
             }
         }
-        if epoll_add(self.epoll_fd.as_raw_fd(), raw) {
+        if self.epoll.add(raw, INPUT_EPOLL_EVENTS, raw as u64).is_ok() {
             let was_empty = self.devices.is_empty();
             self.devices.insert(
                 raw,
@@ -483,7 +441,11 @@ impl DeviceWatcher {
             }
             // SAFETY: raw is a valid newly created fd.
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-            if !epoll_add(self.epoll_fd.as_raw_fd(), fd.as_raw_fd()) {
+            if self
+                .epoll
+                .add(fd.as_raw_fd(), INPUT_EPOLL_EVENTS, fd.as_raw_fd() as u64)
+                .is_err()
+            {
                 return;
             }
             self.inotify_fd = Some(fd);
@@ -515,7 +477,7 @@ impl DeviceWatcher {
 
     fn remove_device(&mut self, raw: RawFd) {
         if self.devices.remove(&raw).is_some() {
-            epoll_del(self.epoll_fd.as_raw_fd(), raw);
+            self.epoll.delete(raw);
             self.sync_device_count(false);
         }
     }
@@ -570,7 +532,7 @@ impl DeviceWatcher {
                 open_trusted_input_device(&path, name_str, &self.sysfs_input_dir)
             {
                 let raw = fd.as_raw_fd();
-                if epoll_add(self.epoll_fd.as_raw_fd(), raw) {
+                if self.epoll.add(raw, INPUT_EPOLL_EVENTS, raw as u64).is_ok() {
                     self.devices.insert(
                         raw,
                         WatchedDevice {
@@ -656,23 +618,9 @@ impl DeviceWatcher {
                 break;
             }
 
-            // SAFETY: epoll_fd is valid and events is a valid initialized buffer.
-            let ready = unsafe {
-                libc::epoll_wait(
-                    self.epoll_fd.as_raw_fd(),
-                    events.as_mut_ptr(),
-                    events.len() as libc::c_int,
-                    EPOLL_TIMEOUT_MS,
-                )
-            };
-
-            if ready < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EINTR) {
-                    continue;
-                }
+            let Ok(ready) = self.epoll.wait(&mut events, EPOLL_TIMEOUT_MS) else {
                 break;
-            }
+            };
 
             if self.shared.shutdown.load(Ordering::Acquire) {
                 break;
@@ -682,11 +630,11 @@ impl DeviceWatcher {
             let inotify_raw = self.inotify_fd.as_ref().map(AsRawFd::as_raw_fd);
             let mut need_rescan = false;
 
-            for ev in &events[..ready as usize] {
+            for ev in &events[..ready] {
                 let fd = ev.u64 as RawFd;
                 let mask = ev.events;
                 if fd == wake_raw {
-                    drain_eventfd(wake_raw);
+                    self.wake_fd.drain();
                     #[cfg(test)]
                     if let Some(ref rx) = self.test_inject_rx {
                         let injected: Vec<OwnedFd> = rx.try_iter().collect();

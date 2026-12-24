@@ -9,6 +9,7 @@ use gtk::gio;
 use gtk::prelude::*;
 
 use crate::audio::AudioController;
+use crate::dnd::DndController;
 use crate::hotkeys::HotkeyController;
 use crate::prefs::AudioPrefs;
 use crate::store::Store;
@@ -411,6 +412,7 @@ fn app_for_window_lifecycle() -> Rc<super::App> {
         app,
         store,
         hotkeys: HotkeyController::new(),
+        dnd: DndController::new(),
         audio: AudioController::new_for_test(AudioPrefs::default()),
         ui: RefCell::new(None),
         mini_timer: RefCell::new(None),
