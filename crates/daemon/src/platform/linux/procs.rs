@@ -1,5 +1,6 @@
 //! Reading processes from `/proc`.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
@@ -617,88 +618,172 @@ fn extract_snap_command_paths(raw: &str) -> Vec<String> {
     out
 }
 
-/// Parses `name:` and `apps:` command entries from a Snap `meta/snap.yaml`.
-fn parse_snap_yaml(content: &str) -> (Option<String>, HashMap<String, Vec<String>>) {
-    let mut snap_name = None;
-    let mut apps: HashMap<String, Vec<String>> = HashMap::new();
-    let mut in_apps = false;
-    let mut app_indent: Option<usize> = None;
-    let mut current_app: Option<String> = None;
-    let mut in_command_chain = false;
-    let mut chain_indent: usize = 0;
+enum SnapYamlState {
+    TopLevel,
+    Apps {
+        app_indent: Option<usize>,
+        current_app: Option<String>,
+    },
+    CommandChain {
+        app_indent: usize,
+        current_app: String,
+        chain_indent: usize,
+    },
+}
 
-    for raw_line in content.lines() {
+struct SnapYamlParser {
+    snap_name: Option<String>,
+    apps: HashMap<String, Vec<String>>,
+    state: SnapYamlState,
+}
+
+impl SnapYamlParser {
+    fn new() -> Self {
+        Self {
+            snap_name: None,
+            apps: HashMap::new(),
+            state: SnapYamlState::TopLevel,
+        }
+    }
+
+    fn parse_line(&mut self, raw_line: &str) {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
+            return;
         }
         let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
         if indent == 0 {
-            in_apps = false;
-            current_app = None;
-            in_command_chain = false;
-            if let Some((key, val)) = trimmed.split_once(':') {
-                let key = key.trim();
-                let val = unquote_yaml_scalar(val);
-                if key == "name" && !val.is_empty() {
-                    snap_name = Some(val.to_string());
-                } else if key == "apps" && val.is_empty() {
-                    in_apps = true;
-                    app_indent = None;
+            self.parse_top_level(trimmed);
+            return;
+        }
+
+        match std::mem::replace(&mut self.state, SnapYamlState::TopLevel) {
+            SnapYamlState::TopLevel => {}
+            SnapYamlState::Apps {
+                app_indent,
+                current_app,
+            } => {
+                let expected = app_indent.unwrap_or(indent);
+                match indent.cmp(&expected) {
+                    Ordering::Less => {}
+                    Ordering::Equal => self.parse_app_header(expected, current_app, trimmed),
+                    Ordering::Greater => {
+                        if let Some(app_name) = current_app {
+                            self.parse_app_property(expected, app_name, indent, trimmed);
+                        } else {
+                            self.state = SnapYamlState::Apps {
+                                app_indent: Some(expected),
+                                current_app: None,
+                            };
+                        }
+                    }
                 }
             }
-            continue;
-        }
-        if !in_apps {
-            continue;
-        }
-        let expected_app_indent = *app_indent.get_or_insert(indent);
-        if indent == expected_app_indent {
-            in_command_chain = false;
-            if let Some((key, _)) = trimmed.split_once(':') {
-                let app_key = unquote_yaml_scalar(key);
-                if !app_key.is_empty() {
-                    current_app = Some(app_key.to_string());
-                    apps.entry(app_key.to_string()).or_default();
-                } else {
-                    current_app = None;
+            SnapYamlState::CommandChain {
+                app_indent,
+                current_app,
+                chain_indent,
+            } => match indent.cmp(&app_indent) {
+                Ordering::Less => {}
+                Ordering::Equal => self.parse_app_header(app_indent, Some(current_app), trimmed),
+                Ordering::Greater => {
+                    if indent >= chain_indent
+                        && let Some(item) = trimmed.strip_prefix('-')
+                    {
+                        self.push_app_commands(&current_app, item);
+                        self.state = SnapYamlState::CommandChain {
+                            app_indent,
+                            current_app,
+                            chain_indent,
+                        };
+                    } else {
+                        self.parse_app_property(app_indent, current_app, indent, trimmed);
+                    }
                 }
-            }
-            continue;
-        }
-        if indent < expected_app_indent {
-            in_apps = false;
-            current_app = None;
-            in_command_chain = false;
-            continue;
-        }
-        let Some(ref app_name) = current_app else {
-            continue;
-        };
-        if in_command_chain && indent >= chain_indent {
-            if let Some(item) = trimmed.strip_prefix('-') {
-                let paths = extract_snap_command_paths(item);
-                if let Some(cmds) = apps.get_mut(app_name) {
-                    cmds.extend(paths);
-                }
-                continue;
-            }
-            in_command_chain = false;
-        }
-        if let Some((key, val)) = trimmed.split_once(':') {
-            let key = key.trim();
-            if key == "command" {
-                let paths = extract_snap_command_paths(val);
-                if let Some(cmds) = apps.get_mut(app_name) {
-                    cmds.extend(paths);
-                }
-            } else if key == "command-chain" {
-                in_command_chain = true;
-                chain_indent = indent;
-            }
+            },
         }
     }
-    (snap_name, apps)
+
+    fn parse_top_level(&mut self, trimmed: &str) {
+        self.state = SnapYamlState::TopLevel;
+        let Some((key, val)) = trimmed.split_once(':') else {
+            return;
+        };
+        let val = unquote_yaml_scalar(val);
+        match key.trim() {
+            "name" if !val.is_empty() => self.snap_name = Some(val.to_string()),
+            "apps" if val.is_empty() => {
+                self.state = SnapYamlState::Apps {
+                    app_indent: None,
+                    current_app: None,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    fn parse_app_header(
+        &mut self,
+        app_indent: usize,
+        mut current_app: Option<String>,
+        trimmed: &str,
+    ) {
+        if let Some((key, _)) = trimmed.split_once(':') {
+            let app_key = unquote_yaml_scalar(key);
+            if !app_key.is_empty() {
+                self.apps.entry(app_key.to_string()).or_default();
+                current_app = Some(app_key.to_string());
+            } else {
+                current_app = None;
+            }
+        }
+        self.state = SnapYamlState::Apps {
+            app_indent: Some(app_indent),
+            current_app,
+        };
+    }
+
+    fn parse_app_property(
+        &mut self,
+        app_indent: usize,
+        app_name: String,
+        indent: usize,
+        trimmed: &str,
+    ) {
+        if let Some((key, val)) = trimmed.split_once(':') {
+            match key.trim() {
+                "command" => self.push_app_commands(&app_name, val),
+                "command-chain" => {
+                    self.state = SnapYamlState::CommandChain {
+                        app_indent,
+                        current_app: app_name,
+                        chain_indent: indent,
+                    };
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.state = SnapYamlState::Apps {
+            app_indent: Some(app_indent),
+            current_app: Some(app_name),
+        };
+    }
+
+    fn push_app_commands(&mut self, app_name: &str, raw: &str) {
+        if let Some(cmds) = self.apps.get_mut(app_name) {
+            cmds.extend(extract_snap_command_paths(raw));
+        }
+    }
+}
+
+/// Parses `name:` and `apps:` command entries from a Snap `meta/snap.yaml`.
+fn parse_snap_yaml(content: &str) -> (Option<String>, HashMap<String, Vec<String>>) {
+    let mut parser = SnapYamlParser::new();
+    for raw_line in content.lines() {
+        parser.parse_line(raw_line);
+    }
+    (parser.snap_name, parser.apps)
 }
 
 fn verify_snap_yaml(
@@ -748,6 +833,114 @@ fn is_approved_snap_base_runtime_exe(path: &str) -> bool {
     false
 }
 
+fn resolve_verified_snap_pkg_dir(
+    snap_root: &Path,
+    pkg: &str,
+    expected_uid: u32,
+) -> Option<(String, PathBuf)> {
+    let canonical_root = fs::canonicalize(snap_root).ok()?;
+    let root_meta = fs::metadata(&canonical_root).ok()?;
+    if !root_meta.is_dir() || root_meta.uid() != expected_uid {
+        return None;
+    }
+    let canonical_root_str = canonical_root.to_str()?.to_string();
+    let pkg_dir = canonical_root.join(pkg);
+    let pkg_meta = fs::metadata(&pkg_dir).ok()?;
+    if !pkg_meta.is_dir() || pkg_meta.uid() != expected_uid {
+        return None;
+    }
+    Some((canonical_root_str, pkg_dir))
+}
+
+fn index_snap_mounts<'a>(
+    entries: &'a [MountInfoEntry<'a>],
+) -> (Option<&'a str>, HashMap<&'a str, &'a MountInfoEntry<'a>>) {
+    let root_squashfs_dev = entries
+        .iter()
+        .rev()
+        .find(|e| e.mount_point == "/")
+        .filter(|e| e.fs_type == "squashfs" && is_mount_readonly(e))
+        .map(|e| e.dev);
+
+    // Track the topmost mount per mount point so a later non-squashfs overmount
+    // cannot shadow an earlier squashfs mount.
+    let mut topmost_by_mp: HashMap<&'a str, &'a MountInfoEntry<'a>> = HashMap::new();
+    for entry in entries {
+        topmost_by_mp.insert(entry.mount_point.as_str(), entry);
+    }
+    (root_squashfs_dev, topmost_by_mp)
+}
+
+struct SnapMountContext<'a> {
+    pkg: &'a str,
+    app: &'a str,
+    exe: &'a ExeIdentity<'a>,
+    exe_dev_id: String,
+    pkg_dir: PathBuf,
+    snap_prefix_raw: String,
+    snap_prefix_canon: String,
+    root_squashfs_dev: Option<&'a str>,
+    expected_uid: u32,
+}
+
+fn verify_snap_mount_revision(entry: &MountInfoEntry<'_>, ctx: &SnapMountContext<'_>) -> bool {
+    if entry.fs_type != "squashfs" || !is_mount_readonly(entry) {
+        return false;
+    }
+    let Some(rev) = entry
+        .mount_point
+        .strip_prefix(&ctx.snap_prefix_raw)
+        .or_else(|| entry.mount_point.strip_prefix(&ctx.snap_prefix_canon))
+    else {
+        return false;
+    };
+    if rev.is_empty() || rev.contains('/') || rev == "." || rev == ".." {
+        return false;
+    }
+    let Ok(canonical_rev) = fs::canonicalize(ctx.pkg_dir.join(rev)) else {
+        return false;
+    };
+    if !canonical_rev.starts_with(&ctx.pkg_dir) {
+        return false;
+    }
+    let Ok(rev_meta) = fs::metadata(&canonical_rev) else {
+        return false;
+    };
+    if !rev_meta.is_dir() || rev_meta.uid() != ctx.expected_uid {
+        return false;
+    }
+
+    let rev_prefix_raw = format!("{}{rev}/", ctx.snap_prefix_raw);
+    let rev_prefix_canon = format!("{}{rev}/", ctx.snap_prefix_canon);
+    let rev_match = ctx
+        .exe
+        .path
+        .strip_prefix(&rev_prefix_raw)
+        .map(|rel| (&rev_prefix_raw, rel))
+        .or_else(|| {
+            ctx.exe
+                .path
+                .strip_prefix(&rev_prefix_canon)
+                .map(|rel| (&rev_prefix_canon, rel))
+        });
+    if let Some((prefix, rel)) = rev_match {
+        return verify_exe_in_host_tree(ctx.exe, prefix, &canonical_rev, ctx.expected_uid)
+            && verify_snap_yaml(
+                &canonical_rev,
+                ctx.pkg,
+                ctx.app,
+                Some(rel),
+                ctx.expected_uid,
+            );
+    }
+
+    ctx.root_squashfs_dev.is_some_and(|squashfs_root_dev| {
+        is_approved_snap_base_runtime_exe(ctx.exe.path)
+            && ctx.exe_dev_id == squashfs_root_dev
+            && verify_snap_yaml(&canonical_rev, ctx.pkg, ctx.app, None, ctx.expected_uid)
+    })
+}
+
 fn verify_snap_sandbox(
     pkg: &str,
     app: &str,
@@ -759,101 +952,29 @@ fn verify_snap_sandbox(
     if !exe.system_exe || parse_snap_app_id(&format!("{pkg}_{app}")).is_none() {
         return false;
     }
-    let Ok(canonical_root) = fs::canonicalize(snap_root) else {
+    let Some((canonical_root_str, pkg_dir)) =
+        resolve_verified_snap_pkg_dir(snap_root, pkg, expected_uid)
+    else {
         return false;
     };
-    let Ok(root_meta) = fs::metadata(&canonical_root) else {
-        return false;
-    };
-    if !root_meta.is_dir() || root_meta.uid() != expected_uid {
-        return false;
-    }
-    let Some(canonical_root_str) = canonical_root.to_str() else {
-        return false;
-    };
-    let pkg_dir = canonical_root.join(pkg);
-    let Ok(pkg_meta) = fs::metadata(&pkg_dir) else {
-        return false;
-    };
-    if !pkg_meta.is_dir() || pkg_meta.uid() != expected_uid {
-        return false;
-    }
 
     let entries = parse_mountinfo(mountinfo);
-    let root_squashfs_dev = entries
-        .iter()
-        .rev()
-        .find(|e| e.mount_point == "/")
-        .filter(|e| e.fs_type == "squashfs" && is_mount_readonly(e))
-        .map(|e| e.dev);
-    let snap_prefix_raw = format!("/snap/{pkg}/");
-    let snap_prefix_canon = format!("{canonical_root_str}/{pkg}/");
-    let exe_dev_id = format_dev_id(exe.dev);
+    let (root_squashfs_dev, topmost_by_mp) = index_snap_mounts(&entries);
+    let ctx = SnapMountContext {
+        pkg,
+        app,
+        exe,
+        exe_dev_id: format_dev_id(exe.dev),
+        pkg_dir,
+        snap_prefix_raw: format!("/snap/{pkg}/"),
+        snap_prefix_canon: format!("{canonical_root_str}/{pkg}/"),
+        root_squashfs_dev,
+        expected_uid,
+    };
 
-    // Track the topmost mount per mount point so a later non-squashfs overmount
-    // cannot shadow an earlier squashfs mount.
-    let mut topmost_by_mp: HashMap<&str, &MountInfoEntry<'_>> = HashMap::new();
-    for entry in &entries {
-        topmost_by_mp.insert(entry.mount_point.as_str(), entry);
-    }
-
-    for entry in topmost_by_mp.values() {
-        if entry.fs_type != "squashfs" || !is_mount_readonly(entry) {
-            continue;
-        }
-        let rev = entry
-            .mount_point
-            .strip_prefix(&snap_prefix_raw)
-            .or_else(|| entry.mount_point.strip_prefix(&snap_prefix_canon));
-        let Some(rev) = rev else {
-            continue;
-        };
-        if rev.is_empty() || rev.contains('/') || rev == "." || rev == ".." {
-            continue;
-        }
-        let host_rev = pkg_dir.join(rev);
-        let Ok(canonical_rev) = fs::canonicalize(&host_rev) else {
-            continue;
-        };
-        if !canonical_rev.starts_with(&pkg_dir) {
-            continue;
-        }
-        let Ok(rev_meta) = fs::metadata(&canonical_rev) else {
-            continue;
-        };
-        if !rev_meta.is_dir() || rev_meta.uid() != expected_uid {
-            continue;
-        }
-
-        let rev_prefix_raw = format!("{snap_prefix_raw}{rev}/");
-        let rev_prefix_canon = format!("{snap_prefix_canon}{rev}/");
-        if let Some(rel) = exe
-            .path
-            .strip_prefix(&rev_prefix_raw)
-            .or_else(|| exe.path.strip_prefix(&rev_prefix_canon))
-        {
-            let prefix = if exe.path.starts_with(&rev_prefix_raw) {
-                &rev_prefix_raw
-            } else {
-                &rev_prefix_canon
-            };
-            if verify_exe_in_host_tree(exe, prefix, &canonical_rev, expected_uid)
-                && verify_snap_yaml(&canonical_rev, pkg, app, Some(rel), expected_uid)
-            {
-                return true;
-            }
-            continue;
-        }
-
-        if let Some(squashfs_root_dev) = root_squashfs_dev
-            && is_approved_snap_base_runtime_exe(exe.path)
-            && exe_dev_id == squashfs_root_dev
-            && verify_snap_yaml(&canonical_rev, pkg, app, None, expected_uid)
-        {
-            return true;
-        }
-    }
-    false
+    topmost_by_mp
+        .values()
+        .any(|entry| verify_snap_mount_revision(entry, &ctx))
 }
 
 /// Maximum bytes read from a sandboxed process's `/.flatpak-info` file.
