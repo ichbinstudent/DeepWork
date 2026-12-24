@@ -22,8 +22,9 @@ use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_ERROR, NIIF_INFO,
     NIIF_RESPECT_QUIET_TIME, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
-    NIN_BALLOONUSERCLICK, NIN_SELECT, NINF_KEY, NOTIFY_ICON_INFOTIP_FLAGS, NOTIFY_ICON_MESSAGE,
-    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, NIN_SELECT, NINF_KEY,
+    NOTIFY_ICON_INFOTIP_FLAGS, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
@@ -69,9 +70,14 @@ pub(crate) fn set_hotkey_handler(handler: Option<HotkeyHandler>) {
 
 /// Show a notification from the tray icon (GLib has no notifications on
 /// Windows). Returns false when there is no icon to show it from.
-pub fn notify(title: &str, body: &str, urgency: NotificationUrgency) -> bool {
+pub fn notify(
+    title: &str,
+    body: &str,
+    urgency: NotificationUrgency,
+    target_page: Option<&'static str>,
+) -> bool {
     TRAY.with(|t| t.borrow().upgrade())
-        .is_some_and(|t| t.show_notification(title, body, urgency))
+        .is_some_and(|t| t.show_notification(title, body, urgency, target_page))
 }
 
 fn info_flags(urgency: NotificationUrgency) -> NOTIFY_ICON_INFOTIP_FLAGS {
@@ -79,6 +85,20 @@ fn info_flags(urgency: NotificationUrgency) -> NOTIFY_ICON_INFOTIP_FLAGS {
         NotificationUrgency::Info => NIIF_INFO | NIIF_RESPECT_QUIET_TIME,
         NotificationUrgency::Warning => NIIF_WARNING,
         NotificationUrgency::Error => NIIF_ERROR,
+    }
+}
+
+fn resolve_balloon_event(
+    event: u32,
+    balloon_target: &Cell<Option<&'static str>>,
+) -> Option<Action> {
+    if event == NIN_BALLOONUSERCLICK {
+        Some(Action::Open(balloon_target.take()))
+    } else if event == NIN_BALLOONHIDE || event == NIN_BALLOONTIMEOUT {
+        balloon_target.set(None);
+        None
+    } else {
+        None
     }
 }
 
@@ -91,6 +111,7 @@ pub struct Tray {
     light: Cell<bool>,
     added: Cell<bool>,
     registered: Cell<bool>,
+    balloon_target: Cell<Option<&'static str>>,
     on_action: Box<dyn Fn(Action)>,
     on_registered: Box<dyn Fn()>,
 }
@@ -157,6 +178,7 @@ impl Tray {
             light: Cell::new(light_taskbar()),
             added: Cell::new(false),
             registered: Cell::new(false),
+            balloon_target: Cell::new(None),
             on_action: Box::new(on_action),
             on_registered: Box::new(on_registered),
         });
@@ -213,7 +235,13 @@ impl Tray {
         data
     }
 
-    fn show_notification(&self, title: &str, body: &str, urgency: NotificationUrgency) -> bool {
+    fn show_notification(
+        &self,
+        title: &str,
+        body: &str,
+        urgency: NotificationUrgency,
+        target_page: Option<&'static str>,
+    ) -> bool {
         if !self.added.get() {
             return false;
         }
@@ -227,7 +255,11 @@ impl Tray {
         copy(&mut data.szInfoTitle, title);
         copy(&mut data.szInfo, if body.is_empty() { " " } else { body });
         // SAFETY: a fully initialised NOTIFYICONDATAW.
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() }
+        let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() };
+        if ok {
+            self.balloon_target.set(target_page);
+        }
+        ok
     }
 
     fn notify(&self, message: NOTIFY_ICON_MESSAGE) -> bool {
@@ -259,6 +291,7 @@ impl Tray {
 
     fn remove(&self) {
         HOTKEY_HANDLER.with(|slot| *slot.borrow_mut() = None);
+        self.balloon_target.set(None);
         if self.added.replace(false) {
             self.notify(NIM_DELETE);
         }
@@ -330,15 +363,13 @@ impl Tray {
     fn handle(self: &Rc<Self>, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
         match msg {
             CALLBACK => {
-                match (lparam.0 as u32) & 0xffff {
-                    e if e == NIN_SELECT
-                        || e == NIN_SELECT | NINF_KEY
-                        || e == NIN_BALLOONUSERCLICK =>
-                    {
-                        self.act(Action::Open(None))
-                    }
-                    WM_CONTEXTMENU => self.show_menu(),
-                    _ => {}
+                let event = (lparam.0 as u32) & 0xffff;
+                if event == NIN_SELECT || event == NIN_SELECT | NINF_KEY {
+                    self.act(Action::Open(None));
+                } else if event == WM_CONTEXTMENU {
+                    self.show_menu();
+                } else if let Some(action) = resolve_balloon_event(event, &self.balloon_target) {
+                    self.act(action);
                 }
                 true
             }
@@ -367,6 +398,7 @@ impl Tray {
             }
             m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
                 self.added.set(false);
+                self.balloon_target.set(None);
                 self.add();
                 true
             }
@@ -531,5 +563,32 @@ mod tests {
             info_flags(NotificationUrgency::Error) & NIIF_RESPECT_QUIET_TIME,
             NOTIFY_ICON_INFOTIP_FLAGS(0)
         );
+    }
+
+    #[test]
+    fn balloon_click_routes_to_stored_target_page_and_clears_state() {
+        let target = Cell::new(Some("freeze"));
+        assert_eq!(
+            resolve_balloon_event(NIN_BALLOONUSERCLICK, &target),
+            Some(Action::Open(Some("freeze")))
+        );
+        assert_eq!(target.get(), None);
+
+        // Subsequent click without an active target falls back to Action::Open(None).
+        assert_eq!(
+            resolve_balloon_event(NIN_BALLOONUSERCLICK, &target),
+            Some(Action::Open(None))
+        );
+    }
+
+    #[test]
+    fn balloon_hide_and_timeout_clear_stored_target_page() {
+        let target = Cell::new(Some("focus"));
+        assert_eq!(resolve_balloon_event(NIN_BALLOONHIDE, &target), None);
+        assert_eq!(target.get(), None);
+
+        target.set(Some("freeze"));
+        assert_eq!(resolve_balloon_event(NIN_BALLOONTIMEOUT, &target), None);
+        assert_eq!(target.get(), None);
     }
 }
