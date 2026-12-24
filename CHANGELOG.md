@@ -71,6 +71,9 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
 - **Tray menu on Linux**: In GNOME, entries got mixed up after a block started or ended: old names
   stood between the entries, and some couldn't be clicked. In KDE Plasma, submenus could open outside
   the screen. *Show timer in top bar* is gone where the desktop can't show it (KDE Plasma and Xfce).
+- **Changes of the system clock**: An ended freeze or editing lock came back when the clock was set
+  back, for example by a flat clock battery or by another system on the same computer. A clock change
+  could also put a running block into a break early; it now keeps its rhythm of focus and breaks.
 - **Hardcore mode** also refuses GRE tunnels over IPv6.
 - **Missing icons on Debian and Ubuntu** when recommended packages aren't installed: the package now
   asks for the library that draws them.
