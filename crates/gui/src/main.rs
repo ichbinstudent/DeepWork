@@ -18,6 +18,7 @@ mod mini_timer;
 mod pages;
 mod platform;
 mod prefs;
+mod queued_sessions;
 mod starters;
 mod store;
 mod theme;

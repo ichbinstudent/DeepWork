@@ -314,3 +314,72 @@ fn live_line_transitions_cooldown_to_claimable_at_zero_before_poll() {
     b.cooldown_claim_until = expired + 120.0;
     assert!(live_line(&b, expired).contains("· confirm unlock within 02:00"));
 }
+
+#[test]
+fn idle_block_summary_and_live_line_summarize_queued_sessions() {
+    let now = 1_800_000_000.0;
+    let s1 = now + 3600.0;
+    let e1 = s1 + 5400.0; // 1h 30m
+    let s2 = now + 10_800.0;
+    let e2 = s2 + 1800.0; // 30m
+    let s3 = now + 18_000.0;
+    let e3 = s3 + 3600.0; // 1h
+
+    let mut b = BlockStatus {
+        config: BlockConfig {
+            name: "Deep Work".into(),
+            websites: vec!["reddit.com".into()],
+            ..Default::default()
+        },
+        active: false,
+        window_end: Some(now + 1800.0),
+        ..Default::default()
+    };
+
+    // 0 queued sessions: neither idle_block_summary nor live_line mentions Scheduled.
+    assert!(!idle_block_summary(&b, now).contains("Scheduled:"));
+    b.active = true;
+    assert!(!live_line(&b, now).contains("Scheduled:"));
+
+    // 1 queued session: shows start time and duration without "+N more".
+    b.upcoming_sessions = vec![[s1, e1]];
+    let expected_single = format!("Scheduled: {} (1h 30m)", format_time(s1));
+    b.active = false;
+    assert!(
+        idle_block_summary(&b, now).contains(&expected_single),
+        "idle summary: {}",
+        idle_block_summary(&b, now)
+    );
+    b.active = true;
+    assert!(
+        live_line(&b, now).contains(&expected_single),
+        "active live_line: {}",
+        live_line(&b, now)
+    );
+
+    // Multiple queued sessions: shows next start time, duration, and "+N more".
+    b.upcoming_sessions = vec![[s1, e1], [s2, e2], [s3, e3]];
+    let expected_multi = format!("Scheduled: {} (1h 30m, +2 more)", format_time(s1));
+    b.active = false;
+    assert!(
+        idle_block_summary(&b, now).contains(&expected_multi),
+        "idle summary: {}",
+        idle_block_summary(&b, now)
+    );
+    b.active = true;
+    assert!(
+        live_line(&b, now).contains(&expected_multi),
+        "active live_line: {}",
+        live_line(&b, now)
+    );
+
+    // Active block on a break also preserves queued session summary.
+    b.paused = true;
+    b.pause_until = now + 300.0;
+    let break_line = live_line(&b, now);
+    assert!(break_line.starts_with("On a break · back in 05:00"));
+    assert!(
+        break_line.contains(&expected_multi),
+        "break live_line: {break_line}"
+    );
+}

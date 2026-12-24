@@ -1574,3 +1574,222 @@ fn search_empty_exposes_status_role_and_announces_once_per_transition() {
         crate::util::tests::pump_events();
     });
 }
+
+#[test]
+fn queued_sessions_popover_lists_all_sessions_and_routes_cancel_by_start_ts_gtk() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use adw::prelude::*;
+    use deepwork_core::model::LockKind;
+
+    use crate::queued_sessions::derive_queued_sessions_state;
+    use crate::util::tests::{pump_events, run_on_gtk_thread};
+
+    use super::build_queued_sessions_menu_button;
+
+    if !crate::util::tests::has_display() {
+        return;
+    }
+
+    run_on_gtk_thread(|| {
+        fn collect_buttons(w: &gtk::Widget, out: &mut Vec<gtk::Button>) {
+            if let Ok(btn) = w.clone().downcast::<gtk::Button>() {
+                out.push(btn);
+            }
+            let mut c = w.first_child();
+            while let Some(ch) = c {
+                collect_buttons(&ch, out);
+                c = ch.next_sibling();
+            }
+        }
+
+        fn find_scrolled_window(w: &gtk::Widget) -> Option<gtk::ScrolledWindow> {
+            if let Ok(sw) = w.clone().downcast::<gtk::ScrolledWindow>() {
+                return Some(sw);
+            }
+            let mut c = w.first_child();
+            while let Some(ch) = c {
+                if let Some(found) = find_scrolled_window(&ch) {
+                    return Some(found);
+                }
+                c = ch.next_sibling();
+            }
+            None
+        }
+
+        let s1 = 1_800_000_000.0;
+        let s2 = s1 + 7200.0;
+        let mut active_block = BlockStatus {
+            id: "work".into(),
+            config: BlockConfig {
+                name: "Deep Work".into(),
+                ..Default::default()
+            },
+            active: true,
+            upcoming_sessions: vec![[s1, s1 + 1800.0], [s2, s2 + 3600.0]],
+            ..Default::default()
+        };
+
+        let cancelled = Rc::new(RefCell::new(Vec::<f64>::new()));
+        let cancelled_cb = cancelled.clone();
+        let state = derive_queued_sessions_state(&active_block).expect("queued state");
+        let menu_btn = build_queued_sessions_menu_button(&state, move |ts, _| {
+            cancelled_cb.borrow_mut().push(ts);
+        });
+
+        let popover = menu_btn.popover().expect("popover attached");
+        let pop_child = popover.child().expect("popover content");
+        let scroller = find_scrolled_window(&pop_child).expect("scrollable popover list");
+        assert!(scroller.max_content_height() > 0);
+
+        let mut buttons = Vec::new();
+        collect_buttons(&pop_child, &mut buttons);
+        assert_eq!(buttons.len(), 2, "expected one Cancel button per session");
+
+        // Trigger the second session's Cancel button and verify exact start_ts.
+        buttons[1].emit_clicked();
+        pump_events();
+        assert_eq!(*cancelled.borrow(), vec![s2]);
+
+        // Strict locked block shows no Cancel buttons in the popover.
+        active_block.config.lock = LockKind::Strict;
+        active_block.settings_locked = true;
+        let locked_state = derive_queued_sessions_state(&active_block).expect("locked state");
+        let locked_btn = build_queued_sessions_menu_button(&locked_state, |_, _| {});
+        let locked_pop = locked_btn.popover().expect("locked popover");
+        let mut locked_buttons = Vec::new();
+        collect_buttons(&locked_pop.child().unwrap(), &mut locked_buttons);
+        assert!(
+            locked_buttons.is_empty(),
+            "strict lock should show locked indicator pills instead of Cancel buttons"
+        );
+    });
+}
+
+#[test]
+fn queued_sessions_menu_focus_survives_rebuild_listbox_when_closed_and_open_gtk() {
+    use adw::prelude::*;
+
+    use crate::queued_sessions::derive_queued_sessions_state;
+    use crate::util::tests::{pump_events, run_on_gtk_thread};
+    use crate::util::{WrappingActionRow, dot, rebuild_listbox, set_row_key};
+
+    use super::build_queued_sessions_menu_button;
+
+    if !crate::util::tests::has_display() {
+        return;
+    }
+
+    run_on_gtk_thread(|| {
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_enable_animations(false);
+        }
+
+        let s1 = 1_800_000_000.0;
+        let make_row = |id: &str, name: &str| -> (gtk::ListBoxRow, gtk::MenuButton) {
+            let block = BlockStatus {
+                id: id.into(),
+                config: BlockConfig {
+                    name: name.into(),
+                    ..Default::default()
+                },
+                active: true,
+                upcoming_sessions: vec![[s1, s1 + 1800.0], [s1 + 7200.0, s1 + 9000.0]],
+                ..Default::default()
+            };
+            let state = derive_queued_sessions_state(&block).unwrap();
+            let wrap = WrappingActionRow::new(name, Some("Active"), true);
+            set_row_key(&wrap.row, id);
+            wrap.add_prefix(&dot("blue"));
+            let menu_btn = build_queued_sessions_menu_button(&state, |_, _| {});
+            wrap.add_action(&menu_btn);
+            (wrap.row, menu_btn)
+        };
+
+        let list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .build();
+        let fallback_btn = gtk::Button::with_label("Fallback");
+        let root_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        root_box.append(&fallback_btn);
+        root_box.append(&list);
+
+        let win = adw::Window::builder()
+            .default_width(500)
+            .default_height(400)
+            .content(&root_box)
+            .build();
+        win.present();
+        pump_events();
+
+        let (r1, _m1) = make_row("work", "Work");
+        let (r2, m2) = make_row("social", "Social");
+        list.append(&r1);
+        list.append(&r2);
+        pump_events();
+
+        // 1. Focus on closed queued-sessions button survives rebuild_listbox.
+        assert!(m2.grab_focus());
+        pump_events();
+
+        rebuild_listbox(&list, &[fallback_btn.upcast_ref()], |l| {
+            let (ra, _) = make_row("work", "Work");
+            let (rb, _) = make_row("social", "Social");
+            l.append(&ra);
+            l.append(&rb);
+        });
+        pump_events();
+
+        let focused = RootExt::focus(&win).expect("focus should remain set after closed rebuild");
+        let is_in_queued_menu = focused.widget_name().as_str() == "dw-ctrl:queued-sessions"
+            || focused
+                .parent()
+                .is_some_and(|p| p.widget_name().as_str() == "dw-ctrl:queued-sessions");
+        assert!(
+            is_in_queued_menu,
+            "focus should restore to queued-sessions button when popover was closed"
+        );
+
+        // 2. Focus inside an open queued-sessions popover also restores cleanly.
+        let rebuilt_row = list.row_at_index(1).expect("social row");
+        fn find_menu_button(w: &gtk::Widget) -> Option<gtk::MenuButton> {
+            if let Ok(btn) = w.clone().downcast::<gtk::MenuButton>() {
+                return Some(btn);
+            }
+            let mut c = w.first_child();
+            while let Some(ch) = c {
+                if let Some(found) = find_menu_button(&ch) {
+                    return Some(found);
+                }
+                c = ch.next_sibling();
+            }
+            None
+        }
+        let open_menu =
+            find_menu_button(rebuilt_row.upcast_ref()).expect("queued-sessions MenuButton");
+        open_menu.popup();
+        pump_events();
+
+        rebuild_listbox(&list, &[fallback_btn.upcast_ref()], |l| {
+            let (ra, _) = make_row("work", "Work");
+            let (rb, _) = make_row("social", "Social");
+            l.append(&ra);
+            l.append(&rb);
+        });
+        pump_events();
+
+        let focused = RootExt::focus(&win).expect("focus should remain set after open rebuild");
+        let is_in_queued_menu = focused.widget_name().as_str() == "dw-ctrl:queued-sessions"
+            || focused
+                .parent()
+                .is_some_and(|p| p.widget_name().as_str() == "dw-ctrl:queued-sessions");
+        assert!(
+            is_in_queued_menu,
+            "focus should restore to queued-sessions button when popover was open"
+        );
+
+        win.close();
+        pump_events();
+    });
+}
