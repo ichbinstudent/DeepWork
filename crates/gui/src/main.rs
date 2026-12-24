@@ -45,6 +45,12 @@ pub const TROUBLESHOOTING_URL: &str =
     "https://github.com/ichbinstudent/DeepWork/blob/main/docs/TROUBLESHOOTING.md";
 const RESOURCE_PREFIX: &str = "/io/github/ichbinstudent/DeepWork";
 
+/// GTK draws the drop shadow around client-side decorated windows itself,
+/// from the theme's `decoration` CSS node. Windows builds load this to
+/// remove it.
+#[cfg(any(windows, test))]
+const NO_WINDOW_SHADOW_CSS: &str = "window decoration { box-shadow: none; }";
+
 fn load_style() {
     let Some(display) = gdk::Display::default() else {
         return;
@@ -56,6 +62,17 @@ fn load_style() {
         &provider,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
+
+    #[cfg(windows)]
+    {
+        let no_shadow = gtk::CssProvider::new();
+        no_shadow.load_from_string(NO_WINDOW_SHADOW_CSS);
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &no_shadow,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
 
     let style = adw::StyleManager::default();
     let dot_provider = gtk::CssProvider::new();
