@@ -20,7 +20,6 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 
-use crate::a11y;
 use crate::window::Ctx;
 
 use activity::ActivitySection;
@@ -37,41 +36,112 @@ pub use sections::limits_group;
 use shortcuts::ShortcutsSection;
 use website_blocking::WebsiteBlockingSection;
 
+fn settings_tab_page(content: &gtk::Box) -> gtk::ScrolledWindow {
+    let clamp = adw::Clamp::builder()
+        .maximum_size(880)
+        .tightening_threshold(600)
+        .child(content)
+        .margin_top(24)
+        .margin_bottom(32)
+        .margin_start(16)
+        .margin_end(16)
+        .build();
+    gtk::ScrolledWindow::builder()
+        .child(&clamp)
+        .vexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .build()
+}
+
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
-    let header = adw::HeaderBar::new();
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 24);
-
-    let heading = a11y::heading_label("Settings", 1, "title-1");
-    heading.set_xalign(0.0);
-    heading.set_wrap(true);
-    heading.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-    content.append(&heading);
-
     let notifications = NotificationsSection::new(ctx);
     let audio = AudioSection::new(ctx);
-    let website_blocking = WebsiteBlockingSection::new(ctx, notifications.focus_fallback());
-    let browser_protection = BrowserProtectionSection::new();
-    let block_page = BlockPageSection::new(ctx);
-    let shortcuts = ShortcutsSection::new(ctx);
-    let hooks = HooksSection::new(ctx);
     let activity = ActivitySection::new(ctx);
+    let shortcuts = ShortcutsSection::new(ctx);
+
+    let block_page = BlockPageSection::new(ctx);
+    let website_blocking = WebsiteBlockingSection::new(ctx, block_page.focus_fallback());
+    let browser_protection = BrowserProtectionSection::new();
     let hardcore = HardcoreSection::new(vec![
         website_blocking.focus_fallback(),
-        notifications.focus_fallback(),
+        block_page.focus_fallback(),
     ]);
 
-    content.append(website_blocking.widget());
-    content.append(browser_protection.widget());
-    content.append(block_page.widget());
-    content.append(notifications.widget());
-    content.append(audio.widget());
-    content.append(shortcuts.widget());
-    content.append(hooks.widget());
-    content.append(activity.widget());
-    content.append(hardcore.widget());
-    content.append(&sections::backup_group(ctx));
-    content.append(&limits_group(Some("What can still get through")));
-    content.append(&sections::help_group(ctx));
+    let hooks = HooksSection::new(ctx);
+
+    let general_box = gtk::Box::new(gtk::Orientation::Vertical, 24);
+    general_box.append(notifications.widget());
+    general_box.append(audio.widget());
+    general_box.append(activity.widget());
+    general_box.append(shortcuts.widget());
+
+    let protection_box = gtk::Box::new(gtk::Orientation::Vertical, 24);
+    protection_box.append(hardcore.widget());
+    protection_box.append(website_blocking.widget());
+    protection_box.append(browser_protection.widget());
+    protection_box.append(block_page.widget());
+
+    let backup_help_box = gtk::Box::new(gtk::Orientation::Vertical, 24);
+    backup_help_box.append(&sections::backup_group(ctx));
+    backup_help_box.append(&sections::help_group(ctx));
+
+    let advanced_box = gtk::Box::new(gtk::Orientation::Vertical, 24);
+    advanced_box.append(hooks.widget());
+
+    let stack = adw::ViewStack::builder()
+        .hhomogeneous(false)
+        .vhomogeneous(false)
+        .build();
+    stack.add_titled_with_icon(
+        &settings_tab_page(&general_box),
+        Some("general"),
+        "General",
+        "emblem-system-symbolic",
+    );
+    stack.add_titled_with_icon(
+        &settings_tab_page(&protection_box),
+        Some("protection"),
+        "Protection",
+        "security-high-symbolic",
+    );
+    stack.add_titled_with_icon(
+        &settings_tab_page(&backup_help_box),
+        Some("backup_help"),
+        "Backup and Help",
+        "document-save-symbolic",
+    );
+    stack.add_titled_with_icon(
+        &settings_tab_page(&advanced_box),
+        Some("advanced"),
+        "Advanced",
+        "utilities-terminal-symbolic",
+    );
+
+    let switcher = adw::ViewSwitcher::builder()
+        .stack(&stack)
+        .policy(adw::ViewSwitcherPolicy::Wide)
+        .build();
+    let header = adw::HeaderBar::builder().title_widget(&switcher).build();
+    let switcher_bar = adw::ViewSwitcherBar::builder()
+        .stack(&stack)
+        .reveal(false)
+        .build();
+
+    for bp in [&ctx.narrow, &ctx.compact] {
+        bp.add_setter(
+            &header,
+            "title-widget",
+            Some(&None::<gtk::Widget>.to_value()),
+        );
+        bp.add_setter(&switcher_bar, "reveal", Some(&true.to_value()));
+    }
+
+    let stack_nav = stack.clone();
+    ctx.set_settings_tab(Rc::new(move |tab| {
+        if stack_nav.child_by_name(tab).is_some() {
+            stack_nav.set_visible_child_name(tab);
+        }
+    }));
 
     let update = {
         let ctx = ctx.clone();
@@ -92,5 +162,9 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     update();
     ctx.store.subscribe_ui(update);
 
-    crate::pages::page_shell(&content, &header).upcast()
+    let tv = adw::ToolbarView::new();
+    tv.add_top_bar(&header);
+    tv.set_content(Some(&stack));
+    tv.add_bottom_bar(&switcher_bar);
+    tv.upcast()
 }

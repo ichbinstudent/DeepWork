@@ -14,6 +14,7 @@ use crate::hotkeys::HotkeyController;
 use crate::store::Store;
 
 pub(super) type GoTo = Box<dyn Fn(&str)>;
+type SettingsTabFn = Rc<dyn Fn(&str)>;
 pub type DiscardAction = Rc<dyn Fn()>;
 pub type ConfirmDiscardFn = Rc<dyn Fn(DiscardAction)>;
 
@@ -113,6 +114,7 @@ pub struct Ctx {
     refreshing_custom_lists: CustomListRefreshGuard,
     skip_next_freeze: RefCell<Option<Rc<dyn Fn()>>>,
     toggle_mini_timer: RefCell<Option<Rc<dyn Fn()>>>,
+    settings_tab: RefCell<Option<SettingsTabFn>>,
 }
 
 impl Ctx {
@@ -144,6 +146,7 @@ impl Ctx {
             refreshing_custom_lists: CustomListRefreshGuard::default(),
             skip_next_freeze: RefCell::new(None),
             toggle_mini_timer: RefCell::new(None),
+            settings_tab: RefCell::new(None),
         });
         let ctx_pop = Rc::downgrade(&ctx);
         ctx.blocks_nav.connect_popped(move |nav, popped| {
@@ -466,6 +469,20 @@ impl Ctx {
         let handler = self.toggle_mini_timer.borrow().clone();
         if let Some(f) = handler {
             f();
+        }
+    }
+
+    /// Register the Settings page callback that selects a category tab by name.
+    pub fn set_settings_tab(&self, handler: Rc<dyn Fn(&str)>) {
+        *self.settings_tab.borrow_mut() = Some(handler);
+    }
+
+    /// Switch to the Settings page and open a specific category tab by name.
+    pub fn go_settings_tab(&self, tab: &str) {
+        self.go("settings");
+        let handler = self.settings_tab.borrow().clone();
+        if let Some(f) = handler {
+            f(tab);
         }
     }
 }

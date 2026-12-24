@@ -207,6 +207,20 @@ pub(super) fn help_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
     }
     help.add(&save_diag_row);
 
+    let limits_row = adw::ActionRow::builder()
+        .title("Blocking limits")
+        .subtitle("See what can still bypass blocking on this system")
+        .activatable(true)
+        .build();
+    limits_row.add_suffix(&decorative_icon("go-next-symbolic"));
+    {
+        let window = ctx.window.clone();
+        limits_row.connect_activated(move |_| {
+            crate::dialogs::blocking_limits(Some(&window));
+        });
+    }
+    help.add(&limits_row);
+
     let troubleshooting = adw::ActionRow::builder()
         .title("Troubleshooting guide")
         .subtitle("Service status, access errors, and blocking checks")
