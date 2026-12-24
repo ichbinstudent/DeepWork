@@ -109,8 +109,8 @@ impl HotkeyKey {
             "backspace" => Some(Self::Backspace),
             "home" => Some(Self::Home),
             "end" => Some(Self::End),
-            "page_up" | "pageup" => Some(Self::PageUp),
-            "page_down" | "pagedown" => Some(Self::PageDown),
+            "page_up" | "pageup" | "page up" => Some(Self::PageUp),
+            "page_down" | "pagedown" | "page down" => Some(Self::PageDown),
             "up" => Some(Self::Up),
             "down" => Some(Self::Down),
             "left" => Some(Self::Left),
@@ -348,6 +348,20 @@ impl fmt::Display for HotkeyParseError {
     }
 }
 
+fn apply_modifier_token(
+    modifiers: &mut HotkeyModifiers,
+    token: &str,
+) -> Result<(), HotkeyParseError> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "control" | "ctrl" | "primary" => modifiers.ctrl = true,
+        "alt" | "mod1" => modifiers.alt = true,
+        "shift" => modifiers.shift = true,
+        "super" | "meta" | "win" | "logo" | "mod4" => modifiers.super_key = true,
+        other => return Err(HotkeyParseError::UnknownModifier(other.to_string())),
+    }
+    Ok(())
+}
+
 /// Parse and validate a GTK-style accelerator string such as `<Control><Alt>d`.
 pub fn parse_accelerator(input: &str) -> Result<ParsedHotkey, HotkeyParseError> {
     let mut rest = input.trim();
@@ -361,13 +375,7 @@ pub fn parse_accelerator(input: &str) -> Result<ParsedHotkey, HotkeyParseError> 
             return Err(HotkeyParseError::UnknownModifier(rest.to_string()));
         };
         let token = &after_open[..close_idx];
-        match token.to_ascii_lowercase().as_str() {
-            "control" | "ctrl" | "primary" => modifiers.ctrl = true,
-            "alt" | "mod1" => modifiers.alt = true,
-            "shift" => modifiers.shift = true,
-            "super" | "meta" | "win" | "logo" | "mod4" => modifiers.super_key = true,
-            other => return Err(HotkeyParseError::UnknownModifier(other.to_string())),
-        }
+        apply_modifier_token(&mut modifiers, token)?;
         rest = after_open[close_idx + 1..].trim_start();
     }
 
@@ -380,6 +388,36 @@ pub fn parse_accelerator(input: &str) -> Result<ParsedHotkey, HotkeyParseError> 
 
     let key = HotkeyKey::from_name(rest)
         .ok_or_else(|| HotkeyParseError::UnsupportedKey(rest.to_string()))?;
+
+    Ok(ParsedHotkey { modifiers, key })
+}
+
+/// Parse a human-readable `+`-delimited trigger string such as `Super+Shift+F` or `CTRL+ALT+d`.
+pub fn parse_trigger_description(input: &str) -> Result<ParsedHotkey, HotkeyParseError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(HotkeyParseError::Empty);
+    }
+
+    let parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+    let (modifier_parts, key_part) = parts.split_at(parts.len() - 1);
+
+    let mut modifiers = HotkeyModifiers::default();
+    for &token in modifier_parts {
+        apply_modifier_token(&mut modifiers, token)?;
+    }
+
+    let key_raw = key_part[0];
+    if key_raw.is_empty() || apply_modifier_token(&mut HotkeyModifiers::default(), key_raw).is_ok()
+    {
+        return Err(HotkeyParseError::MissingKey);
+    }
+    if !modifiers.has_primary_modifier() {
+        return Err(HotkeyParseError::MissingModifier);
+    }
+
+    let key = HotkeyKey::from_name(key_raw)
+        .ok_or_else(|| HotkeyParseError::UnsupportedKey(key_raw.to_string()))?;
 
     Ok(ParsedHotkey { modifiers, key })
 }
