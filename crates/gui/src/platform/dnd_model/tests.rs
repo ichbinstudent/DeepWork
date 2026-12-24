@@ -92,9 +92,11 @@ fn desired_dnd_handles_overlapping_blocks_and_breaks() {
 fn state_machine_acquires_and_restores_when_os_dnd_was_off() {
     let mut sm = DndStateMachine::new();
     assert!(!sm.is_active());
+    assert!(!sm.latest_desired());
 
     // Block starts -> acquire.
     assert_eq!(sm.set_desired(true), DndAction::Acquire);
+    assert!(sm.latest_desired());
     // Repeated poll while in flight is a no-op.
     assert_eq!(sm.set_desired(true), DndAction::NoOp);
     // OS reported DND was previously OFF (false), so DeepWork enabled it.
@@ -106,6 +108,7 @@ fn state_machine_acquires_and_restores_when_os_dnd_was_off() {
 
     // Block ends -> restore OS DND to false.
     assert_eq!(sm.set_desired(false), DndAction::Restore(false));
+    assert!(!sm.latest_desired());
     assert_eq!(sm.on_restore_complete(Ok(())), DndAction::NoOp);
     assert!(!sm.is_active());
     assert_eq!(sm.shutdown_restore_target(), None);

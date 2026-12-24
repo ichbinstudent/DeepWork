@@ -125,7 +125,7 @@ impl DndStateMachine {
     }
 
     /// Latest desired DND state recorded by the controller.
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn latest_desired(&self) -> bool {
         self.latest_desired
     }
@@ -207,7 +207,7 @@ impl DndStateMachine {
 }
 
 /// Ordered candidate Linux DND backends derived from `XDG_CURRENT_DESKTOP`.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn detect_linux_desktop(xdg_current_desktop: Option<&str>) -> Vec<DndBackendKind> {
     let mut candidates = Vec::new();
     let Some(raw) = xdg_current_desktop else {
