@@ -150,6 +150,11 @@ impl Store {
         self.ui_listeners.borrow_mut().push(Box::new(f));
     }
 
+    /// Whether the main window is currently visible.
+    pub fn ui_visible(&self) -> bool {
+        self.ui_visible.get()
+    }
+
     /// Track whether the main window is visible. Transitioning to visible
     /// immediately notifies all UI subscribers with the latest state.
     pub fn set_ui_visible(&self, visible: bool) {

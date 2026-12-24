@@ -58,7 +58,6 @@ pub enum MiniTimerStopControl {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MiniTimerState {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub phase: MiniTimerPhase,
     pub phase_label: String,
     pub phase_css_class: &'static str,
@@ -294,6 +293,59 @@ pub fn derive_mini_timer_state(status: Option<&Status>, now: f64) -> MiniTimerSt
         break_control,
         stop_control,
         is_active: true,
+    }
+}
+
+/// Deduplicated screen reader announcement metadata derived from a [`MiniTimerState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MiniTimerAnnouncement {
+    /// Stable phase key that excludes the ticking `countdown` so 1-second ticks
+    /// never trigger repeated announcements.
+    pub key: String,
+    /// Spoken summary announced when the phase changes.
+    pub message: String,
+    /// Whether the announcement should use `High` priority (`Offline`, `Frozen`).
+    pub urgent: bool,
+}
+
+/// Map `state` to a stable announcement key, spoken summary, and urgency flag.
+pub fn mini_timer_announcement(state: &MiniTimerState) -> MiniTimerAnnouncement {
+    match state.phase {
+        MiniTimerPhase::Offline => MiniTimerAnnouncement {
+            key: "offline".into(),
+            message: "DeepWork service offline.".into(),
+            urgent: true,
+        },
+        MiniTimerPhase::Frozen => MiniTimerAnnouncement {
+            key: "frozen".into(),
+            message: "Screen frozen.".into(),
+            urgent: true,
+        },
+        MiniTimerPhase::Idle => MiniTimerAnnouncement {
+            key: "idle".into(),
+            message: "No active focus session.".into(),
+            urgent: false,
+        },
+        MiniTimerPhase::Focus => MiniTimerAnnouncement {
+            key: format!("focus:{}", state.title),
+            message: format!("{}: {}.", state.phase_label, state.title),
+            urgent: false,
+        },
+        MiniTimerPhase::PomodoroFocus => MiniTimerAnnouncement {
+            key: format!("pomodoro_focus:{}:{}", state.phase_label, state.title),
+            message: format!("{}: {}.", state.phase_label, state.title),
+            urgent: false,
+        },
+        MiniTimerPhase::Break => MiniTimerAnnouncement {
+            key: format!("break:{}", state.title),
+            message: format!("{}: {}.", state.phase_label, state.title),
+            urgent: false,
+        },
+        MiniTimerPhase::PomodoroBreak => MiniTimerAnnouncement {
+            key: format!("pomodoro_break:{}:{}", state.phase_label, state.title),
+            message: format!("{}: {}.", state.phase_label, state.title),
+            urgent: false,
+        },
     }
 }
 
