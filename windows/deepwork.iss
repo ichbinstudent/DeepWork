@@ -145,12 +145,37 @@ begin
   Result := Sys('cmd.exe', '/c tasklist /FI "IMAGENAME eq deepwork-daemon.exe" /NH | find /I "deepwork-daemon.exe"') = 0;
 end;
 
+function AppRunning: Boolean;
+begin
+  Result := Sys('cmd.exe', '/c tasklist /FI "IMAGENAME eq deepwork.exe" /NH | find /I "deepwork.exe"') = 0;
+end;
+
+{ Ask the app to quit (QUIT in crates/gui/src/platform/windows/tray.rs), so
+  that it turns notifications back on if a block had them off. Versions
+  before 1.0 ignore this and are ended by StopDeepWork. }
+procedure QuitApp;
+var
+  Tray: HWND;
+  I: Integer;
+begin
+  Tray := FindWindowByClassName('DeepWorkTray');
+  if Tray = 0 then
+    Exit;
+  PostMessage(Tray, $8003, 0, 0);
+  for I := 1 to 10 do begin
+    if not AppRunning then
+      Break;
+    Sleep(200);
+  end;
+end;
+
 { Stop the service (without it being restarted), the app and versions that
   ran the service from a scheduled task. }
 procedure StopDeepWork;
 var
   I: Integer;
 begin
+  QuitApp;
   if ServiceExists then begin
     Sys('sc.exe', 'failure ' + ServiceName + ' reset= 0 actions= ""');
     Sys('sc.exe', 'stop ' + ServiceName);

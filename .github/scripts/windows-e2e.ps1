@@ -285,7 +285,9 @@ foreach ($exe in 'deepwork.exe', 'deepwork-daemon.exe', 'deepworkctl.exe') {
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 Check ((Get-Content "$data\config.json" -Raw) -match [regex]::Escape($me)) 'the installing user may control DeepWork (full SID)'
 Check (Test-Path (Join-Path $dir 'LICENSE')) 'license installed'
-Check (Test-Path (Join-Path $dir 'browser-extension\manifest.json')) 'browser extension installed'
+foreach ($file in 'manifest.json', 'block.html', 'popup.html', 'tokens.css', 'src\background.js') {
+    Check (Test-Path (Join-Path $dir "browser-extension\$file")) "browser extension installed: $file"
+}
 $nativeHostKeys = 'Google\Chrome', 'Chromium', 'Microsoft\Edge', 'Mozilla' | ForEach-Object { "HKLM:\Software\$_\NativeMessagingHosts\io.github.ichbinstudent.deepwork" }
 foreach ($key in $nativeHostKeys) {
     $file = (Get-ItemProperty $key -ErrorAction SilentlyContinue).'(default)'
@@ -565,7 +567,18 @@ if (-not $chromeBefore) { Check (-not (Test-Path $chrome)) "Chrome's policy key 
 Ctl add Locked --lock random example.org | Out-Null
 Ctl start Locked 5 | Out-Null
 Wait-Until { (Get-Content $hosts -Raw) -match '0\.0\.0\.0\s+example\.org' } 10 | Out-Null
+# The app has turned notifications off for the block. The installer asks it to
+# quit, which turns them on again.
+$settings = Join-Path $env:LOCALAPPDATA 'deepwork\settings.json'
+New-Item -ItemType Directory -Force (Split-Path $settings) | Out-Null
+Set-Content -Encoding ascii $settings '{"dnd":{"enabled":true}}'
+$toastKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings'
+function Toasts { (Get-ItemProperty $toastKey -ErrorAction SilentlyContinue).NOC_GLOBAL_SETTING_TOASTS_ENABLED }
+$p = Start-Process (Join-Path $dir 'deepwork.exe') -ArgumentList '--background' -PassThru
+Check (Wait-Until { (Toasts) -eq 0 } 30) 'the app turns notifications off during a block'
 Check ((Install $Setup 'update') -eq 0) 'installing again (update) succeeds'
+Check $p.HasExited 'the installer closes the app'
+Check ((Toasts) -eq 1) 'notifications are back on after the update'
 Check (ServiceUp) 'the service runs after the update'
 $ErrorActionPreference = 'Continue'; & $ctl locked; $locked = $LASTEXITCODE -eq 0; $ErrorActionPreference = 'Stop'
 Check $locked 'the block is still locked after the update'

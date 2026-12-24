@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use gtk::glib;
 use serde::{Deserialize, Serialize};
 
+use crate::platform::dnd_model::DndBackendKind;
+
 pub const DEFAULT_DURATION_MINUTES: u32 = 60;
 pub const MIN_DURATION_MINUTES: u32 = 1;
 pub const MAX_DURATION_MINUTES: u32 = 24 * 30 * 60 + 59;
@@ -312,6 +314,9 @@ pub struct GuiPrefs {
     pub global_shortcut: GlobalShortcutPrefs,
     #[serde(default)]
     pub dnd: DndPrefs,
+    /// Set while DeepWork itself keeps notifications off, so that they come
+    /// back even if the app was killed meanwhile.
+    pub dnd_held: Option<DndBackendKind>,
     #[serde(default)]
     pub audio: AudioPrefs,
     pub setup_checklist_dismissed: bool,
@@ -328,6 +333,7 @@ impl Default for GuiPrefs {
             hooks: HooksPrefs::default(),
             global_shortcut: GlobalShortcutPrefs::default(),
             dnd: DndPrefs::default(),
+            dnd_held: None,
             audio: AudioPrefs::default(),
             setup_checklist_dismissed: false,
             mini_timer_enabled: false,
@@ -369,7 +375,11 @@ fn save_to(path: &Path, prefs: &GuiPrefs) {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Ok(json) = serde_json::to_string(prefs) {
-        let _ = std::fs::write(path, json);
+        // Never leave half a file behind: it would reset every setting.
+        let new = path.with_extension(format!("json.{}", std::process::id()));
+        if std::fs::write(&new, json).is_err() || std::fs::rename(&new, path).is_err() {
+            let _ = std::fs::remove_file(&new);
+        }
     }
 }
 
@@ -493,6 +503,10 @@ pub fn save_dnd(dnd: DndPrefs) {
     });
 }
 
+pub fn save_dnd_held(by: Option<DndBackendKind>) {
+    update(|p| p.dnd_held = by);
+}
+
 pub fn load_audio() -> AudioPrefs {
     load().audio.normalized()
 }
@@ -599,6 +613,7 @@ mod tests {
             hooks: HooksPrefs::default(),
             global_shortcut: GlobalShortcutPrefs::default(),
             dnd: DndPrefs::default(),
+            dnd_held: None,
             audio: AudioPrefs::default(),
             setup_checklist_dismissed: false,
             mini_timer_enabled: false,
@@ -613,6 +628,7 @@ mod tests {
             hooks: HooksPrefs::default(),
             global_shortcut: GlobalShortcutPrefs::default(),
             dnd: DndPrefs::default(),
+            dnd_held: None,
             audio: AudioPrefs::default(),
             setup_checklist_dismissed: false,
             mini_timer_enabled: false,

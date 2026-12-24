@@ -18,7 +18,7 @@ use gtk::glib::Variant;
 
 use crate::platform::dnd_model::{
     DndAction, DndBackendKind, DndStateMachine, DndStatus, UNSUPPORTED_DND_DETAIL,
-    detect_linux_desktop,
+    detect_linux_desktop, dnd_left_on, note_dnd_held,
 };
 
 const GNOME_SCHEMA_ID: &str = "org.gnome.desktop.notifications";
@@ -108,9 +108,7 @@ impl SystemDnd {
 
     pub fn set_desired(self: &Rc<Self>, desired: bool) {
         let action = self.state.borrow_mut().set_desired(desired);
-        if self.backend.borrow().is_some() {
-            self.execute_action(action);
-        }
+        self.execute_action(action);
     }
 
     pub fn status(&self) -> DndStatus {
@@ -240,11 +238,11 @@ impl SystemDnd {
     }
 
     fn activate_backend(self: &Rc<Self>, backend: ActiveBackend) {
+        let left_on = dnd_left_on(backend.kind());
         *self.backend.borrow_mut() = Some(backend);
         self.sync_ready_status(None);
-        // Reconcile immediately in case a focus block was already enforcing before probing finished.
-        let desired = self.state.borrow().latest_desired();
-        let action = self.state.borrow_mut().set_desired(desired);
+        // A focus block may already be enforcing.
+        let action = self.state.borrow_mut().start(left_on);
         self.execute_action(action);
     }
 
@@ -256,9 +254,21 @@ impl SystemDnd {
         }
     }
 
+    fn note_held(&self, held: bool) {
+        if let Some(active) = self.backend.borrow().as_ref() {
+            note_dnd_held(active.kind(), held);
+        }
+    }
+
     fn finish_acquire(self: &Rc<Self>, result: Result<bool, String>) {
         let (next, error) = match result {
-            Ok(prior) => (self.state.borrow_mut().on_acquire_complete(Ok(prior)), None),
+            Ok(prior) => {
+                // Plasma ends an `Inhibit` by itself when the app is gone.
+                if !prior && self.kde_inhibit_cookie.get().is_none() {
+                    self.note_held(true);
+                }
+                (self.state.borrow_mut().on_acquire_complete(Ok(prior)), None)
+            }
             Err(err) => (
                 self.state.borrow_mut().on_acquire_complete(Err(())),
                 Some(err),
@@ -272,7 +282,10 @@ impl SystemDnd {
 
     fn finish_restore(self: &Rc<Self>, result: Result<(), String>) {
         let (next, error) = match result {
-            Ok(()) => (self.state.borrow_mut().on_restore_complete(Ok(())), None),
+            Ok(()) => {
+                self.note_held(false);
+                (self.state.borrow_mut().on_restore_complete(Ok(())), None)
+            }
             Err(err) => (
                 self.state.borrow_mut().on_restore_complete(Err(())),
                 Some(err),
@@ -565,15 +578,16 @@ impl SystemDnd {
         let Some(active) = backend.as_ref() else {
             return;
         };
-        match active {
+        let restored = match active {
             ActiveBackend::Gnome(settings) => {
-                let _ = settings.set_boolean(GNOME_SHOW_BANNERS_KEY, !target);
+                let done = settings.set_boolean(GNOME_SHOW_BANNERS_KEY, !target);
                 gio::Settings::sync();
+                done.is_ok()
             }
             ActiveBackend::KdePlasma(conn) => {
                 if let Some(cookie) = self.kde_inhibit_cookie.take() {
                     let params = (cookie,).to_variant();
-                    let _ = conn.call_sync(
+                    conn.call_sync(
                         Some(KDE_NOTIF_BUS),
                         KDE_NOTIF_PATH,
                         KDE_NOTIF_IFACE,
@@ -583,11 +597,12 @@ impl SystemDnd {
                         gio::DBusCallFlags::NONE,
                         SHUTDOWN_TIMEOUT_MS,
                         gio::Cancellable::NONE,
-                    );
+                    )
+                    .is_ok()
                 } else {
                     let params =
                         (KDE_NOTIF_IFACE, KDE_INHIBITED_PROP, Variant::from(target)).to_variant();
-                    let _ = conn.call_sync(
+                    conn.call_sync(
                         Some(KDE_NOTIF_BUS),
                         KDE_NOTIF_PATH,
                         DBUS_PROPS_IFACE,
@@ -597,12 +612,13 @@ impl SystemDnd {
                         gio::DBusCallFlags::NONE,
                         SHUTDOWN_TIMEOUT_MS,
                         gio::Cancellable::NONE,
-                    );
+                    )
+                    .is_ok()
                 }
             }
             ActiveBackend::Xfce(conn) => {
                 let params = (XFCE_CHANNEL, XFCE_DND_PROP, Variant::from(target)).to_variant();
-                let _ = conn.call_sync(
+                conn.call_sync(
                     Some(XFCONF_BUS),
                     XFCONF_PATH,
                     XFCONF_IFACE,
@@ -612,8 +628,12 @@ impl SystemDnd {
                     gio::DBusCallFlags::NONE,
                     SHUTDOWN_TIMEOUT_MS,
                     gio::Cancellable::NONE,
-                );
+                )
+                .is_ok()
             }
+        };
+        if restored {
+            note_dnd_held(active.kind(), false);
         }
     }
 }

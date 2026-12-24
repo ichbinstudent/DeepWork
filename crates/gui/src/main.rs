@@ -866,6 +866,16 @@ fn start_background_services(gapp: &adw::Application, app: &Rc<App>) {
     // Native OS Do Not Disturb controller synced to active focus blocks.
     app.dnd.start(gapp, &store);
 
+    // Signing out or Ctrl+C: quit properly, which turns notifications back on.
+    #[cfg(unix)]
+    for signal in [1, 2, 15] {
+        let gapp = gapp.clone();
+        glib_unix::unix_signal_add_local(signal, move || {
+            gapp.quit();
+            glib::ControlFlow::Break
+        });
+    }
+
     let weak_app = Rc::downgrade(app);
     store.poll_in_background(move |events| {
         if let Some(app) = weak_app.upgrade() {

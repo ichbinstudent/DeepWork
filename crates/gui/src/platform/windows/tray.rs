@@ -46,6 +46,9 @@ use crate::store::Store;
 pub const CLASS: &str = "DeepWorkTray";
 /// Sent by a second copy of the app: show the window.
 pub const SHOW: u32 = WM_APP + 2;
+/// Sent by the installer (`windows/deepwork.iss`) before it replaces or
+/// removes the app: quit properly, which turns notifications back on.
+const QUIT: u32 = WM_APP + 3;
 /// The icon's clicks.
 const CALLBACK: u32 = WM_APP + 1;
 /// Explorer (re)started: the icon has to be added again.
@@ -375,6 +378,14 @@ impl Tray {
             }
             SHOW => {
                 self.act(Action::Open(None));
+                true
+            }
+            QUIT => {
+                glib::idle_add_local_once(|| {
+                    if let Some(app) = gtk::gio::Application::default() {
+                        app.quit();
+                    }
+                });
                 true
             }
             WM_CLOSE => {
