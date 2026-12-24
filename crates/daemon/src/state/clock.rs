@@ -1,8 +1,10 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    Block, COOLDOWN_CLAIM_WINDOW, CompiledSchedule, EXIT_COOLDOWN_GRACE, TimeZone, minute_of_week,
-    minute_of_week_in, pin_zone, system_zone, today_key, today_key_in, zones_differ,
+    Block, BlockConfig, BlockRuntime, COOLDOWN_CLAIM_WINDOW, CompiledSchedule, EXIT_COOLDOWN_GRACE,
+    TimeZone, minute_of_week, minute_of_week_in, pin_zone, system_zone, today_key, today_key_in,
+    zones_differ,
 };
 
 use super::warnings::WarningKind;
@@ -119,14 +121,10 @@ impl Daemon {
                 config_changed = true;
             }
         }
-        let active_scheduled_freeze_rem = self
-            .scheduled_freeze_window_at(real_now, jump.real_now_mow)
-            .map(|(_, end)| end - real_now)
-            .filter(|&rem| rem > 0.0);
+        let active_scheduled_freeze_rem =
+            self.scheduled_freeze_remaining(real_now, jump.real_now_mow);
         self.shift_daemon_timers_for_clock_jump(real_now, skew);
-        if let Some(remaining) = active_scheduled_freeze_rem {
-            self.p.frozen_until = self.p.frozen_until.max(now + remaining);
-        }
+        self.preserve_scheduled_freeze(now, active_scheduled_freeze_rem);
         self.runtime_dirty = true;
         if config_changed {
             self.config_dirty = true;
@@ -142,17 +140,26 @@ impl Daemon {
         true
     }
 
-    fn shift_daemon_timers_for_clock_jump(&mut self, real_now: f64, skew: f64) {
-        let shift = |t: &mut f64| {
-            if *t > real_now {
-                *t += skew;
-            }
+    fn scheduled_freeze_remaining(&self, now: f64, mow: f64) -> Option<f64> {
+        self.scheduled_freeze_window_at(now, mow)
+            .map(|(_, end)| end - now)
+            .filter(|&rem| rem > 0.0)
+    }
+
+    fn preserve_scheduled_freeze(&mut self, target_now: f64, remaining: Option<f64>) -> bool {
+        let Some(remaining) = remaining.filter(|&rem| rem > 0.0) else {
+            return false;
         };
+        self.p.frozen_until = self.p.frozen_until.max(target_now + remaining);
+        true
+    }
+
+    fn shift_daemon_timers_for_clock_jump(&mut self, real_now: f64, skew: f64) {
         for (_, next) in self.p.guesses.values_mut() {
-            shift(next);
+            shift_if_after(next, real_now, skew);
         }
         for (_, next) in self.random_backoff.values_mut() {
-            shift(next);
+            shift_if_after(next, real_now, skew);
         }
         for c in self.challenges.values_mut() {
             c.issued_at += skew;
@@ -163,8 +170,8 @@ impl Daemon {
                 *ts += skew;
             }
         }
-        shift(&mut self.p.frozen_until);
-        shift(&mut self.p.freeze_skip_until);
+        shift_if_after(&mut self.p.frozen_until, real_now, skew);
+        shift_if_after(&mut self.p.freeze_skip_until, real_now, skew);
         if self.p.freeze_exit_cooldown_until > 0.0
             && self.p.freeze_exit_cooldown_until + EXIT_COOLDOWN_GRACE > real_now
         {
@@ -176,6 +183,10 @@ impl Daemon {
                 *t += skew;
             }
         }
+        self.shift_warning_keys(skew);
+    }
+
+    fn shift_warning_keys(&mut self, skew: f64) {
         // Break timers shifted by `skew`, so shift deduplication keys for
         // break-end warnings by the same amount to avoid duplicate alerts.
         let skew_sec = skew.round() as i64;
@@ -239,45 +250,19 @@ impl Daemon {
         let old_mow = minute_of_week_in(now, old);
         let compiled_schedules = &self.compiled_schedules;
         for b in &mut self.p.blocks {
-            let old_window = if let Some(compiled) = compiled_schedules.get(&b.id) {
-                b.sched_window_at(now, compiled, old_mow)
-            } else {
-                b.sched_window_in(now, old)
+            let old_window = match compiled_schedules.get(&b.id) {
+                Some(compiled) => b.sched_window_at(now, compiled, old_mow),
+                None => b.sched_window_in(now, old),
             };
-            if let Some((start, end)) = old_window
-                && end > now
-            {
-                if !b.session_active(now) || start < b.rt.session_start {
-                    b.rt.session_start = start;
-                }
-                b.rt.session_until = b.rt.session_until.max(end);
+            if preserve_scheduled_window(b, old_window, now, true) {
                 kept = true;
             }
-            if old_key != new_key
-                && let Some(&old_used) = b.rt.allowance_used.get(&old_key)
-                && old_used > 0.0
-            {
-                let entry = b.rt.allowance_used.entry(new_key.clone()).or_default();
-                if old_used > *entry {
-                    *entry = old_used;
-                    carried = true;
-                }
-            }
-            if old_key != new_key
-                && let Some(&old_used) = b.rt.usage_used.get(&old_key)
-                && old_used > 0.0
-            {
-                let entry = b.rt.usage_used.entry(new_key.clone()).or_default();
-                if old_used > *entry {
-                    *entry = old_used;
-                    carried = true;
-                }
+            if carry_over_block_daily_usage(&mut b.rt, &old_key, &new_key) {
+                carried = true;
             }
         }
-        if let Some((_, end)) = self.scheduled_freeze_window_at(now, old_mow)
-            && end > now
-        {
-            self.p.frozen_until = self.p.frozen_until.max(end);
+        let active_scheduled_freeze_rem = self.scheduled_freeze_remaining(now, old_mow);
+        if self.preserve_scheduled_freeze(now, active_scheduled_freeze_rem) {
             kept = true;
         }
         if kept || carried {
@@ -306,16 +291,146 @@ struct ClockJump {
     new_key: String,
 }
 
+fn shift_if_after(ts: &mut f64, cutoff: f64, skew: f64) {
+    if *ts > cutoff {
+        *ts += skew;
+    }
+}
+
+pub(super) fn carry_over_daily_counter(
+    map: &mut BTreeMap<String, f64>,
+    old_key: &str,
+    new_key: &str,
+) -> bool {
+    if old_key == new_key {
+        return false;
+    }
+    let Some(&old_used) = map.get(old_key) else {
+        return false;
+    };
+    if old_used <= 0.0 {
+        return false;
+    }
+    let entry = map.entry(new_key.to_owned()).or_default();
+    if old_used > *entry {
+        *entry = old_used;
+        true
+    } else {
+        false
+    }
+}
+
+fn carry_over_block_daily_usage(rt: &mut BlockRuntime, old_key: &str, new_key: &str) -> bool {
+    let allowance = carry_over_daily_counter(&mut rt.allowance_used, old_key, new_key);
+    let usage = carry_over_daily_counter(&mut rt.usage_used, old_key, new_key);
+    allowance || usage
+}
+
+pub(super) fn preserve_scheduled_window(
+    b: &mut Block,
+    window: Option<(f64, f64)>,
+    now: f64,
+    pull_start_earlier: bool,
+) -> bool {
+    let Some((start, end)) = window else {
+        return false;
+    };
+    if end <= now {
+        return false;
+    }
+    if !b.session_active(now) || (pull_start_earlier && start < b.rt.session_start) {
+        b.rt.session_start = start;
+    }
+    b.rt.session_until = b.rt.session_until.max(end);
+    true
+}
+
+fn shift_block_runtime_timers(rt: &mut BlockRuntime, real_now: f64, skew: f64) {
+    let BlockRuntime {
+        session_start,
+        session_until,
+        skip_until,
+        schedule_paused_until,
+        session_unlocked_until,
+        settings_unlocked_until,
+        pause_until,
+        break_cooldown_until,
+        cycle_start,
+        undo_grace_until,
+        cooldown_unlock_at,
+        cooldown_unlock_first_ready_at,
+        exit_cooldowns,
+        // Non-timestamp fields or date-keyed maps handled separately:
+        pause_grant: _,
+        pause_key: _,
+        pomodoro_override: _,
+        lock_boot_id: _,
+        protect_boot_id: _,
+        cooldown_unlock_extensions: _,
+        allowance_used: _,
+        usage_used: _,
+    } = rt;
+
+    for ts in [
+        session_until,
+        session_start,
+        skip_until,
+        schedule_paused_until,
+        cycle_start,
+        pause_until,
+        break_cooldown_until,
+        session_unlocked_until,
+        settings_unlocked_until,
+        undo_grace_until,
+    ] {
+        shift_if_after(ts, real_now, skew);
+    }
+
+    if *cooldown_unlock_at > 0.0 && *cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW > real_now {
+        if *cooldown_unlock_first_ready_at <= 0.0 {
+            *cooldown_unlock_first_ready_at = *cooldown_unlock_at;
+        }
+        *cooldown_unlock_at += skew;
+        *cooldown_unlock_first_ready_at += skew;
+    }
+
+    for cd in exit_cooldowns.values_mut() {
+        if cd.until > 0.0 && cd.until + EXIT_COOLDOWN_GRACE > real_now {
+            cd.until += skew;
+            if cd.first_ready_at > 0.0 {
+                cd.first_ready_at += skew;
+            }
+        }
+    }
+}
+
+pub(super) fn shift_block_config_timers(
+    config: &mut Arc<BlockConfig>,
+    real_now: f64,
+    skew: f64,
+) -> bool {
+    let mut config_changed = false;
+    if config.protect_until > real_now {
+        Arc::make_mut(config).protect_until += skew;
+        config_changed = true;
+    }
+    if config.one_off_sessions.iter().any(|s| s[1] > real_now) {
+        for s in &mut Arc::make_mut(config).one_off_sessions {
+            if s[1] > real_now {
+                s[0] += skew;
+                s[1] += skew;
+            }
+        }
+        config_changed = true;
+    }
+    config_changed
+}
+
 fn shift_block_for_clock_jump(
     b: &mut Block,
     compiled: Option<&CompiledSchedule>,
     jump: &ClockJump,
 ) -> bool {
-    let shift = |t: &mut f64| {
-        if *t > jump.real_now {
-            *t += jump.skew;
-        }
-    };
     // Schedules follow the wall clock, so a jump in either direction could
     // move wall time out of an active scheduled window. Keep it running for
     // the time it had left by turning it into a session.
@@ -323,77 +438,13 @@ fn shift_block_for_clock_jump(
         Some(compiled) => b.sched_window_at(jump.real_now, compiled, jump.real_now_mow),
         None => b.sched_window(jump.real_now),
     };
-    shift(&mut b.rt.session_until);
-    shift(&mut b.rt.session_start);
-    shift(&mut b.rt.skip_until);
-    shift(&mut b.rt.schedule_paused_until);
-    shift(&mut b.rt.cycle_start);
-    shift(&mut b.rt.pause_until);
-    shift(&mut b.rt.break_cooldown_until);
-    shift(&mut b.rt.session_unlocked_until);
-    shift(&mut b.rt.settings_unlocked_until);
-    shift(&mut b.rt.undo_grace_until);
-    if b.rt.cooldown_unlock_at > 0.0
-        && b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW > jump.real_now
-    {
-        if b.rt.cooldown_unlock_first_ready_at <= 0.0 {
-            b.rt.cooldown_unlock_first_ready_at = b.rt.cooldown_unlock_at;
-        }
-        b.rt.cooldown_unlock_at += jump.skew;
-        b.rt.cooldown_unlock_first_ready_at += jump.skew;
-    }
-    for cd in b.rt.exit_cooldowns.values_mut() {
-        if cd.until > 0.0 && cd.until + EXIT_COOLDOWN_GRACE > jump.real_now {
-            cd.until += jump.skew;
-            if cd.first_ready_at > 0.0 {
-                cd.first_ready_at += jump.skew;
-            }
-        }
-    }
-    let mut config_changed = false;
-    if b.config.protect_until > jump.real_now {
-        Arc::make_mut(&mut b.config).protect_until += jump.skew;
-        config_changed = true;
-    }
-    if b.config
-        .one_off_sessions
-        .iter()
-        .any(|s| s[1] > jump.real_now)
-    {
-        for s in &mut Arc::make_mut(&mut b.config).one_off_sessions {
-            if s[1] > jump.real_now {
-                s[0] += jump.skew;
-                s[1] += jump.skew;
-            }
-        }
-        config_changed = true;
-    }
-    if let Some((start, end)) = window {
+    shift_block_runtime_timers(&mut b.rt, jump.real_now, jump.skew);
+    let config_changed = shift_block_config_timers(&mut b.config, jump.real_now, jump.skew);
+    let preserved = window.and_then(|(start, end)| {
         let remaining = end - jump.real_now;
-        if remaining > 0.0 {
-            if !b.session_active(jump.now) {
-                b.rt.session_start = jump.now - (jump.real_now - start);
-            }
-            b.rt.session_until = b.rt.session_until.max(jump.now + remaining);
-        }
-    }
-    if jump.old_key != jump.new_key
-        && let Some(&old_used) = b.rt.allowance_used.get(&jump.old_key)
-        && old_used > 0.0
-    {
-        let entry = b.rt.allowance_used.entry(jump.new_key.clone()).or_default();
-        if old_used > *entry {
-            *entry = old_used;
-        }
-    }
-    if jump.old_key != jump.new_key
-        && let Some(&old_used) = b.rt.usage_used.get(&jump.old_key)
-        && old_used > 0.0
-    {
-        let entry = b.rt.usage_used.entry(jump.new_key.clone()).or_default();
-        if old_used > *entry {
-            *entry = old_used;
-        }
-    }
+        (remaining > 0.0).then_some((jump.now - (jump.real_now - start), jump.now + remaining))
+    });
+    preserve_scheduled_window(b, preserved, jump.now, false);
+    carry_over_block_daily_usage(&mut b.rt, &jump.old_key, &jump.new_key);
     config_changed
 }

@@ -1149,3 +1149,263 @@ fn sync_clock_and_zone_and_follow_zone_mark_runtime_dirty() {
 
     pin_zone(system_zone());
 }
+
+#[test]
+fn carry_over_daily_counter_preserves_higher_usage_and_skips_noops() {
+    use std::collections::BTreeMap;
+
+    use super::super::clock::carry_over_daily_counter;
+
+    let mut map = BTreeMap::new();
+    map.insert("2026-01-01".to_string(), 300.0);
+
+    // Same key is a no-op.
+    assert!(!carry_over_daily_counter(
+        &mut map,
+        "2026-01-01",
+        "2026-01-01"
+    ));
+    assert_eq!(map.len(), 1);
+
+    // Missing old key or non-positive usage is a no-op and does not insert new_key.
+    assert!(!carry_over_daily_counter(
+        &mut map,
+        "2026-01-02",
+        "2026-01-03"
+    ));
+    assert!(!map.contains_key("2026-01-03"));
+    map.insert("2026-01-02".to_string(), 0.0);
+    assert!(!carry_over_daily_counter(
+        &mut map,
+        "2026-01-02",
+        "2026-01-03"
+    ));
+    assert!(!map.contains_key("2026-01-03"));
+
+    // Positive usage copies into an absent target key.
+    assert!(carry_over_daily_counter(
+        &mut map,
+        "2026-01-01",
+        "2026-01-03"
+    ));
+    assert_eq!(map["2026-01-03"], 300.0);
+
+    // Lower usage does not overwrite a higher existing target key.
+    map.insert("2026-01-04".to_string(), 500.0);
+    assert!(!carry_over_daily_counter(
+        &mut map,
+        "2026-01-01",
+        "2026-01-04"
+    ));
+    assert_eq!(map["2026-01-04"], 500.0);
+
+    // Higher usage overwrites a lower existing target key.
+    assert!(carry_over_daily_counter(
+        &mut map,
+        "2026-01-04",
+        "2026-01-03"
+    ));
+    assert_eq!(map["2026-01-03"], 500.0);
+}
+
+#[test]
+fn shift_block_config_timers_is_lazy_and_shifts_only_pending_entries() {
+    use super::super::clock::shift_block_config_timers;
+
+    // 1. Neither protect_until nor one_off_sessions after real_now: Arc is not cloned.
+    let original = Arc::new(BlockConfig {
+        protect_until: T - 10.0,
+        one_off_sessions: vec![[T - 600.0, T - 60.0]],
+        ..sites()
+    });
+    let mut cfg = Arc::clone(&original);
+    assert!(!shift_block_config_timers(&mut cfg, T, 3600.0));
+    assert!(
+        Arc::ptr_eq(&cfg, &original),
+        "unchanged config must not trigger Arc::make_mut"
+    );
+
+    // 2. Pending protect_until and mixed past/future one_off_sessions: only future entries shift.
+    let original_mixed = Arc::new(BlockConfig {
+        protect_until: T + 1200.0,
+        one_off_sessions: vec![
+            [T - 600.0, T - 60.0],
+            [T - 30.0, T + 300.0],
+            [T + 600.0, T + 1800.0],
+        ],
+        ..sites()
+    });
+    let mut cfg_mixed = Arc::clone(&original_mixed);
+    assert!(shift_block_config_timers(&mut cfg_mixed, T, 7200.0));
+    assert!(!Arc::ptr_eq(&cfg_mixed, &original_mixed));
+    assert_eq!(cfg_mixed.protect_until, T + 1200.0 + 7200.0);
+    assert_eq!(
+        cfg_mixed.one_off_sessions,
+        vec![
+            [T - 600.0, T - 60.0],
+            [T - 30.0 + 7200.0, T + 300.0 + 7200.0],
+            [T + 600.0 + 7200.0, T + 1800.0 + 7200.0],
+        ]
+    );
+
+    // 3. Through adjust_for_clock_jump, config_dirty / config_version only bump when config shifts.
+    let (mut d_clean, _) = daemon_with(sites(), None);
+    d_clean.config_dirty = false;
+    let ver_before = d_clean.config_version;
+    assert!(d_clean.adjust_for_clock_jump(T + 3601.0, 3601.0, 1.0));
+    assert!(!d_clean.config_dirty);
+    assert_eq!(d_clean.config_version, ver_before);
+
+    let (mut d_dirty, _) = daemon_with(
+        BlockConfig {
+            protect_until: T + 1800.0,
+            ..sites()
+        },
+        None,
+    );
+    d_dirty.config_dirty = false;
+    let ver_before_dirty = d_dirty.config_version;
+    assert!(d_dirty.adjust_for_clock_jump(T + 3601.0, 3601.0, 1.0));
+    assert!(d_dirty.config_dirty);
+    assert!(d_dirty.config_version > ver_before_dirty);
+    assert!((d_dirty.p.blocks[0].config.protect_until - (T + 1800.0 + 3600.0)).abs() < 1e-6);
+}
+
+#[test]
+fn preserve_scheduled_window_respects_session_start_rules_across_zone_and_clock_jump() {
+    use deepwork_core::model::{fixed_zone, pin_zone, utc_offset};
+
+    use super::super::clock::preserve_scheduled_window;
+
+    // 1. Direct helper checks for pull_start_earlier = true vs false.
+    let (mut d, _) = daemon_with(sites(), None);
+    let b = &mut d.p.blocks[0];
+    b.rt.session_start = T - 100.0;
+    b.rt.session_until = T + 600.0;
+
+    // Ended or absent window is a no-op.
+    assert!(!preserve_scheduled_window(b, None, T, true));
+    assert!(!preserve_scheduled_window(b, Some((T - 500.0, T)), T, true));
+    assert_eq!(b.rt.session_start, T - 100.0);
+    assert_eq!(b.rt.session_until, T + 600.0);
+
+    // pull_start_earlier = false keeps active session_start while extending session_until.
+    assert!(preserve_scheduled_window(
+        b,
+        Some((T - 1200.0, T + 1800.0)),
+        T,
+        false
+    ));
+    assert_eq!(b.rt.session_start, T - 100.0);
+    assert_eq!(b.rt.session_until, T + 1800.0);
+
+    // pull_start_earlier = true pulls session_start back to earlier window start.
+    assert!(preserve_scheduled_window(
+        b,
+        Some((T - 1200.0, T + 2400.0)),
+        T,
+        true
+    ));
+    assert_eq!(b.rt.session_start, T - 1200.0);
+    assert_eq!(b.rt.session_until, T + 2400.0);
+
+    // 2. End-to-end difference: zone_changed pulls session_start earlier; clock jump preserves it.
+    let sys = system_zone();
+    let east = fixed_zone(utc_offset(&sys, T) + 5 * 3600);
+    let m_east = minute_of_week_in(T, &east) as u32;
+    assert!(m_east >= 60 && m_east + 60 <= WEEK_MINUTES);
+    let (mut d_zone, _) = daemon_with(
+        BlockConfig {
+            schedule: vec![[m_east - 60, m_east + 60]],
+            schedule_enabled: true,
+            ..sites()
+        },
+        None,
+    );
+    let (sched_start, sched_end) = d_zone.p.blocks[0].sched_window_in(T, &east).unwrap();
+    d_zone.p.blocks[0].rt.session_start = T - 120.0;
+    d_zone.p.blocks[0].rt.session_until = T + 300.0;
+    assert!(sched_start < d_zone.p.blocks[0].rt.session_start);
+    pin_zone(sys.clone());
+    d_zone.zone_changed(&east, T);
+    assert!((d_zone.p.blocks[0].rt.session_start - sched_start).abs() < 1e-6);
+    assert!((d_zone.p.blocks[0].rt.session_until - sched_end).abs() < 1e-6);
+
+    let (mut d_jump, _) = daemon_with(
+        BlockConfig {
+            schedule: window_around_t(),
+            schedule_enabled: true,
+            ..sites()
+        },
+        None,
+    );
+    let (jump_sched_start, jump_sched_end) = d_jump.p.blocks[0].sched_window(T).unwrap();
+    d_jump.p.blocks[0].rt.session_start = T - 120.0;
+    d_jump.p.blocks[0].rt.session_until = T + 300.0;
+    assert!(jump_sched_start < d_jump.p.blocks[0].rt.session_start);
+    let skew = 3600.0;
+    let jumped = T + skew + 1.0;
+    assert!(d_jump.adjust_for_clock_jump(jumped, skew + 1.0, 1.0));
+    // Active session_start is NOT replaced by the scheduled window's start (only session_until extends).
+    assert!((d_jump.p.blocks[0].rt.session_start - (T - 120.0)).abs() < 1e-6);
+    let expected_until = jumped + (jump_sched_end - (T + 1.0));
+    assert!((d_jump.p.blocks[0].rt.session_until - expected_until).abs() < 1e-6);
+
+    pin_zone(system_zone());
+}
+
+#[test]
+fn scheduled_freeze_preserved_across_zone_change_and_clock_jump() {
+    use deepwork_core::model::{fixed_zone, pin_zone, utc_offset};
+
+    let sys = system_zone();
+    let east = fixed_zone(utc_offset(&sys, T) + 5 * 3600);
+    let m_east = minute_of_week_in(T, &east) as u32;
+    assert!(m_east >= 60 && m_east + 60 <= WEEK_MINUTES);
+
+    // 1. Time zone change preserves active scheduled freeze remaining time.
+    let mut d_zone = Daemon::new(
+        Persisted {
+            settings: Settings {
+                freeze_schedule: vec![[m_east - 60, m_east + 60]],
+                freeze_schedule_enabled: true,
+                ..Settings::default()
+            },
+            ..Persisted::default()
+        },
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    let (_, east_end) = d_zone
+        .scheduled_freeze_window_at(T, minute_of_week_in(T, &east))
+        .unwrap();
+    pin_zone(sys.clone());
+    d_zone.zone_changed(&east, T);
+    assert!((d_zone.p.frozen_until - east_end).abs() < 1e-6);
+    assert!(d_zone.runtime_dirty);
+    assert!(d_zone.events.iter().any(|e| e.title.contains("Time zone")));
+
+    // 2. Clock jump computes active scheduled freeze before shifting freeze_skip_until.
+    let mut d_jump = Daemon::new(
+        Persisted {
+            settings: Settings {
+                freeze_schedule: window_around_t(),
+                freeze_schedule_enabled: true,
+                ..Settings::default()
+            },
+            ..Persisted::default()
+        },
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    let (_, sched_end) = d_jump
+        .scheduled_freeze_window_at(T, deepwork_core::model::minute_of_week(T))
+        .unwrap();
+    let skew = 3.0 * 3600.0;
+    let jumped = T + skew + 1.0;
+    assert!(d_jump.adjust_for_clock_jump(jumped, skew + 1.0, 1.0));
+    let expected_until = jumped + (sched_end - (T + 1.0));
+    assert!((d_jump.p.frozen_until - expected_until).abs() < 1e-6);
+
+    pin_zone(system_zone());
+}
