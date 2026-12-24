@@ -820,6 +820,32 @@ pub struct DayStats {
     pub blocks: BTreeMap<String, BlockDayStats>,
 }
 
+impl DayStats {
+    /// Project per-block statistics for `block_id` into a [`DayStats`] view.
+    ///
+    /// Returns [`DayStats::default`] if `block_id` is not present in
+    /// [`DayStats::blocks`]. When `retain_block` is `true`, the returned
+    /// [`DayStats::blocks`] contains a single entry for `block_id`; when
+    /// `false`, `blocks` is left empty.
+    pub fn project_block(&self, block_id: &str, retain_block: bool) -> Self {
+        let Some(b) = self.blocks.get(block_id) else {
+            return Self::default();
+        };
+        let mut blocks = BTreeMap::new();
+        if retain_block {
+            blocks.insert(block_id.to_string(), b.clone());
+        }
+        Self {
+            focus_seconds: b.focus_seconds,
+            blocked_apps: b.blocked_apps,
+            apps: b.apps.clone(),
+            blocked_websites: b.blocked_websites,
+            websites: b.websites.clone(),
+            blocks,
+        }
+    }
+}
+
 /// date (YYYY-MM-DD) -> stats
 pub type Stats = BTreeMap<String, DayStats>;
 
@@ -1151,5 +1177,54 @@ mod tests {
             }
         );
         assert_eq!(b.cooldown_phase(extended_claim_until), CooldownPhase::Idle);
+    }
+
+    #[test]
+    fn day_stats_project_block_copies_fields_and_respects_retain_block() {
+        let b1 = BlockDayStats {
+            focus_seconds: 1200.0,
+            blocked_apps: 3,
+            apps: BTreeMap::from([("steam".into(), 2), ("discord".into(), 1)]),
+            blocked_websites: 5,
+            websites: BTreeMap::from([("reddit.com".into(), 5)]),
+        };
+        let b2 = BlockDayStats {
+            focus_seconds: 600.0,
+            blocked_apps: 1,
+            apps: BTreeMap::from([("slack".into(), 1)]),
+            blocked_websites: 2,
+            websites: BTreeMap::from([("x.com".into(), 2)]),
+        };
+        let day = DayStats {
+            focus_seconds: 1800.0,
+            blocked_apps: 4,
+            apps: BTreeMap::from([
+                ("discord".into(), 1),
+                ("slack".into(), 1),
+                ("steam".into(), 2),
+            ]),
+            blocked_websites: 7,
+            websites: BTreeMap::from([("reddit.com".into(), 5), ("x.com".into(), 2)]),
+            blocks: BTreeMap::from([("b1".into(), b1.clone()), ("b2".into(), b2)]),
+        };
+
+        let retained = day.project_block("b1", true);
+        assert_eq!(retained.focus_seconds, 1200.0);
+        assert_eq!(retained.blocked_apps, 3);
+        assert_eq!(retained.apps, b1.apps);
+        assert_eq!(retained.blocked_websites, 5);
+        assert_eq!(retained.websites, b1.websites);
+        assert_eq!(retained.blocks, BTreeMap::from([("b1".into(), b1.clone())]));
+
+        let stripped = day.project_block("b1", false);
+        assert_eq!(stripped.focus_seconds, 1200.0);
+        assert_eq!(stripped.blocked_apps, 3);
+        assert_eq!(stripped.apps, b1.apps);
+        assert_eq!(stripped.blocked_websites, 5);
+        assert_eq!(stripped.websites, b1.websites);
+        assert!(stripped.blocks.is_empty());
+
+        assert_eq!(day.project_block("missing", true), DayStats::default());
+        assert_eq!(day.project_block("missing", false), DayStats::default());
     }
 }
