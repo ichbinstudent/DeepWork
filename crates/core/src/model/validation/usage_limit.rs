@@ -1,12 +1,9 @@
-use std::collections::HashSet;
+use std::ops::ControlFlow;
 
-use crate::model::{AppMode, BlockConfig, CustomList, HARDCORE_LIST, LockKind, WebsiteMode};
+use crate::model::{AppMode, BlockConfig, CustomList};
 use crate::protocol::Capabilities;
 
-use super::website::{
-    domain_matches_set, is_bare_domain_rule, is_path_or_wildcard_rule, website_rule_covered_by,
-    website_rule_host,
-};
+use super::website::is_bare_domain_rule;
 
 /// Rule-level classification of what a block can and cannot meter for a daily
 /// usage limit on the current platform.
@@ -101,49 +98,28 @@ impl UsageLimitMeterability {
             ));
         }
 
-        if self.has_unmetered_bare_domains()
-            && !self.has_path_or_wildcard_rules
-            && !self.has_window_title_rules
-            && !self.has_unmetered_apps()
-        {
-            return Some(format!(
+        let reason = match (
+            self.has_unmetered_bare_domains(),
+            self.has_unmetered_apps(),
+            self.has_path_or_wildcard_rules,
+            self.has_window_title_rules,
+        ) {
+            (true, false, false, false) => format!(
                 "Automatic website usage limits aren't available on {os} yet. Add {add_hint} to turn on a daily usage limit."
-            ));
-        }
-
-        if self.has_unmetered_apps()
-            && !self.has_path_or_wildcard_rules
-            && !self.has_window_title_rules
-            && !self.has_unmetered_bare_domains()
-        {
-            return Some(format!(
-                "Automatic app usage limits aren't available on {os} yet. Add {add_hint} to turn on a daily usage limit."
-            ));
-        }
-
-        let mut sentences = Vec::new();
-        match (self.has_path_or_wildcard_rules, self.has_window_title_rules) {
-            (true, true) => sentences.push(
-                "URL path, wildcard, and window title rules don't support usage metering."
-                    .to_string(),
             ),
-            (true, false) => sentences
-                .push("URL path and wildcard rules don't support usage metering.".to_string()),
-            (false, true) => {
-                sentences.push("Window title rules don't support usage metering.".to_string())
-            }
-            (false, false) => {}
-        }
-        if self.has_unmetered_bare_domains() {
-            sentences.push(format!(
-                "Website usage metering isn't available on {os} yet."
-            ));
-        }
-        if self.has_unmetered_apps() {
-            sentences.push(format!("App usage metering isn't available on {os} yet."));
-        }
-        sentences.push(format!("Add {add_hint} to turn on a daily usage limit."));
-        Some(sentences.join(" "))
+            (false, true, false, false) => format!(
+                "Automatic app usage limits aren't available on {os} yet. Add {add_hint} to turn on a daily usage limit."
+            ),
+            (unmetered_web, unmetered_app, path, title) => build_combined_unsupported_reason(
+                os,
+                add_hint,
+                unmetered_web,
+                unmetered_app,
+                path,
+                title,
+            ),
+        };
+        Some(reason)
     }
 
     /// Plain-language inline notice when a block mixes meterable and unmetered
@@ -177,6 +153,39 @@ impl UsageLimitMeterability {
             "{metered} count toward the daily limit. {unmetered_text} aren't metered and activate only after the limit is reached."
         ))
     }
+}
+
+fn build_combined_unsupported_reason(
+    os: &str,
+    add_hint: &str,
+    unmetered_web: bool,
+    unmetered_app: bool,
+    path: bool,
+    title: bool,
+) -> String {
+    let mut sentences = Vec::new();
+    match (path, title) {
+        (true, true) => sentences.push(
+            "URL path, wildcard, and window title rules don't support usage metering.".to_string(),
+        ),
+        (true, false) => {
+            sentences.push("URL path and wildcard rules don't support usage metering.".to_string())
+        }
+        (false, true) => {
+            sentences.push("Window title rules don't support usage metering.".to_string())
+        }
+        (false, false) => {}
+    }
+    if unmetered_web {
+        sentences.push(format!(
+            "Website usage metering isn't available on {os} yet."
+        ));
+    }
+    if unmetered_app {
+        sentences.push(format!("App usage metering isn't available on {os} yet."));
+    }
+    sentences.push(format!("Add {add_hint} to turn on a daily usage limit."));
+    sentences.join(" ")
 }
 
 fn join_list(items: &[String]) -> String {
@@ -225,92 +234,18 @@ pub fn classify_usage_limit_meterability(
     let mut has_bare_domain_rules = cfg.allowed_websites().is_some();
     let mut has_path_or_wildcard_rules = false;
 
-    let use_exceptions =
-        cfg.website_mode == WebsiteMode::Block && !cfg.website_exceptions.is_empty();
-    let bare_exceptions: HashSet<&str> = if use_exceptions {
-        cfg.website_exceptions
-            .iter()
-            .filter(|w| is_bare_domain_rule(w))
-            .map(String::as_str)
-            .collect()
-    } else {
-        HashSet::new()
-    };
-    let path_exceptions: Vec<&str> = if use_exceptions {
-        cfg.website_exceptions
-            .iter()
-            .filter(|w| is_path_or_wildcard_rule(w))
-            .map(String::as_str)
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let mut classify_site = |site: &str, apply_exceptions: bool| -> bool {
-        if apply_exceptions {
-            if domain_matches_set(website_rule_host(site), &bare_exceptions) {
-                return false;
-            }
-            if is_path_or_wildcard_rule(site)
-                && path_exceptions
-                    .iter()
-                    .any(|ex| website_rule_covered_by(site, ex))
-            {
-                return false;
-            }
-        }
+    let _ = cfg.try_visit_effective_websites_tagged(custom_lists, |site, _| {
         if is_bare_domain_rule(site) {
             has_bare_domain_rules = true;
         } else {
             has_path_or_wildcard_rules = true;
         }
-        has_bare_domain_rules && has_path_or_wildcard_rules
-    };
-
-    let mut done = false;
-    if !done && cfg.website_mode == WebsiteMode::Block {
-        for site in &cfg.websites {
-            if classify_site(site, use_exceptions) {
-                done = true;
-                break;
-            }
+        if has_bare_domain_rules && has_path_or_wildcard_rules {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
-    }
-    if !done {
-        'lists: for l in &effective_lists {
-            let apply_exc =
-                use_exceptions && !(cfg.lock == LockKind::Hardcore && l.id == HARDCORE_LIST);
-            for &site in l.websites {
-                if classify_site(site, apply_exc) {
-                    done = true;
-                    break 'lists;
-                }
-            }
-        }
-    }
-    if !done && !custom_lists.is_empty() {
-        'custom: for id in &cfg.lists {
-            if let Some(cl) = custom_lists.iter().find(|c| c.id == *id) {
-                for site in &cl.websites {
-                    if classify_site(site, use_exceptions) {
-                        done = true;
-                        break 'custom;
-                    }
-                }
-            }
-        }
-    }
-    if !done
-        && use_exceptions
-        && cfg.lock == LockKind::Hardcore
-        && let Some(hc) = crate::lists::get(HARDCORE_LIST)
-    {
-        for &site in hc.websites {
-            if classify_site(site, false) {
-                break;
-            }
-        }
-    }
+    });
 
     UsageLimitMeterability {
         platform_supports_apps,
