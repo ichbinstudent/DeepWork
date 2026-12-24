@@ -14,7 +14,7 @@ use gtk::{gdk, glib};
 
 use super::{Editor, group};
 use crate::a11y;
-use crate::util::{FormError, decorative_icon, text_button};
+use crate::util::{FormError, decorative_icon, present_alert_dialog_with_focus, text_button};
 
 /// Returns true when saving should prompt for Hardcore confirmation.
 pub(crate) fn needs_hardcore_confirm(lock: LockKind, original_lock: LockKind) -> bool {
@@ -48,14 +48,13 @@ pub(super) fn confirm_hardcore(ed: &Rc<Editor>, on_confirm: impl FnOnce() + 'sta
     d.set_default_response(Some("cancel"));
     d.set_close_response("cancel");
     let on_confirm = Cell::new(Some(on_confirm));
-    d.connect_response(None, move |_, r| {
+    present_alert_dialog_with_focus(&d, &ed.ctx.window, &[], move |r| {
         if r == "hardcore"
             && let Some(confirm) = on_confirm.take()
         {
             confirm();
         }
     });
-    d.present(Some(&ed.ctx.window));
 }
 
 fn end_of_day(date: &glib::DateTime) -> f64 {

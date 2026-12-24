@@ -1429,3 +1429,66 @@ fn schedule_menu_focus_survives_rebuild_listbox_when_closed_and_open_gtk() {
         pump_events();
     });
 }
+
+#[test]
+fn search_empty_exposes_status_role_and_announces_once_per_transition() {
+    use adw::prelude::*;
+
+    if !crate::util::tests::has_display() {
+        return;
+    }
+    crate::util::tests::run_on_gtk_thread(|| {
+        let search = super::search::SearchController::new();
+        assert_eq!(
+            search.search_empty.accessible_role(),
+            gtk::AccessibleRole::Status
+        );
+
+        let win = adw::Window::builder()
+            .default_width(480)
+            .default_height(320)
+            .content(&search.search_empty)
+            .build();
+        win.present();
+        crate::util::tests::pump_events();
+
+        // Transitioning into empty state records one polite announcement on search_empty.
+        let first = crate::announce::capture_announcements(|| {
+            search.sync_empty_state(true, "nonexistent", &[]);
+        });
+        assert!(search.search_empty.is_visible());
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            first[0].widget,
+            search.search_empty.clone().upcast::<gtk::Widget>()
+        );
+        assert_eq!(
+            first[0].priority,
+            gtk::AccessibleAnnouncementPriority::Medium
+        );
+        assert!(first[0].message.contains("nonexistent"));
+
+        // Repeated empty syncs (e.g. further typing or 1-second polls) do not spam announcements.
+        let repeat = crate::announce::capture_announcements(|| {
+            search.sync_empty_state(true, "nonexistent2", &[]);
+        });
+        assert!(repeat.is_empty());
+
+        // Leaving empty state does not emit an empty announcement.
+        let cleared = crate::announce::capture_announcements(|| {
+            search.sync_empty_state(false, "", &[]);
+        });
+        assert!(!search.search_empty.is_visible());
+        assert!(cleared.is_empty());
+
+        // Re-entering empty state announces once again.
+        let again = crate::announce::capture_announcements(|| {
+            search.sync_empty_state(true, "other", &[]);
+        });
+        assert_eq!(again.len(), 1);
+        assert!(again[0].message.contains("other"));
+
+        win.close();
+        crate::util::tests::pump_events();
+    });
+}

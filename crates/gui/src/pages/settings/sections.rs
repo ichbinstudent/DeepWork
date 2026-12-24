@@ -9,7 +9,7 @@ use deepwork_core::diagnostics::{
 use gtk::{gio, glib};
 
 use crate::backup;
-use crate::util::{action_button_row, decorative_icon};
+use crate::util::{AsyncFocusGuard, action_button_row, decorative_icon, has_focus_within};
 use crate::window::Ctx;
 
 use super::display::LIMITS;
@@ -88,7 +88,57 @@ fn text_report_filters() -> gio::ListStore {
     filters
 }
 
+pub(super) fn run_diagnostic_report_export(
+    ctx: &Rc<Ctx>,
+    trigger: &gtk::Button,
+    file: gio::File,
+    focus_guard: AsyncFocusGuard,
+    collect_logs: impl FnOnce() -> String + Send + 'static,
+) {
+    let status = ctx.store.status().map(|s| (*s).clone());
+    let caps = ctx.store.capabilities();
+    let err = ctx.store.error();
+    let (tx, rx) = async_channel::bounded::<String>(1);
+    trigger.set_sensitive(false);
+    std::thread::spawn(move || {
+        let logs = collect_logs();
+        let report = format_diagnostic_report(
+            status.as_ref(),
+            &caps,
+            err.as_ref(),
+            deepwork_core::VERSION,
+            Some(&logs),
+        );
+        let _ = tx.send_blocking(report);
+    });
+    let ctx2 = ctx.clone();
+    let trigger2 = trigger.clone();
+    glib::spawn_future_local(async move {
+        let report = rx.recv().await;
+        trigger2.set_sensitive(true);
+        focus_guard.restore();
+        let Ok(report) = report else { return };
+        let bytes = format!("{report}\n").into_bytes();
+        if let Err(e) = file.replace_contents(
+            &bytes,
+            None,
+            false,
+            gio::FileCreateFlags::REPLACE_DESTINATION,
+            gio::Cancellable::NONE,
+        ) {
+            ctx2.toast_error(&format!("Couldn't save diagnostic report: {e}"));
+            return;
+        }
+        let name = file
+            .basename()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "deepwork-diagnostics.txt".into());
+        ctx2.toast(&format!("Saved diagnostic report to {name}"));
+    });
+}
+
 fn save_diagnostic_report_dialog(ctx: &Rc<Ctx>, trigger: &gtk::Button) {
+    let dialog_focus_guard = AsyncFocusGuard::capture(trigger);
     let dialog = gtk::FileDialog::builder()
         .title("Save Diagnostic Report")
         .modal(true)
@@ -102,45 +152,12 @@ fn save_diagnostic_report_dialog(ctx: &Rc<Ctx>, trigger: &gtk::Button) {
         gio::Cancellable::NONE,
         move |res| {
             let Ok(file) = res else { return };
-            let status = ctx.store.status().map(|s| (*s).clone());
-            let caps = ctx.store.capabilities();
-            let err = ctx.store.error();
-            let (tx, rx) = async_channel::bounded::<String>(1);
-            trigger.set_sensitive(false);
-            std::thread::spawn(move || {
-                let logs = collect_recent_logs();
-                let report = format_diagnostic_report(
-                    status.as_ref(),
-                    &caps,
-                    err.as_ref(),
-                    deepwork_core::VERSION,
-                    Some(&logs),
-                );
-                let _ = tx.send_blocking(report);
-            });
-            let ctx2 = ctx.clone();
-            let trigger2 = trigger.clone();
-            glib::spawn_future_local(async move {
-                let report = rx.recv().await;
-                trigger2.set_sensitive(true);
-                let Ok(report) = report else { return };
-                let bytes = format!("{report}\n").into_bytes();
-                if let Err(e) = file.replace_contents(
-                    &bytes,
-                    None,
-                    false,
-                    gio::FileCreateFlags::REPLACE_DESTINATION,
-                    gio::Cancellable::NONE,
-                ) {
-                    ctx2.toast_error(&format!("Couldn't save diagnostic report: {e}"));
-                    return;
-                }
-                let name = file
-                    .basename()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "deepwork-diagnostics.txt".into());
-                ctx2.toast(&format!("Saved diagnostic report to {name}"));
-            });
+            let focus_guard = if has_focus_within(&trigger) {
+                AsyncFocusGuard::capture(&trigger)
+            } else {
+                dialog_focus_guard.clone()
+            };
+            run_diagnostic_report_export(&ctx, &trigger, file, focus_guard, collect_recent_logs);
         },
     );
 }
