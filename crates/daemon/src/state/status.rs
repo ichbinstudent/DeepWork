@@ -49,10 +49,14 @@ impl Daemon {
         } else {
             0.0
         };
-        let next_sched_start = match self.compiled_schedules.get(&b.id) {
-            Some(compiled) => b.next_sched_start_at(now, compiled, mow, zone),
-            None => b.next_sched_start_in(now, zone),
+        let next_weekly_start = match self.compiled_schedules.get(&b.id) {
+            Some(compiled) => b.next_weekly_sched_start_at(now, compiled, mow, zone),
+            None => b.next_weekly_sched_start_in(now, zone),
         };
+        let next_sched_start = [next_weekly_start, b.next_one_off_start(now)]
+            .into_iter()
+            .flatten()
+            .min_by(f64::total_cmp);
         let upcoming_sessions = b.upcoming_one_off_sessions(now);
         BlockStatusWire {
             id: &b.id,
@@ -75,6 +79,7 @@ impl Daemon {
             window_end: window.map(|w| w.1),
             schedule_paused_until,
             next_sched_start,
+            next_weekly_start,
             upcoming_sessions,
             pause_until: if paused { b.rt.pause_until } else { 0.0 },
             break_cooldown_until: effective_break_cooldown_until(b, now),
@@ -211,6 +216,8 @@ pub(super) struct BlockStatusWire<'a> {
     schedule_paused_until: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     next_sched_start: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_weekly_start: Option<f64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     upcoming_sessions: Vec<[f64; 2]>,
     pause_until: f64,
@@ -289,6 +296,7 @@ impl From<BlockStatusWire<'_>> for BlockStatus {
             window_end,
             schedule_paused_until,
             next_sched_start,
+            next_weekly_start,
             upcoming_sessions,
             pause_until,
             break_cooldown_until,
@@ -326,6 +334,7 @@ impl From<BlockStatusWire<'_>> for BlockStatus {
             window_end,
             schedule_paused_until,
             next_sched_start,
+            next_weekly_start,
             upcoming_sessions,
             pause_until,
             break_cooldown_until,

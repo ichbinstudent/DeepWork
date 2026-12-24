@@ -367,6 +367,10 @@ pub struct BlockStatus {
     /// respecting any active schedule pause or skip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_sched_start: Option<f64>,
+    /// Like `next_sched_start`, but only for the weekly schedule: the start that
+    /// skipping or pausing the schedule is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_weekly_start: Option<f64>,
     /// Upcoming one-off scheduled sessions `[start_ts, end_ts]` (`start_ts > now`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upcoming_sessions: Vec<[f64; 2]>,

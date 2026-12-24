@@ -145,23 +145,23 @@ impl UsageLimitMeterability {
         };
         let mut unmetered: Vec<String> = Vec::new();
         if self.has_unmetered_bare_domains() {
-            unmetered.push(format!("websites (not metered on {os})"));
+            unmetered.push(format!("websites (on {os})"));
         }
         if self.has_unmetered_apps() {
-            unmetered.push(format!("apps (not metered on {os})"));
+            unmetered.push(format!("apps (on {os})"));
         }
         if self.has_path_or_wildcard_rules {
             unmetered.push("URL path and wildcard rules".to_string());
         }
         if self.has_url_pattern_rules {
-            unmetered.push("URL pattern rules (enforced via the browser extension)".to_string());
+            unmetered.push("URL pattern rules".to_string());
         }
         if self.has_window_title_rules {
             unmetered.push("window title rules".to_string());
         }
         let unmetered_text = capitalize_first(&join_list(&unmetered));
         Some(format!(
-            "{metered} count toward the daily limit. {unmetered_text} aren't metered and activate only after the limit is reached."
+            "{metered} count toward the daily limit. {unmetered_text} can't be timed, so they're blocked only once the limit is reached."
         ))
     }
 }

@@ -557,7 +557,7 @@ pub(super) fn confirm_blocks_action_with_cooldown(
     let desc = gtk::Label::builder()
         .label(&spec.description)
         .wrap(true)
-        .xalign(0.0)
+        .justify(gtk::Justification::Center)
         .build();
     content.append(&desc);
 
@@ -570,6 +570,7 @@ pub(super) fn confirm_blocks_action_with_cooldown(
     let detail = gtk::Label::builder()
         .label("Waiting for the service…")
         .wrap(true)
+        .justify(gtk::Justification::Center)
         .css_classes(["muted-text"])
         .build();
     let timer_box = exit_cooldown_status_box();

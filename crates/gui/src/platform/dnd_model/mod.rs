@@ -7,9 +7,9 @@ use crate::prefs::DndPrefs;
 
 /// Default message shown when automatic OS Do Not Disturb is unavailable on the current desktop.
 #[cfg_attr(windows, allow(dead_code))]
-pub const UNSUPPORTED_DND_DETAIL: &str = "Automatic Do Not Disturb is not supported on this \
-    desktop environment. You can use Automation hooks below to toggle notifications with a \
-    custom command.";
+pub const UNSUPPORTED_DND_DETAIL: &str = "Automatic Do Not Disturb isn't supported on this \
+    desktop. You can turn notifications off and on with your own commands in Settings, \
+    Advanced, Automation hooks.";
 
 /// Which native OS notification suppression backend is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

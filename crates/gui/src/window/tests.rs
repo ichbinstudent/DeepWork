@@ -1005,7 +1005,7 @@ fn editor_schedule_spinbutton_a11y_and_pause_label() {
                 spins.push(spin.clone());
             }
             if let Some(lbl) = w.downcast_ref::<gtk::Label>()
-                && lbl.label().contains("24-hour HH:MM")
+                && lbl.label().contains("24-hour times")
             {
                 format_hint = Some(lbl.clone());
             }
@@ -1016,7 +1016,7 @@ fn editor_schedule_spinbutton_a11y_and_pause_label() {
         assert_eq!(spins.len(), 2);
         let start_spin = &spins[0];
         let end_spin = &spins[1];
-        let format_hint = format_hint.expect("visible 24-hour HH:MM format hint label");
+        let format_hint = format_hint.expect("visible 24-hour time hint label");
         assert!(format_hint.get_visible());
 
         crate::util::tests::assert_accessible_value_text(start_spin, "09:00");
@@ -4054,12 +4054,12 @@ fn editor_choose_app_refreshes_usage_limit_controls_incrementally() {
             walk_widgets(usage_group.upcast_ref(), &mut |w| {
                 if usage_switch.is_none()
                     && let Some(sw) = w.downcast_ref::<adw::SwitchRow>()
-                    && sw.title() == "Daily usage limit"
+                    && sw.title() == "Block after a usage limit"
                 {
                     usage_switch = Some(sw.clone());
                 } else if usage_minutes.is_none()
                     && let Some(sp) = w.downcast_ref::<adw::SpinRow>()
-                    && sp.title() == "Daily limit (minutes)"
+                    && sp.title() == "Allowed time (minutes)"
                 {
                     usage_minutes = Some(sp.clone());
                 } else if usage_period.is_none()
@@ -4077,8 +4077,8 @@ fn editor_choose_app_refreshes_usage_limit_controls_incrementally() {
                 }
             });
             (
-                usage_switch.expect("Daily usage limit switch"),
-                usage_minutes.expect("Daily limit (minutes) spinner"),
+                usage_switch.expect("usage limit switch"),
+                usage_minutes.expect("allowed time spinner"),
                 usage_period.expect("Reset period selector"),
                 usage_notice.expect("usage notice row"),
             )
@@ -4867,15 +4867,15 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
         collect_widgets_by_type(usage_group.upcast_ref(), &mut usage_switches);
         let usage_switch = usage_switches
             .into_iter()
-            .find(|s| s.title() == "Daily usage limit")
-            .expect("Daily usage limit switch exists");
+            .find(|s| s.title() == "Block after a usage limit")
+            .expect("usage limit switch exists");
         let mut usage_rows: Vec<adw::ActionRow> = Vec::new();
         collect_widgets_by_type(usage_group.upcast_ref(), &mut usage_rows);
         let usage_notice = usage_rows
             .into_iter()
             .find(|r| {
                 r.upcast_ref::<gtk::Widget>() != usage_switch.upcast_ref::<gtk::Widget>()
-                    && r.title() != "Daily limit (minutes)"
+                    && r.title() != "Allowed time (minutes)"
             })
             .expect("usage notice row exists");
 
@@ -4922,7 +4922,7 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
         assert!(is_visible(usage_notice.upcast_ref()));
         assert!(usage_notice.subtitle().is_some_and(|s| {
             s.contains("Whole websites count toward the daily limit")
-                && s.contains("activate only after the limit is reached")
+                && s.contains("blocked only once the limit is reached")
         }));
 
         // Enable toggle, then remove bare domain -> toggle automatically turns off and disables.

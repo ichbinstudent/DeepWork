@@ -151,7 +151,7 @@ fn schedule_paused_pill_and_idle_summary() {
     assert_eq!(schedule_paused_pill_text(&b, now), None);
 
     b.schedule_paused_until = now + 7200.0;
-    b.next_sched_start = Some(now + 10_800.0);
+    b.next_weekly_start = Some(now + 10_800.0);
     let pill_text = schedule_paused_pill_text(&b, now).expect("paused pill");
     assert!(pill_text.starts_with("Paused until "), "got: {pill_text}");
 
@@ -394,4 +394,15 @@ fn short_duration_leaves_out_zero_units() {
     assert_eq!(short(3900.0), "1h 5m");
     assert_eq!(short(2.0 * 86_400.0), "2d");
     assert_eq!(short(2.0 * 86_400.0 + 3.0 * 3600.0), "2d 3h");
+}
+
+#[test]
+fn focus_total_counts_in_hours() {
+    assert_eq!(focus_total(-5.0), "0m");
+    assert_eq!(focus_total(59.0), "0m");
+    assert_eq!(focus_total(45.0 * 60.0), "45m");
+    assert_eq!(focus_total(3600.0), "1h");
+    assert_eq!(focus_total(3900.0), "1h 5m");
+    // Two weeks of work are "28h 10m", not "1d 4h".
+    assert_eq!(focus_total(28.0 * 3600.0 + 600.0), "28h 10m");
 }

@@ -11,9 +11,8 @@ use deepwork_core::model::{
 };
 use deepwork_core::protocol::{DayStats, FREEZE_SESSION_BLOCK_ID, SessionRecord, Stats, Status};
 
-use crate::a11y;
 use crate::apps;
-use crate::util::{AsyncFocusGuard, icon_button_labeled, plural, short_duration};
+use crate::util::{AsyncFocusGuard, focus_total, icon_button_labeled, plural};
 use crate::widgets::chart::Bar;
 use crate::window::Ctx;
 
@@ -331,7 +330,7 @@ pub(crate) fn build_focus_table_rows_for_dates(
                     weekday_for_date_key(key).into()
                 },
                 date_key: key.clone(),
-                duration: short_duration(focus_seconds),
+                duration: focus_total(focus_seconds),
                 blocked_websites,
             }
         })
@@ -599,12 +598,6 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     header.pack_end(&export);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 24);
-
-    let heading = a11y::heading_label("Statistics", 1, "title-1");
-    heading.set_xalign(0.0);
-    heading.set_wrap(true);
-    heading.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-    content.append(&heading);
 
     let filter_bar = FilterBarSection::new(ctx, deepwork_core::now());
     let summary_tiles = SummaryTilesSection::new(ctx);

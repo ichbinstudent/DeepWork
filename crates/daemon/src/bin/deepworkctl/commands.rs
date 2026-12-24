@@ -401,7 +401,7 @@ pub(crate) fn cmd_skip_next(client: &Client, key: &str) -> Result<(), CliExit> {
     if let Some(a) = after
         && a.schedule_paused_until > t
     {
-        if let Some(next) = a.next_sched_start {
+        if let Some(next) = a.next_weekly_start {
             println!(
                 "Skipped next scheduled window for “{}” (paused until {}, next at {})",
                 b.config.name,

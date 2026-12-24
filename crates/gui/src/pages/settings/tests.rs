@@ -799,7 +799,7 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
         );
         assert_eq!(
             stack.page(&backup_help).title().as_deref(),
-            Some("Backup and Help")
+            Some("Backup & Help")
         );
         assert_eq!(stack.page(&advanced).title().as_deref(), Some("Advanced"));
 
@@ -904,7 +904,7 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
                 limits_row = Some(row.clone());
             }
         });
-        let limits_row = limits_row.expect("Blocking limits ActionRow in Backup and Help");
+        let limits_row = limits_row.expect("Blocking limits ActionRow in Backup & Help");
         assert!(limits_row.is_activatable());
         adw::prelude::ActionRowExt::activate(&limits_row);
         crate::util::tests::pump_events();

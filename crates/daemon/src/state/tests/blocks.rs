@@ -2420,6 +2420,37 @@ fn skip_next_schedule_suppresses_single_window_and_resume_restores_warnings() {
 }
 
 #[test]
+fn status_tells_the_next_weekly_window_from_a_one_off_session() {
+    let weekly = 1_794_398_400.0;
+    let mow = deepwork_core::model::minute_of_week(weekly) as u32;
+    let now = weekly - 3600.0;
+    let one_off = now + 600.0;
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Work".into(),
+            websites: vec!["reddit.com".into()],
+            schedule: vec![[mow, mow + 60]],
+            schedule_enabled: true,
+            one_off_sessions: vec![[one_off, one_off + 600.0]],
+            ..Default::default()
+        },
+        None,
+    );
+    d.tick(now, 1.0, 1.0);
+    let block = &d.status(now).blocks[0];
+    assert_eq!(block.next_sched_start, Some(one_off));
+    assert_eq!(block.next_weekly_start, Some(weekly));
+
+    // Skipping is about the weekly window; the session still starts.
+    let r = d.handle(Request::SkipNextSchedule { id }, now + 1.0);
+    assert!(r.ok, "{:?}", r.error);
+    let block = &d.status(now + 1.0).blocks[0];
+    assert_eq!(block.schedule_paused_until, weekly + 3600.0);
+    assert_eq!(block.next_sched_start, Some(one_off));
+    assert_eq!(block.next_weekly_start, Some(weekly + 7.0 * 86_400.0));
+}
+
+#[test]
 fn schedule_pause_and_skip_enforce_locks_protection_freeze_and_exit_cooldown() {
     let start1 = 1_794_398_400.0;
     let mow = deepwork_core::model::minute_of_week(start1) as u32;

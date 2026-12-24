@@ -43,9 +43,9 @@ fn period_options_for(initial_period: u32) -> (Vec<u32>, Vec<String>, u32) {
 
 fn limit_minutes_subtitle(period_minutes: u32) -> &'static str {
     if period_minutes == DEFAULT_USAGE_LIMIT_PERIOD_MINUTES {
-        "Blocks until midnight once active usage reaches this limit"
+        "After that, it blocks until midnight"
     } else {
-        "Blocks for the rest of the current period once active usage reaches this limit"
+        "After that, it blocks for the rest of the period"
     }
 }
 
@@ -67,24 +67,17 @@ impl UsageLimitControls {
         let initial_period = cfg.effective_usage_limit_period_minutes();
         let (period_values, period_labels, selected_period) = period_options_for(initial_period);
         let usage_subtitle = if can_apps && can_websites {
-            "Automatically block this list after this many minutes of app or website use"
-                .to_string()
+            "Start blocking once you've used these apps and websites for a set time".to_string()
         } else if can_apps {
-            format!(
-                "Automatically block this list after this many minutes of app use on {}",
-                caps.os
-            )
+            "Start blocking once you've used these apps for a set time".to_string()
         } else if can_websites {
-            format!(
-                "Automatically block this list after this many minutes of website use on {}",
-                caps.os
-            )
+            "Start blocking once you've used these websites for a set time".to_string()
         } else {
-            format!("Automatic usage limits aren't available on {} yet", caps.os)
+            format!("Usage limits aren't available on {} yet", caps.os)
         };
 
         let usage_switch = adw::SwitchRow::builder()
-            .title("Daily usage limit")
+            .title("Block after a usage limit")
             .subtitle(&usage_subtitle)
             .use_markup(false)
             .active(usage_active)
@@ -92,7 +85,7 @@ impl UsageLimitControls {
             .build();
 
         let usage_minutes = adw::SpinRow::with_range(1.0, initial_period as f64, 5.0);
-        usage_minutes.set_title("Daily limit (minutes)");
+        usage_minutes.set_title("Allowed time (minutes)");
         usage_minutes.set_subtitle(limit_minutes_subtitle(initial_period));
         usage_minutes.set_value(if cfg.usage_limit_minutes > 0 {
             cfg.usage_limit_minutes.min(initial_period)
@@ -104,7 +97,7 @@ impl UsageLimitControls {
         let label_refs: Vec<&str> = period_labels.iter().map(String::as_str).collect();
         let usage_period = adw::ComboRow::builder()
             .title("Reset period")
-            .subtitle("Fixed local-time window after which the usage quota resets")
+            .subtitle("How often the allowed time starts over")
             .model(&gtk::StringList::new(&label_refs))
             .selected(selected_period)
             .visible(usage_active)

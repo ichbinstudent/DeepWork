@@ -31,8 +31,7 @@ impl ActivitySection {
         let group = adw::PreferencesGroup::builder()
             .title("Activity and focus tracking")
             .description(
-                "Controls how focus statistics and daily usage limits pause when you step away \
-                 or switch windows.",
+                "When statistics and usage limits stop counting, and what counts as a streak.",
             )
             .build();
         let idle_timeout = adw::SpinRow::with_range(0.0, f64::from(MAX_IDLE_TIMEOUT_MINUTES), 1.0);

@@ -149,6 +149,7 @@ pub(crate) struct DashboardBlockKey {
     pub protected: bool,
     pub schedule_paused_until_sec: i64,
     pub next_sched_start_sec: Option<i64>,
+    pub next_weekly_start_sec: Option<i64>,
     pub upcoming_sessions_sec: Vec<(i64, i64)>,
     pub usage_metering: bool,
     pub usage_exhausted: bool,
@@ -187,6 +188,7 @@ impl DashboardBlockKey {
             protected: b.protected,
             schedule_paused_until_sec: active_deadline_sec(b.schedule_paused_until, now),
             next_sched_start_sec: b.next_sched_start.map(|t| t.round() as i64),
+            next_weekly_start_sec: b.next_weekly_start.map(|t| t.round() as i64),
             upcoming_sessions_sec: upcoming_sessions_key(b),
             usage_metering: b.usage_metering,
             usage_exhausted: b.usage_exhausted,
@@ -209,6 +211,7 @@ impl DashboardBlockKey {
             && self.protected == b.protected
             && self.schedule_paused_until_sec == active_deadline_sec(b.schedule_paused_until, now)
             && self.next_sched_start_sec == b.next_sched_start.map(|t| t.round() as i64)
+            && self.next_weekly_start_sec == b.next_weekly_start.map(|t| t.round() as i64)
             && self.upcoming_sessions_sec == upcoming_sessions_key(b)
             && self.usage_metering == b.usage_metering
             && self.usage_exhausted == b.usage_exhausted

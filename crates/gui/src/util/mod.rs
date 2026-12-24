@@ -15,8 +15,8 @@ pub use focus::{
     set_banner_revealed_with_fallback, set_sensitive_with_fallback, set_visible_with_fallback,
 };
 pub use format::{
-    all_apps_but, all_websites_but, badge, glib_escape, idle_block_summary, list_summary,
-    live_line, log_and_format_client_error, log_and_format_export_dialog_error,
+    all_apps_but, all_websites_but, badge, focus_total, glib_escape, idle_block_summary,
+    list_summary, live_line, log_and_format_client_error, log_and_format_export_dialog_error,
     log_and_format_file_read_error, log_and_format_file_save_error,
     log_and_format_json_serialize_error, plural, schedule_paused_pill_text, short_duration,
     usage_quota_label,

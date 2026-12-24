@@ -140,7 +140,7 @@ pub fn action_button_row(
     (row, button)
 }
 
-/// A `gtk::ListBoxRow` whose header (optional prefix + wrapping title/subtitle)
+/// A list row whose header (optional prefix + wrapping title/subtitle)
 /// and trailing action controls live in `adw::WrapBox` containers so pills and
 /// buttons wrap naturally onto additional lines at narrow widths or 200% text
 /// scaling without crushing titles or forcing horizontal overflow.
@@ -206,12 +206,15 @@ impl WrappingActionRow {
         outer.append(&header_box);
         outer.append(&actions);
 
-        let row = gtk::ListBoxRow::builder()
+        // A preferences row, because `adw::PreferencesGroup` puts any other widget
+        // below its list.
+        let row = adw::PreferencesRow::builder()
             .activatable(activatable)
             .selectable(false)
             .focusable(activatable)
             .child(&outer)
-            .build();
+            .build()
+            .upcast::<gtk::ListBoxRow>();
         crate::a11y::set_labelled_by(&row, &[title.upcast_ref()]);
         crate::a11y::set_described_by(&row, &[subtitle.upcast_ref()]);
 

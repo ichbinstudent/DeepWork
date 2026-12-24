@@ -207,14 +207,13 @@ impl Editor {
             ),
             exceptions_group: group(
                 "Website exceptions",
-                "Domains or URL paths excluded from this block's websites and filter lists. \
-                 Subdomains are included; path exceptions apply in supported browsers only, and \
-                 hardcore blocks still block VPNs.",
+                "Left open even if a list or website above would block them. Subdomains are \
+                 included.",
             ),
             url_patterns_group: group(
                 "URL patterns (extension)",
-                "Regex (/pattern/) and host-keyword wildcard (*keyword*) URL rules enforced by \
-                 the companion browser extension. Exceptions override matching URL patterns.",
+                "Block addresses that match a regular expression (/pattern/), and websites with a \
+                 keyword in their name (*keyword*). Needs the DeepWork browser extension.",
             ),
             apps_group: group("Applications", ""),
             window_titles_group: group("Window titles", ""),
@@ -566,19 +565,16 @@ fn open_inner(ctx: &Rc<Ctx>, req: OpenRequest<'_>) {
     let (general, name) = build_general_group(&ed, &cfg);
     prefs.add(&general);
 
-    let block_page = build_block_page_group(&ed, &cfg);
-    prefs.add(&block_page.group);
-
     build_lists_group(&ed);
     prefs.add(&ed.lists_group);
 
     build_website_group(&ed, &caps);
     prefs.add(&ed.sites_group);
     prefs.add(&ed.exceptions_group);
-    build_url_pattern_group(&ed);
-    prefs.add(&ed.url_patterns_group);
     build_app_group(&ed, &caps);
     prefs.add(&ed.apps_group);
+    build_url_pattern_group(&ed);
+    prefs.add(&ed.url_patterns_group);
     build_window_title_group(&ed, &caps);
     prefs.add(&ed.window_titles_group);
 
@@ -591,6 +587,9 @@ fn open_inner(ctx: &Rc<Ctx>, req: OpenRequest<'_>) {
     prefs.add(&lock_group);
 
     prefs.add(&build_breaks_group(&ed));
+
+    let block_page = build_block_page_group(&ed, &cfg);
+    prefs.add(&block_page.group);
     prefs.add(&build_hooks_group(&ed));
 
     if existing.is_some() {

@@ -105,6 +105,16 @@ pub fn short_duration(secs: f64) -> String {
         .replace(" d", "d")
 }
 
+/// Compact total of focus time, always in hours: "45m", "2h 5m", "28h 10m".
+pub fn focus_total(secs: f64) -> String {
+    let minutes = (secs.max(0.0) / 60.0) as u64;
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h {m}m"),
+    }
+}
+
 pub fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -237,7 +247,7 @@ pub fn idle_block_summary(b: &BlockStatus, now: f64) -> String {
     }
     if b.config.schedule_enabled
         && b.schedule_paused_until > now
-        && let Some(next) = b.next_sched_start
+        && let Some(next) = b.next_weekly_start
     {
         s.push_str(&format!(" · Next: {}", format_time(next)));
     } else if b.commitment_locked {

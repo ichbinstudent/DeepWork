@@ -111,12 +111,12 @@ impl DndWidgets {
     fn new(initial: &DndPrefs) -> Rc<Self> {
         let enable_row = adw::SwitchRow::builder()
             .title("Do Not Disturb during focus blocks")
-            .subtitle("Silence desktop notification banners while a focus block is enforcing")
+            .subtitle("Silence notifications while a block is on")
             .active(initial.enabled)
             .build();
         let pause_breaks_row = adw::SwitchRow::builder()
             .title("Pause Do Not Disturb during breaks")
-            .subtitle("Allow desktop notifications again during scheduled or manual breaks")
+            .subtitle("Let notifications through while you take a break")
             .active(initial.pause_during_breaks)
             .build();
         let status_row = adw::ActionRow::builder()
@@ -210,9 +210,8 @@ impl NotificationsSection {
         let group = adw::PreferencesGroup::builder()
             .title("Notifications")
             .description(
-                "Desktop warnings before a scheduled block starts or a break ends, and automatic \
-                 OS Do Not Disturb while focus blocks are enforcing. Enter comma-separated \
-                 warning minutes (for example, 5, 1), or leave empty to turn warnings off.",
+                "Get a warning before a scheduled block starts or a break ends. Separate several \
+                 warnings with commas, such as 5, 1, or leave the field empty to turn them off.",
             )
             .build();
         let warning_row = adw::EntryRow::builder()

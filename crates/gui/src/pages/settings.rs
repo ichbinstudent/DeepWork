@@ -107,7 +107,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     stack.add_titled_with_icon(
         &settings_tab_page(&backup_help_box),
         Some("backup_help"),
-        "Backup and Help",
+        "Backup & Help",
         "document-save-symbolic",
     );
     stack.add_titled_with_icon(

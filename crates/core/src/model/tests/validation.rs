@@ -1570,10 +1570,7 @@ fn classify_usage_limit_meterability_covers_rules_and_platforms() {
     assert!(m_win.is_mixed());
     let notice = m_win.mixed_notice("Windows").unwrap();
     assert!(notice.contains("Apps count"), "{notice}");
-    assert!(
-        notice.contains("Websites (not metered on Windows)"),
-        "{notice}"
-    );
+    assert!(notice.contains("Websites (on Windows)"), "{notice}");
 
     // Same mixed app + bare domain on Linux: both metered, not mixed.
     let m_linux = classify_usage_limit_meterability(&mixed_app_web, &[], &linux);
