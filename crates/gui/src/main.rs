@@ -54,10 +54,36 @@ const RESOURCE_PREFIX: &str = "/io/github/ichbinstudent/DeepWork";
 /// Load this above their application-priority styles on every platform.
 const NO_WINDOW_SHADOW_CSS: &str = "window.csd { box-shadow: none; }";
 
+/// The system font of Windows in the size that current Windows apps use for text, 14 px instead of
+/// the 12 px of classic dialogs that GTK takes over. Small text would be under 10 px otherwise.
+/// Relative, so that a text size chosen in the Windows settings still counts.
+#[cfg(any(windows, test))]
+fn readable_font(system: &str) -> Option<String> {
+    let mut font = gtk::pango::FontDescription::from_string(system);
+    if font.size() <= 0 || font.is_size_absolute() {
+        return None;
+    }
+    font.set_size(font.size() * 7 / 6);
+    Some(font.to_string())
+}
+
+#[cfg(windows)]
+fn use_readable_font() {
+    let Some(settings) = gtk::Settings::default() else {
+        return;
+    };
+    let font = settings.gtk_font_name().and_then(|f| readable_font(&f));
+    if font.is_some() {
+        settings.set_gtk_font_name(font.as_deref());
+    }
+}
+
 fn load_style() {
     let Some(display) = gdk::Display::default() else {
         return;
     };
+    #[cfg(windows)]
+    use_readable_font();
     let provider = gtk::CssProvider::new();
     provider.load_from_resource(&format!("{RESOURCE_PREFIX}/style.css"));
     gtk::style_context_add_provider_for_display(
@@ -311,6 +337,13 @@ impl App {
                     self.audio.clone(),
                     self.keep_running.clone(),
                 );
+                // Tests and development aids shouldn't change how the user's window opens.
+                if !cfg!(test) && !window::debug_run() {
+                    if let Some(saved) = prefs::load_window() {
+                        window::size::restore(&ctx.window, saved);
+                    }
+                    window::size::watch(&ctx.window, prefs::save_window);
+                }
                 let weak = Rc::downgrade(self);
                 ctx.set_toggle_mini_timer(Rc::new(move || {
                     if let Some(app) = weak.upgrade() {

@@ -37,7 +37,10 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
 - **Clearer block editor**: The parts most people need come first, and times show only while they're
   used. The schedule grid is easier to read, and schedules are summed up like "Weekdays 09:00–17:00,
   weekends 10:00–15:00".
-- **Works in narrow windows**: Every page fits a window as narrow as a phone.
+- **Works in narrow windows**: Every page fits a window as narrow as a phone. The app also opens in the
+  size you left it in.
+- **Larger text on Windows**: The app uses the text size of current Windows apps; small text was hard
+  to read.
 - **No window shadow**: GTK's drop shadow is gone on every platform.
 - **Statistics count in hours** ("28h 10m" instead of "1d 4h").
 - **New blocks get a colour of their own** as long as there's one left.
@@ -74,8 +77,8 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
 ### Security
 
 - **Time zone**: It can't be changed to get around a block or freeze that is about to start.
-- **Windows**: Programs without administrator rights can't tamper with the service's helper in the
-  signed-in user's session.
+- **Windows**: Programs without administrator rights can't stop the helper that closes windows with a
+  blocked title. If it stops anyway, it's back within seconds.
 
 ## [0.4.3] - 2026-12-24
 

@@ -302,6 +302,14 @@ pub struct DndPrefs {
     pub pause_during_breaks: bool,
 }
 
+/// Size of the main window, to open it again as it was left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowPrefs {
+    pub width: i32,
+    pub height: i32,
+    pub maximized: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuiPrefs {
@@ -322,6 +330,7 @@ pub struct GuiPrefs {
     pub setup_checklist_dismissed: bool,
     pub mini_timer_enabled: bool,
     pub mini_timer_auto_show: bool,
+    pub window: Option<WindowPrefs>,
 }
 
 impl Default for GuiPrefs {
@@ -338,6 +347,7 @@ impl Default for GuiPrefs {
             setup_checklist_dismissed: false,
             mini_timer_enabled: false,
             mini_timer_auto_show: false,
+            window: None,
         }
     }
 }
@@ -503,6 +513,14 @@ pub fn save_dnd(dnd: DndPrefs) {
     });
 }
 
+pub fn load_window() -> Option<WindowPrefs> {
+    load().window
+}
+
+pub fn save_window(window: WindowPrefs) {
+    update(|p| p.window = Some(window));
+}
+
 pub fn save_dnd_held(by: Option<DndBackendKind>) {
     update(|p| p.dnd_held = by);
 }
@@ -618,6 +636,7 @@ mod tests {
             setup_checklist_dismissed: false,
             mini_timer_enabled: false,
             mini_timer_auto_show: false,
+            window: None,
         };
         assert_eq!(prefs.last_start(), (Some("deep-work".into()), 45));
 
@@ -633,6 +652,7 @@ mod tests {
             setup_checklist_dismissed: false,
             mini_timer_enabled: false,
             mini_timer_auto_show: false,
+            window: None,
         };
         assert_eq!(
             out_of_range.last_start(),

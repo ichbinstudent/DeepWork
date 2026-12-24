@@ -5,6 +5,7 @@ mod ctx;
 mod debug;
 mod navigation;
 mod offline;
+pub mod size;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -25,6 +26,7 @@ use crate::store::Store;
 #[cfg(test)]
 pub(crate) use ctx::CustomListRefreshGuard;
 pub use ctx::{ConfirmDiscardFn, Ctx, DiscardAction, EditorReturnTarget, EditorTarget};
+pub use debug::debug_run;
 
 #[cfg(test)]
 use banners::{browser_policy_banner, state_recovery_banner, version_mismatch_banner};

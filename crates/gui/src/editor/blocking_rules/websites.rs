@@ -272,38 +272,37 @@ fn schedule_domain_announce(ed: &Rc<Editor>, kind: DomainListKind) {
     *kind.debounce(ed).borrow_mut() = Some(id);
 }
 
-fn browser_only_allowlist_description(caps: &Capabilities, os: &str) -> String {
+const RESTART_FIREFOX: &str = "Restart Firefox if it's already open.";
+
+/// The browsers that take rules from DeepWork, and whether Firefox is one of them.
+fn policy_browsers(caps: &Capabilities) -> (&'static str, bool) {
     match (caps.chromium_policies, caps.firefox_policies) {
-        (true, true) => format!(
-            "Every other website is blocked in Chrome, Edge, Brave, Chromium, and \
-             Firefox while the block is on. Subdomains are included; websites of \
-             filter lists stay blocked. System-wide HTTPS filtering isn't available \
-             on {os}, so unmanaged browsers and other apps can bypass this allowlist. \
-             Restart already-open Firefox windows for policy changes to take effect."
-        ),
-        (false, true) => format!(
-            "Every other website is blocked in Firefox only while the block is on. \
-             Subdomains are included; websites of filter lists stay blocked. \
-             System-wide HTTPS filtering and Chromium policies aren't available on \
-             {os}, so Chrome, Edge, Brave, Safari, other unmanaged browsers, and \
-             other apps can bypass this allowlist. Restart already-open Firefox \
-             windows for policy changes to take effect."
-        ),
-        (true, false) => format!(
-            "Every other website is blocked in Chrome, Edge, Brave, and Chromium \
-             while the block is on. Subdomains are included; websites of filter lists \
-             stay blocked. System-wide HTTPS filtering isn't available on {os}, so \
-             Firefox, other unmanaged browsers, and other apps can bypass this \
-             allowlist."
-        ),
-        (false, false) => format!(
-            "Every other website is blocked in supported browsers while the block is \
-             on. Subdomains are included; websites of filter lists stay blocked. \
-             System-wide HTTPS filtering isn't available on {os}, so unmanaged \
-             browsers and other apps can bypass this allowlist. Restart already-open \
-             Firefox windows for policy changes to take effect."
-        ),
+        (true, true) => ("Chrome, Edge, Brave, Chromium, and Firefox", true),
+        (true, false) => ("Chrome, Edge, Brave, and Chromium", false),
+        (false, true) => ("Firefox", true),
+        // A service that is older than the app doesn't say which ones.
+        (false, false) => ("supported browsers", true),
     }
+}
+
+fn with_firefox_restart(text: String, firefox: bool) -> String {
+    if firefox {
+        format!("{text} {RESTART_FIREFOX}")
+    } else {
+        text
+    }
+}
+
+fn browser_only_allowlist_description(caps: &Capabilities) -> String {
+    let (browsers, firefox) = policy_browsers(caps);
+    with_firefox_restart(
+        format!(
+            "Every other website is blocked in {browsers} while the block is on. Other browsers \
+             and apps aren't filtered. Subdomains are included; websites of filter lists stay \
+             blocked."
+        ),
+        firefox,
+    )
 }
 
 pub(super) fn website_group_description(mode: WebsiteMode, caps: &Capabilities) -> String {
@@ -316,7 +315,7 @@ pub(super) fn website_group_description(mode: WebsiteMode, caps: &Capabilities) 
                  websites of filter lists stay blocked."
                     .to_string()
             }
-            WebsiteAllowlistCoverage::BrowserOnly => browser_only_allowlist_description(caps, os),
+            WebsiteAllowlistCoverage::BrowserOnly => browser_only_allowlist_description(caps),
             WebsiteAllowlistCoverage::None => format!(
                 "Blocking all websites except these isn't available on {os} yet. \
                  Websites of filter lists are still blocked."
@@ -326,34 +325,15 @@ pub(super) fn website_group_description(mode: WebsiteMode, caps: &Capabilities) 
 }
 
 fn browser_scoped_rules_note(caps: &Capabilities) -> String {
-    let os = platform_label(caps);
-    match (caps.chromium_policies, caps.firefox_policies) {
-        (true, true) => "URL path rules, wildcard rules, and domains with path exceptions apply \
-             in Chrome, Edge, Brave, Chromium, and Firefox only — unmanaged browsers and other \
-             apps aren't filtered. Restart already-open Firefox windows for policy changes to \
-             take effect."
-            .to_string(),
-        (false, true) => format!(
-            "URL path rules, wildcard rules, and domains with path exceptions apply in Firefox \
-             only on {os} — Chrome, Edge, Brave, Safari, other unmanaged browsers, and other apps \
-             aren't filtered. Restart already-open Firefox windows for policy changes to take \
-             effect."
-        ),
-        (true, false) => format!(
-            "URL path rules, wildcard rules, and domains with path exceptions apply in Chrome, \
-             Edge, Brave, and Chromium only on {os} — Firefox, other unmanaged browsers, and \
-             other apps aren't filtered."
-        ),
-        (false, false) if caps.browser_policies => format!(
-            "URL path rules, wildcard rules, and domains with path exceptions apply in supported \
-             browsers only on {os} — unmanaged browsers and other apps aren't filtered. Restart \
-             already-open Firefox windows for policy changes to take effect."
-        ),
-        (false, false) => format!(
-            "URL path rules, wildcard rules, and domains with path exceptions require browser \
-             policies, which aren't available on {os}."
-        ),
+    let (browsers, firefox) = policy_browsers(caps);
+    if !caps.browser_policies && !caps.chromium_policies && !caps.firefox_policies {
+        let os = platform_label(caps);
+        return format!("Entries with a path or * don't work on {os}.");
     }
+    with_firefox_restart(
+        format!("Entries with a path or * work only in {browsers}."),
+        firefox,
+    )
 }
 
 pub(super) fn website_group_description_for_rules(
@@ -383,24 +363,7 @@ pub(super) fn allow_only_subtitle(caps: &Capabilities) -> String {
             "Only the websites on the list may be reached".to_string()
         }
         WebsiteAllowlistCoverage::BrowserOnly => {
-            match (caps.chromium_policies, caps.firefox_policies) {
-                (true, true) => format!(
-                    "Applies to Chrome, Edge, Brave, Chromium, and Firefox on {os} — unmanaged \
-                     browsers aren't filtered and already-open Firefox windows must restart"
-                ),
-                (false, true) => format!(
-                    "Applies to Firefox only on {os} — Chrome, Safari, and other unmanaged \
-                     browsers aren't filtered, and already-open Firefox windows must restart"
-                ),
-                (true, false) => format!(
-                    "Applies to Chromium-based browsers only on {os} — Firefox and other \
-                     unmanaged browsers aren't filtered"
-                ),
-                (false, false) => format!(
-                    "Applies to supported browsers only on {os} — unmanaged browsers aren't \
-                     filtered and already-open Firefox windows must restart"
-                ),
-            }
+            format!("Works only in {}", policy_browsers(caps).0)
         }
         WebsiteAllowlistCoverage::None => {
             format!("Isn't available on {os} yet — turn off to block specific websites instead")

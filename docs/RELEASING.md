@@ -21,7 +21,7 @@ Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`:
    artifact for 90 days; download and keep them if needed longer.
 
 Running the workflow by hand (*Actions → Release → Run workflow*) builds and tests everything
-without publishing. Tags with a hyphen (`v0.2.0-rc.1`) become pre-releases; set the same version
+without publishing. Tags with a hyphen (`v1.1.0-rc.1`) become pre-releases; set the same version
 in `Cargo.toml` for them.
 
 Repository settings the pipeline uses:
@@ -34,7 +34,8 @@ Repository settings the pipeline uses:
 1. Freeze changes. Make sure CI is green on `main`.
 2. Update `CHANGELOG.md` (move *Unreleased* into a new version section), the version in
    `Cargo.toml` (`cargo update -w` refreshes `Cargo.lock`) and the `<releases>` in
-   `data/io.github.ichbinstudent.DeepWork.metainfo.xml`. Commit.
+   `data/io.github.ichbinstudent.DeepWork.metainfo.xml`. If the browser extension changed, raise the
+   version in `extension/manifest.json` and `extension/manifest.firefox.json` too. Commit.
 3. Run the release workflow by hand and install the release candidates from its artifacts on real
    machines (see the manual checks below).
 4. Tag the commit (`git tag vX.Y.Z && git push origin vX.Y.Z`) and wait for the draft release.

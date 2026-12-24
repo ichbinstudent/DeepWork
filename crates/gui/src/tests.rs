@@ -536,3 +536,19 @@ fn show_reuses_hidden_window_and_rebuilds_destroyed_window() {
         crate::util::tests::pump_events();
     });
 }
+
+#[test]
+fn readable_font_scales_the_windows_system_font() {
+    // 9 pt are 12 px and 10.5 pt are 14 px at 100 %.
+    assert_eq!(
+        crate::readable_font("Segoe UI 9").as_deref(),
+        Some("Segoe UI 10.5")
+    );
+    // Text size at 200 % in the Windows settings
+    assert_eq!(
+        crate::readable_font("Segoe UI 18").as_deref(),
+        Some("Segoe UI 21")
+    );
+    assert_eq!(crate::readable_font("Segoe UI"), None);
+    assert_eq!(crate::readable_font("Segoe UI 12px"), None);
+}

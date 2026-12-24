@@ -85,6 +85,11 @@ pub(super) fn debug_hooks(ctx: &Rc<Ctx>) {
     }
 }
 
+/// Whether this run is for one of the development aids of [`debug_hooks`].
+pub fn debug_run() -> bool {
+    std::env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with("DEEPWORK_DEBUG_"))
+}
+
 fn parse_debug_size() -> Option<(i32, i32)> {
     let raw = std::env::var("DEEPWORK_DEBUG_SIZE").ok()?;
     let (w, h) = raw.split_once('x')?;
