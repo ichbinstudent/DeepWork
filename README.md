@@ -100,7 +100,8 @@ blocks from a system service with administrator rights, so closing the app doesn
   take a break, unlock, freeze, or open the app. The icon shows whether DeepWork is idle,
   blocking, locked, on a break, frozen, or the service is offline. On GNOME this needs the
   [AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/).
-  KDE and most other desktops support it out of the box. The countdown can be hidden from the menu.
+  KDE and most other desktops support it out of the box. The countdown can be hidden from the menu;
+  KDE and Xfce show it only there, not next to the icon.
 - **Floating mini-timer** and a **global shortcut** to start a block from anywhere.
 - **Automation hooks**: run your own commands when a block or a break starts or ends.
 - **[Browser extension](extension/README.md)** (optional): shows DeepWork's own block page on HTTPS

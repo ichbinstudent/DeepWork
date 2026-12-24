@@ -26,6 +26,87 @@ fn menu_layout_ids() {
 }
 
 #[test]
+fn menu_ids_are_never_used_for_another_item() {
+    let items = |b, now| compute(Some(&status(vec![b])), None, now, Some(true), false).1;
+    let ids = |m: &Menu| m.items.iter().map(|i| i.0).collect::<Vec<_>>();
+    let idle = Menu::build(items(block(false, false), 0.0));
+    let active = idle.rebuilt(items(block(true, false), 0.0));
+    let idle_again = active.rebuilt(items(block(false, false), 0.0));
+    for (before, after) in [(&idle, &active), (&active, &idle_again)] {
+        assert!(after.changes_since(before).is_none());
+        for id in ids(before).into_iter().filter(|id| *id != 0) {
+            assert!(after.get(id).is_none(), "{id} is used again");
+        }
+    }
+}
+
+#[test]
+fn a_countdown_only_changes_labels() {
+    let items = |now| {
+        compute(
+            Some(&status(vec![block(true, false)])),
+            None,
+            now,
+            Some(true),
+            false,
+        )
+        .1
+    };
+    let before = Menu::build(items(0.0));
+    let after = before.rebuilt(items(120.0));
+    let changes = after.changes_since(&before).expect("same items");
+    assert!(!changes.is_empty());
+    for (id, props) in &changes {
+        assert_eq!(
+            before.get(*id).unwrap().1.action,
+            after.get(*id).unwrap().1.action
+        );
+        assert_eq!(props.keys().collect::<Vec<_>>(), ["label"]);
+    }
+    let args = (changes, Vec::<(i32, Vec<String>)>::new()).to_variant();
+    assert_eq!(args.type_().as_str(), "(a(ia{sv})a(ias))");
+
+    // The next different menu starts after all ids given out so far.
+    let last = after.last_id;
+    assert_eq!(last, before.last_id);
+    let other = after.rebuilt(vec![Item::info("Offline")]);
+    assert_eq!(other.items[1].0, last + 1);
+}
+
+#[test]
+fn submenus_can_be_announced_level_by_level() {
+    let (_, items) = compute(
+        Some(&status(vec![block(false, false)])),
+        None,
+        0.0,
+        Some(true),
+        false,
+    );
+    let m = Menu::build(items);
+    let labels = |ids: &[i32]| -> Vec<String> {
+        ids.iter()
+            .map(|id| m.get(*id).unwrap().1.label.clone())
+            .collect()
+    };
+    let top = m.submenus(0);
+    assert_eq!(labels(&top), ["Start a block", "Freeze computer"]);
+    let blocks = m.submenus(top[0]);
+    assert_eq!(blocks.len(), 1);
+    assert!(m.submenus(blocks[0]).is_empty());
+    assert!(m.submenus(9_999).is_empty());
+}
+
+#[test]
+fn timer_is_offered_where_the_desktop_can_show_it() {
+    for desktop in [None, Some("GNOME"), Some("ubuntu:GNOME"), Some("MATE")] {
+        assert!(shows_labels(desktop), "{desktop:?}");
+    }
+    for desktop in ["KDE", "kde", "XFCE", "Some:KDE"] {
+        assert!(!shows_labels(Some(desktop)), "{desktop}");
+    }
+}
+
+#[test]
 fn xml_declares_icon_accessible_desc() {
     let node = gio::DBusNodeInfo::for_xml(XML).expect("valid D-Bus XML");
     let iface = node

@@ -116,30 +116,98 @@ const XML: &str = r#"<node>
 </interface>
 </node>"#;
 
-/// Menu items flattened with stable ids (0 is the root).
+/// Menu items flattened with their ids (0 is the root).
+///
+/// Ids are only kept while the menu has the same items in the same order. An
+/// id that comes back as another item keeps its old properties in GNOME's
+/// AppIndicator extension (a separator showing a label), items that move come
+/// out in the wrong order there, and a click that crosses a change must not
+/// run another item's action.
 #[derive(Default)]
 struct Menu {
     items: Vec<(i32, Item, Vec<i32>)>,
+    /// What the items are, without their labels (which may count down).
+    shape: String,
+    /// The highest id given out so far.
+    last_id: i32,
 }
+
+/// Which items `items` has, and which properties each of them.
+fn shape(items: &[Item]) -> String {
+    let mut s = String::new();
+    for i in items {
+        s.push_str(&format!(
+            "{}{:?}{}{}[{}]",
+            i.separator,
+            i.action,
+            i.toggle.is_some(),
+            i.icon.is_some(),
+            shape(&i.children)
+        ));
+    }
+    s
+}
+
+/// Ids with their changed properties, as in `ItemsPropertiesUpdated`.
+type ChangedProps = Vec<(i32, HashMap<String, Variant>)>;
 
 impl Menu {
     fn build(root: Vec<Item>) -> Self {
+        Menu::default().rebuilt(root)
+    }
+
+    /// The menu with new contents.
+    fn rebuilt(&self, root: Vec<Item>) -> Self {
+        let shape = shape(&root);
         let mut m = Menu::default();
-        let root_item = Item::submenu("", root);
-        m.add(root_item);
+        if shape == self.shape {
+            m.last_id = self.first_id() - 1;
+        } else {
+            m.last_id = self.last_id;
+        }
+        m.shape = shape;
+        m.items.push((0, Item::submenu("", vec![]), vec![]));
+        m.items[0].2 = root.into_iter().map(|c| m.add(c)).collect();
         m
     }
 
-    fn add(&mut self, item: Item) -> i32 {
-        let id = self.items.len() as i32;
-        self.items.push((id, item.clone(), vec![]));
-        let children: Vec<i32> = item.children.into_iter().map(|c| self.add(c)).collect();
-        self.items[id as usize].2 = children;
+    fn first_id(&self) -> i32 {
+        self.items.get(1).map_or(self.last_id + 1, |i| i.0)
+    }
+
+    fn add(&mut self, mut item: Item) -> i32 {
+        self.last_id += 1;
+        let (id, index) = (self.last_id, self.items.len());
+        let children = std::mem::take(&mut item.children);
+        self.items.push((id, item, vec![]));
+        self.items[index].2 = children.into_iter().map(|c| self.add(c)).collect();
         id
     }
 
     fn get(&self, id: i32) -> Option<&(i32, Item, Vec<i32>)> {
-        self.items.get(usize::try_from(id).ok()?)
+        self.items.iter().find(|i| i.0 == id)
+    }
+
+    /// The items directly in `id` that open a submenu.
+    fn submenus(&self, id: i32) -> Vec<i32> {
+        let opens = |id: &i32| self.get(*id).is_some_and(|i| !i.2.is_empty());
+        let children = self.get(id).map(|i| i.2.as_slice()).unwrap_or_default();
+        children.iter().copied().filter(opens).collect()
+    }
+
+    /// The properties that differ from `old`, if it has the same items.
+    fn changes_since(&self, old: &Menu) -> Option<ChangedProps> {
+        if self.shape != old.shape {
+            return None;
+        }
+        let changed = |id| {
+            let before = old.props(id);
+            let mut props = self.props(id);
+            props.retain(|name, value| before.get(name) != Some(value));
+            props
+        };
+        let changes = self.items.iter().map(|i| (i.0, changed(i.0)));
+        Some(changes.filter(|(_, props)| !props.is_empty()).collect())
     }
 
     fn props(&self, id: i32) -> HashMap<String, Variant> {
@@ -193,6 +261,8 @@ pub struct Tray {
     revision: Cell<u32>,
     pixmaps: HashMap<&'static str, Vec<Pixmap>>,
     show_timer: Cell<bool>,
+    /// Whether the desktop can show the timer next to the icon.
+    timer_supported: bool,
     registered: Cell<bool>,
     on_action: Box<dyn Fn(Action)>,
     on_registered: Box<dyn Fn()>,
@@ -260,6 +330,7 @@ impl Tray {
         let node = gio::DBusNodeInfo::for_xml(XML)?;
         let bus_name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
         let show_timer = load_show_timer();
+        let timer_supported = shows_labels(std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref());
         let (initial_look, _) = compute(None, None, 0.0, Some(show_timer), false);
         let tray = Rc::new(Tray {
             conn: conn.clone(),
@@ -271,6 +342,7 @@ impl Tray {
             revision: Cell::new(1),
             pixmaps: ICONS.iter().map(|n| (*n, render_pixmaps(n))).collect(),
             show_timer: Cell::new(show_timer),
+            timer_supported,
             registered: Cell::new(false),
             on_action: Box::new(on_action),
             on_registered: Box::new(on_registered),
@@ -374,9 +446,23 @@ impl Tray {
             "GetLayout" => {
                 let (parent, depth, _): (i32, i32, Vec<String>) =
                     params.get().unwrap_or((0, -1, vec![]));
-                inv.return_value(Some(
-                    &(self.revision.get(), menu.layout(parent, depth)).to_variant(),
-                ));
+                let revision = self.revision.get();
+                let sender = inv.sender();
+                inv.return_value(Some(&(revision, menu.layout(parent, depth)).to_variant()));
+                // KDE Plasma asks for one level at a time and only loads a
+                // submenu while it opens, too late to place it on the screen.
+                // Announcing the submenus makes it load them now.
+                if depth == 1 {
+                    for id in menu.submenus(parent) {
+                        let _ = self.conn.emit_signal(
+                            sender.as_deref(),
+                            MENU_PATH,
+                            MENU_IFACE,
+                            "LayoutUpdated",
+                            Some(&(revision, id).to_variant()),
+                        );
+                    }
+                }
             }
             "GetGroupProperties" => {
                 let (ids, _): (Vec<i32>, Vec<String>) = params.get().unwrap_or_default();
@@ -449,7 +535,7 @@ impl Tray {
             status.as_deref(),
             error.as_ref(),
             deepwork_core::now(),
-            Some(self.show_timer.get()),
+            self.timer_supported.then(|| self.show_timer.get()),
             store.mini_timer_visible(),
             store.audio_muted(),
         );
@@ -474,15 +560,23 @@ impl Tray {
         let sig = format!("{items:?}");
         if *self.menu_sig.borrow() != sig {
             *self.menu_sig.borrow_mut() = sig;
-            *self.menu.borrow_mut() = Menu::build(items);
-            self.revision.set(self.revision.get() + 1);
-            let _ = self.conn.emit_signal(
-                None,
-                MENU_PATH,
-                MENU_IFACE,
-                "LayoutUpdated",
-                Some(&(self.revision.get(), 0i32).to_variant()),
-            );
+            let menu = self.menu.borrow().rebuilt(items);
+            let changes = menu.changes_since(&self.menu.borrow());
+            *self.menu.borrow_mut() = menu;
+            let (signal, args) = match changes {
+                // Only texts or check marks: an open menu stays as it is.
+                Some(changes) => (
+                    "ItemsPropertiesUpdated",
+                    (changes, Vec::<(i32, Vec<String>)>::new()).to_variant(),
+                ),
+                None => {
+                    self.revision.set(self.revision.get() + 1);
+                    ("LayoutUpdated", (self.revision.get(), 0i32).to_variant())
+                }
+            };
+            let _ = self
+                .conn
+                .emit_signal(None, MENU_PATH, MENU_IFACE, signal, Some(&args));
         }
     }
 
@@ -491,6 +585,13 @@ impl Tray {
             .conn
             .emit_signal(None, ITEM_PATH, ITEM_IFACE, signal, args.as_ref());
     }
+}
+
+/// Whether the desktop named by `XDG_CURRENT_DESKTOP` shows a tray icon's
+/// label. KDE Plasma and Xfce only show the icon.
+fn shows_labels(desktop: Option<&str>) -> bool {
+    let without = |name: &str| ["KDE", "XFCE"].iter().any(|d| d.eq_ignore_ascii_case(name));
+    !desktop.unwrap_or_default().split(':').any(without)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
