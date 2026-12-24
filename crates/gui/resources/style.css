@@ -217,14 +217,14 @@ scrolledwindow:focus:focus-visible {
 /* ---------- floating mini-timer window ---------- */
 .mini-timer-header {
   min-height: 32px;
-  padding: 2px 4px;
+  padding: 4px 6px;
 }
 .mini-timer-title {
   font-size: 0.88em;
   font-weight: 700;
 }
 .mini-timer-pill {
-  padding: 1px 7px;
+  padding: 2px 8px;
   font-size: 0.72em;
 }
 .mini-timer-clock {
@@ -235,11 +235,11 @@ scrolledwindow:focus:focus-visible {
 .mini-timer-icon-btn {
   min-width: 24px;
   min-height: 24px;
-  padding: 2px;
+  padding: 4px;
 }
 .mini-timer-action {
   min-height: 26px;
-  padding: 2px 7px;
+  padding: 4px 8px;
   font-size: 0.82em;
   font-weight: 700;
 }
