@@ -36,6 +36,10 @@ fn chime_kind_maps_all_five_lifecycle_events_and_ignores_others() {
         ChimeKind::from_event_kind("block_warning"),
         Some(ChimeKind::BlockWarning)
     );
+    assert_eq!(
+        ChimeKind::from_event_kind("freeze_warning"),
+        Some(ChimeKind::BlockWarning)
+    );
     assert_eq!(ChimeKind::from_event_kind("app_blocked"), None);
     assert_eq!(ChimeKind::from_event_kind("unknown"), None);
 }

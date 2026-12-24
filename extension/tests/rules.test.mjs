@@ -10,10 +10,13 @@ import {
   formatCountdown,
   formatEnd,
   formatTime,
+  isKnownHost,
   normalizeHost,
   parseBlockPageParams,
   parseRule,
+  resolveBlockContext,
   resolveSafeRedirect,
+  resolveSafeTargetUrl,
   sanitizeHostDisplay,
 } from "../src/rules.js";
 import { describeConnectionError, sanitizeErrorMessage } from "../src/popup_helpers.js";
@@ -32,6 +35,11 @@ test("normalizeHost and sanitizeHostDisplay clean hostnames", () => {
   assert.equal(sanitizeHostDisplay("Reddit.COM."), "reddit.com");
   assert.equal(sanitizeHostDisplay("<script>alert(1)</script>"), "scriptalert1script");
   assert.equal(sanitizeHostDisplay("!!!"), "this site");
+  assert.equal(sanitizeHostDisplay("this site"), "this site");
+  assert.equal(
+    parseBlockPageParams(new URL(buildBlockPageUrl(BLOCK_PAGE_BASE, "", null)).search).host,
+    "this site",
+  );
 });
 
 test("parseRule handles domains, wildcards, schemes, and paths", () => {
@@ -632,4 +640,315 @@ test("extension HTML surfaces and Firefox manifest include WCAG landmarks, live 
 
   const firefoxManifest = JSON.parse(read("../manifest.firefox.json"));
   assert.ok(firefoxManifest.web_accessible_resources[0].resources.includes("tokens.css"));
+});
+
+test("resolveSafeTargetUrl validates HTTP/HTTPS URLs and falls back safely to https://<host>/", () => {
+  assert.equal(isKnownHost("reddit.com"), true);
+  assert.equal(isKnownHost("this site"), false);
+  assert.equal(isKnownHost(""), false);
+
+  assert.equal(
+    resolveSafeTargetUrl("https://www.reddit.com/r/rust?sort=top#top", "reddit.com"),
+    "https://www.reddit.com/r/rust?sort=top#top",
+  );
+  assert.equal(
+    resolveSafeTargetUrl("http://example.org/path", "example.org"),
+    "http://example.org/path",
+  );
+
+  // Reject unsafe schemes and embedded credentials, falling back to fallbackHost.
+  assert.equal(resolveSafeTargetUrl("javascript:alert(1)", "reddit.com"), "https://reddit.com/");
+  assert.equal(resolveSafeTargetUrl("data:text/html,hi", "reddit.com"), "https://reddit.com/");
+  assert.equal(resolveSafeTargetUrl("file:///etc/passwd", "reddit.com"), "https://reddit.com/");
+  assert.equal(
+    resolveSafeTargetUrl("https://user:pass@reddit.com/", "reddit.com"),
+    "https://reddit.com/",
+  );
+
+  // Worker restart fallback when tracked URL is missing.
+  assert.equal(resolveSafeTargetUrl(null, "www.reddit.com"), "https://www.reddit.com/");
+  assert.equal(resolveSafeTargetUrl("", "news.ycombinator.com"), "https://news.ycombinator.com/");
+
+  // Returns null when neither URL nor host is valid.
+  assert.equal(resolveSafeTargetUrl("javascript:alert(1)", "this site"), null);
+  assert.equal(resolveSafeTargetUrl(null, ""), null);
+  assert.equal(resolveSafeTargetUrl(null, "this site"), null);
+});
+
+test("resolveBlockContext handles single-allowlist tab lookup, host fallback, and unblocked transitions", () => {
+  const allowlistState = {
+    now: 2000,
+    active: true,
+    plan_generation: 10,
+    blocked_rules: [],
+    exceptions: [],
+    allowlists: [
+      {
+        block_id: "al1",
+        rules: ["docs.rs"],
+        meta: { block_id: "al1", block_name: "Docs Only", unblock_at: 5600, break_available: true },
+      },
+    ],
+    domain_meta: {},
+    rule_meta: {},
+  };
+
+  // Single-allowlist mode: empty request host resolves from tracked tab navigation.
+  const singleAl = resolveBlockContext({
+    requestedHost: "",
+    tracked: {
+      host: "news.ycombinator.com",
+      url: "https://news.ycombinator.com/item?id=42",
+      timestamp: 1999,
+    },
+    state: allowlistState,
+    connected: true,
+  });
+  assert.equal(singleAl.blocked, true);
+  assert.equal(singleAl.host, "news.ycombinator.com");
+  assert.equal(singleAl.targetUrl, "https://news.ycombinator.com/item?id=42");
+  assert.equal(singleAl.meta?.block_name, "Docs Only");
+  assert.equal(singleAl.connected, true);
+  assert.equal(singleAl.now, 2000);
+
+  // Blocklist DNR rule host ("reddit.com") preserves full tracked subdomain URL.
+  const blocklistState = {
+    now: 2100,
+    active: true,
+    plan_generation: 11,
+    blocked_rules: ["reddit.com"],
+    exceptions: [],
+    allowlists: [],
+    domain_meta: {
+      "reddit.com": { block_id: "b1", block_name: "Deep Focus", unblock_at: 4000 },
+    },
+    rule_meta: {},
+  };
+  const trackedBlocklist = resolveBlockContext({
+    requestedHost: "reddit.com",
+    tracked: {
+      host: "www.reddit.com",
+      url: "https://www.reddit.com/r/all?sort=hot",
+      timestamp: 2099,
+    },
+    state: blocklistState,
+    connected: true,
+  });
+  assert.equal(trackedBlocklist.blocked, true);
+  assert.equal(trackedBlocklist.host, "www.reddit.com");
+  assert.equal(trackedBlocklist.targetUrl, "https://www.reddit.com/r/all?sort=hot");
+  assert.equal(trackedBlocklist.meta?.block_name, "Deep Focus");
+
+  // Unblocked transition after block ends (including worker restart with no tracked entry).
+  const inactiveState = { ...blocklistState, active: false, plan_generation: 12 };
+  const unblockedFallback = resolveBlockContext({
+    requestedHost: "www.reddit.com",
+    tracked: null,
+    state: inactiveState,
+    connected: true,
+  });
+  assert.equal(unblockedFallback.blocked, false);
+  assert.equal(unblockedFallback.host, "www.reddit.com");
+  assert.equal(unblockedFallback.targetUrl, "https://www.reddit.com/");
+  assert.equal(unblockedFallback.meta, null);
+
+  // Disconnected / unsynced state stays fail-safe (blocked: null, not false).
+  const disconnected = resolveBlockContext({
+    requestedHost: "reddit.com",
+    tracked: null,
+    state: null,
+    connected: false,
+  });
+  assert.equal(disconnected.blocked, null);
+  assert.equal(disconnected.connected, false);
+});
+
+test("background script tracks blocked URLs per tab, clears on completion/close, and pushes block_state_changed", async () => {
+  const listeners = {};
+  const event = (name) => ({ addListener: (f) => (listeners[name] = f) });
+  const tabMessages = [];
+  const openBlockTabs = [
+    { id: 11, url: "chrome-extension://id/block.html?host=this+site" },
+    { id: 12, url: "chrome-extension://id/block.html?host=reddit.com" },
+  ];
+  const prevChrome = globalThis.chrome;
+  const prevBrowser = globalThis.browser;
+  const { setInterval } = globalThis;
+  globalThis.setInterval = () => 0;
+  delete globalThis.browser;
+  globalThis.chrome = {
+    runtime: {
+      getURL: (path) => `chrome-extension://id/${path}`,
+      getManifest: () => ({ version: "1" }),
+      connectNative: () => ({
+        onMessage: event("native"),
+        onDisconnect: event("disconnect"),
+        postMessage: () => {},
+      }),
+      onMessage: event("message"),
+    },
+    webNavigation: {
+      onBeforeNavigate: event("navigate"),
+      onCompleted: event("completed"),
+    },
+    tabs: {
+      update: async () => {},
+      onRemoved: event("removed"),
+      query: async (filter) => {
+        assert.equal(filter.url, "chrome-extension://id/block.html*");
+        return openBlockTabs;
+      },
+      sendMessage: async (tabId, payload) => {
+        tabMessages.push([tabId, payload]);
+      },
+    },
+  };
+
+  try {
+    await import(`../src/background.js?live-status=${Date.now()}`);
+
+    // Initial state arrives (single-allowlist active).
+    listeners.native({
+      ok: true,
+      data: {
+        now: 1000,
+        active: true,
+        plan_generation: 1,
+        blocked_rules: [],
+        allowlists: [
+          {
+            block_id: "al1",
+            rules: ["docs.rs"],
+            meta: { block_id: "al1", block_name: "Docs Only", unblock_at: 3000 },
+          },
+        ],
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(tabMessages.length, 2);
+    assert.equal(tabMessages[0][1].type, "block_state_changed");
+    assert.equal(tabMessages[0][1].active, true);
+    tabMessages.length = 0;
+
+    // Repeated state with identical plan_generation and active does NOT re-push.
+    listeners.native({
+      ok: true,
+      data: {
+        now: 1010,
+        active: true,
+        plan_generation: 1,
+        blocked_rules: [],
+        allowlists: [
+          {
+            block_id: "al1",
+            rules: ["docs.rs"],
+            meta: { block_id: "al1", block_name: "Docs Only", unblock_at: 3000 },
+          },
+        ],
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(tabMessages.length, 0);
+
+    // Blocked navigation on tab 11 records exact host and URL.
+    listeners.navigate({
+      frameId: 0,
+      tabId: 11,
+      url: "https://news.ycombinator.com/item?id=99",
+    });
+
+    // Completing block.html load must NOT clear the tracked entry.
+    listeners.completed({
+      frameId: 0,
+      tabId: 11,
+      url: "chrome-extension://id/block.html?host=this+site",
+    });
+
+    // Querying get_block_context with empty host resolves via sender.tab.id.
+    let ctxReply = null;
+    listeners.message(
+      { type: "get_block_context", host: "" },
+      { tab: { id: 11 } },
+      (reply) => {
+        ctxReply = reply;
+      },
+    );
+    assert.equal(ctxReply.blocked, true);
+    assert.equal(ctxReply.host, "news.ycombinator.com");
+    assert.equal(ctxReply.targetUrl, "https://news.ycombinator.com/item?id=99");
+    assert.equal(ctxReply.meta?.block_name, "Docs Only");
+
+    // Block ends -> pushes block_state_changed to all open block tabs.
+    listeners.native({
+      ok: true,
+      data: {
+        now: 1020,
+        active: false,
+        plan_generation: 2,
+        blocked_rules: [],
+        allowlists: [],
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(tabMessages.length, 2);
+    assert.equal(tabMessages[0][0], 11);
+    assert.equal(tabMessages[0][1].active, false);
+    assert.equal(tabMessages[0][1].plan_generation, 2);
+
+    // Context now reports blocked: false while retaining the tracked targetUrl.
+    listeners.message(
+      { type: "get_block_context", host: "" },
+      { tab: { id: 11 } },
+      (reply) => {
+        ctxReply = reply;
+      },
+    );
+    assert.equal(ctxReply.blocked, false);
+    assert.equal(ctxReply.targetUrl, "https://news.ycombinator.com/item?id=99");
+
+    // Completing navigation to an unblocked page clears the tracked entry.
+    listeners.completed({
+      frameId: 0,
+      tabId: 11,
+      url: "https://news.ycombinator.com/item?id=99",
+    });
+    listeners.message(
+      { type: "get_block_context", host: "" },
+      { tab: { id: 11 } },
+      (reply) => {
+        ctxReply = reply;
+      },
+    );
+    assert.equal(ctxReply.host, "");
+    assert.equal(ctxReply.targetUrl, null);
+
+    // Tab removal clears tracked entry as well.
+    listeners.native({
+      ok: true,
+      data: {
+        now: 1030,
+        active: true,
+        plan_generation: 3,
+        blocked_rules: ["reddit.com"],
+        allowlists: [],
+      },
+    });
+    listeners.navigate({ frameId: 0, tabId: 12, url: "https://www.reddit.com/r/all" });
+    listeners.removed(12);
+    listeners.message(
+      { type: "get_block_context", host: "" },
+      { tab: { id: 12 } },
+      (reply) => {
+        ctxReply = reply;
+      },
+    );
+    assert.equal(ctxReply.host, "");
+    assert.equal(ctxReply.targetUrl, null);
+  } finally {
+    globalThis.setInterval = setInterval;
+    if (prevChrome === undefined) delete globalThis.chrome;
+    else globalThis.chrome = prevChrome;
+    if (prevBrowser === undefined) delete globalThis.browser;
+    else globalThis.browser = prevBrowser;
+  }
 });

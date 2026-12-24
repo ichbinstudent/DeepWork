@@ -1,7 +1,6 @@
 use deepwork_core::model::{
     CompiledSchedule, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_SECONDS, MAX_WARNING_MINUTES, Settings,
-    TimeZone, current_zone, freeze_schedule_weakening, minute_of_week_in, settings_weakening,
-    validate_settings,
+    TimeZone, freeze_schedule_weakening, minute_of_week_in, settings_weakening, validate_settings,
 };
 use deepwork_core::protocol::ErrorCode;
 
@@ -27,14 +26,18 @@ impl Daemon {
         max_warning.max(MIN_FREEZE_GUARD_MINUTES) as f64 * 60.0
     }
 
-    fn freeze_imminent(&self, now: f64) -> bool {
-        let zone = self.zone.clone().unwrap_or_else(current_zone);
-        let mow = minute_of_week_in(now, &zone);
-        let Some((start, _)) = self.next_scheduled_freeze_window(now, &zone, mow) else {
+    pub(super) fn freeze_imminent_in(&self, now: f64, zone: &TimeZone, mow: f64) -> bool {
+        let Some((start, _)) = self.next_scheduled_freeze_window(now, zone, mow) else {
             return false;
         };
         let remaining = start - now;
         remaining > 0.0 && remaining <= self.freeze_guard_window_seconds()
+    }
+
+    fn freeze_imminent(&self, now: f64) -> bool {
+        let zone = self.effective_zone();
+        let mow = minute_of_week_in(now, &zone);
+        self.freeze_imminent_in(now, &zone, mow)
     }
 
     fn require_freeze_exit_cooldown(&mut self, action_desc: &str, now: f64) -> R<()> {

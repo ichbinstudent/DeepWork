@@ -712,7 +712,7 @@ fn settings_page_gates_sections_and_skips_firewall_announcements_on_windows_and_
             let settings_page = find_stack_page(ctx.window.upcast_ref(), "settings")
                 .expect("settings stack page exists");
             assert!(find_group(&settings_page, "Notifications").get_visible());
-            assert!(find_group(&settings_page, "What can still get through").get_visible());
+            assert!(find_group(&settings_page, "Backup and transfer").get_visible());
             assert!(find_group(&settings_page, "Help").get_visible());
             assert!(!find_group(&settings_page, "Website blocking").get_visible());
             assert!(!find_group(&settings_page, "Hardcore mode").get_visible());
@@ -4037,6 +4037,239 @@ fn editor_choose_app_updates_app_rows_incrementally() {
     });
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn editor_choose_app_refreshes_usage_limit_controls_incrementally() {
+    run_on_gtk_thread(|| {
+        fn usage_limit_widgets(
+            root: &gtk::Widget,
+        ) -> (adw::SwitchRow, adw::SpinRow, adw::ComboRow, adw::ActionRow) {
+            let usage_group = find_preferences_group_by_title_prefix(root, "Daily usage limit")
+                .expect("Daily usage limit group");
+            let mut usage_switch = None;
+            let mut usage_minutes = None;
+            let mut usage_period = None;
+            let mut usage_notice = None;
+            walk_widgets(usage_group.upcast_ref(), &mut |w| {
+                if usage_switch.is_none()
+                    && let Some(sw) = w.downcast_ref::<adw::SwitchRow>()
+                    && sw.title() == "Daily usage limit"
+                {
+                    usage_switch = Some(sw.clone());
+                } else if usage_minutes.is_none()
+                    && let Some(sp) = w.downcast_ref::<adw::SpinRow>()
+                    && sp.title() == "Daily limit (minutes)"
+                {
+                    usage_minutes = Some(sp.clone());
+                } else if usage_period.is_none()
+                    && let Some(cb) = w.downcast_ref::<adw::ComboRow>()
+                    && cb.title() == "Reset period"
+                {
+                    usage_period = Some(cb.clone());
+                } else if usage_notice.is_none()
+                    && let Some(row) = w.downcast_ref::<adw::ActionRow>()
+                    && !row.is::<adw::SwitchRow>()
+                    && !row.is::<adw::SpinRow>()
+                    && !row.is::<adw::ComboRow>()
+                {
+                    usage_notice = Some(row.clone());
+                }
+            });
+            (
+                usage_switch.expect("Daily usage limit switch"),
+                usage_minutes.expect("Daily limit (minutes) spinner"),
+                usage_period.expect("Reset period selector"),
+                usage_notice.expect("usage notice row"),
+            )
+        }
+
+        fn open_choose_apps_dialog(
+            ctx: &Rc<Ctx>,
+            apps_group: &adw::PreferencesGroup,
+        ) -> adw::Dialog {
+            let mut choose_btn: Option<gtk::Button> = None;
+            walk_widgets(apps_group.upcast_ref(), &mut |w| {
+                if choose_btn.is_none()
+                    && let Some(btn) = w.downcast_ref::<gtk::Button>()
+                    && let Some(child) = btn.child()
+                    && let Some(content) = child.downcast_ref::<adw::ButtonContent>()
+                    && content.label().as_str() == "Choose apps"
+                {
+                    choose_btn = Some(btn.clone());
+                }
+            });
+            choose_btn.expect("Choose apps button").emit_clicked();
+            ctx.window
+                .visible_dialog()
+                .expect("choose_app dialog presented")
+        }
+
+        fn find_app_check(dialog: &adw::Dialog, app_name: &str) -> gtk::CheckButton {
+            let mut check = None;
+            walk_widgets(dialog.upcast_ref(), &mut |w| {
+                if check.is_none()
+                    && let Some(action) = w.downcast_ref::<adw::ActionRow>()
+                    && action.title().as_str() == app_name
+                {
+                    check = action
+                        .activatable_widget()
+                        .and_then(|aw| aw.downcast::<gtk::CheckButton>().ok());
+                }
+            });
+            check.expect("app check button")
+        }
+
+        let is_visible = |w: &gtk::Widget| w.property::<bool>("visible");
+        let snapshot = vec![
+            crate::platform::gio_apps::CachedApp {
+                name: "Discord".into(),
+                icon: None,
+                rules: vec!["discord".into()],
+                allow_path: None,
+                detail: "discord".into(),
+            },
+            crate::platform::gio_apps::CachedApp {
+                name: "Steam".into(),
+                icon: None,
+                rules: vec!["steam".into()],
+                allow_path: None,
+                detail: "steam".into(),
+            },
+        ];
+
+        // 1. New empty block: checking an app via Choose apps enables Daily usage limit
+        //    and hides the empty-rules notice; unchecking the last app disables an active switch.
+        let (_app, store, ctx) = build_test_ctx(vec![]);
+        ctx.go("focus");
+        let (tx, rx) = async_channel::bounded(1);
+        crate::editor::open_with_pending_apps(&ctx, None, rx);
+        let _ = tx.send_blocking(snapshot.clone());
+        let main_ctx = gtk::glib::MainContext::default();
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+
+        let page = ctx.blocks_nav.visible_page().expect("editor page");
+        let root = page.upcast_ref::<gtk::Widget>();
+        let apps_group = find_preferences_group_by_title_prefix(root, "Applications")
+            .expect("apps preferences group");
+        let (usage_switch, usage_minutes, usage_period, usage_notice) = usage_limit_widgets(root);
+
+        assert!(!usage_switch.is_sensitive());
+        assert!(!usage_switch.is_active());
+        assert!(is_visible(usage_notice.upcast_ref()));
+        assert_eq!(
+            usage_notice.title().as_str(),
+            "Add a rule to track daily usage"
+        );
+
+        let dialog = open_choose_apps_dialog(&ctx, &apps_group);
+        let discord_check = find_app_check(&dialog, "Discord");
+
+        discord_check.set_active(true);
+        assert_eq!(list_row_keys_in_group(&apps_group), vec!["discord"]);
+        assert!(usage_switch.is_sensitive());
+        assert!(!is_visible(usage_notice.upcast_ref()));
+
+        usage_switch.set_active(true);
+        assert!(usage_switch.is_active());
+        assert!(is_visible(usage_minutes.upcast_ref()));
+        assert!(is_visible(usage_period.upcast_ref()));
+
+        discord_check.set_active(false);
+        assert!(list_row_keys_in_group(&apps_group).is_empty());
+        assert!(!usage_switch.is_active());
+        assert!(!usage_switch.is_sensitive());
+        assert!(!is_visible(usage_minutes.upcast_ref()));
+        assert!(!is_visible(usage_period.upcast_ref()));
+        assert!(is_visible(usage_notice.upcast_ref()));
+        assert_eq!(
+            usage_notice.title().as_str(),
+            "Add a rule to track daily usage"
+        );
+
+        dialog.force_close();
+        ctx.blocks_nav.pop();
+
+        // 2. Persisted block with an existing usage limit keeps the switch active and sensitive
+        //    when its only app is unchecked via Choose apps.
+        let mut persisted = make_block("blk-persisted-usage", "Persisted Usage", false, false);
+        persisted.config.websites.clear();
+        persisted.config.apps = vec!["discord".into()];
+        persisted.config.usage_limit_enabled = true;
+        persisted.config.usage_limit_minutes = 30;
+        store.set_status(Ok(make_status(2, vec![persisted.clone()])), false);
+
+        let (tx, rx) = async_channel::bounded(1);
+        crate::editor::open_with_pending_apps(&ctx, Some(&persisted), rx);
+        let _ = tx.send_blocking(snapshot.clone());
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+
+        let page = ctx
+            .blocks_nav
+            .visible_page()
+            .expect("persisted editor page");
+        let root = page.upcast_ref::<gtk::Widget>();
+        let apps_group = find_preferences_group_by_title_prefix(root, "Applications")
+            .expect("apps preferences group");
+        let (usage_switch, usage_minutes, _usage_period, usage_notice) = usage_limit_widgets(root);
+        assert!(usage_switch.is_active());
+        assert!(usage_switch.is_sensitive());
+
+        let dialog = open_choose_apps_dialog(&ctx, &apps_group);
+        let discord_check = find_app_check(&dialog, "Discord");
+        discord_check.set_active(false);
+        assert!(list_row_keys_in_group(&apps_group).is_empty());
+        assert!(usage_switch.is_active());
+        assert!(usage_switch.is_sensitive());
+        assert!(is_visible(usage_minutes.upcast_ref()));
+        assert!(is_visible(usage_notice.upcast_ref()));
+        assert_eq!(
+            usage_notice.title().as_str(),
+            "Add a rule to track daily usage"
+        );
+
+        dialog.force_close();
+        ctx.blocks_nav.pop();
+
+        // 3. Locked persisted block with an existing usage limit keeps the switch active
+        //    and insensitive when another app is toggled via Choose apps.
+        persisted.settings_locked = true;
+        store.set_status(Ok(make_status(3, vec![persisted.clone()])), false);
+
+        let (tx, rx) = async_channel::bounded(1);
+        crate::editor::open_with_pending_apps(&ctx, Some(&persisted), rx);
+        let _ = tx.send_blocking(snapshot);
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+
+        let page = ctx.blocks_nav.visible_page().expect("locked editor page");
+        let root = page.upcast_ref::<gtk::Widget>();
+        let apps_group = find_preferences_group_by_title_prefix(root, "Applications")
+            .expect("apps preferences group");
+        let (usage_switch, _usage_minutes, _usage_period, _usage_notice) =
+            usage_limit_widgets(root);
+        assert!(usage_switch.is_active());
+        assert!(!usage_switch.is_sensitive());
+
+        let dialog = open_choose_apps_dialog(&ctx, &apps_group);
+        let steam_check = find_app_check(&dialog, "Steam");
+        steam_check.set_active(true);
+        assert_eq!(
+            list_row_keys_in_group(&apps_group),
+            vec!["steam", "discord"]
+        );
+        assert!(usage_switch.is_active());
+        assert!(!usage_switch.is_sensitive());
+
+        dialog.force_close();
+        ctx.blocks_nav.pop();
+    });
+}
+
 #[test]
 fn stats_page_custom_date_range_error_uses_form_error_widget() {
     run_on_gtk_thread(|| {
@@ -5734,5 +5967,96 @@ fn app_and_list_chooser_checkbuttons_expose_contextual_accessible_labels() {
         while main_ctx.pending() {
             main_ctx.iteration(false);
         }
+    });
+}
+
+#[test]
+fn editor_queued_one_off_sessions_section_syncs_live_and_handles_locks() {
+    run_on_gtk_thread(|| {
+        let s1 = deepwork_core::now() + 3600.0;
+        let s2 = s1 + 7200.0;
+        let block = make_block("blk-queued", "Deep Focus", false, false);
+        let (_app, store, ctx) = build_test_ctx(vec![block.clone()]);
+
+        crate::editor::open(&ctx, Some(&block));
+        ctx.window.present();
+        crate::util::tests::pump_events();
+        let page = ctx.blocks_nav.visible_page().expect("editor page");
+        let root = page.upcast_ref::<gtk::Widget>();
+
+        let find_section_heading = |w: &gtk::Widget| -> Option<gtk::Label> {
+            let mut found = None;
+            walk_widgets(w, &mut |child| {
+                if found.is_none()
+                    && let Some(lbl) = child.downcast_ref::<gtk::Label>()
+                    && lbl.label().starts_with("Scheduled one-off sessions")
+                {
+                    found = Some(lbl.clone());
+                }
+            });
+            found
+        };
+
+        let count_cancel_buttons = |section: &gtk::Widget| -> usize {
+            let mut count = 0;
+            walk_widgets(section, &mut |child| {
+                if let Some(btn) = child.downcast_ref::<gtk::Button>()
+                    && btn.label().as_deref() == Some("Cancel")
+                {
+                    count += 1;
+                }
+            });
+            count
+        };
+
+        let count_locked_pills = |section: &gtk::Widget| -> usize {
+            let mut count = 0;
+            walk_widgets(section, &mut |child| {
+                if let Some(lbl) = child.downcast_ref::<gtk::Label>()
+                    && lbl.has_css_class("pill-label")
+                    && lbl.has_css_class("locked")
+                    && lbl.label() == "Locked"
+                {
+                    count += 1;
+                }
+            });
+            count
+        };
+
+        let heading = find_section_heading(root).expect("queued sessions heading exists");
+        let section = heading.parent().expect("queued sessions section box");
+
+        // 1. Starts hidden when there are 0 queued one-off sessions.
+        assert!(!section.is_visible());
+
+        // 2. Live status update with 2 queued sessions shows section with 2 Cancel buttons.
+        let mut with_two = block.clone();
+        with_two.upcoming_sessions = vec![[s1, s1 + 1800.0], [s2, s2 + 3600.0]];
+        store.set_status(Ok(make_status(2, vec![with_two.clone()])), false);
+        assert_eq!(
+            heading.label().as_str(),
+            "Scheduled one-off sessions (2)",
+            "heading did not update; section visible={}",
+            section.is_visible()
+        );
+        assert!(section.is_visible());
+        assert_eq!(count_cancel_buttons(&section), 2);
+        assert_eq!(count_locked_pills(&section), 0);
+
+        // 3. Strict lock keeps sessions visible and replaces Cancel buttons with Locked pills.
+        let mut strict_locked = with_two.clone();
+        strict_locked.config.lock = deepwork_core::model::LockKind::Strict;
+        strict_locked.settings_locked = true;
+        store.set_status(Ok(make_status(3, vec![strict_locked])), false);
+        assert!(section.is_visible());
+        assert_eq!(count_cancel_buttons(&section), 0);
+        assert_eq!(count_locked_pills(&section), 2);
+
+        // 4. Removing all queued sessions hides the section immediately.
+        store.set_status(Ok(make_status(4, vec![block])), false);
+        assert!(!section.is_visible());
+
+        ctx.window.close();
+        crate::util::tests::pump_events();
     });
 }

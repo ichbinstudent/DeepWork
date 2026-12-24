@@ -212,21 +212,28 @@ pub fn schedule_paused_pill_text(b: &BlockStatus, now: f64) -> Option<String> {
     }
 }
 
+/// Compact summary of queued one-off sessions for block row subtitles, e.g.
+/// `"Scheduled: 14:00 (1h)"` or `"Scheduled: 14:00 (1h, +2 more)"`.
+pub fn upcoming_sessions_summary(sessions: &[[f64; 2]]) -> Option<String> {
+    let &[start, end] = sessions.first()?;
+    let dur = short_duration((end - start).max(0.0));
+    let extra = sessions.len().saturating_sub(1);
+    if extra > 0 {
+        Some(format!(
+            "Scheduled: {} ({dur}, +{extra} more)",
+            format_time(start),
+        ))
+    } else {
+        Some(format!("Scheduled: {} ({dur})", format_time(start)))
+    }
+}
+
 /// Subtitle for an idle block row, appending the next scheduled start time
 /// when the schedule is paused or skipped, or any upcoming one-off session.
 pub fn idle_block_summary(b: &BlockStatus, now: f64) -> String {
     let mut s = block_summary(&b.config);
-    if let Some(&[start, end]) = b.upcoming_sessions.first() {
-        let extra = if b.upcoming_sessions.len() > 1 {
-            format!(" (+{} more)", b.upcoming_sessions.len() - 1)
-        } else {
-            String::new()
-        };
-        s.push_str(&format!(
-            " · Scheduled: {} ({}{extra})",
-            format_time(start),
-            short_duration((end - start).max(0.0))
-        ));
+    if let Some(queued) = upcoming_sessions_summary(&b.upcoming_sessions) {
+        s.push_str(&format!(" · {queued}"));
     }
     if b.config.schedule_enabled
         && b.schedule_paused_until > now
@@ -252,10 +259,9 @@ fn format_pomodoro_cycle(detail: PomodoroDetail) -> String {
 
 /// One-line live state for an active block.
 pub fn live_line(b: &BlockStatus, now: f64) -> String {
-    if b.paused {
-        return format!("On a break · back in {}", format_clock(b.pause_until - now));
-    }
-    if let Some(detail) = b.pomodoro_detail
+    let mut s = if b.paused {
+        format!("On a break · back in {}", format_clock(b.pause_until - now))
+    } else if let Some(detail) = b.pomodoro_detail
         && detail.phase.is_break()
     {
         let kind = match detail.phase {
@@ -263,52 +269,56 @@ pub fn live_line(b: &BlockStatus, now: f64) -> String {
             PomodoroPhase::ShortBreak => "Pomodoro break",
             PomodoroPhase::Focus => unreachable!(),
         };
-        return format!(
+        format!(
             "{kind} · {} · back in {}",
             format_pomodoro_cycle(detail),
             format_clock(detail.seconds_until_switch)
-        );
-    }
-    if let Some((true, left)) = b.pomodoro {
-        return format!("Pomodoro break · back in {}", format_clock(left));
-    }
-    let mut s = match b.window_end {
-        Some(end) => format!(
-            "{} left · until {}",
-            format_clock(end - now),
-            format_time(end)
-        ),
-        None => "Off".into(),
-    };
-    if let Some(detail) = b.pomodoro_detail
-        && detail.phase == PomodoroPhase::Focus
-    {
-        s.push_str(&format!(
-            " · {} · break in {}",
-            format_pomodoro_cycle(detail),
-            format_clock(detail.seconds_until_switch)
-        ));
-    } else if let Some((false, left)) = b.pomodoro {
-        s.push_str(&format!(" · break in {}", format_clock(left)));
-    }
-    if b.undo_grace_until > now {
-        s.push_str(&format!(
-            " · undo for {}",
-            format_clock(b.undo_grace_until - now)
-        ));
+        )
+    } else if let Some((true, left)) = b.pomodoro {
+        format!("Pomodoro break · back in {}", format_clock(left))
     } else {
-        match b.cooldown_phase(now) {
-            deepwork_core::protocol::CooldownPhase::Claimable { claim_until } => {
-                s.push_str(&format!(
-                    " · confirm unlock within {}",
-                    format_clock(claim_until - now)
-                ));
-            }
-            deepwork_core::protocol::CooldownPhase::Pending { unlock_at } => {
-                s.push_str(&format!(" · cooldown {}", format_clock(unlock_at - now)));
-            }
-            deepwork_core::protocol::CooldownPhase::Idle => {}
+        let mut s = match b.window_end {
+            Some(end) => format!(
+                "{} left · until {}",
+                format_clock(end - now),
+                format_time(end)
+            ),
+            None => "Off".into(),
+        };
+        if let Some(detail) = b.pomodoro_detail
+            && detail.phase == PomodoroPhase::Focus
+        {
+            s.push_str(&format!(
+                " · {} · break in {}",
+                format_pomodoro_cycle(detail),
+                format_clock(detail.seconds_until_switch)
+            ));
+        } else if let Some((false, left)) = b.pomodoro {
+            s.push_str(&format!(" · break in {}", format_clock(left)));
         }
+        if b.undo_grace_until > now {
+            s.push_str(&format!(
+                " · undo for {}",
+                format_clock(b.undo_grace_until - now)
+            ));
+        } else {
+            match b.cooldown_phase(now) {
+                deepwork_core::protocol::CooldownPhase::Claimable { claim_until } => {
+                    s.push_str(&format!(
+                        " · confirm unlock within {}",
+                        format_clock(claim_until - now)
+                    ));
+                }
+                deepwork_core::protocol::CooldownPhase::Pending { unlock_at } => {
+                    s.push_str(&format!(" · cooldown {}", format_clock(unlock_at - now)));
+                }
+                deepwork_core::protocol::CooldownPhase::Idle => {}
+            }
+        }
+        s
+    };
+    if let Some(queued) = upcoming_sessions_summary(&b.upcoming_sessions) {
+        s.push_str(&format!(" · {queued}"));
     }
     s
 }

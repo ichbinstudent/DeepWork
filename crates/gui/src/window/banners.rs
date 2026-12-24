@@ -189,7 +189,7 @@ impl ShellBanners {
             .build();
         let ctx_settings = ctx.clone();
         browser_policy.connect_button_clicked(move |_| {
-            ctx_settings.go("settings");
+            ctx_settings.go_settings_tab("protection");
         });
 
         Self {

@@ -3,6 +3,7 @@ import {
   buildBlockPageUrl,
   buildDynamicRules,
   evaluateNavigation,
+  resolveBlockContext,
 } from "./rules.js";
 
 const api = globalThis.browser ?? globalThis.chrome;
@@ -19,6 +20,8 @@ let lastSyncAt = 0;
 let currentState = null;
 // Pages opened before the app has said what is blocked, by tab.
 const early = new Map();
+// Latest blocked navigation (`{ host, url, timestamp }`), keyed by `tabId`.
+const blockedTabs = new Map();
 let appliedGeneration = null;
 let needsWebNavigationFallback = false;
 let dnrRuleCount = 0;
@@ -63,6 +66,52 @@ const EXTENSION_VERSION = extensionVersion();
 
 function blockPageBaseUrl() {
   return api.runtime.getURL("block.html");
+}
+
+function isBlockPageUrl(url) {
+  return typeof url === "string" && url.startsWith(blockPageBaseUrl());
+}
+
+function notifyBlockTabs() {
+  const payload = {
+    type: "block_state_changed",
+    active: Boolean(currentState?.active),
+    plan_generation: currentState?.plan_generation ?? null,
+    connected,
+    now: currentState?.now || Date.now() / 1000,
+  };
+
+  if (typeof api.tabs?.query === "function" && typeof api.tabs?.sendMessage === "function") {
+    try {
+      Promise.resolve(api.tabs.query({ url: `${blockPageBaseUrl()}*` }))
+        .then((tabs) => {
+          if (!Array.isArray(tabs)) {
+            return;
+          }
+          for (const tab of tabs) {
+            if (typeof tab?.id === "number") {
+              try {
+                Promise.resolve(api.tabs.sendMessage(tab.id, payload)).catch(() => {});
+              } catch {
+                // Ignore tabs that closed or navigated away.
+              }
+            }
+          }
+        })
+        .catch(() => {});
+    } catch {
+      // Ignore if tabs query is unavailable in the current context.
+    }
+    return;
+  }
+
+  if (typeof api.runtime?.sendMessage === "function") {
+    try {
+      Promise.resolve(api.runtime.sendMessage(payload)).catch(() => {});
+    } catch {
+      // Ignore if no extension views are listening.
+    }
+  }
 }
 
 function getDynamicRuleQuota() {
@@ -204,13 +253,21 @@ function connectNative() {
 
       // `get_state` replies carry `data` with `plan_generation` and `active`.
       if (msg.data && typeof msg.data === "object" && "plan_generation" in msg.data) {
+        const prevGeneration = currentState?.plan_generation;
+        const prevActive = currentState ? Boolean(currentState.active) : null;
         currentState = msg.data;
+        const stateChanged =
+          prevGeneration !== currentState.plan_generation ||
+          prevActive !== Boolean(currentState.active);
         early.forEach(replacePage);
         early.clear();
         syncDynamicRules(currentState).catch((err) => {
           lastError = String(err?.message || err);
           needsWebNavigationFallback = Boolean(currentState?.active);
         });
+        if (stateChanged) {
+          notifyBlockTabs();
+        }
       }
     });
     port.onDisconnect.addListener(() => {
@@ -268,6 +325,20 @@ api.webNavigation?.onBeforeNavigate.addListener((details) => {
   }
 });
 
+api.webNavigation?.onCompleted?.addListener((details) => {
+  if (!details || details.frameId !== 0 || typeof details.tabId !== "number") {
+    return;
+  }
+  if (!isBlockPageUrl(details.url)) {
+    blockedTabs.delete(details.tabId);
+  }
+});
+
+api.tabs?.onRemoved?.addListener((tabId) => {
+  blockedTabs.delete(tabId);
+  early.delete(tabId);
+});
+
 function replacePage(details) {
   if (!currentState.active) {
     return;
@@ -275,6 +346,14 @@ function replacePage(details) {
   const decision = evaluateNavigation(details.url, currentState);
   if (!decision.blocked) {
     return;
+  }
+
+  if (typeof details.tabId === "number" && details.tabId >= 0) {
+    blockedTabs.set(details.tabId, {
+      host: decision.host,
+      url: details.url,
+      timestamp: Date.now(),
+    });
   }
 
   // Always notify the daemon so duplicate desktop notifications are suppressed.
@@ -306,7 +385,7 @@ function reconnectNow() {
   requestState();
 }
 
-api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== "object") {
     return false;
   }
@@ -342,19 +421,17 @@ api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return false;
   }
   if (msg.type === "get_block_context") {
-    const host = typeof msg.host === "string" ? msg.host : "";
-    let meta = null;
-    if (currentState && host) {
-      const decision = evaluateNavigation(`https://${host}/`, currentState);
-      if (decision.blocked && decision.meta) {
-        meta = decision.meta;
-      }
-    }
-    sendResponse({
-      connected,
-      now: currentState?.now || Date.now() / 1000,
-      meta,
-    });
+    const tabId = typeof sender?.tab?.id === "number" ? sender.tab.id : null;
+    const tracked = tabId !== null ? blockedTabs.get(tabId) || null : null;
+    sendResponse(
+      resolveBlockContext({
+        requestedHost: typeof msg.host === "string" ? msg.host : "",
+        tracked,
+        state: currentState,
+        connected,
+        now: currentState?.now || Date.now() / 1000,
+      }),
+    );
     return false;
   }
   return false;

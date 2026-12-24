@@ -10,9 +10,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use adw::prelude::*;
+use deepwork_core::format_duration;
 use deepwork_core::model::{LockKind, today_key};
 use deepwork_core::protocol::{BlockStatus, Status};
-use deepwork_core::{format_duration, format_time};
 use gtk::gio;
 
 use crate::a11y;
@@ -21,6 +21,9 @@ use crate::block_actions::{BreakAction, StopAction, UnlockActionState, break_act
 use crate::dialogs;
 use crate::editor;
 use crate::prefs;
+use crate::queued_sessions::{
+    QueuedSessionCancelMode, QueuedSessionsViewState, derive_queued_sessions_state,
+};
 use crate::starters::StarterSection;
 use crate::util::{
     AsyncFocusGuard, WrappingActionRow, badge, decorative_icon, decorative_lock_icon, dot,
@@ -239,6 +242,146 @@ fn append_schedule_controls(
     wrap_row.add_action(&menu_btn);
 }
 
+const QUEUED_SESSIONS_POPOVER_MAX_HEIGHT: i32 = 260;
+
+pub(super) fn build_queued_sessions_menu_button(
+    state: &QueuedSessionsViewState,
+    on_cancel: impl Fn(f64, &gtk::MenuButton) + 'static,
+) -> gtk::MenuButton {
+    let pill_box = gtk::Box::builder()
+        .spacing(4)
+        .valign(gtk::Align::Center)
+        .build();
+    pill_box.append(&pill(&state.pill_label, "break"));
+    if let Some(ref extra) = state.extra_badge {
+        pill_box.append(&pill(extra, "break"));
+    }
+
+    let menu_btn = gtk::MenuButton::builder()
+        .child(&pill_box)
+        .tooltip_text(&state.button_tooltip)
+        .valign(gtk::Align::Center)
+        .build();
+    menu_btn.add_css_class("flat");
+    a11y::set_label(&menu_btn, &state.button_accessible_label);
+    set_control_name(&menu_btn, "queued-sessions");
+
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .margin_top(10)
+        .margin_bottom(10)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+
+    let heading = gtk::Label::builder()
+        .label(&state.popover_heading)
+        .xalign(0.0)
+        .css_classes(["heading"])
+        .build();
+    content.append(&heading);
+
+    if let Some(explanation) = state.cancel_mode.explanation() {
+        let notice = gtk::Label::builder()
+            .label(explanation)
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(34)
+            .css_classes(["caption", "muted-text"])
+            .build();
+        content.append(&notice);
+    }
+
+    let list_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .build();
+
+    let on_cancel = Rc::new(on_cancel);
+    for item in &state.items {
+        let row = gtk::Box::builder()
+            .spacing(12)
+            .valign(gtk::Align::Center)
+            .build();
+
+        let text = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(1)
+            .hexpand(true)
+            .valign(gtk::Align::Center)
+            .build();
+        let start_lbl = gtk::Label::builder()
+            .label(&item.start_label)
+            .xalign(0.0)
+            .build();
+        let dur_lbl = gtk::Label::builder()
+            .label(&item.duration_label)
+            .xalign(0.0)
+            .css_classes(["caption", "muted-text"])
+            .build();
+        text.append(&start_lbl);
+        text.append(&dur_lbl);
+        row.append(&text);
+
+        match &state.cancel_mode {
+            QueuedSessionCancelMode::StrictLocked {
+                indicator,
+                explanation,
+            } => {
+                let lock_pill = pill(indicator, "locked");
+                lock_pill.set_tooltip_text(Some(explanation));
+                a11y::set_label(&lock_pill, &item.locked_accessible_label);
+                row.append(&lock_pill);
+            }
+            QueuedSessionCancelMode::Direct | QueuedSessionCancelMode::UnlockRequired { .. } => {
+                let cancel_btn =
+                    text_button_labeled("Cancel", &["flat"], &item.cancel_accessible_label);
+                let (on_cancel, start_ts, btn_weak) =
+                    (on_cancel.clone(), item.start_ts, menu_btn.downgrade());
+                cancel_btn.connect_clicked(move |_| {
+                    if let Some(btn) = btn_weak.upgrade() {
+                        btn.popdown();
+                        let _ = btn.grab_focus();
+                        on_cancel(start_ts, &btn);
+                    }
+                });
+                row.append(&cancel_btn);
+            }
+        }
+
+        list_box.append(&row);
+    }
+
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .propagate_natural_height(true)
+        .propagate_natural_width(true)
+        .max_content_height(QUEUED_SESSIONS_POPOVER_MAX_HEIGHT)
+        .child(&list_box)
+        .build();
+    content.append(&scroller);
+
+    let popover = gtk::Popover::builder().child(&content).build();
+    menu_btn.set_popover(Some(&popover));
+    menu_btn
+}
+
+fn append_queued_sessions_control(wrap_row: &WrappingActionRow, ctx: &Rc<Ctx>, b: &BlockStatus) {
+    let Some(state) = derive_queued_sessions_state(b) else {
+        return;
+    };
+    let (ctx, id) = (ctx.clone(), b.id.clone());
+    let menu_btn = build_queued_sessions_menu_button(&state, move |start_ts, trigger| {
+        if let Some(block) = ctx.store.block(&id) {
+            dialogs::cancel_scheduled_session(&ctx, &block, start_ts, trigger);
+        }
+    });
+    wrap_row.add_action(&menu_btn);
+}
+
 fn active_row(
     ctx: &Rc<Ctx>,
     b: &BlockStatus,
@@ -249,6 +392,7 @@ fn active_row(
 
     let (text, class) = badge(b);
     wrap_row.add_action(&pill(text, class));
+    append_queued_sessions_control(&wrap_row, ctx, b);
     append_schedule_controls(&wrap_row, ctx, b, now);
     if let Some(btn) = break_action_button(ctx, b, now) {
         wrap_row.add_action(&btn);
@@ -279,26 +423,7 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> gtk::ListBoxRow {
     if b.config.lock != LockKind::None {
         wrap_row.add_action(&decorative_lock_icon(b.config.lock));
     }
-    if let Some(&[start_ts, _]) = b.upcoming_sessions.first() {
-        wrap_row.add_action(&pill(&format!("Starts {}", format_time(start_ts)), "break"));
-        if !b.settings_locked {
-            let cancel = text_button_labeled(
-                "Cancel",
-                &["flat"],
-                &format!("Cancel scheduled session for {}", b.config.name),
-            );
-            set_control_name(&cancel, "cancel-scheduled");
-            {
-                let (ctx, id) = (ctx.clone(), b.id.clone());
-                cancel.connect_clicked(move |btn| {
-                    if let Some(b) = ctx.store.block(&id) {
-                        dialogs::cancel_scheduled_session(&ctx, &b, start_ts, btn);
-                    }
-                });
-            }
-            wrap_row.add_action(&cancel);
-        }
-    }
+    append_queued_sessions_control(&wrap_row, ctx, b);
     append_schedule_controls(&wrap_row, ctx, b, now);
     let start = text_button_labeled("Start", &[], &format!("Start {}", b.config.name));
     set_control_name(&start, "start");
