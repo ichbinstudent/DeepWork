@@ -163,6 +163,16 @@ pub fn clamp_hook_timeout(secs: u32) -> u32 {
     secs.clamp(MIN_HOOK_TIMEOUT_SECS, MAX_HOOK_TIMEOUT_SECS)
 }
 
+/// Persistent settings for automatic native OS Do Not Disturb during focus blocks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DndPrefs {
+    /// Enable OS Do Not Disturb while a focus block is enforcing.
+    pub enabled: bool,
+    /// Temporarily restore OS notifications during scheduled or manual breaks.
+    pub pause_during_breaks: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuiPrefs {
@@ -173,6 +183,8 @@ pub struct GuiPrefs {
     pub hooks: HooksPrefs,
     #[serde(default)]
     pub global_shortcut: GlobalShortcutPrefs,
+    #[serde(default)]
+    pub dnd: DndPrefs,
     pub setup_checklist_dismissed: bool,
     pub mini_timer_enabled: bool,
     pub mini_timer_auto_show: bool,
@@ -186,6 +198,7 @@ impl Default for GuiPrefs {
             last_duration_minutes: None,
             hooks: HooksPrefs::default(),
             global_shortcut: GlobalShortcutPrefs::default(),
+            dnd: DndPrefs::default(),
             setup_checklist_dismissed: false,
             mini_timer_enabled: false,
             mini_timer_auto_show: false,
@@ -340,6 +353,16 @@ pub fn save_global_shortcut(shortcut: GlobalShortcutPrefs) {
     });
 }
 
+pub fn load_dnd() -> DndPrefs {
+    load().dnd
+}
+
+pub fn save_dnd(dnd: DndPrefs) {
+    update(|p| {
+        p.dnd = dnd;
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,6 +457,7 @@ mod tests {
             last_duration_minutes: Some(45),
             hooks: HooksPrefs::default(),
             global_shortcut: GlobalShortcutPrefs::default(),
+            dnd: DndPrefs::default(),
             setup_checklist_dismissed: false,
             mini_timer_enabled: false,
             mini_timer_auto_show: false,
@@ -446,6 +470,7 @@ mod tests {
             last_duration_minutes: Some(0),
             hooks: HooksPrefs::default(),
             global_shortcut: GlobalShortcutPrefs::default(),
+            dnd: DndPrefs::default(),
             setup_checklist_dismissed: false,
             mini_timer_enabled: false,
             mini_timer_auto_show: false,
@@ -616,6 +641,38 @@ mod tests {
         let toggled = load_from(&path);
         assert!(!toggled.mini_timer_enabled);
         assert!(toggled.mini_timer_auto_show);
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn dnd_prefs_default_backward_compatible_and_round_trip() {
+        let legacy: GuiPrefs = serde_json::from_str(r#"{"show_timer":false}"#).unwrap();
+        assert!(!legacy.show_timer);
+        assert_eq!(legacy.dnd, DndPrefs::default());
+        assert!(!legacy.dnd.enabled);
+        assert!(!legacy.dnd.pause_during_breaks);
+
+        let partial: GuiPrefs = serde_json::from_str(r#"{"dnd":{"enabled":true}}"#).unwrap();
+        assert!(partial.dnd.enabled);
+        assert!(!partial.dnd.pause_during_breaks);
+
+        let path = temp_settings_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"show_timer":false,"last_duration_minutes":30}"#).unwrap();
+
+        update_at(&path, |p| {
+            p.dnd = DndPrefs {
+                enabled: true,
+                pause_during_breaks: true,
+            };
+        });
+
+        let loaded = load_from(&path);
+        assert!(!loaded.show_timer);
+        assert_eq!(loaded.last_duration_minutes, Some(30));
+        assert!(loaded.dnd.enabled);
+        assert!(loaded.dnd.pause_during_breaks);
 
         cleanup(&path);
     }

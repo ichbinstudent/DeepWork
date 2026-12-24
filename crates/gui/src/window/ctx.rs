@@ -8,6 +8,7 @@ use adw::prelude::*;
 use deepwork_core::client;
 
 use crate::announce::Announcer;
+use crate::dnd::DndController;
 use crate::hotkeys::HotkeyController;
 use crate::store::Store;
 
@@ -95,6 +96,7 @@ pub(crate) fn plain_toast(msg: &str) -> adw::Toast {
 pub struct Ctx {
     pub store: Rc<Store>,
     pub hotkeys: Rc<HotkeyController>,
+    pub dnd: Rc<DndController>,
     pub window: adw::ApplicationWindow,
     pub toasts: adw::ToastOverlay,
     /// Navigation stack of the "Focus" page (the block editor is pushed here).
@@ -112,9 +114,11 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         store: Rc<Store>,
         hotkeys: Rc<HotkeyController>,
+        dnd: Rc<DndController>,
         window: adw::ApplicationWindow,
         toasts: adw::ToastOverlay,
         narrow: adw::Breakpoint,
@@ -124,6 +128,7 @@ impl Ctx {
         let ctx = Rc::new(Self {
             store,
             hotkeys,
+            dnd,
             window,
             toasts,
             blocks_nav: adw::NavigationView::new(),

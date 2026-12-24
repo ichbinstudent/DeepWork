@@ -9,6 +9,7 @@ mod apps;
 mod backup;
 mod block_actions;
 mod dialogs;
+mod dnd;
 mod editor;
 mod hooks;
 mod hotkeys;
@@ -31,6 +32,7 @@ use deepwork_core::client::ClientError;
 use deepwork_core::protocol::ErrorCode;
 use gtk::{gdk, gio, glib};
 
+use crate::dnd::DndController;
 use crate::hotkeys::HotkeyController;
 use crate::mini_timer::{MiniTimer, MiniTimerCallbacks};
 use crate::platform::hotkey_model::{HotkeyTarget, resolve_hotkey_target};
@@ -243,6 +245,7 @@ struct App {
     app: adw::Application,
     store: Rc<Store>,
     hotkeys: Rc<HotkeyController>,
+    dnd: Rc<DndController>,
     ui: RefCell<Option<Rc<Ctx>>>,
     mini_timer: RefCell<Option<Rc<MiniTimer>>>,
     /// Hide instead of quitting when the window closes (tray or background mode).
@@ -257,10 +260,11 @@ impl App {
             .ui
             .borrow_mut()
             .get_or_insert_with(|| {
-                let ctx = window::build_with_hotkeys(
+                let ctx = window::build_with_controllers(
                     &self.app,
                     self.store.clone(),
                     self.hotkeys.clone(),
+                    self.dnd.clone(),
                     self.keep_running.clone(),
                 );
                 let weak = Rc::downgrade(self);
@@ -752,6 +756,9 @@ fn start_background_services(gapp: &adw::Application, app: &Rc<App>) {
         });
     }
 
+    // Native OS Do Not Disturb controller synced to active focus blocks.
+    app.dnd.start(gapp, &store);
+
     let weak_app = Rc::downgrade(app);
     store.poll_in_background(move |events| {
         if let Some(app) = weak_app.upgrade() {
@@ -828,6 +835,7 @@ fn main() -> glib::ExitCode {
         app: adw_app.clone(),
         store: Rc::new(Store::new()),
         hotkeys: HotkeyController::new(),
+        dnd: DndController::new(),
         ui: RefCell::new(None),
         mini_timer: RefCell::new(None),
         keep_running: Rc::new(Cell::new(background)),
