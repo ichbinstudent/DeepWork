@@ -1,12 +1,16 @@
 use deepwork_core::model::BlockConfig;
 use deepwork_core::protocol::{BlockStatus, Status};
+use gtk::gdk;
 
-use crate::platform::hotkey_model::{HotkeyBackendKind, HotkeyStatus};
+use crate::announce::Announcer;
+use crate::platform::hotkey_model::{HotkeyBackendKind, HotkeyStatus, parse_accelerator};
 use crate::prefs::GlobalShortcutPrefs;
 
 use super::{
-    BindingRowView, ShortcutsStatusView, StatusRowView, TargetBlockOption, build_status_view,
-    build_target_options, display_accelerator,
+    BindingRowView, RecorderKeyAction, SHORTCUT_STATUS_ANNOUNCE_KEY, ShortcutStatusAnnouncement,
+    ShortcutsStatusView, StatusRowView, TargetBlockOption, TargetModelSync, build_status_view,
+    build_target_options, classify_recorder_key, display_accelerator, plan_target_model_sync,
+    shortcut_status_announcement,
 };
 
 fn status_for(backend: HotkeyBackendKind) -> HotkeyStatus {
@@ -51,6 +55,7 @@ fn build_status_view_portal_assigned_and_unassigned() {
                 subtitle: "Managed by your desktop environment",
                 badge_label: "Ctrl+Alt+D".into(),
                 button_label: "Configure…",
+                button_accessible_label: "Configure global quick-start shortcut",
                 button_sensitive: true,
             },
             status_row: None,
@@ -72,6 +77,7 @@ fn build_status_view_portal_assigned_and_unassigned() {
                 subtitle: "Assign a key combination in your desktop's shortcut dialog",
                 badge_label: "Not assigned".into(),
                 button_label: "Configure…",
+                button_accessible_label: "Configure global quick-start shortcut",
                 button_sensitive: false,
             },
             status_row: None,
@@ -101,6 +107,7 @@ fn build_status_view_in_app_recorder_uses_trigger_or_accelerator_fallback() {
                 subtitle: "Press Record and choose a modifier + key combo",
                 badge_label: "Custom Trigger".into(),
                 button_label: "Record…",
+                button_accessible_label: "Record global quick-start shortcut",
                 button_sensitive: true,
             },
             status_row: None,
@@ -302,4 +309,189 @@ fn display_accelerator_formats_valid_and_falls_back_on_invalid() {
     assert_eq!(display_accelerator("<Control><Alt>d"), "Ctrl+Alt+D");
     assert_eq!(display_accelerator("<Control><Shift>F5"), "Ctrl+Shift+F5");
     assert_eq!(display_accelerator("not-a-shortcut"), "not-a-shortcut");
+}
+
+#[test]
+fn classify_recorder_key_handles_navigation_modifiers_escape_and_combos() {
+    // Bare Tab and Shift+Tab pass through to GTK focus navigation.
+    assert_eq!(
+        classify_recorder_key(gdk::Key::Tab, gdk::ModifierType::empty()),
+        RecorderKeyAction::PassThrough
+    );
+    assert_eq!(
+        classify_recorder_key(gdk::Key::Tab, gdk::ModifierType::SHIFT_MASK),
+        RecorderKeyAction::PassThrough
+    );
+    assert_eq!(
+        classify_recorder_key(gdk::Key::ISO_Left_Tab, gdk::ModifierType::SHIFT_MASK),
+        RecorderKeyAction::PassThrough
+    );
+    assert_eq!(
+        classify_recorder_key(gdk::Key::Tab, gdk::ModifierType::LOCK_MASK),
+        RecorderKeyAction::PassThrough
+    );
+
+    // Bare Escape closes the dialog (including when CapsLock is active).
+    assert_eq!(
+        classify_recorder_key(gdk::Key::Escape, gdk::ModifierType::empty()),
+        RecorderKeyAction::Close
+    );
+    assert_eq!(
+        classify_recorder_key(gdk::Key::Escape, gdk::ModifierType::LOCK_MASK),
+        RecorderKeyAction::Close
+    );
+
+    // Lone modifier key presses are ignored without flashing an error.
+    for (key, mods) in [
+        (gdk::Key::Control_L, gdk::ModifierType::empty()),
+        (gdk::Key::Control_R, gdk::ModifierType::CONTROL_MASK),
+        (gdk::Key::Alt_L, gdk::ModifierType::ALT_MASK),
+        (gdk::Key::Shift_L, gdk::ModifierType::SHIFT_MASK),
+        (gdk::Key::Super_L, gdk::ModifierType::SUPER_MASK),
+        (gdk::Key::Caps_Lock, gdk::ModifierType::LOCK_MASK),
+    ] {
+        assert_eq!(classify_recorder_key(key, mods), RecorderKeyAction::Ignore);
+    }
+
+    // Valid modifier + key combination returns Apply with the parsed hotkey.
+    let expected = parse_accelerator("<Control><Alt>d").expect("valid accelerator");
+    assert_eq!(
+        classify_recorder_key(
+            gdk::Key::d,
+            gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK
+        ),
+        RecorderKeyAction::Apply(expected)
+    );
+
+    // Non-navigation key without a primary modifier returns a user-facing error.
+    assert!(matches!(
+        classify_recorder_key(gdk::Key::d, gdk::ModifierType::empty()),
+        RecorderKeyAction::Error(msg) if !msg.is_empty()
+    ));
+}
+
+#[test]
+fn plan_target_model_sync_skips_unchanged_and_defers_while_focused() {
+    let initial = vec![
+        TargetBlockOption {
+            id: None,
+            label: "Last used block".into(),
+        },
+        TargetBlockOption {
+            id: Some("work".into()),
+            label: "Deep Work".into(),
+        },
+    ];
+    let updated = vec![
+        TargetBlockOption {
+            id: None,
+            label: "Last used block".into(),
+        },
+        TargetBlockOption {
+            id: Some("work".into()),
+            label: "Deep Work".into(),
+        },
+        TargetBlockOption {
+            id: Some("study".into()),
+            label: "Study".into(),
+        },
+    ];
+
+    // Initial load always populates the model.
+    assert_eq!(
+        plan_target_model_sync(&[], &initial, 0, 1, false),
+        TargetModelSync::ReplaceModel
+    );
+
+    // Identical options and selection skip model replacement.
+    assert_eq!(
+        plan_target_model_sync(&initial, &initial, 1, 1, false),
+        TargetModelSync::Skip
+    );
+
+    // Identical options with different selection only update selection when unfocused.
+    assert_eq!(
+        plan_target_model_sync(&initial, &initial, 0, 1, false),
+        TargetModelSync::SelectOnly
+    );
+
+    // Changed options while focused are deferred so an open dropdown is not disrupted.
+    assert_eq!(
+        plan_target_model_sync(&initial, &updated, 1, 1, true),
+        TargetModelSync::Skip
+    );
+    assert_eq!(
+        plan_target_model_sync(&initial, &initial, 0, 1, true),
+        TargetModelSync::Skip
+    );
+
+    // Once focus leaves, changed options replace the model.
+    assert_eq!(
+        plan_target_model_sync(&initial, &updated, 1, 2, false),
+        TargetModelSync::ReplaceModel
+    );
+}
+
+#[test]
+fn shortcut_status_announcement_deduplicates_and_prioritizes_errors() {
+    let none = shortcut_status_announcement(None);
+    assert_eq!(
+        none,
+        ShortcutStatusAnnouncement {
+            state_key: "ok".into(),
+            message: None,
+            alert: false,
+            priority: gtk::AccessibleAnnouncementPriority::Medium,
+        }
+    );
+
+    let info_row = StatusRowView {
+        title: "Shortcut status",
+        subtitle: "Press Configure to change the system shortcut.".into(),
+        icon_name: "dialog-information-symbolic",
+        is_error: false,
+    };
+    let info = shortcut_status_announcement(Some(&info_row));
+    assert!(!info.alert);
+    assert_eq!(info.priority, gtk::AccessibleAnnouncementPriority::Medium);
+    assert_eq!(
+        info.state_key,
+        "info:Shortcut status:Press Configure to change the system shortcut."
+    );
+    assert_eq!(
+        info.message.as_deref(),
+        Some("Shortcut status: Press Configure to change the system shortcut.")
+    );
+
+    let error_row = StatusRowView {
+        title: "Shortcut registration failed",
+        subtitle: "Already registered by another app.".into(),
+        icon_name: "dialog-warning-symbolic",
+        is_error: true,
+    };
+    let error = shortcut_status_announcement(Some(&error_row));
+    assert!(error.alert);
+    assert_eq!(error.priority, gtk::AccessibleAnnouncementPriority::High);
+    assert_eq!(
+        error.state_key,
+        "error:Shortcut registration failed:Already registered by another app."
+    );
+    assert_eq!(
+        error.message.as_deref(),
+        Some("Shortcut registration failed: Already registered by another app.")
+    );
+
+    // Verify Announcer deduplicates repeated states and re-announces after recovery.
+    let mut announcer = Announcer::new();
+    // Initial info state is recorded silently (no startup burst).
+    assert!(!announcer.check_change(SHORTCUT_STATUS_ANNOUNCE_KEY, &info.state_key, info.alert));
+    // Repeated identical info state stays silent.
+    assert!(!announcer.check_change(SHORTCUT_STATUS_ANNOUNCE_KEY, &info.state_key, info.alert));
+    // Transition to error announces once.
+    assert!(announcer.check_change(SHORTCUT_STATUS_ANNOUNCE_KEY, &error.state_key, error.alert));
+    // Repeated identical error is deduplicated.
+    assert!(!announcer.check_change(SHORTCUT_STATUS_ANNOUNCE_KEY, &error.state_key, error.alert));
+    // Recovery records "ok" state (message is None, so nothing spoken), then re-occurring error announces again.
+    assert!(announcer.check_change(SHORTCUT_STATUS_ANNOUNCE_KEY, &none.state_key, none.alert));
+    assert!(announcer.check_change(SHORTCUT_STATUS_ANNOUNCE_KEY, &error.state_key, error.alert));
 }
