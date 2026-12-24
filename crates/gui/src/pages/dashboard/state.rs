@@ -8,7 +8,7 @@ use deepwork_core::protocol::{BlockStatus, Capabilities, CooldownPhase, Status};
 use deepwork_core::{format_clock, format_time};
 
 use super::super::BlockListTracker;
-use crate::pages::settings::browser_protection_display;
+use crate::pages::settings::{browser_protection_display, extension_status_display};
 use crate::util::{
     all_apps_but, all_websites_but, plural, schedule_paused_pill_text, short_duration,
     usage_quota_label,
@@ -652,6 +652,8 @@ pub(crate) struct ReadinessCardState {
     pub browser_icon: &'static str,
     pub browser_summary: String,
     pub browser_warnings: Vec<(String, String)>,
+    pub extension_icon: &'static str,
+    pub extension_summary: String,
     pub show_https_filter_hint: bool,
 }
 
@@ -663,11 +665,16 @@ pub(crate) fn derive_readiness_card_state(
     caps: &Capabilities,
 ) -> ReadinessCardState {
     let bp = browser_protection_display(&status.browser_policies, caps);
+    let ext = extension_status_display(&status.extension);
+    let has_blocks = !status.blocks.is_empty();
+    let has_active_session = status.blocks.iter().any(|b| b.active);
     ReadinessCardState {
-        visible: !dismissed,
+        visible: !dismissed && !has_blocks && !has_active_session,
         browser_icon: bp.icon,
         browser_summary: bp.summary,
         browser_warnings: bp.warnings,
+        extension_icon: ext.icon,
+        extension_summary: ext.subtitle,
         show_https_filter_hint: caps.https_filter && !status.settings.https_filter,
     }
 }
