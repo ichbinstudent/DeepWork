@@ -1113,6 +1113,17 @@ fn pump_gtk_events() {
     while ctx.iteration(false) {}
 }
 
+/// Runs GTK until `widget` is on screen, which can take a few frames.
+/// Announcements for widgets that aren't are left out.
+fn wait_until_mapped(widget: &impl IsA<gtk::Widget>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !widget.is_mapped() && std::time::Instant::now() < deadline {
+        pump_gtk_events();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(widget.is_mapped(), "the widget should be on screen");
+}
+
 #[test]
 fn choose_lists_headings_expose_heading_role_and_level_two() {
     crate::util::tests::run_on_gtk_thread(|| {
@@ -1554,6 +1565,7 @@ fn choose_app_pagination_preserves_focus_and_announces_loaded_count() {
 
         let more_row = find_by_key(dialog.upcast_ref(), "__more__")
             .expect("Show more row should exist when apps exceed page size");
+        wait_until_mapped(&more_row);
         assert!(more_row.grab_focus());
         pump_gtk_events();
         assert!(crate::util::has_focus_within(&more_row));
@@ -1611,6 +1623,7 @@ fn choose_app_pagination_preserves_focus_and_announces_loaded_count() {
 
             let more_unavail = find_by_key(allow_dialog.upcast_ref(), "__more_unavailable__")
                 .expect("unavailable Show more row");
+            wait_until_mapped(&more_unavail);
             assert!(more_unavail.grab_focus());
             pump_gtk_events();
 

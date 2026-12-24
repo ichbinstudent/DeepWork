@@ -851,6 +851,10 @@ struct MockWindow {
     pid: u32,
 }
 
+/// Linux never gives out process ids this high. The guard looks up the owner
+/// of each window it closes, so a made-up id must not be a real process.
+const NO_SUCH_PID: u32 = 1 << 23;
+
 fn spawn_instrumented_mock_x11_server(
     sock_path: &Path,
     active_window: u32,
@@ -1055,12 +1059,12 @@ fn persistent_connection_reuses_socket_and_caches_atoms_across_ticks() {
         MockWindow {
             xid: 0x301,
             title: "Rust Docs - Firefox".into(),
-            pid: 4242,
+            pid: NO_SUCH_PID + 4242,
         },
         MockWindow {
             xid: 0x302,
             title: "ESPN Sports Live - Firefox".into(),
-            pid: 4243,
+            pid: NO_SUCH_PID + 4243,
         },
     ];
     let server = spawn_instrumented_mock_x11_server(
@@ -1081,7 +1085,10 @@ fn persistent_connection_reuses_socket_and_caches_atoms_across_ticks() {
 
     let rules = vec![("*sports*".to_string(), "Focus".to_string())];
     for _ in 0..5 {
-        assert_eq!(guard.foreground_pids(), Some(HashSet::from([4242])));
+        assert_eq!(
+            guard.foreground_pids(),
+            Some(HashSet::from([NO_SUCH_PID + 4242]))
+        );
         let closed = guard.close_matching(&rules);
         assert_eq!(closed.len(), 1);
         assert_eq!(closed[0].title, "ESPN Sports Live - Firefox");
@@ -1220,7 +1227,7 @@ fn evicts_stale_connection_and_reconnects_cleanly_on_server_restart() {
         vec![MockWindow {
             xid: 0x501,
             title: "Editor".into(),
-            pid: 1111,
+            pid: NO_SUCH_PID + 1111,
         }],
         Arc::clone(&metrics1),
         Arc::clone(&stop1),
@@ -1234,7 +1241,10 @@ fn evicts_stale_connection_and_reconnects_cleanly_on_server_restart() {
         uid: None,
     }]);
 
-    assert_eq!(guard.foreground_pids(), Some(HashSet::from([1111])));
+    assert_eq!(
+        guard.foreground_pids(),
+        Some(HashSet::from([NO_SUCH_PID + 1111]))
+    );
     assert_eq!(guard.connections.len(), 1);
 
     // Shut down server 1 and replace the socket with server 2.
@@ -1250,7 +1260,7 @@ fn evicts_stale_connection_and_reconnects_cleanly_on_server_restart() {
         vec![MockWindow {
             xid: 0x502,
             title: "Sports Stream".into(),
-            pid: 2222,
+            pid: NO_SUCH_PID + 2222,
         }],
         Arc::clone(&metrics2),
         Arc::clone(&stop2),
@@ -1258,7 +1268,10 @@ fn evicts_stale_connection_and_reconnects_cleanly_on_server_restart() {
 
     // Next call detects the closed server 1 socket, evicts the stale connection,
     // invalidates cached_targets, and reconnects cleanly to server 2.
-    assert_eq!(guard.foreground_pids(), Some(HashSet::from([2222])));
+    assert_eq!(
+        guard.foreground_pids(),
+        Some(HashSet::from([NO_SUCH_PID + 2222]))
+    );
     assert!(
         guard.cached_targets.is_none(),
         "stale connection eviction should invalidate cached_targets"
@@ -1342,14 +1355,17 @@ fn timeout_evicts_connection_and_backs_off_without_stalling_subsequent_ticks() {
         vec![MockWindow {
             xid: 0x601,
             title: "Recovered".into(),
-            pid: 5555,
+            pid: NO_SUCH_PID + 5555,
         }],
         Arc::clone(&metrics),
         Arc::clone(&stop),
     );
 
     thread::sleep(Duration::from_millis(270));
-    assert_eq!(guard.foreground_pids(), Some(HashSet::from([5555])));
+    assert_eq!(
+        guard.foreground_pids(),
+        Some(HashSet::from([NO_SUCH_PID + 5555]))
+    );
 
     drop(guard);
     stop.store(true, std::sync::atomic::Ordering::Release);
@@ -1475,13 +1491,13 @@ fn steady_state_round_trips_stay_bounded_across_ten_ticks() {
         windows.push(MockWindow {
             xid: 0x700 + i,
             title: format!("Work Document {i}"),
-            pid: 3000 + i,
+            pid: NO_SUCH_PID + 3000 + i,
         });
     }
     windows.push(MockWindow {
         xid: 0x709,
         title: "ESPN Sports Live".into(),
-        pid: 3009,
+        pid: NO_SUCH_PID + 3009,
     });
 
     let metrics = Arc::new(Mutex::new(MockX11Metrics::default()));
@@ -1504,7 +1520,10 @@ fn steady_state_round_trips_stay_bounded_across_ten_ticks() {
     let rules = vec![("*sports*".to_string(), "Focus".to_string())];
 
     for _ in 0..10 {
-        assert_eq!(guard.foreground_pids(), Some(HashSet::from([3000])));
+        assert_eq!(
+            guard.foreground_pids(),
+            Some(HashSet::from([NO_SUCH_PID + 3000]))
+        );
         let closed = guard.close_matching(&rules);
         assert_eq!(closed.len(), 1);
     }
