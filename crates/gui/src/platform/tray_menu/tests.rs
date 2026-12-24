@@ -925,3 +925,30 @@ fn mini_timer_toggle_reflects_open_state_on_linux_windows_and_offline() {
         .expect("Show mini-timer item present when offline");
     assert_eq!(mini.toggle, Some(true));
 }
+
+#[test]
+fn audio_mute_toggle_reflects_muted_state_online_and_offline() {
+    let s = status(vec![block(true, false)]);
+
+    let (_, items) = compute_with_audio(Some(&s), None, 0.0, Some(true), false, false);
+    let mute = items
+        .iter()
+        .find(|i| i.action == Some(Action::ToggleAudioMute))
+        .expect("Mute audio item present when online");
+    assert_eq!(mute.label, "Mute audio");
+    assert_eq!(mute.toggle, Some(false));
+
+    let (_, items) = compute_with_audio(Some(&s), None, 0.0, None, false, true);
+    let mute = items
+        .iter()
+        .find(|i| i.action == Some(Action::ToggleAudioMute))
+        .expect("Mute audio item present on Windows");
+    assert_eq!(mute.toggle, Some(true));
+
+    let (_, items) = compute_with_audio(None, None, 0.0, None, false, true);
+    let mute = items
+        .iter()
+        .find(|i| i.action == Some(Action::ToggleAudioMute))
+        .expect("Mute audio item present when offline");
+    assert_eq!(mute.toggle, Some(true));
+}

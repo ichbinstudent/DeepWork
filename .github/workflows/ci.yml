@@ -20,7 +20,7 @@ jobs:
     container: archlinux:latest@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
     steps:
       - name: Install dependencies
-        run: pacman -Syu --noconfirm --needed base-devel git gtk4 libadwaita rustup shellcheck actionlint python python-yaml namcap
+        run: pacman -Syu --noconfirm --needed base-devel git gtk4 libadwaita alsa-lib rustup shellcheck actionlint python python-yaml namcap
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -60,7 +60,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential pkg-config \
-            libgtk-4-dev libadwaita-1-dev libglib2.0-dev-bin curl ca-certificates git python3 \
+            libgtk-4-dev libadwaita-1-dev libasound2-dev libglib2.0-dev-bin curl ca-certificates git python3 \
             lintian desktop-file-utils appstream
           rustup_version=1.29.3
           rustup_sha256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
@@ -170,7 +170,7 @@ jobs:
           path: dist
       - name: Run the programs
         run: |
-          pacman -Syu --noconfirm --needed gtk4 libadwaita
+          pacman -Syu --noconfirm --needed gtk4 libadwaita alsa-lib
           tar -xzf dist/deepwork-*-linux-x86_64.tar.gz
           dirs=(deepwork-*)
           for p in deepwork deepwork-daemon deepworkctl; do "${dirs[0]}/bin/$p" --version; done

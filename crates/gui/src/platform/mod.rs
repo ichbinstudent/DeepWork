@@ -74,5 +74,6 @@ pub enum Action {
     ResumeSchedule(String),
     ToggleTimer,
     ToggleMiniTimer,
+    ToggleAudioMute,
     Quit,
 }

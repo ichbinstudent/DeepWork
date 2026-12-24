@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 use super::wide;
-use crate::platform::tray_menu::{ICONS, Item, Look, compute, render};
+use crate::platform::tray_menu::{ICONS, Item, Look, compute_with_audio, render};
 use crate::platform::{Action, NotificationUrgency};
 use crate::store::Store;
 
@@ -173,12 +173,13 @@ impl Tray {
     pub fn update(&self, store: &Store) {
         let status = store.status();
         let error = store.error();
-        let (look, items) = compute(
+        let (look, items) = compute_with_audio(
             status.as_deref(),
             error.as_ref(),
             deepwork_core::now(),
             None,
             store.mini_timer_visible(),
+            store.audio_muted(),
         );
         *self.items.borrow_mut() = items;
         if *self.look.borrow() != look {
