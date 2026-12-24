@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::model::LockKind;
+use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{describe_schedule, format_time};
 use gtk::glib;
 
@@ -17,6 +18,7 @@ use crate::util::{
     schedule_paused_pill_text, set_control_name, set_row_key, text_button_labeled,
 };
 use crate::widgets::schedule::ScheduleGrid;
+use crate::window::Ctx;
 
 const FULL_DAY_NAMES: [&str; 7] = [
     "Monday",
@@ -414,7 +416,7 @@ fn confirm_clear_schedule(view: &ScheduleView) {
     d.set_default_response(Some("cancel"));
     d.set_close_response("cancel");
     let view_clear = view.clone();
-    d.connect_response(None, move |_, r| {
+    crate::util::present_alert_dialog_with_focus(&d, &view.ed.ctx.window, &[], move |r| {
         if r == "clear" {
             let (merged, sched_locked) = {
                 let mut draft = view_clear.ed.draft.borrow_mut();
@@ -424,7 +426,6 @@ fn confirm_clear_schedule(view: &ScheduleView) {
             view_clear.sync_schedule(&merged, sched_locked, true);
         }
     });
-    d.present(Some(&view.ed.ctx.window));
 }
 
 fn build_preset_row(view: &ScheduleView) -> adw::WrapBox {
@@ -463,15 +464,7 @@ fn build_preset_row(view: &ScheduleView) -> adw::WrapBox {
     preset_row
 }
 
-fn build_range_builder(view: &ScheduleView, schedule_error: &FormError) -> gtk::Box {
-    // Native keyboard- and single-pointer-accessible time-range builder.
-    let range_builder = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(10)
-        .margin_top(12)
-        .build();
-    range_builder.add_css_class("schedule-range-builder");
-
+fn build_day_toggles(schedule_error: &FormError) -> (adw::WrapBox, Vec<gtk::ToggleButton>) {
     let day_box = adw::WrapBox::builder()
         .child_spacing(6)
         .line_spacing(6)
@@ -492,31 +485,28 @@ fn build_range_builder(view: &ScheduleView, schedule_error: &FormError) -> gtk::
         day_box.append(&btn);
         day_buttons.push(btn);
     }
-    range_builder.append(&day_box);
+    (day_box, day_buttons)
+}
 
-    let overnight_hint = gtk::Label::builder()
-        .label("Overnight: continues into the next day")
-        .xalign(0.0)
-        .wrap(true)
-        .visible(false)
-        .css_classes(["caption", "muted-text"])
-        .build();
+fn is_overnight_range(start: Result<u32, &'static str>, end: Result<u32, &'static str>) -> bool {
+    matches!((start, end), (Ok(start_min), Ok(end_min)) if end_min > 0 && end_min < start_min)
+}
 
-    let start_spin = make_time_spin(540, 0, 1439, false, schedule_error);
-    let end_spin = make_time_spin(1020, 1, 1440, true, schedule_error);
-
+fn connect_overnight_hint(
+    ctx: &Rc<Ctx>,
+    start_spin: &TimeSpin,
+    end_spin: &TimeSpin,
+    overnight_hint: &gtk::Label,
+) {
     let sync_overnight_hint = {
         let (ctx, start_spin, end_spin, overnight_hint) = (
-            view.ed.ctx.clone(),
+            ctx.clone(),
             start_spin.clone(),
             end_spin.clone(),
             overnight_hint.clone(),
         );
         move || {
-            let overnight = match (start_spin.parse(), end_spin.parse()) {
-                (Ok(start_min), Ok(end_min)) => end_min > 0 && end_min < start_min,
-                _ => false,
-            };
+            let overnight = is_overnight_range(start_spin.parse(), end_spin.parse());
             let was_overnight = overnight_hint.is_visible();
             overnight_hint.set_visible(overnight);
             if overnight != was_overnight {
@@ -535,57 +525,70 @@ fn build_range_builder(view: &ScheduleView, schedule_error: &FormError) -> gtk::
         let sync_txt = sync_overnight_hint.clone();
         spin.connect_changed(move |_| sync_txt());
     }
+}
 
-    {
-        let view_add = view.clone();
-        let day_box = day_box.clone();
-        let start_spin = start_spin.clone();
-        let end_spin = end_spin.clone();
-        let schedule_error = schedule_error.clone();
-        view.add_range_btn.connect_clicked(move |_| {
-            let selected_days: Vec<usize> = day_buttons
-                .iter()
-                .enumerate()
-                .filter_map(|(i, b)| b.is_active().then_some(i))
-                .collect();
-            if selected_days.is_empty() {
-                schedule_error.set_for(&day_box, "Select at least one day");
+fn connect_add_range_action(
+    view: &ScheduleView,
+    day_box: &adw::WrapBox,
+    day_buttons: Vec<gtk::ToggleButton>,
+    start_spin: &TimeSpin,
+    end_spin: &TimeSpin,
+    schedule_error: &FormError,
+) {
+    let view_add = view.clone();
+    let day_box = day_box.clone();
+    let start_spin = start_spin.clone();
+    let end_spin = end_spin.clone();
+    let schedule_error = schedule_error.clone();
+    view.add_range_btn.connect_clicked(move |_| {
+        let selected_days: Vec<usize> = day_buttons
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.is_active().then_some(i))
+            .collect();
+        if selected_days.is_empty() {
+            schedule_error.set_for(&day_box, "Select at least one day");
+            return;
+        }
+        let start_min = match start_spin.parse() {
+            Ok(m) => m,
+            Err(msg) => {
+                schedule_error.set_for(start_spin.widget(), msg);
                 return;
             }
-            let start_min = match start_spin.parse() {
-                Ok(m) => m,
-                Err(msg) => {
-                    schedule_error.set_for(start_spin.widget(), msg);
-                    return;
-                }
-            };
-            let end_min = match end_spin.parse() {
-                Ok(m) => m,
-                Err(msg) => {
-                    schedule_error.set_for(end_spin.widget(), msg);
-                    return;
-                }
-            };
-            let res = {
-                let mut draft = view_add.ed.draft.borrow_mut();
-                draft
-                    .add_schedule_ranges(&selected_days, start_min, end_min)
-                    .map(|m| (m, draft.schedule_locked()))
-            };
-            match res {
-                Ok((merged, sched_locked)) => {
-                    start_spin.commit_value(start_min);
-                    end_spin.commit_value(end_min);
-                    schedule_error.clear();
-                    view_add.sync_schedule(&merged, sched_locked, true);
-                }
-                Err(msg) => {
-                    schedule_error.set_for(end_spin.widget(), &msg);
-                }
+        };
+        let end_min = match end_spin.parse() {
+            Ok(m) => m,
+            Err(msg) => {
+                schedule_error.set_for(end_spin.widget(), msg);
+                return;
             }
-        });
-    }
+        };
+        let res = {
+            let mut draft = view_add.ed.draft.borrow_mut();
+            draft
+                .add_schedule_ranges(&selected_days, start_min, end_min)
+                .map(|m| (m, draft.schedule_locked()))
+        };
+        match res {
+            Ok((merged, sched_locked)) => {
+                start_spin.commit_value(start_min);
+                end_spin.commit_value(end_min);
+                schedule_error.clear();
+                view_add.sync_schedule(&merged, sched_locked, true);
+            }
+            Err(msg) => {
+                schedule_error.set_for(end_spin.widget(), &msg);
+            }
+        }
+    });
+}
 
+fn build_time_input_row(
+    start_spin: &TimeSpin,
+    end_spin: &TimeSpin,
+    add_range_btn: &gtk::Button,
+) -> (adw::WrapBox, gtk::Label) {
     let time_row = adw::WrapBox::builder()
         .child_spacing(8)
         .line_spacing(8)
@@ -616,7 +619,44 @@ fn build_range_builder(view: &ScheduleView, schedule_error: &FormError) -> gtk::
     end_pair.append(end_spin.widget());
     time_row.append(&start_pair);
     time_row.append(&end_pair);
-    time_row.append(&view.add_range_btn);
+    time_row.append(add_range_btn);
+    (time_row, format_hint)
+}
+
+fn build_range_builder(view: &ScheduleView, schedule_error: &FormError) -> gtk::Box {
+    // Native keyboard- and single-pointer-accessible time-range builder.
+    let range_builder = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(10)
+        .margin_top(12)
+        .build();
+    range_builder.add_css_class("schedule-range-builder");
+
+    let (day_box, day_buttons) = build_day_toggles(schedule_error);
+    range_builder.append(&day_box);
+
+    let overnight_hint = gtk::Label::builder()
+        .label("Overnight: continues into the next day")
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .css_classes(["caption", "muted-text"])
+        .build();
+
+    let start_spin = make_time_spin(540, 0, 1439, false, schedule_error);
+    let end_spin = make_time_spin(1020, 1, 1440, true, schedule_error);
+
+    connect_overnight_hint(&view.ed.ctx, &start_spin, &end_spin, &overnight_hint);
+    connect_add_range_action(
+        view,
+        &day_box,
+        day_buttons,
+        &start_spin,
+        &end_spin,
+        schedule_error,
+    );
+
+    let (time_row, format_hint) = build_time_input_row(&start_spin, &end_spin, &view.add_range_btn);
     range_builder.append(&time_row);
     range_builder.append(&format_hint);
     range_builder.append(&overnight_hint);
@@ -741,6 +781,165 @@ pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, a
     (sched_group, sched_hint)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct PauseRowDisplay {
+    title: &'static str,
+    subtitle: String,
+    paused_pill_text: Option<String>,
+    show_committed_pill: bool,
+    show_skip_btn: bool,
+    skip_a11y_label: String,
+    pause_btn_label: &'static str,
+    pause_a11y_label: String,
+    show_pause_btn: bool,
+    show_resume_btn: bool,
+    resume_a11y_label: String,
+}
+
+fn compute_pause_row_display(block: &BlockStatus, now: f64) -> PauseRowDisplay {
+    let skip_a11y_label = format!("Skip next scheduled window for {}", block.config.name);
+    let resume_a11y_label = format!("Resume schedule for {}", block.config.name);
+    if let Some(paused_text) = schedule_paused_pill_text(block, now) {
+        let subtitle = match block.next_sched_start {
+            Some(next) => format!("Next window: {}", format_time(next)),
+            None => "Resumes automatically".to_string(),
+        };
+        let (pause_btn_label, pause_a11y_label) = pause_button_labels(&block.config.name, true);
+        PauseRowDisplay {
+            title: "Schedule paused",
+            subtitle,
+            paused_pill_text: Some(paused_text),
+            show_committed_pill: false,
+            show_skip_btn: false,
+            skip_a11y_label,
+            pause_btn_label,
+            pause_a11y_label,
+            show_pause_btn: true,
+            show_resume_btn: true,
+            resume_a11y_label,
+        }
+    } else if block.commitment_locked {
+        let detail = if block.config.lock.is_strict() {
+            "locked in until the window ends"
+        } else {
+            "unlock required to pause or skip"
+        };
+        let subtitle = match block.next_sched_start {
+            Some(next) => format!("Starts at {} — {detail}", format_time(next)),
+            None => format!("Starts soon — {detail}"),
+        };
+        let (pause_btn_label, pause_a11y_label) = pause_button_labels(&block.config.name, false);
+        PauseRowDisplay {
+            title: "Schedule committed",
+            subtitle,
+            paused_pill_text: None,
+            show_committed_pill: true,
+            show_skip_btn: true,
+            skip_a11y_label,
+            pause_btn_label,
+            pause_a11y_label,
+            show_pause_btn: true,
+            show_resume_btn: false,
+            resume_a11y_label,
+        }
+    } else {
+        let subtitle = match block.next_sched_start {
+            Some(next) => format!("Next scheduled window: {}", format_time(next)),
+            None => {
+                "Pause until a date or skip the next occurrence without turning the schedule off."
+                    .to_string()
+            }
+        };
+        let (pause_btn_label, pause_a11y_label) = pause_button_labels(&block.config.name, false);
+        PauseRowDisplay {
+            title: "Temporary pause or skip",
+            subtitle,
+            paused_pill_text: None,
+            show_committed_pill: false,
+            show_skip_btn: true,
+            skip_a11y_label,
+            pause_btn_label,
+            pause_a11y_label,
+            show_pause_btn: true,
+            show_resume_btn: false,
+            resume_a11y_label,
+        }
+    }
+}
+
+struct PauseRowWeakWidgets {
+    row: glib::WeakRef<gtk::ListBoxRow>,
+    title: glib::WeakRef<gtk::Label>,
+    subtitle: glib::WeakRef<gtk::Label>,
+    paused_pill: glib::WeakRef<gtk::Label>,
+    committed_pill: glib::WeakRef<gtk::Label>,
+    skip_btn: glib::WeakRef<gtk::Button>,
+    pause_btn: glib::WeakRef<gtk::Button>,
+    resume_btn: glib::WeakRef<gtk::Button>,
+}
+
+impl PauseRowWeakWidgets {
+    fn upgrade(&self) -> Option<PauseRowWidgets> {
+        Some(PauseRowWidgets {
+            row: self.row.upgrade()?,
+            title: self.title.upgrade()?,
+            subtitle: self.subtitle.upgrade()?,
+            paused_pill: self.paused_pill.upgrade()?,
+            committed_pill: self.committed_pill.upgrade()?,
+            skip_btn: self.skip_btn.upgrade()?,
+            pause_btn: self.pause_btn.upgrade()?,
+            resume_btn: self.resume_btn.upgrade()?,
+        })
+    }
+}
+
+struct PauseRowWidgets {
+    row: gtk::ListBoxRow,
+    title: gtk::Label,
+    subtitle: gtk::Label,
+    paused_pill: gtk::Label,
+    committed_pill: gtk::Label,
+    skip_btn: gtk::Button,
+    pause_btn: gtk::Button,
+    resume_btn: gtk::Button,
+}
+
+impl PauseRowWidgets {
+    fn apply(&self, display: &PauseRowDisplay) {
+        self.title.set_label(display.title);
+        self.subtitle.set_label(&display.subtitle);
+        self.subtitle.set_visible(true);
+        if let Some(ref paused_text) = display.paused_pill_text {
+            self.paused_pill.set_label(paused_text);
+            self.paused_pill.set_visible(true);
+        } else {
+            self.paused_pill.set_visible(false);
+        }
+        self.committed_pill.set_visible(display.show_committed_pill);
+        a11y::set_label(&self.skip_btn, &display.skip_a11y_label);
+        self.skip_btn.set_visible(display.show_skip_btn);
+        self.pause_btn.set_label(display.pause_btn_label);
+        a11y::set_label(&self.pause_btn, &display.pause_a11y_label);
+        self.pause_btn.set_visible(display.show_pause_btn);
+        a11y::set_label(&self.resume_btn, &display.resume_a11y_label);
+        self.resume_btn.set_visible(display.show_resume_btn);
+    }
+}
+
+fn connect_block_dialog_action(
+    btn: &gtk::Button,
+    ctx: &Rc<Ctx>,
+    block_id: &str,
+    action: fn(&Rc<Ctx>, &BlockStatus),
+) {
+    let (ctx, id) = (ctx.clone(), block_id.to_string());
+    btn.connect_clicked(move |_| {
+        if let Some(b) = ctx.store.block(&id) {
+            action(&ctx, &b);
+        }
+    });
+}
+
 fn build_schedule_pause_row(ed: &Rc<Editor>, block_id: &str) -> gtk::ListBoxRow {
     let wrap_row = WrappingActionRow::new("Temporary pause or skip", None, false);
     let paused_pill = pill("", "break");
@@ -758,143 +957,38 @@ fn build_schedule_pause_row(ed: &Rc<Editor>, block_id: &str) -> gtk::ListBoxRow 
     wrap_row.add_action(&pause_btn);
     wrap_row.add_action(&resume_btn);
 
-    {
-        let (ctx, id) = (ed.ctx.clone(), block_id.to_string());
-        skip_btn.connect_clicked(move |_| {
-            if let Some(b) = ctx.store.block(&id) {
-                dialogs::skip_next_schedule(&ctx, &b);
-            }
-        });
-    }
-    {
-        let (ctx, id) = (ed.ctx.clone(), block_id.to_string());
-        pause_btn.connect_clicked(move |_| {
-            if let Some(b) = ctx.store.block(&id) {
-                dialogs::pause_schedule(&ctx, &b);
-            }
-        });
-    }
-    {
-        let (ctx, id) = (ed.ctx.clone(), block_id.to_string());
-        resume_btn.connect_clicked(move |_| {
-            if let Some(b) = ctx.store.block(&id) {
-                dialogs::resume_schedule(&ctx, &b);
-            }
-        });
-    }
+    connect_block_dialog_action(&skip_btn, &ed.ctx, block_id, dialogs::skip_next_schedule);
+    connect_block_dialog_action(&pause_btn, &ed.ctx, block_id, dialogs::pause_schedule);
+    connect_block_dialog_action(&resume_btn, &ed.ctx, block_id, dialogs::resume_schedule);
 
     let sync = {
         let ctx_weak = Rc::downgrade(&ed.ctx);
         let id = block_id.to_string();
-        let row_weak = wrap_row.row.downgrade();
-        let title_weak = wrap_row.title.downgrade();
-        let subtitle_weak = wrap_row.subtitle.downgrade();
-        let pill_weak = paused_pill.downgrade();
-        let committed_weak = committed_pill.downgrade();
-        let skip_weak = skip_btn.downgrade();
-        let pause_weak = pause_btn.downgrade();
-        let resume_weak = resume_btn.downgrade();
+        let widgets_weak = PauseRowWeakWidgets {
+            row: wrap_row.row.downgrade(),
+            title: wrap_row.title.downgrade(),
+            subtitle: wrap_row.subtitle.downgrade(),
+            paused_pill: paused_pill.downgrade(),
+            committed_pill: committed_pill.downgrade(),
+            skip_btn: skip_btn.downgrade(),
+            pause_btn: pause_btn.downgrade(),
+            resume_btn: resume_btn.downgrade(),
+        };
         move || {
-            let (
-                Some(ctx),
-                Some(row),
-                Some(title),
-                Some(subtitle_lbl),
-                Some(paused_pill),
-                Some(committed_pill),
-                Some(skip_btn),
-                Some(pause_btn),
-                Some(resume_btn),
-            ) = (
-                ctx_weak.upgrade(),
-                row_weak.upgrade(),
-                title_weak.upgrade(),
-                subtitle_weak.upgrade(),
-                pill_weak.upgrade(),
-                committed_weak.upgrade(),
-                skip_weak.upgrade(),
-                pause_weak.upgrade(),
-                resume_weak.upgrade(),
-            )
-            else {
+            let (Some(ctx), Some(widgets)) = (ctx_weak.upgrade(), widgets_weak.upgrade()) else {
                 return;
             };
             let Some(b) = ctx.store.block(&id) else {
-                row.set_visible(false);
+                widgets.row.set_visible(false);
                 return;
             };
             let has_schedule = b.config.schedule_enabled && !b.config.schedule.is_empty();
-            row.set_visible(has_schedule);
+            widgets.row.set_visible(has_schedule);
             if !has_schedule {
                 return;
             }
-            let now = deepwork_core::now();
-            a11y::set_label(
-                &skip_btn,
-                &format!("Skip next scheduled window for {}", b.config.name),
-            );
-            a11y::set_label(
-                &resume_btn,
-                &format!("Resume schedule for {}", b.config.name),
-            );
-            if let Some(paused_text) = schedule_paused_pill_text(&b, now) {
-                title.set_label("Schedule paused");
-                let subtitle = match b.next_sched_start {
-                    Some(next) => format!("Next window: {}", format_time(next)),
-                    None => "Resumes automatically".to_string(),
-                };
-                subtitle_lbl.set_label(&subtitle);
-                subtitle_lbl.set_visible(true);
-                paused_pill.set_label(&paused_text);
-                paused_pill.set_visible(true);
-                committed_pill.set_visible(false);
-                skip_btn.set_visible(false);
-                let (pause_visible, pause_a11y) = pause_button_labels(&b.config.name, true);
-                pause_btn.set_label(pause_visible);
-                a11y::set_label(&pause_btn, &pause_a11y);
-                pause_btn.set_visible(true);
-                resume_btn.set_visible(true);
-            } else if b.commitment_locked {
-                title.set_label("Schedule committed");
-                let detail = if b.config.lock.is_strict() {
-                    "locked in until the window ends"
-                } else {
-                    "unlock required to pause or skip"
-                };
-                let subtitle = match b.next_sched_start {
-                    Some(next) => format!("Starts at {} — {detail}", format_time(next)),
-                    None => format!("Starts soon — {detail}"),
-                };
-                subtitle_lbl.set_label(&subtitle);
-                subtitle_lbl.set_visible(true);
-                paused_pill.set_visible(false);
-                committed_pill.set_visible(true);
-                skip_btn.set_visible(true);
-                let (pause_visible, pause_a11y) = pause_button_labels(&b.config.name, false);
-                pause_btn.set_label(pause_visible);
-                a11y::set_label(&pause_btn, &pause_a11y);
-                pause_btn.set_visible(true);
-                resume_btn.set_visible(false);
-            } else {
-                title.set_label("Temporary pause or skip");
-                let subtitle = match b.next_sched_start {
-                    Some(next) => format!("Next scheduled window: {}", format_time(next)),
-                    None => {
-                        "Pause until a date or skip the next occurrence without turning the schedule off."
-                            .to_string()
-                    }
-                };
-                subtitle_lbl.set_label(&subtitle);
-                subtitle_lbl.set_visible(true);
-                paused_pill.set_visible(false);
-                committed_pill.set_visible(false);
-                skip_btn.set_visible(true);
-                let (pause_visible, pause_a11y) = pause_button_labels(&b.config.name, false);
-                pause_btn.set_label(pause_visible);
-                a11y::set_label(&pause_btn, &pause_a11y);
-                pause_btn.set_visible(true);
-                resume_btn.set_visible(false);
-            }
+            let display = compute_pause_row_display(&b, deepwork_core::now());
+            widgets.apply(&display);
         }
     };
     sync();

@@ -128,20 +128,18 @@ pub(super) fn focus_fallback(w: &gtk::Widget) -> bool {
     w.child_focus(gtk::DirectionType::TabForward)
 }
 
-/// Set `widget`'s visibility, moving focus to the first visible, sensitive fallback
-/// when hiding a widget that currently contains keyboard focus.
-pub fn set_visible_with_fallback(
-    widget: &impl IsA<gtk::Widget>,
-    visible: bool,
+fn apply_state_with_fallback(
+    target: &gtk::Widget,
+    active: bool,
     fallbacks: &[&gtk::Widget],
+    apply: impl FnOnce(bool),
 ) -> bool {
-    let target = widget.upcast_ref::<gtk::Widget>();
-    if visible {
-        target.set_visible(true);
+    if active {
+        apply(true);
         return false;
     }
     let had_focus = has_focus_within(target);
-    target.set_visible(false);
+    apply(false);
     if !had_focus {
         return false;
     }
@@ -151,6 +149,17 @@ pub fn set_visible_with_fallback(
         }
     }
     false
+}
+
+/// Set `widget`'s visibility, moving focus to the first visible, sensitive fallback
+/// when hiding a widget that currently contains keyboard focus.
+pub fn set_visible_with_fallback(
+    widget: &impl IsA<gtk::Widget>,
+    visible: bool,
+    fallbacks: &[&gtk::Widget],
+) -> bool {
+    let target = widget.upcast_ref::<gtk::Widget>();
+    apply_state_with_fallback(target, visible, fallbacks, |v| target.set_visible(v))
 }
 
 /// Set `widget`'s sensitivity, moving focus to the first visible, sensitive fallback
@@ -161,21 +170,7 @@ pub fn set_sensitive_with_fallback(
     fallbacks: &[&gtk::Widget],
 ) -> bool {
     let target = widget.upcast_ref::<gtk::Widget>();
-    if sensitive {
-        target.set_sensitive(true);
-        return false;
-    }
-    let had_focus = has_focus_within(target);
-    target.set_sensitive(false);
-    if !had_focus {
-        return false;
-    }
-    for fb in fallbacks {
-        if focus_fallback(fb) {
-            return true;
-        }
-    }
-    false
+    apply_state_with_fallback(target, sensitive, fallbacks, |s| target.set_sensitive(s))
 }
 
 /// Set an `adw::Banner`'s revealed state, moving focus to the first visible, sensitive
@@ -185,21 +180,9 @@ pub fn set_banner_revealed_with_fallback(
     revealed: bool,
     fallbacks: &[&gtk::Widget],
 ) -> bool {
-    if revealed {
-        banner.set_revealed(true);
-        return false;
-    }
-    let had_focus = has_focus_within(banner);
-    banner.set_revealed(false);
-    if !had_focus {
-        return false;
-    }
-    for fb in fallbacks {
-        if focus_fallback(fb) {
-            return true;
-        }
-    }
-    false
+    apply_state_with_fallback(banner.upcast_ref(), revealed, fallbacks, |r| {
+        banner.set_revealed(r);
+    })
 }
 
 /// Present an `adw::AlertDialog` and defer its response handler and focus restoration

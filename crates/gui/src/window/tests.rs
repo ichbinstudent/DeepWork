@@ -1912,8 +1912,9 @@ fn respond_discard_dialog(ctx: &Ctx, response: &str) {
         .downcast::<adw::AlertDialog>()
         .expect("discard dialog should be an AlertDialog");
     assert_eq!(alert.heading().as_deref(), Some("Discard unsaved changes?"));
-    alert.emit_by_name::<()>("response", &[&response]);
     alert.force_close();
+    alert.emit_by_name::<()>("response", &[&response]);
+    crate::util::tests::pump_events();
 }
 
 #[test]
@@ -5488,5 +5489,250 @@ fn messages_show_block_names_as_they_are_gtk() {
         let toast = super::ctx::plain_toast("R&D <3 is on");
         assert!(!toast.uses_markup());
         assert_eq!(toast.title().as_deref(), Some("R&D <3 is on"));
+    });
+}
+
+#[test]
+fn narrow_action_rows_use_wrap_box_for_reflow() {
+    run_on_gtk_thread(|| {
+        let (_app, store, ctx) = build_test_ctx(vec![]);
+        let mut status = make_status(1, vec![]);
+        status.settings.block_quotes = vec!["Stay focused".into()];
+        store.set_status(Ok(status), false);
+
+        // 1. Offline page cmd_row is a centered adw::WrapBox with 8px spacing.
+        let offline =
+            find_stack_page(ctx.window.upcast_ref(), "offline").expect("offline stack page");
+        let copy_cmd =
+            find_button_with_label(&offline, "Copy command").expect("Copy command button");
+        let cmd_row = copy_cmd
+            .parent()
+            .and_downcast::<adw::WrapBox>()
+            .expect("offline cmd_row should be an adw::WrapBox");
+        assert_eq!(cmd_row.child_spacing(), 8);
+        assert_eq!(cmd_row.line_spacing(), 8);
+        assert_eq!(cmd_row.align(), 0.5);
+        let (min_w, _, _, _) = cmd_row.measure(gtk::Orientation::Horizontal, -1);
+        assert!(
+            min_w <= 320,
+            "offline cmd_row minimum width ({min_w}) should fit in 320px"
+        );
+
+        // 2. Freeze schedule action_bar is an end-aligned adw::WrapBox with 8px spacing.
+        let save_sched = find_button_with_label(ctx.window.upcast_ref(), "Save schedule")
+            .expect("Save schedule button");
+        let action_bar = save_sched
+            .parent()
+            .and_downcast::<adw::WrapBox>()
+            .expect("freeze schedule action_bar should be an adw::WrapBox");
+        assert_eq!(action_bar.child_spacing(), 8);
+        assert_eq!(action_bar.line_spacing(), 8);
+        assert_eq!(action_bar.align(), 1.0);
+        let (min_w, _, _, _) = action_bar.measure(gtk::Orientation::Horizontal, -1);
+        assert!(
+            min_w <= 320,
+            "freeze action_bar minimum width ({min_w}) should fit in 320px"
+        );
+
+        // 3. Settings block page quote remove button has a quote-specific accessible label.
+        let mut remove_quote_btn = None;
+        walk_widgets(ctx.window.upcast_ref(), &mut |w| {
+            if remove_quote_btn.is_none()
+                && let Some(btn) = w.downcast_ref::<gtk::Button>()
+                && btn.tooltip_text().as_deref() == Some("Remove quote")
+            {
+                remove_quote_btn = Some(btn.clone());
+            }
+        });
+        let remove_quote_btn = remove_quote_btn.expect("Remove quote button should be rendered");
+        crate::util::tests::assert_accessible_label(
+            &remove_quote_btn,
+            "Remove quote: Stay focused",
+        );
+
+        // 4. Session history row header and note editor use adw::WrapBox.
+        let history = crate::pages::stats::history::SessionHistorySection::new_for_test(&ctx);
+        let now = deepwork_core::now();
+        history.apply_test_page(
+            vec![deepwork_core::protocol::SessionRecord {
+                id: "s-wrap".into(),
+                block_id: "b1".into(),
+                block_name: "Deep Work".into(),
+                start_ts: now - 1800.0,
+                end_ts: Some(now),
+                focus_seconds: 1800.0,
+                trigger: deepwork_core::protocol::SessionTrigger::Manual,
+                blocked_count: 2,
+                note: "Finished draft".into(),
+            }],
+            1,
+            false,
+            false,
+            None,
+        );
+        let row = find_row_by_key(history.test_list().upcast_ref(), "s-wrap")
+            .expect("history row s-wrap");
+        let mut edit_btn = None;
+        let mut entry = None;
+        walk_widgets(row.upcast_ref(), &mut |w| {
+            if w.widget_name().as_str() == "dw-ctrl:edit-note"
+                && let Some(b) = w.downcast_ref::<gtk::Button>()
+            {
+                edit_btn = Some(b.clone());
+            } else if let Some(e) = w.downcast_ref::<gtk::Entry>() {
+                entry = Some(e.clone());
+            }
+        });
+        let edit_btn = edit_btn.expect("edit-note button");
+        let actions_wrap = edit_btn
+            .parent()
+            .and_downcast::<adw::WrapBox>()
+            .expect("history header actions should be an adw::WrapBox");
+        let header_wrap = actions_wrap
+            .parent()
+            .and_downcast::<adw::WrapBox>()
+            .expect("history row header should be an adw::WrapBox");
+        let (min_w, _, _, _) = header_wrap.measure(gtk::Orientation::Horizontal, -1);
+        assert!(
+            min_w <= 320,
+            "history row header minimum width ({min_w}) should fit in 320px"
+        );
+
+        let entry = entry.expect("note entry");
+        let editor_wrap = entry
+            .parent()
+            .and_downcast::<adw::WrapBox>()
+            .expect("history note editor should be an adw::WrapBox");
+        assert!(entry.hexpands());
+        assert_eq!(entry.width_chars(), 12);
+        editor_wrap.set_visible(true);
+        let (min_w, _, _, _) = editor_wrap.measure(gtk::Orientation::Horizontal, -1);
+        assert!(
+            min_w <= 320,
+            "history note editor minimum width ({min_w}) should fit in 320px"
+        );
+
+        ctx.window.destroy();
+    });
+}
+
+#[test]
+fn app_and_list_chooser_checkbuttons_expose_contextual_accessible_labels() {
+    if !crate::util::tests::has_display() {
+        return;
+    }
+    run_on_gtk_thread(|| {
+        let (_app, store, ctx) = build_test_ctx(vec![]);
+        let mut status = make_status(1, vec![]);
+        status.custom_lists = vec![deepwork_core::model::CustomList {
+            id: "cl-news".into(),
+            name: "News".into(),
+            websites: vec!["news.example.com".into()],
+            source_url: None,
+            last_refreshed: None,
+        }];
+        store.set_status(Ok(status), false);
+        ctx.window.present();
+        let main_ctx = gtk::glib::MainContext::default();
+
+        // 1. App chooser in Block mode labels checkbox "Block Firefox".
+        let entries = vec![crate::apps::AppEntry {
+            name: "Firefox".into(),
+            icon: crate::apps::LazyIcon::none(),
+            rules: vec!["firefox".into()],
+            allow_path: Some("flatpak:org.mozilla.firefox".into()),
+            detail: "firefox".into(),
+        }];
+        let block_dialog = crate::dialogs::choose_app_with_lists(
+            &ctx,
+            &entries,
+            &[],
+            deepwork_core::model::AppMode::Block,
+            vec![],
+            vec![],
+            |_, _| Ok(vec![]),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !block_dialog.is_mapped() && std::time::Instant::now() < deadline {
+            main_ctx.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut block_check = None;
+        walk_widgets(block_dialog.upcast_ref(), &mut |w| {
+            if block_check.is_none()
+                && let Some(cb) = w.downcast_ref::<gtk::CheckButton>()
+            {
+                block_check = Some(cb.clone());
+            }
+        });
+        let block_check = block_check.expect("Block mode app CheckButton");
+        crate::util::tests::assert_accessible_label(&block_check, "Block Firefox");
+        block_dialog.close();
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+
+        // 2. App chooser in Allow mode labels checkbox "Allow Firefox".
+        let allow_dialog = crate::dialogs::choose_app_with_lists(
+            &ctx,
+            &entries,
+            &[],
+            deepwork_core::model::AppMode::Allow,
+            vec![],
+            vec![],
+            |_, _| Ok(vec![]),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !allow_dialog.is_mapped() && std::time::Instant::now() < deadline {
+            main_ctx.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut allow_check = None;
+        walk_widgets(allow_dialog.upcast_ref(), &mut |w| {
+            if allow_check.is_none()
+                && let Some(cb) = w.downcast_ref::<gtk::CheckButton>()
+            {
+                allow_check = Some(cb.clone());
+            }
+        });
+        let allow_check = allow_check.expect("Allow mode app CheckButton");
+        crate::util::tests::assert_accessible_label(&allow_check, "Allow Firefox");
+        allow_dialog.close();
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+
+        // 3. Filter lists chooser labels both custom list and built-in list checkboxes.
+        crate::dialogs::choose_lists(&ctx, vec![], vec![], |_| {});
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while ctx.window.visible_dialog().is_none() && std::time::Instant::now() < deadline {
+            main_ctx.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let lists_dialog = ctx
+            .window
+            .visible_dialog()
+            .expect("choose_lists dialog should be visible");
+        let mut checks = Vec::new();
+        walk_widgets(lists_dialog.upcast_ref(), &mut |w| {
+            if let Some(cb) = w.downcast_ref::<gtk::CheckButton>() {
+                checks.push(cb.clone());
+            }
+        });
+        assert!(
+            checks.len() >= 2,
+            "expected custom list and built-in list checkboxes"
+        );
+        crate::util::tests::assert_accessible_label(&checks[0], "Select custom list News");
+        let first_builtin = deepwork_core::lists::LISTS[0].name;
+        crate::util::tests::assert_accessible_label(
+            &checks[1],
+            &format!("Select filter list {first_builtin}"),
+        );
+        lists_dialog.close();
+        ctx.window.close();
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
     });
 }

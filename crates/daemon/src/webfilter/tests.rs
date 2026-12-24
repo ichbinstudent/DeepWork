@@ -547,6 +547,26 @@ fn block_page_omits_break_hint_when_unavailable_and_falls_back_without_meta() {
 }
 
 #[test]
+fn block_page_includes_wcag_viewport_tokens_and_reflow_styles() {
+    let now = 1_700_000_000.0;
+    let resp = block_page(
+        "very-long-unbroken-subdomain-hostname.example.com",
+        None,
+        now,
+    );
+    let (_, body) = resp.split_once("\r\n\r\n").unwrap();
+    assert!(body.contains("<meta name=viewport content=\"width=device-width,initial-scale=1\">"));
+    assert!(body.contains("<main>"));
+    assert!(body.contains("<footer>"));
+    // Shared color tokens and rem-based responsive typography/reflow rules are embedded.
+    assert!(body.contains("--block-fg: #ffffff;"));
+    assert!(body.contains("--block-footer: #d4d1ff;"));
+    assert!(body.contains("font: 1.125rem/1.5"));
+    assert!(body.contains("overflow-wrap: anywhere;"));
+    assert!(body.contains("max-width: 100%;"));
+}
+
+#[test]
 fn the_block_page_ring_shows_hours_and_days_briefly() {
     let hour = 3600.0;
     assert_eq!(format_remaining(1.0), "1 min");

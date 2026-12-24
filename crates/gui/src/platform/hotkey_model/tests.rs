@@ -4,7 +4,7 @@ use gtk::gdk;
 
 use super::{
     HotkeyKey, HotkeyModifiers, HotkeyParseError, HotkeyTarget, ParsedHotkey, hotkey_from_gdk,
-    parse_accelerator, resolve_hotkey_target,
+    parse_accelerator, parse_trigger_description, resolve_hotkey_target,
 };
 use crate::prefs::{DEFAULT_DURATION_MINUTES, GlobalShortcutPrefs, GuiPrefs, MIN_DURATION_MINUTES};
 
@@ -79,6 +79,99 @@ fn parse_accelerator_rejects_invalid_and_unmodified_inputs() {
     assert_eq!(
         parse_accelerator("<Control>UnknownKey"),
         Err(HotkeyParseError::UnsupportedKey("UnknownKey".into()))
+    );
+    assert_eq!(
+        parse_accelerator("Super+Shift+F"),
+        Err(HotkeyParseError::MissingModifier)
+    );
+}
+
+#[test]
+fn parse_trigger_description_accepts_human_readable_triggers_and_normalizes() {
+    let ctrl_alt_d = parse_trigger_description("Ctrl+Alt+D").unwrap();
+    assert_eq!(ctrl_alt_d.to_gtk_accel(), "<Control><Alt>d");
+
+    let super_shift_f = parse_trigger_description("Super+Shift+F").unwrap();
+    assert_eq!(
+        super_shift_f,
+        ParsedHotkey {
+            modifiers: HotkeyModifiers {
+                ctrl: false,
+                alt: false,
+                shift: true,
+                super_key: true,
+            },
+            key: HotkeyKey::Letter('F'),
+        }
+    );
+    assert_eq!(super_shift_f.to_gtk_accel(), "<Shift><Super>f");
+
+    let meta_alt_1 = parse_trigger_description("Meta+Alt+1").unwrap();
+    assert_eq!(meta_alt_1.to_gtk_accel(), "<Alt><Super>1");
+
+    let upper_xdg = parse_trigger_description("CTRL+ALT+d").unwrap();
+    assert_eq!(upper_xdg.to_gtk_accel(), "<Control><Alt>d");
+
+    let logo_fn = parse_trigger_description("LOGO+SHIFT+F12").unwrap();
+    assert_eq!(logo_fn.to_gtk_accel(), "<Shift><Super>F12");
+
+    let spaced = parse_trigger_description(" Control + Mod1 + f5 ").unwrap();
+    assert_eq!(spaced.to_gtk_accel(), "<Control><Alt>F5");
+
+    let page_up = parse_trigger_description("Win+Page Up").unwrap();
+    assert_eq!(page_up.to_gtk_accel(), "<Super>Page_Up");
+    assert_eq!(
+        parse_trigger_description(&page_up.to_display_label()).unwrap(),
+        page_up
+    );
+    assert_eq!(
+        parse_trigger_description(&page_up.to_xdg_trigger()).unwrap(),
+        page_up
+    );
+}
+
+#[test]
+fn parse_trigger_description_rejects_invalid_localized_and_unsupported_tokens() {
+    assert_eq!(parse_trigger_description(""), Err(HotkeyParseError::Empty));
+    assert_eq!(
+        parse_trigger_description("   "),
+        Err(HotkeyParseError::Empty)
+    );
+    assert_eq!(
+        parse_trigger_description("D"),
+        Err(HotkeyParseError::MissingModifier)
+    );
+    assert_eq!(
+        parse_trigger_description("Shift+D"),
+        Err(HotkeyParseError::MissingModifier)
+    );
+    assert_eq!(
+        parse_trigger_description("Ctrl+Alt+"),
+        Err(HotkeyParseError::MissingKey)
+    );
+    assert_eq!(
+        parse_trigger_description("Ctrl+Alt"),
+        Err(HotkeyParseError::MissingKey)
+    );
+    assert_eq!(
+        parse_trigger_description("Ctrl"),
+        Err(HotkeyParseError::MissingKey)
+    );
+    assert_eq!(
+        parse_trigger_description("Strg+Alt+D"),
+        Err(HotkeyParseError::UnknownModifier("strg".into()))
+    );
+    assert_eq!(
+        parse_trigger_description("Ctrl++D"),
+        Err(HotkeyParseError::UnknownModifier(String::new()))
+    );
+    assert_eq!(
+        parse_trigger_description("+Alt+D"),
+        Err(HotkeyParseError::UnknownModifier(String::new()))
+    );
+    assert_eq!(
+        parse_trigger_description("Ctrl+Alt+XF86Launch1"),
+        Err(HotkeyParseError::UnsupportedKey("XF86Launch1".into()))
     );
 }
 

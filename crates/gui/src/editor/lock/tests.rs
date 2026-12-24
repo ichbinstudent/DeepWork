@@ -55,3 +55,49 @@ fn initial_protect_date_prefers_future_timestamp_or_tomorrow() {
         )
     );
 }
+
+#[test]
+fn confirm_hardcore_cancel_restores_trigger_focus() {
+    if !crate::util::tests::has_display() {
+        return;
+    }
+    crate::util::tests::run_on_gtk_thread(|| {
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_enable_animations(false);
+        }
+        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+        let trigger = gtk::Button::with_label("Save");
+        ctx.window.set_content(Some(&trigger));
+        ctx.window.present();
+        crate::util::tests::pump_events();
+
+        assert!(trigger.grab_focus());
+        crate::util::tests::pump_events();
+
+        let cfg = deepwork_core::model::BlockConfig {
+            name: "Hardcore Block".into(),
+            lock: LockKind::Hardcore,
+            ..Default::default()
+        };
+        let (ed, _) = Editor::new(&ctx, None, cfg.clone(), &cfg, None, true);
+        let confirmed = Rc::new(Cell::new(false));
+        let confirmed_cb = confirmed.clone();
+        confirm_hardcore(&ed, move || confirmed_cb.set(true));
+        crate::util::tests::pump_events();
+
+        let dialog = ctx
+            .window
+            .visible_dialog()
+            .expect("confirm_hardcore AlertDialog should be visible");
+        dialog.force_close();
+        crate::util::tests::pump_events();
+
+        assert!(!confirmed.get());
+        assert!(
+            crate::util::has_focus_within(&trigger),
+            "canceling confirm_hardcore should restore focus to the trigger control"
+        );
+        ctx.window.close();
+        crate::util::tests::pump_events();
+    });
+}

@@ -1,10 +1,12 @@
+use std::rc::Rc;
+
 use adw::prelude::*;
 use deepwork_core::lists::{LISTS, RemoteListFetch};
 use deepwork_core::model::{BlockConfig, CustomList, LockKind, MAX_WEBSITES, PomodoroOverride};
 use deepwork_core::protocol::{BlockStatus, ExitCooldownAction, UnlockScope};
 
 use super::apps::{
-    LINUX_ALLOW_UNAVAILABLE_SUBTITLE, format_allow_apps_loaded_announcement,
+    LINUX_ALLOW_UNAVAILABLE_SUBTITLE, PagedEntries, format_allow_apps_loaded_announcement,
     format_allow_search_announcement, format_allow_subtitle, format_apps_loaded_announcement,
     format_unavailable_section_title,
 };
@@ -459,6 +461,102 @@ fn format_allow_subtitles_and_announcements_avoid_raw_sandbox_prefixes_and_jargo
         format_allow_search_announcement(3, 1, "installed"),
         "3 matching installed apps, 1 unavailable"
     );
+}
+
+#[test]
+fn paged_entries_filters_case_insensitively_and_slices_pages() {
+    let make_entry = |name: &str, detail: &str| crate::apps::AppEntry {
+        name: name.into(),
+        icon: crate::apps::LazyIcon::none(),
+        rules: vec![detail.into()],
+        allow_path: None,
+        detail: detail.into(),
+    };
+    let entries = vec![
+        make_entry("Firefox", "firefox"),
+        make_entry("Discord", "discord"),
+        make_entry("Steam", "steam"),
+        make_entry("Firejail", "firejail"),
+        make_entry("Thunderbird", "thunderbird"),
+    ];
+    let haystacks = Rc::new(
+        entries
+            .iter()
+            .map(|e| format!("{} {}", e.name, e.detail).to_lowercase())
+            .collect(),
+    );
+    let mut paged = PagedEntries::new(entries, haystacks);
+
+    // Empty query matches all entries and paginates in fixed-size chunks.
+    assert_eq!(paged.reset_filter(""), 5);
+    assert!(paged.has_more());
+    assert_eq!(paged.remaining(), 5);
+
+    let (all, page1) = paged.take_next_page(2);
+    assert_eq!(
+        page1
+            .iter()
+            .map(|&i| all[i].name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Firefox", "Discord"]
+    );
+    assert!(paged.has_more());
+    assert_eq!(paged.remaining(), 3);
+
+    let (all, page2) = paged.take_next_page(2);
+    assert_eq!(
+        page2
+            .iter()
+            .map(|&i| all[i].name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Steam", "Firejail"]
+    );
+    assert!(paged.has_more());
+    assert_eq!(paged.remaining(), 1);
+
+    let (all, page3) = paged.take_next_page(2);
+    assert_eq!(
+        page3
+            .iter()
+            .map(|&i| all[i].name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Thunderbird"]
+    );
+    assert!(!paged.has_more());
+    assert_eq!(paged.remaining(), 0);
+
+    // Exhausted pager yields empty slices.
+    let (_, empty) = paged.take_next_page(2);
+    assert!(empty.is_empty());
+
+    // reset_materialized rewinds the cursor without changing the current matches.
+    paged.reset_materialized();
+    assert!(paged.has_more());
+    assert_eq!(paged.remaining(), 5);
+    let (all, rewound) = paged.take_next_page(1);
+    assert_eq!(all[rewound[0]].name, "Firefox");
+
+    // Substring filtering is case-insensitive and resets the pagination cursor.
+    assert_eq!(paged.reset_filter("FIRE"), 2);
+    assert!(paged.has_more());
+    assert_eq!(paged.remaining(), 2);
+    let (all, filtered_page) = paged.take_next_page(5);
+    assert_eq!(
+        filtered_page
+            .iter()
+            .map(|&i| all[i].name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Firefox", "Firejail"]
+    );
+    assert!(!paged.has_more());
+    assert_eq!(paged.remaining(), 0);
+
+    // Non-matching query yields zero matches and empty pages.
+    assert_eq!(paged.reset_filter("nonexistent"), 0);
+    assert!(!paged.has_more());
+    assert_eq!(paged.remaining(), 0);
+    let (_, none) = paged.take_next_page(2);
+    assert!(none.is_empty());
 }
 
 #[test]
@@ -1382,5 +1480,177 @@ fn dialog_shell_wraps_plain_content_once_and_preserves_existing_scroller() {
             existing_scroller.upcast_ref::<gtk::Widget>(),
             "dialog_shell must not nest a second ScrolledWindow"
         );
+    });
+}
+
+#[test]
+fn choose_app_pagination_preserves_focus_and_announces_loaded_count() {
+    if !crate::util::tests::has_display() {
+        return;
+    }
+    crate::util::tests::run_on_gtk_thread(|| {
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_enable_animations(false);
+        }
+        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+        ctx.window.present();
+        pump_gtk_events();
+
+        let make_app = |idx: usize, allow_path: Option<&str>| crate::apps::AppEntry {
+            name: format!("App {idx:03}"),
+            icon: crate::apps::LazyIcon::none(),
+            rules: vec![format!("app-{idx:03}")],
+            allow_path: allow_path.map(str::to_string),
+            detail: format!("app-{idx:03}"),
+        };
+        let count = super::apps::APP_CHOOSER_PAGE_SIZE + 5;
+        let installed: Vec<_> = (0..count).map(|i| make_app(i, None)).collect();
+        let dialog = super::choose_app_with_lists(
+            &ctx,
+            &installed,
+            &[],
+            deepwork_core::model::AppMode::Block,
+            vec![],
+            vec![],
+            |_, _| Ok(vec![]),
+        );
+        pump_gtk_events();
+
+        fn find_by_key(root: &gtk::Widget, key: &str) -> Option<adw::ButtonRow> {
+            if let Some(row) = root.downcast_ref::<adw::ButtonRow>()
+                && crate::util::row_key(row.upcast_ref()).as_deref() == Some(key)
+            {
+                return Some(row.clone());
+            }
+            let mut child = root.first_child();
+            while let Some(c) = child {
+                if let Some(found) = find_by_key(&c, key) {
+                    return Some(found);
+                }
+                child = c.next_sibling();
+            }
+            None
+        }
+
+        let more_row = find_by_key(dialog.upcast_ref(), "__more__")
+            .expect("Show more row should exist when apps exceed page size");
+        assert!(more_row.grab_focus());
+        pump_gtk_events();
+        assert!(crate::util::has_focus_within(&more_row));
+
+        let recorded = crate::announce::capture_announcements(|| {
+            more_row.emit_by_name::<()>("activated", &[]);
+            pump_gtk_events();
+        });
+        assert!(
+            RootExt::focus(&ctx.window).is_some(),
+            "activating Show more must not drop root focus to None"
+        );
+        assert!(
+            recorded.iter().any(|r| {
+                r.priority == gtk::AccessibleAnnouncementPriority::Medium
+                    && r.message.contains("Loaded 5 more apps")
+            }),
+            "activating Show more should record a polite announcement: {recorded:?}"
+        );
+        dialog.force_close();
+        pump_gtk_events();
+
+        // Linux allow-only mode: unavailable section rows are insensitive, so activating
+        // Show more should move focus back to the ExpanderRow and announce the loaded count.
+        if cfg!(target_os = "linux") {
+            let allow_dialog = super::choose_app_with_lists(
+                &ctx,
+                &installed,
+                &[],
+                deepwork_core::model::AppMode::Allow,
+                vec![],
+                vec![],
+                |_, _| Ok(vec![]),
+            );
+            pump_gtk_events();
+
+            fn find_expander(root: &gtk::Widget) -> Option<adw::ExpanderRow> {
+                if let Some(exp) = root.downcast_ref::<adw::ExpanderRow>() {
+                    return Some(exp.clone());
+                }
+                let mut child = root.first_child();
+                while let Some(c) = child {
+                    if let Some(found) = find_expander(&c) {
+                        return Some(found);
+                    }
+                    child = c.next_sibling();
+                }
+                None
+            }
+
+            let expander =
+                find_expander(allow_dialog.upcast_ref()).expect("unavailable ExpanderRow");
+            expander.set_expanded(true);
+            pump_gtk_events();
+
+            let more_unavail = find_by_key(allow_dialog.upcast_ref(), "__more_unavailable__")
+                .expect("unavailable Show more row");
+            assert!(more_unavail.grab_focus());
+            pump_gtk_events();
+
+            let recorded = crate::announce::capture_announcements(|| {
+                more_unavail.emit_by_name::<()>("activated", &[]);
+                pump_gtk_events();
+            });
+            assert!(
+                crate::util::has_focus_within(&expander),
+                "activating unavailable Show more should move focus to the expander"
+            );
+            assert!(
+                recorded.iter().any(|r| {
+                    r.priority == gtk::AccessibleAnnouncementPriority::Medium
+                        && r.message.contains("Loaded 5 more unavailable apps")
+                }),
+                "activating unavailable Show more should record a polite announcement: {recorded:?}"
+            );
+            allow_dialog.force_close();
+            pump_gtk_events();
+        }
+
+        ctx.window.close();
+        pump_gtk_events();
+    });
+}
+
+#[test]
+fn explain_alert_dialog_restores_focus_on_dismiss() {
+    if !crate::util::tests::has_display() {
+        return;
+    }
+    crate::util::tests::run_on_gtk_thread(|| {
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_enable_animations(false);
+        }
+        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+        let trigger = gtk::Button::with_label("Trigger Explain");
+        ctx.window.set_content(Some(&trigger));
+        ctx.window.present();
+        pump_gtk_events();
+
+        assert!(trigger.grab_focus());
+        pump_gtk_events();
+        assert!(crate::util::has_focus_within(&trigger));
+
+        super::explain(&ctx, "Heads up", "Details");
+        pump_gtk_events();
+        let dialog = ctx
+            .window
+            .visible_dialog()
+            .expect("explain AlertDialog should be visible");
+        dialog.force_close();
+        pump_gtk_events();
+
+        assert!(
+            crate::util::has_focus_within(&trigger),
+            "dismissing explain AlertDialog should restore focus to the trigger control"
+        );
+        ctx.window.close();
+        pump_gtk_events();
     });
 }

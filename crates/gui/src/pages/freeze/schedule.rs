@@ -9,6 +9,7 @@ use deepwork_core::client::ClientError;
 use deepwork_core::model::Settings;
 use deepwork_core::protocol::{ErrorCode, Status};
 
+use crate::announce::{Announcer, announce_widget};
 use crate::util::{
     AsyncFocusGuard, FormError, log_and_format_client_error, present_alert_dialog_with_focus,
     set_sensitive_with_fallback, set_visible_with_fallback,
@@ -21,6 +22,10 @@ use super::state::{
     next_freeze_display, schedule_presets, weakening_confirmation_copy,
 };
 
+const COOLDOWN_ANNOUNCE_KEY: &str = "freeze_schedule_cooldown";
+const COOLDOWN_ENDED_ANNOUNCEMENT: &str =
+    "Freeze schedule cooldown ended. You can now change or skip the schedule.";
+
 #[derive(Clone)]
 pub(super) struct ScheduleSection {
     pub(super) root: adw::PreferencesGroup,
@@ -29,10 +34,11 @@ pub(super) struct ScheduleSection {
     next_row: adw::ActionRow,
     skip_btn: gtk::Button,
     grid: ScheduleGrid,
-    cooldown_box: gtk::Box,
+    pub(super) cooldown_box: gtk::Box,
     cooldown_label: gtk::Label,
     cooldown_until: Rc<Cell<f64>>,
     cooldown_timer: Rc<RefCell<Option<gtk::glib::SourceId>>>,
+    cooldown_announcer: Rc<RefCell<Announcer>>,
     sched_error: FormError,
     save_btn: gtk::Button,
     reset_btn: gtk::Button,
@@ -100,6 +106,7 @@ impl ScheduleSection {
             .spacing(8)
             .margin_top(8)
             .visible(false)
+            .accessible_role(gtk::AccessibleRole::Status)
             .css_classes(["form-status"])
             .build();
         cooldown_box.append(&cooldown_icon);
@@ -117,10 +124,10 @@ impl ScheduleSection {
             .sensitive(false)
             .build();
         reset_btn.add_css_class("flat");
-        let action_bar = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(8)
-            .halign(gtk::Align::End)
+        let action_bar = adw::WrapBox::builder()
+            .child_spacing(8)
+            .line_spacing(8)
+            .align(1.0)
             .margin_top(8)
             .build();
         action_bar.append(&reset_btn);
@@ -137,6 +144,7 @@ impl ScheduleSection {
             cooldown_label,
             cooldown_until: Rc::new(Cell::new(0.0)),
             cooldown_timer: Rc::new(RefCell::new(None)),
+            cooldown_announcer: Rc::new(RefCell::new(Announcer::new())),
             sched_error: sched_error.clone(),
             save_btn,
             reset_btn,
@@ -214,7 +222,7 @@ impl ScheduleSection {
         self.set_cooldown_until(status.freeze_exit_cooldown_until, now);
     }
 
-    fn set_cooldown_until(&self, until: f64, now: f64) {
+    pub(super) fn set_cooldown_until(&self, until: f64, now: f64) {
         self.cooldown_until.set(until);
         self.refresh_cooldown_ui(now);
     }
@@ -224,9 +232,31 @@ impl ScheduleSection {
         if let Some(display) = freeze_cooldown_display(until, now) {
             self.cooldown_label.set_label(&display.message);
             self.cooldown_box.set_visible(true);
+            if self.cooldown_announcer.borrow_mut().check_change(
+                COOLDOWN_ANNOUNCE_KEY,
+                "active",
+                true,
+            ) {
+                announce_widget(
+                    &self.cooldown_box,
+                    &display.message,
+                    gtk::AccessibleAnnouncementPriority::Medium,
+                );
+            }
             self.ensure_cooldown_timer();
         } else {
             self.cooldown_until.set(0.0);
+            if self.cooldown_announcer.borrow_mut().check_change(
+                COOLDOWN_ANNOUNCE_KEY,
+                "inactive",
+                false,
+            ) {
+                announce_widget(
+                    &self.cooldown_box,
+                    COOLDOWN_ENDED_ANNOUNCEMENT,
+                    gtk::AccessibleAnnouncementPriority::Medium,
+                );
+            }
             self.cooldown_box.set_visible(false);
             if let Some(id) = self.cooldown_timer.borrow_mut().take() {
                 id.remove();
@@ -242,6 +272,7 @@ impl ScheduleSection {
         let weak_label = self.cooldown_label.downgrade();
         let cooldown_until = self.cooldown_until.clone();
         let cooldown_timer = self.cooldown_timer.clone();
+        let cooldown_announcer = self.cooldown_announcer.clone();
         let id = gtk::glib::timeout_add_local(Duration::from_secs(1), move || {
             let (Some(cbox), Some(label)) = (weak_box.upgrade(), weak_label.upgrade()) else {
                 cooldown_timer.borrow_mut().take();
@@ -254,6 +285,17 @@ impl ScheduleSection {
                 gtk::glib::ControlFlow::Continue
             } else {
                 cooldown_until.set(0.0);
+                if cooldown_announcer.borrow_mut().check_change(
+                    COOLDOWN_ANNOUNCE_KEY,
+                    "inactive",
+                    false,
+                ) {
+                    announce_widget(
+                        &cbox,
+                        COOLDOWN_ENDED_ANNOUNCEMENT,
+                        gtk::AccessibleAnnouncementPriority::Medium,
+                    );
+                }
                 cbox.set_visible(false);
                 cooldown_timer.borrow_mut().take();
                 gtk::glib::ControlFlow::Break
@@ -262,7 +304,7 @@ impl ScheduleSection {
         *self.cooldown_timer.borrow_mut() = Some(id);
     }
 
-    fn show_cooldown_or_error(&self, ctx: &Rc<Ctx>, err: &ClientError) {
+    pub(super) fn show_cooldown_or_error(&self, ctx: &Rc<Ctx>, err: &ClientError) {
         if matches!(
             err,
             ClientError::Refused {
@@ -284,6 +326,17 @@ impl ScheduleSection {
                 self.sched_error.clear();
                 self.cooldown_label.set_label(message);
                 self.cooldown_box.set_visible(true);
+                if self.cooldown_announcer.borrow_mut().check_change(
+                    COOLDOWN_ANNOUNCE_KEY,
+                    "active",
+                    true,
+                ) {
+                    announce_widget(
+                        &self.cooldown_box,
+                        message,
+                        gtk::AccessibleAnnouncementPriority::Medium,
+                    );
+                }
                 return;
             }
         }

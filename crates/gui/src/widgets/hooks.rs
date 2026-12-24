@@ -8,7 +8,7 @@ use gtk::glib;
 
 use crate::hooks::{self, HOOK_EVENTS, HookEnv};
 use crate::prefs::HookSet;
-use crate::util::{FormError, FormStatus};
+use crate::util::{FormError, FormStatus, text_button_labeled};
 
 pub type HookChangeCallback = Rc<dyn Fn(&str, String)>;
 pub type HookTestContextFn = Rc<dyn Fn() -> (Option<String>, Option<String>, u32)>;
@@ -35,15 +35,11 @@ pub fn populate_hook_rows(
             row.set_text(cmd);
         }
 
-        let test_btn = gtk::Button::builder()
-            .label("Test")
-            .valign(gtk::Align::Center)
-            .tooltip_text(format!(
-                "Run a test execution of the {kind} hook and report exit status and stderr"
-            ))
-            .sensitive(!row.text().trim().is_empty())
-            .build();
-        test_btn.add_css_class("flat");
+        let test_btn = text_button_labeled("Test", &["flat"], &format!("Test {title}"));
+        test_btn.set_tooltip_text(Some(&format!(
+            "Run a test execution of the {kind} hook and report exit status and stderr"
+        )));
+        test_btn.set_sensitive(!row.text().trim().is_empty());
         row.add_suffix(&test_btn);
 
         {

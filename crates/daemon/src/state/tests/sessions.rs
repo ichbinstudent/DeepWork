@@ -1,7 +1,7 @@
 use super::*;
 use deepwork_core::protocol::{
-    FREEZE_SESSION_BLOCK_ID, MAX_SESSION_NOTE_CHARS, SessionHistoryPage, SessionRecord,
-    SessionTrigger,
+    BlockDayStats, FREEZE_SESSION_BLOCK_ID, MAX_SESSION_NOTE_CHARS, SessionHistoryPage,
+    SessionRecord, SessionTrigger,
 };
 use std::collections::BTreeMap;
 
@@ -692,4 +692,113 @@ fn startup_backfills_missing_freeze_block_stats_from_sessions() {
         T,
     );
     assert!(!d2.stats_dirty);
+}
+
+#[test]
+fn merge_day_stats_merges_monotonically_and_enforces_website_cap() {
+    let mut cur = DayStats {
+        focus_seconds: 1200.0,
+        blocked_apps: 5,
+        apps: BTreeMap::from([("steam".into(), 4), ("discord".into(), 1)]),
+        blocked_websites: 6,
+        websites: BTreeMap::from([("a.com".into(), 2), ("b.com".into(), 4)]),
+        blocks: BTreeMap::from([(
+            "b1".into(),
+            BlockDayStats {
+                focus_seconds: 900.0,
+                blocked_apps: 3,
+                apps: BTreeMap::from([("steam".into(), 3)]),
+                blocked_websites: 4,
+                websites: BTreeMap::from([("a.com".into(), 1), ("b.com".into(), 3)]),
+            },
+        )]),
+    };
+    let imp = DayStats {
+        focus_seconds: 1500.0,
+        blocked_apps: 3,
+        apps: BTreeMap::from([
+            ("steam".into(), 2),
+            ("discord".into(), 3),
+            ("slack".into(), 2),
+        ]),
+        blocked_websites: 8,
+        websites: BTreeMap::from([
+            ("a.com".into(), 5),
+            ("b.com".into(), 1),
+            ("c.com".into(), 9),
+        ]),
+        blocks: BTreeMap::from([
+            (
+                "b1".into(),
+                BlockDayStats {
+                    focus_seconds: 600.0,
+                    blocked_apps: 4,
+                    apps: BTreeMap::from([("steam".into(), 1), ("slack".into(), 2)]),
+                    blocked_websites: 2,
+                    websites: BTreeMap::from([
+                        ("a.com".into(), 4),
+                        ("b.com".into(), 2),
+                        ("c.com".into(), 7),
+                    ]),
+                },
+            ),
+            (
+                "b2".into(),
+                BlockDayStats {
+                    focus_seconds: 300.0,
+                    blocked_apps: 1,
+                    apps: BTreeMap::from([("discord".into(), 1)]),
+                    blocked_websites: 3,
+                    websites: BTreeMap::from([
+                        ("x.com".into(), 1),
+                        ("y.com".into(), 2),
+                        ("z.com".into(), 3),
+                    ]),
+                },
+            ),
+        ]),
+    };
+
+    crate::state::sessions::merge_day_stats(&mut cur, &imp, 2);
+
+    assert_eq!(cur.focus_seconds, 1500.0);
+    assert_eq!(cur.blocked_apps, 5);
+    assert_eq!(
+        cur.apps,
+        BTreeMap::from([
+            ("discord".into(), 3),
+            ("slack".into(), 2),
+            ("steam".into(), 4),
+        ])
+    );
+    assert_eq!(cur.blocked_websites, 8);
+    // Existing domains update monotonically even at the cap; new domain "c.com" is dropped.
+    assert_eq!(
+        cur.websites,
+        BTreeMap::from([("a.com".into(), 5), ("b.com".into(), 4)])
+    );
+
+    let b1 = &cur.blocks["b1"];
+    assert_eq!(b1.focus_seconds, 900.0);
+    assert_eq!(b1.blocked_apps, 4);
+    assert_eq!(
+        b1.apps,
+        BTreeMap::from([("slack".into(), 2), ("steam".into(), 3)])
+    );
+    assert_eq!(b1.blocked_websites, 4);
+    assert_eq!(
+        b1.websites,
+        BTreeMap::from([("a.com".into(), 4), ("b.com".into(), 3)])
+    );
+
+    // New block inserted and capped at max_websites = 2.
+    let b2 = &cur.blocks["b2"];
+    assert_eq!(b2.focus_seconds, 300.0);
+    assert_eq!(b2.blocked_apps, 1);
+    assert_eq!(b2.apps, BTreeMap::from([("discord".into(), 1)]));
+    assert_eq!(b2.blocked_websites, 3);
+    assert_eq!(
+        b2.websites,
+        BTreeMap::from([("x.com".into(), 1), ("y.com".into(), 2)])
+    );
 }

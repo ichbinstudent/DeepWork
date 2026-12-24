@@ -45,6 +45,10 @@ pub const TROUBLESHOOTING_URL: &str =
     "https://github.com/ichbinstudent/DeepWork/blob/main/docs/TROUBLESHOOTING.md";
 const RESOURCE_PREFIX: &str = "/io/github/ichbinstudent/DeepWork";
 
+/// GTK and libadwaita draw CSD window shadows from the `window.csd` CSS node.
+/// Load this above their application-priority styles on every platform.
+const NO_WINDOW_SHADOW_CSS: &str = "window.csd { box-shadow: none; }";
+
 fn load_style() {
     let Some(display) = gdk::Display::default() else {
         return;
@@ -55,6 +59,14 @@ fn load_style() {
         &display,
         &provider,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+
+    let no_shadow = gtk::CssProvider::new();
+    no_shadow.load_from_string(NO_WINDOW_SHADOW_CSS);
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &no_shadow,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
     );
 
     let style = adw::StyleManager::default();

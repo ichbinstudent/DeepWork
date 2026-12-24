@@ -16,6 +16,7 @@ use deepwork_core::client::ClientError;
 use gtk::glib;
 
 use crate::a11y;
+use crate::announce::{Announcer, announce_widget};
 use crate::block_actions::UnlockActionState;
 use crate::dialogs;
 use crate::platform::tray_menu::needs_confirmation;
@@ -23,17 +24,15 @@ use crate::prefs;
 use crate::store::Store;
 use crate::util::{icon_button_labeled, set_control_name, text_button_labeled};
 
-#[cfg(test)]
-pub use state::MiniTimerPhase;
 pub use state::{
-    MiniTimerBreakControl, MiniTimerState, MiniTimerStopControl, derive_mini_timer_state,
-    should_auto_show,
+    MiniTimerBreakControl, MiniTimerPhase, MiniTimerState, MiniTimerStopControl,
+    derive_mini_timer_state, mini_timer_announcement, should_auto_show,
 };
 
 pub const MINI_TIMER_TITLE: &str = "DeepWork Mini Timer";
 const DEFAULT_WIDTH: i32 = 260;
-const DEFAULT_HEIGHT: i32 = 84;
 const QUICK_ADD_MINUTES: u32 = 15;
+const PHASE_ANNOUNCE_KEY: &str = "mini_timer_phase";
 
 /// App-level callbacks used by the mini-timer for dialog-gated or window actions.
 #[derive(Clone)]
@@ -63,6 +62,7 @@ pub struct MiniTimer {
     add_time_btn: gtk::Button,
     stop_btn: gtk::Button,
     current_state: RefCell<MiniTimerState>,
+    announcer: RefCell<Announcer>,
     was_active: Cell<bool>,
 }
 
@@ -76,9 +76,9 @@ impl MiniTimer {
             .application(app)
             .title(MINI_TIMER_TITLE)
             .default_width(DEFAULT_WIDTH)
-            .default_height(DEFAULT_HEIGHT)
-            .resizable(false)
+            .default_height(1)
             .build();
+        crate::util::remove_window_shadow(&window);
         window.add_css_class("mini-timer-window");
 
         // Compact draggable titlebar with dot + title + phase pill on the left,
@@ -86,17 +86,20 @@ impl MiniTimer {
         let dot = gtk::Box::builder()
             .valign(gtk::Align::Center)
             .halign(gtk::Align::Center)
+            .accessible_role(gtk::AccessibleRole::Presentation)
             .visible(false)
             .build();
         dot.add_css_class("dot");
+        a11y::hide_from_screen_reader(&dot);
 
         let title_label = gtk::Label::builder()
             .label("DeepWork")
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::End)
-            .max_width_chars(14)
+            .tooltip_text("DeepWork")
             .build();
         title_label.add_css_class("mini-timer-title");
+        a11y::set_label(&title_label, "DeepWork");
 
         let phase_pill = gtk::Label::builder()
             .label("Idle")
@@ -105,14 +108,21 @@ impl MiniTimer {
         phase_pill.add_css_class("pill-label");
         phase_pill.add_css_class("mini-timer-pill");
 
-        let title_box = gtk::Box::builder()
+        let title_group = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .spacing(6)
+            .valign(gtk::Align::Center)
+            .build();
+        title_group.append(&dot);
+        title_group.append(&title_label);
+
+        let title_box = adw::WrapBox::builder()
+            .child_spacing(6)
+            .line_spacing(4)
             .hexpand(true)
             .valign(gtk::Align::Center)
             .build();
-        title_box.append(&dot);
-        title_box.append(&title_label);
+        title_box.append(&title_group);
         title_box.append(&phase_pill);
 
         let restore_btn = icon_button_labeled(
@@ -121,6 +131,7 @@ impl MiniTimer {
             "Restore main window",
         );
         restore_btn.add_css_class("mini-timer-icon-btn");
+        restore_btn.set_valign(gtk::Align::Center);
         set_control_name(&restore_btn, "mini-timer-restore");
 
         let close_btn = icon_button_labeled(
@@ -129,6 +140,7 @@ impl MiniTimer {
             "Hide mini-timer",
         );
         close_btn.add_css_class("mini-timer-icon-btn");
+        close_btn.set_valign(gtk::Align::Center);
         set_control_name(&close_btn, "mini-timer-close");
 
         let header_row = gtk::Box::builder()
@@ -156,6 +168,14 @@ impl MiniTimer {
             .build();
         countdown_label.add_css_class("mini-timer-clock");
         countdown_label.add_css_class("numeric");
+        a11y::set_labelled_by(
+            &countdown_label,
+            &[title_label.upcast_ref(), phase_pill.upcast_ref()],
+        );
+
+        let countdown_status = a11y::status_region(0, "Timer status");
+        countdown_status.set_valign(gtk::Align::Center);
+        countdown_status.append(&countdown_label);
 
         let break_btn = icon_button_labeled("dw-coffee-symbolic", "Take a break", "Take a break");
         break_btn.add_css_class("mini-timer-action");
@@ -174,24 +194,26 @@ impl MiniTimer {
         stop_btn.set_visible(false);
         set_control_name(&stop_btn, "mini-timer-stop");
 
-        let controls = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(2)
+        let controls = adw::WrapBox::builder()
+            .child_spacing(2)
+            .line_spacing(4)
+            .align(1.0)
+            .hexpand(true)
             .valign(gtk::Align::Center)
             .build();
         controls.append(&break_btn);
         controls.append(&add_time_btn);
         controls.append(&stop_btn);
 
-        let body = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(8)
+        let body = adw::WrapBox::builder()
+            .child_spacing(8)
+            .line_spacing(6)
             .margin_top(2)
             .margin_bottom(8)
             .margin_start(12)
             .margin_end(8)
             .build();
-        body.append(&countdown_label);
+        body.append(&countdown_status);
         body.append(&controls);
 
         let root = gtk::Box::builder()
@@ -219,6 +241,7 @@ impl MiniTimer {
             add_time_btn,
             stop_btn,
             current_state: RefCell::new(initial_state),
+            announcer: RefCell::new(Announcer::new()),
             was_active: Cell::new(false),
         });
 
@@ -288,10 +311,14 @@ impl MiniTimer {
                 mini.handle_stop_click(&on_stop, &on_unlock);
             });
         }
-        #[cfg(windows)]
         {
-            self.window.connect_map(|_| {
+            let mini = Rc::downgrade(self);
+            self.window.connect_map(move |_| {
+                #[cfg(windows)]
                 pin_windows_topmost();
+                if let Some(mini) = mini.upgrade() {
+                    mini.sync_announcement(&mini.current_state.borrow());
+                }
             });
         }
     }
@@ -304,6 +331,7 @@ impl MiniTimer {
         self.refresh();
         self.window.present();
         self.store.set_mini_timer_visible(true);
+        self.sync_announcement(&self.current_state.borrow());
         #[cfg(windows)]
         {
             glib::idle_add_local_once(|| {
@@ -376,6 +404,8 @@ impl MiniTimer {
 
     fn apply_state(&self, state: MiniTimerState) {
         self.title_label.set_label(&state.title);
+        self.title_label.set_tooltip_text(Some(&state.title));
+        a11y::set_label(&self.title_label, &state.title);
         self.countdown_label.set_label(&state.countdown);
 
         if let Some(ref color) = state.dot_color {
@@ -410,7 +440,37 @@ impl MiniTimer {
         self.apply_add_time_control(&state);
         self.apply_stop_control(&state.stop_control);
 
+        self.sync_announcement(&state);
         *self.current_state.borrow_mut() = state;
+    }
+
+    fn sync_announcement(&self, state: &MiniTimerState) {
+        let announcement = mini_timer_announcement(state);
+        if self.store.ui_visible() {
+            self.announcer
+                .borrow_mut()
+                .record(PHASE_ANNOUNCE_KEY, &announcement.key);
+            return;
+        }
+        if !self.is_visible() {
+            return;
+        }
+        let announce_initial = state.phase == MiniTimerPhase::Offline;
+        if announce_initial && !self.window.is_mapped() {
+            return;
+        }
+        if self.announcer.borrow_mut().check_change(
+            PHASE_ANNOUNCE_KEY,
+            &announcement.key,
+            announce_initial,
+        ) {
+            let priority = if announcement.urgent {
+                gtk::AccessibleAnnouncementPriority::High
+            } else {
+                gtk::AccessibleAnnouncementPriority::Medium
+            };
+            announce_widget(&self.window, &announcement.message, priority);
+        }
     }
 
     fn apply_break_control(&self, control: &MiniTimerBreakControl) {

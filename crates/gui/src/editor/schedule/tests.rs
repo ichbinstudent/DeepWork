@@ -1,6 +1,12 @@
 use adw::prelude::*;
+use deepwork_core::format_time;
+use deepwork_core::model::LockKind;
+use deepwork_core::protocol::BlockStatus;
 
-use super::{TimeSpinState, format_hm, make_time_spin, parse_hm, pause_button_labels};
+use super::{
+    PauseRowDisplay, TimeSpinState, compute_pause_row_display, format_hm, is_overnight_range,
+    make_time_spin, parse_hm, pause_button_labels,
+};
 use crate::a11y;
 use crate::util::FormError;
 
@@ -51,6 +57,163 @@ fn pause_button_labels_keep_visible_label_in_accessible_name() {
     assert_eq!(visible_paused, "Change…");
     assert_eq!(a11y_paused, "Change pause for Social Media");
     assert!(a11y_paused.starts_with("Change"));
+}
+
+#[test]
+fn is_overnight_range_detects_cross_midnight_and_rejects_errors() {
+    assert!(is_overnight_range(Ok(1320), Ok(360)));
+    assert!(is_overnight_range(Ok(60), Ok(1)));
+
+    assert!(!is_overnight_range(Ok(540), Ok(1020)));
+    assert!(!is_overnight_range(Ok(540), Ok(1440)));
+    assert!(!is_overnight_range(Ok(540), Ok(540)));
+    assert!(!is_overnight_range(Ok(540), Ok(0)));
+    assert!(!is_overnight_range(Err("bad"), Ok(360)));
+    assert!(!is_overnight_range(Ok(1320), Err("bad")));
+    assert!(!is_overnight_range(Err("bad"), Err("bad")));
+}
+
+fn scheduled_block(name: &str, lock: LockKind) -> BlockStatus {
+    let mut b = BlockStatus::default();
+    b.config.name = name.to_string();
+    b.config.lock = lock;
+    b.config.schedule_enabled = true;
+    b.config.schedule = vec![[540, 1020]];
+    b
+}
+
+#[test]
+fn compute_pause_row_display_paused_state() {
+    let now = 1_700_000_000.0;
+    let paused_until = now + 7200.0;
+    let next_start = now + 10_800.0;
+
+    let mut block = scheduled_block("Social Media", LockKind::Password);
+    block.schedule_paused_until = paused_until;
+    block.next_sched_start = Some(next_start);
+
+    assert_eq!(
+        compute_pause_row_display(&block, now),
+        PauseRowDisplay {
+            title: "Schedule paused",
+            subtitle: format!("Next window: {}", format_time(next_start)),
+            paused_pill_text: Some(format!("Paused until {}", format_time(paused_until))),
+            show_committed_pill: false,
+            show_skip_btn: false,
+            skip_a11y_label: "Skip next scheduled window for Social Media".to_string(),
+            pause_btn_label: "Change…",
+            pause_a11y_label: "Change pause for Social Media".to_string(),
+            show_pause_btn: true,
+            show_resume_btn: true,
+            resume_a11y_label: "Resume schedule for Social Media".to_string(),
+        }
+    );
+
+    block.next_sched_start = None;
+    let display_no_next = compute_pause_row_display(&block, now);
+    assert_eq!(display_no_next.subtitle, "Resumes automatically");
+}
+
+#[test]
+fn compute_pause_row_display_commitment_locked_strict_state() {
+    let now = 1_700_000_000.0;
+    let next_start = now + 900.0;
+
+    let mut block = scheduled_block("Deep Focus", LockKind::Strict);
+    block.commitment_locked = true;
+    block.next_sched_start = Some(next_start);
+
+    assert_eq!(
+        compute_pause_row_display(&block, now),
+        PauseRowDisplay {
+            title: "Schedule committed",
+            subtitle: format!(
+                "Starts at {} — locked in until the window ends",
+                format_time(next_start)
+            ),
+            paused_pill_text: None,
+            show_committed_pill: true,
+            show_skip_btn: true,
+            skip_a11y_label: "Skip next scheduled window for Deep Focus".to_string(),
+            pause_btn_label: "Pause schedule",
+            pause_a11y_label: "Pause schedule for Deep Focus".to_string(),
+            show_pause_btn: true,
+            show_resume_btn: false,
+            resume_a11y_label: "Resume schedule for Deep Focus".to_string(),
+        }
+    );
+
+    block.next_sched_start = None;
+    let display_no_next = compute_pause_row_display(&block, now);
+    assert_eq!(
+        display_no_next.subtitle,
+        "Starts soon — locked in until the window ends"
+    );
+}
+
+#[test]
+fn compute_pause_row_display_commitment_locked_non_strict_state() {
+    let now = 1_700_000_000.0;
+    let next_start = now + 900.0;
+
+    let mut block = scheduled_block("News", LockKind::Password);
+    block.commitment_locked = true;
+    block.next_sched_start = Some(next_start);
+
+    let display = compute_pause_row_display(&block, now);
+    assert_eq!(display.title, "Schedule committed");
+    assert_eq!(
+        display.subtitle,
+        format!(
+            "Starts at {} — unlock required to pause or skip",
+            format_time(next_start)
+        )
+    );
+    assert_eq!(display.paused_pill_text, None);
+    assert!(display.show_committed_pill);
+    assert!(display.show_skip_btn);
+    assert_eq!(display.pause_btn_label, "Pause schedule");
+    assert!(display.show_pause_btn);
+    assert!(!display.show_resume_btn);
+
+    block.next_sched_start = None;
+    assert_eq!(
+        compute_pause_row_display(&block, now).subtitle,
+        "Starts soon — unlock required to pause or skip"
+    );
+}
+
+#[test]
+fn compute_pause_row_display_default_state() {
+    let now = 1_700_000_000.0;
+    let next_start = now + 3600.0;
+
+    let mut block = scheduled_block("Games", LockKind::None);
+    block.schedule_paused_until = now; // expired pause falls through to default
+    block.next_sched_start = Some(next_start);
+
+    assert_eq!(
+        compute_pause_row_display(&block, now),
+        PauseRowDisplay {
+            title: "Temporary pause or skip",
+            subtitle: format!("Next scheduled window: {}", format_time(next_start)),
+            paused_pill_text: None,
+            show_committed_pill: false,
+            show_skip_btn: true,
+            skip_a11y_label: "Skip next scheduled window for Games".to_string(),
+            pause_btn_label: "Pause schedule",
+            pause_a11y_label: "Pause schedule for Games".to_string(),
+            show_pause_btn: true,
+            show_resume_btn: false,
+            resume_a11y_label: "Resume schedule for Games".to_string(),
+        }
+    );
+
+    block.next_sched_start = None;
+    assert_eq!(
+        compute_pause_row_display(&block, now).subtitle,
+        "Pause until a date or skip the next occurrence without turning the schedule off."
+    );
 }
 
 #[test]
@@ -155,5 +318,72 @@ fn time_spin_exposes_value_text_preserves_invalid_input_and_clears_on_step() {
                 gtk::AccessibleRelation::DescribedBy
             ));
         }
+    });
+}
+
+#[test]
+fn confirm_clear_schedule_cancel_restores_trigger_focus() {
+    if !crate::util::tests::has_display() {
+        return;
+    }
+    crate::util::tests::run_on_gtk_thread(|| {
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_enable_animations(false);
+        }
+        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+        let mut cfg = deepwork_core::model::BlockConfig {
+            name: "Scheduled".into(),
+            schedule_enabled: true,
+            schedule: vec![[540, 1020]],
+            ..Default::default()
+        };
+        let (ed, _) = crate::editor::Editor::new(&ctx, None, cfg.clone(), &cfg, None, true);
+        let (group, _pause_row) = super::build_schedule_group(&ed);
+        let page = adw::PreferencesPage::new();
+        page.add(&group);
+        ctx.window.set_content(Some(&page));
+        ctx.window.present();
+        crate::util::tests::pump_events();
+
+        fn find_button(root: &gtk::Widget, label: &str) -> Option<gtk::Button> {
+            if let Some(btn) = root.downcast_ref::<gtk::Button>()
+                && btn.label().as_deref() == Some(label)
+            {
+                return Some(btn.clone());
+            }
+            let mut child = root.first_child();
+            while let Some(c) = child {
+                if let Some(found) = find_button(&c, label) {
+                    return Some(found);
+                }
+                child = c.next_sibling();
+            }
+            None
+        }
+
+        let clear_btn = find_button(group.upcast_ref(), "Clear")
+            .expect("Clear schedule preset button should exist");
+        assert!(clear_btn.grab_focus());
+        crate::util::tests::pump_events();
+        assert!(crate::util::has_focus_within(&clear_btn));
+
+        clear_btn.emit_clicked();
+        crate::util::tests::pump_events();
+        let dialog = ctx
+            .window
+            .visible_dialog()
+            .expect("clear schedule AlertDialog should be visible");
+        dialog.force_close();
+        crate::util::tests::pump_events();
+
+        assert!(
+            crate::util::has_focus_within(&clear_btn),
+            "canceling clear schedule AlertDialog should restore focus to Clear button"
+        );
+        cfg.schedule.clear();
+        assert!(!ed.draft.borrow().config.schedule.is_empty());
+
+        ctx.window.close();
+        crate::util::tests::pump_events();
     });
 }

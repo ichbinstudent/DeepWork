@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use deepwork_core::format_time;
@@ -64,6 +64,115 @@ struct CollectedEnforcingTargets<'a> {
     hardcore_domains: HashSet<&'static str>,
     candidate_path_exceptions: BTreeSet<String>,
     block_indices: Vec<BlockRuleIndex<'a>>,
+    has_any_path_exceptions: bool,
+}
+
+impl<'a> CollectedEnforcingTargets<'a> {
+    fn new(has_any_path_exceptions: bool) -> Self {
+        Self {
+            all_denied: BTreeSet::new(),
+            user_defined_rules: HashSet::new(),
+            raw_allow_sets: Vec::new(),
+            hardcore_domains: HashSet::new(),
+            candidate_path_exceptions: BTreeSet::new(),
+            block_indices: Vec::new(),
+            has_any_path_exceptions,
+        }
+    }
+
+    fn init_block_index(&mut self, cfg: &'a BlockConfig) -> Option<BlockRuleIndex<'a>> {
+        if !self.has_any_path_exceptions || cfg.website_mode != WebsiteMode::Block {
+            return None;
+        }
+        for ex in &cfg.website_exceptions {
+            if is_path_or_wildcard_rule(ex) {
+                self.candidate_path_exceptions.insert(ex.clone());
+            }
+        }
+        Some(BlockRuleIndex::from_exceptions(cfg))
+    }
+
+    fn record_allowlist(&mut self, plan: &mut Plan, block: &Block, meta: &BlockMeta) {
+        let Some(allowed) = block.config.allowed_websites() else {
+            return;
+        };
+        // Network-layer allowlists only match hostnames; browser policies
+        // receive the exact URL rules via `allowed_priority`.
+        plan.allow_domains.push(PlanAllowlist {
+            block_id: block.id.clone(),
+            domains: allowed
+                .iter()
+                .map(|site| website_rule_host(site).to_string())
+                .collect(),
+            rules: allowed.iter().cloned().collect(),
+            meta: meta.clone(),
+        });
+        self.raw_allow_sets.push(allowed.iter().cloned().collect());
+    }
+
+    fn collect_block_websites(
+        &mut self,
+        plan: &mut Plan,
+        block: &'a Block,
+        custom_lists: &'a [deepwork_core::model::CustomList],
+        meta: &BlockMeta,
+    ) {
+        let mut block_index = self.init_block_index(&block.config);
+        visit_effective_websites_tagged(&block.config, custom_lists, |site, is_user_defined| {
+            self.record_denied_website(plan, block_index.as_mut(), site, is_user_defined, meta);
+        });
+        if let Some(idx) = block_index {
+            self.block_indices.push(idx);
+        }
+    }
+
+    fn record_denied_website(
+        &mut self,
+        plan: &mut Plan,
+        block_index: Option<&mut BlockRuleIndex<'a>>,
+        site: &'a str,
+        is_user_defined: bool,
+        meta: &BlockMeta,
+    ) {
+        if let Some(idx) = block_index {
+            idx.insert_denied(site);
+        }
+        if !self.all_denied.contains(site) {
+            self.all_denied.insert(site.to_string());
+        }
+        if is_user_defined && !self.user_defined_rules.contains(site) {
+            self.user_defined_rules.insert(site.to_string());
+        }
+        if is_bare_domain_rule(site) {
+            if !plan.domains.contains(site) {
+                plan.domains.insert(site.to_string());
+            }
+            merge_block_meta(&mut plan.domain_meta, site, meta);
+        } else {
+            merge_block_meta(&mut plan.browser_rule_meta, site, meta);
+        }
+    }
+
+    fn finish(mut self, plan: &mut Plan) -> EnforcingWebsiteRules {
+        let active_path_exceptions = resolve_active_path_exceptions_indexed(
+            self.candidate_path_exceptions,
+            &self.hardcore_domains,
+            &self.block_indices,
+        );
+
+        demote_excepted_domains_to_browser(
+            plan,
+            &active_path_exceptions,
+            &mut self.user_defined_rules,
+        );
+
+        EnforcingWebsiteRules {
+            all_denied: self.all_denied,
+            user_defined_rules: self.user_defined_rules,
+            raw_allow_sets: self.raw_allow_sets,
+            active_path_exceptions,
+        }
+    }
 }
 
 /// Per-block index of effective denied rules and website exceptions built in a
@@ -417,29 +526,8 @@ impl Daemon {
         now: f64,
         windows: &[Option<(f64, f64)>],
     ) -> EnforcingWebsiteRules {
-        let CollectedEnforcingTargets {
-            all_denied,
-            mut user_defined_rules,
-            raw_allow_sets,
-            hardcore_domains,
-            candidate_path_exceptions,
-            block_indices,
-        } = self.collect_enforcing_block_targets(plan, now, windows);
-
-        let active_path_exceptions = resolve_active_path_exceptions_indexed(
-            candidate_path_exceptions,
-            &hardcore_domains,
-            &block_indices,
-        );
-
-        demote_excepted_domains_to_browser(plan, &active_path_exceptions, &mut user_defined_rules);
-
-        EnforcingWebsiteRules {
-            all_denied,
-            user_defined_rules,
-            raw_allow_sets,
-            active_path_exceptions,
-        }
+        self.collect_enforcing_block_targets(plan, now, windows)
+            .finish(plan)
     }
 
     fn collect_enforcing_block_targets<'a>(
@@ -448,129 +536,20 @@ impl Daemon {
         now: f64,
         windows: &[Option<(f64, f64)>],
     ) -> CollectedEnforcingTargets<'a> {
-        let mut all_denied: BTreeSet<String> = BTreeSet::new();
-        let mut user_defined_rules: HashSet<String> = HashSet::new();
-        let mut raw_allow_sets: Vec<BTreeSet<String>> = Vec::new();
-        let mut hardcore_domains: HashSet<&'static str> = HashSet::new();
-        let mut candidate_path_exceptions: BTreeSet<String> = BTreeSet::new();
-        let has_any_path_exceptions = self.p.blocks.iter().any(|b| {
-            self.was_enforcing.contains(&b.id)
-                && b.config.website_mode == WebsiteMode::Block
-                && b.config
-                    .website_exceptions
-                    .iter()
-                    .any(|ex| is_path_or_wildcard_rule(ex))
-        });
-        let mut block_indices: Vec<BlockRuleIndex<'a>> = Vec::new();
+        let mut targets = CollectedEnforcingTargets::new(has_enforcing_path_exceptions(
+            &self.p.blocks,
+            &self.was_enforcing,
+        ));
         for ((block_idx, b), &window) in self.p.blocks.iter().enumerate().zip(windows) {
             if !self.was_enforcing.contains(&b.id) {
                 continue;
             }
-            plan.apps.block.extend(
-                b.config
-                    .effective_apps()
-                    .into_iter()
-                    .map(|a| (a, b.config.name.clone())),
-            );
-            if let Some(allowed) = b.config.allowed_apps() {
-                plan.apps
-                    .allow_only
-                    .push((allowed.to_vec(), b.config.name.clone()));
-            }
-            if b.config.lock == LockKind::Hardcore
-                && let Some(hc) = deepwork_core::lists::get(HARDCORE_LIST)
-            {
-                hardcore_domains.extend(hc.websites.iter().copied());
-            }
-            let mut block_index =
-                if has_any_path_exceptions && b.config.website_mode == WebsiteMode::Block {
-                    for ex in &b.config.website_exceptions {
-                        if is_path_or_wildcard_rule(ex) {
-                            candidate_path_exceptions.insert(ex.clone());
-                        }
-                    }
-                    Some(BlockRuleIndex::from_exceptions(&b.config))
-                } else {
-                    None
-                };
-            plan.window_titles.extend(
-                b.config
-                    .window_titles
-                    .iter()
-                    .map(|t| (t.clone(), b.config.name.clone())),
-            );
-            let message = resolve_block_message(&b.config, &self.p.settings, block_idx);
-            let redirect_url = resolve_redirect_url(&b.config, &self.p.settings);
-            let meta = BlockMeta {
-                block_id: b.id.clone(),
-                block_name: b.config.name.clone(),
-                unblock_at: window.map(|(_, end)| end),
-                break_available: b.config.allowance_minutes > 0
-                    && b.allowance_left(now) >= MIN_BREAK_CHARGE
-                    && effective_break_cooldown_until(b, now) == 0.0,
-                message,
-                redirect_url,
-            };
-            if let Some(allowed) = b.config.allowed_websites() {
-                // Network-layer allowlists only match hostnames; browser policies
-                // receive the exact URL rules via `allowed_priority`.
-                plan.allow_domains.push(PlanAllowlist {
-                    block_id: b.id.clone(),
-                    domains: allowed
-                        .iter()
-                        .map(|site| website_rule_host(site).to_string())
-                        .collect(),
-                    rules: allowed.iter().cloned().collect(),
-                    meta: meta.clone(),
-                });
-                raw_allow_sets.push(allowed.iter().cloned().collect());
-            }
-            visit_effective_websites_tagged(
-                &b.config,
-                &self.p.custom_lists,
-                |site, is_user_defined| {
-                    if let Some(idx) = block_index.as_mut() {
-                        idx.insert_denied(site);
-                    }
-                    if !all_denied.contains(site) {
-                        all_denied.insert(site.to_string());
-                    }
-                    if is_user_defined && !user_defined_rules.contains(site) {
-                        user_defined_rules.insert(site.to_string());
-                    }
-                    if is_bare_domain_rule(site) {
-                        if !plan.domains.contains(site) {
-                            plan.domains.insert(site.to_string());
-                        }
-                        match plan.domain_meta.get_mut(site) {
-                            Some(existing) => existing.merge(&meta),
-                            None => {
-                                plan.domain_meta.insert(site.to_string(), meta.clone());
-                            }
-                        }
-                    } else {
-                        match plan.browser_rule_meta.get_mut(site) {
-                            Some(existing) => existing.merge(&meta),
-                            None => {
-                                plan.browser_rule_meta
-                                    .insert(site.to_string(), meta.clone());
-                            }
-                        }
-                    }
-                },
-            );
-            if let Some(idx) = block_index {
-                block_indices.push(idx);
-            }
+            collect_block_non_website_targets(plan, b, &mut targets.hardcore_domains);
+            let meta = build_block_meta(b, &self.p.settings, block_idx, now, window);
+            targets.record_allowlist(plan, b, &meta);
+            targets.collect_block_websites(plan, b, &self.p.custom_lists, &meta);
         }
-        CollectedEnforcingTargets {
-            all_denied,
-            user_defined_rules,
-            raw_allow_sets,
-            hardcore_domains,
-            candidate_path_exceptions,
-            block_indices,
-        }
+        targets
     }
 
     fn populate_metered_targets(&self, plan: &mut Plan, now: f64) {
@@ -735,6 +714,78 @@ impl Daemon {
     }
 }
 
+fn has_enforcing_path_exceptions(blocks: &[Block], enforcing: &HashSet<String>) -> bool {
+    blocks.iter().any(|b| {
+        enforcing.contains(&b.id)
+            && b.config.website_mode == WebsiteMode::Block
+            && b.config
+                .website_exceptions
+                .iter()
+                .any(|ex| is_path_or_wildcard_rule(ex))
+    })
+}
+
+fn collect_block_non_website_targets(
+    plan: &mut Plan,
+    block: &Block,
+    hardcore_domains: &mut HashSet<&'static str>,
+) {
+    plan.apps.block.extend(
+        block
+            .config
+            .effective_apps()
+            .into_iter()
+            .map(|a| (a, block.config.name.clone())),
+    );
+    if let Some(allowed) = block.config.allowed_apps() {
+        plan.apps
+            .allow_only
+            .push((allowed.to_vec(), block.config.name.clone()));
+    }
+    if block.config.lock == LockKind::Hardcore
+        && let Some(hc) = deepwork_core::lists::get(HARDCORE_LIST)
+    {
+        hardcore_domains.extend(hc.websites.iter().copied());
+    }
+    plan.window_titles.extend(
+        block
+            .config
+            .window_titles
+            .iter()
+            .map(|t| (t.clone(), block.config.name.clone())),
+    );
+}
+
+fn build_block_meta(
+    block: &Block,
+    settings: &Settings,
+    block_idx: usize,
+    now: f64,
+    window: Option<(f64, f64)>,
+) -> BlockMeta {
+    let message = resolve_block_message(&block.config, settings, block_idx);
+    let redirect_url = resolve_redirect_url(&block.config, settings);
+    BlockMeta {
+        block_id: block.id.clone(),
+        block_name: block.config.name.clone(),
+        unblock_at: window.map(|(_, end)| end),
+        break_available: block.config.allowance_minutes > 0
+            && block.allowance_left(now) >= MIN_BREAK_CHARGE
+            && effective_break_cooldown_until(block, now) == 0.0,
+        message,
+        redirect_url,
+    }
+}
+
+fn merge_block_meta(map: &mut BTreeMap<String, BlockMeta>, key: &str, meta: &BlockMeta) {
+    match map.get_mut(key) {
+        Some(existing) => existing.merge(meta),
+        None => {
+            map.insert(key.to_string(), meta.clone());
+        }
+    }
+}
+
 /// Resolve active path/wildcard exceptions across enforcing blocks using
 /// pre-built per-block rule indices:
 /// 1. Hardcore blocks' `HARDCORE_LIST` domains are immune to path exceptions.
@@ -866,68 +917,9 @@ pub(super) fn visit_effective_websites_with<'a>(
 fn visit_effective_websites_tagged<'a>(
     cfg: &'a BlockConfig,
     custom_lists: &'a [deepwork_core::model::CustomList],
-    mut f: impl FnMut(&'a str, bool),
+    f: impl FnMut(&'a str, bool),
 ) {
-    let bare_exceptions: Option<HashSet<&str>> =
-        (cfg.website_mode == WebsiteMode::Block && !cfg.website_exceptions.is_empty()).then(|| {
-            cfg.website_exceptions
-                .iter()
-                .filter(|w| is_bare_domain_rule(w))
-                .map(String::as_str)
-                .collect()
-        });
-    let path_exceptions: Vec<&str> = if cfg.website_mode == WebsiteMode::Block {
-        cfg.website_exceptions
-            .iter()
-            .filter(|w| is_path_or_wildcard_rule(w))
-            .map(String::as_str)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let excluded = |w: &str| {
-        if bare_exceptions
-            .as_ref()
-            .is_some_and(|ex| domain_matches_set(website_rule_host(w), ex))
-        {
-            return true;
-        }
-        is_path_or_wildcard_rule(w)
-            && path_exceptions
-                .iter()
-                .any(|ex| website_rule_covered_by(w, ex))
-    };
-    if cfg.website_mode == WebsiteMode::Block {
-        for w in &cfg.websites {
-            if !excluded(w.as_str()) {
-                f(w.as_str(), true);
-            }
-        }
-    }
-    for l in cfg.effective_lists() {
-        if cfg.lock == LockKind::Hardcore && l.id == HARDCORE_LIST {
-            for &w in l.websites {
-                f(w, false);
-            }
-        } else {
-            for &w in l.websites {
-                if !excluded(w) {
-                    f(w, false);
-                }
-            }
-        }
-    }
-    if !custom_lists.is_empty() {
-        for id in &cfg.lists {
-            if let Some(cl) = custom_lists.iter().find(|c| c.id == *id) {
-                for w in &cl.websites {
-                    if !excluded(w.as_str()) {
-                        f(w.as_str(), false);
-                    }
-                }
-            }
-        }
-    }
+    cfg.visit_effective_websites_tagged(custom_lists, f);
 }
 
 fn order_locked_sites_inner(

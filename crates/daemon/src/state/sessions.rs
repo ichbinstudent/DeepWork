@@ -218,7 +218,7 @@ impl Daemon {
                 continue;
             }
             let projected = match block_filter {
-                Some(bid) => project_day_for_block(day, bid),
+                Some(bid) => day.project_block(bid, true),
                 None => day.clone(),
             };
             if block_filter.is_some() && is_empty_day(&projected) {
@@ -973,22 +973,6 @@ pub(crate) fn prune_sessions_vec(sessions: &mut Vec<SessionRecord>, now: f64) {
     }
 }
 
-fn project_day_for_block(day: &DayStats, block_id: &str) -> DayStats {
-    let Some(b) = day.blocks.get(block_id) else {
-        return DayStats::default();
-    };
-    let mut blocks = BTreeMap::new();
-    blocks.insert(block_id.to_string(), b.clone());
-    DayStats {
-        focus_seconds: b.focus_seconds,
-        blocked_apps: b.blocked_apps,
-        apps: b.apps.clone(),
-        blocked_websites: b.blocked_websites,
-        websites: b.websites.clone(),
-        blocks,
-    }
-}
-
 fn is_empty_day(day: &DayStats) -> bool {
     day.focus_seconds <= 0.0
         && day.blocked_apps == 0
@@ -997,23 +981,83 @@ fn is_empty_day(day: &DayStats) -> bool {
         && day.websites.is_empty()
 }
 
-pub(crate) fn merge_block_day_stats(
-    cur: &mut BlockDayStats,
-    imp: &BlockDayStats,
-    max_websites: usize,
-) {
-    cur.focus_seconds = cur.focus_seconds.max(imp.focus_seconds);
-    cur.blocked_apps = cur.blocked_apps.max(imp.blocked_apps);
-    for (app, &count) in &imp.apps {
+struct DayStatsFieldsMut<'a> {
+    focus_seconds: &'a mut f64,
+    blocked_apps: &'a mut u32,
+    apps: &'a mut BTreeMap<String, u32>,
+    blocked_websites: &'a mut u32,
+    websites: &'a mut BTreeMap<String, u32>,
+}
+
+struct DayStatsFieldsRef<'a> {
+    focus_seconds: f64,
+    blocked_apps: u32,
+    apps: &'a BTreeMap<String, u32>,
+    blocked_websites: u32,
+    websites: &'a BTreeMap<String, u32>,
+}
+
+fn merge_stats_fields(cur: DayStatsFieldsMut<'_>, imp: DayStatsFieldsRef<'_>, max_websites: usize) {
+    *cur.focus_seconds = cur.focus_seconds.max(imp.focus_seconds);
+    *cur.blocked_apps = (*cur.blocked_apps).max(imp.blocked_apps);
+    for (app, &count) in imp.apps {
         let entry = cur.apps.entry(app.clone()).or_default();
         *entry = (*entry).max(count);
     }
-    cur.blocked_websites = cur.blocked_websites.max(imp.blocked_websites);
-    for (site, &count) in &imp.websites {
+    *cur.blocked_websites = (*cur.blocked_websites).max(imp.blocked_websites);
+    for (site, &count) in imp.websites {
         if let Some(existing) = cur.websites.get_mut(site) {
             *existing = (*existing).max(count);
         } else if cur.websites.len() < max_websites {
             cur.websites.insert(site.clone(), count);
         }
+    }
+}
+
+pub(crate) fn merge_block_day_stats(
+    cur: &mut BlockDayStats,
+    imp: &BlockDayStats,
+    max_websites: usize,
+) {
+    merge_stats_fields(
+        DayStatsFieldsMut {
+            focus_seconds: &mut cur.focus_seconds,
+            blocked_apps: &mut cur.blocked_apps,
+            apps: &mut cur.apps,
+            blocked_websites: &mut cur.blocked_websites,
+            websites: &mut cur.websites,
+        },
+        DayStatsFieldsRef {
+            focus_seconds: imp.focus_seconds,
+            blocked_apps: imp.blocked_apps,
+            apps: &imp.apps,
+            blocked_websites: imp.blocked_websites,
+            websites: &imp.websites,
+        },
+        max_websites,
+    );
+}
+
+pub(crate) fn merge_day_stats(cur: &mut DayStats, imp: &DayStats, max_websites: usize) {
+    merge_stats_fields(
+        DayStatsFieldsMut {
+            focus_seconds: &mut cur.focus_seconds,
+            blocked_apps: &mut cur.blocked_apps,
+            apps: &mut cur.apps,
+            blocked_websites: &mut cur.blocked_websites,
+            websites: &mut cur.websites,
+        },
+        DayStatsFieldsRef {
+            focus_seconds: imp.focus_seconds,
+            blocked_apps: imp.blocked_apps,
+            apps: &imp.apps,
+            blocked_websites: imp.blocked_websites,
+            websites: &imp.websites,
+        },
+        max_websites,
+    );
+    for (bid, bimp) in &imp.blocks {
+        let bcur = cur.blocks.entry(bid.clone()).or_default();
+        merge_block_day_stats(bcur, bimp, max_websites);
     }
 }
