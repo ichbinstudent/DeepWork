@@ -184,21 +184,48 @@ h1 {
   overflow-wrap: anywhere;
 }
 
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 1.625rem;
+}
+
 .button {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.75rem;
   margin-top: 1.625rem;
   padding: 0.625rem 1.5rem;
+  border: 1px solid transparent;
   border-radius: 999px;
   background: var(--block-button-bg);
   color: var(--block-button-fg);
-  font-weight: 600;
+  font: 600 1rem/1.2 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   text-decoration: none;
+  cursor: pointer;
   max-width: 100%;
   overflow-wrap: anywhere;
 }
 
+.actions .button {
+  margin-top: 0;
+}
+
 .button:hover {
   background: var(--block-button-hover-bg);
+}
+
+.button-secondary {
+  border-color: var(--block-toggle-border);
+  background: var(--block-toggle-bg);
+  color: var(--block-fg);
+}
+
+.button-secondary:hover {
+  background: var(--block-toggle-hover-bg);
 }
 
 .button:focus-visible {
@@ -221,6 +248,10 @@ footer {
   main {
     flex-direction: column;
     text-align: center;
+  }
+
+  .actions {
+    justify-content: center;
   }
 }
 

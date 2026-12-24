@@ -31,11 +31,14 @@
       <h1><span id="host" class="host">This site</span> <span id="verdict">can wait.</span></h1>
       <p id="quote" class="quote">It&rsquo;ll still be there when your block ends.</p>
       <p id="break-hint" class="hint" hidden>Need a pause? You can take a break in DeepWork.</p>
-      <a id="open" class="button" hidden>Open it now</a>
+      <div id="actions" class="actions" hidden>
+        <a id="open" class="button button-primary" hidden>Continue to site</a>
+        <button type="button" id="go-back" class="button button-secondary" hidden>Go back</button>
+      </div>
     </div>
     <p id="status-announcement" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></p>
   </main>
-  <footer>Blocked by DeepWork<span id="block" hidden> &middot; <b id="block-name"></b></span></footer>
+  <footer><span id="footer-label">Blocked by DeepWork</span><span id="block" hidden> &middot; <b id="block-name"></b></span></footer>
   <script type="module" src="block.js"></script>
 </body>
 </html>
