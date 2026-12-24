@@ -467,6 +467,11 @@ fn main() {
         return;
     }
     #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some(platform::windows::procs::CLOSE_WINDOW_TITLES) {
+        platform::windows::procs::close_window_titles_command(std::env::args().nth(2));
+        return;
+    }
+    #[cfg(windows)]
     if std::env::args().nth(1).as_deref() == Some(platform::windows::procs::SESSION_GUARD) {
         platform::windows::procs::session_guard_command();
         return;
