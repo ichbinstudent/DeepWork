@@ -7,6 +7,7 @@ use deepwork_core::lists;
 use deepwork_core::model::{MAX_WEBSITES, WebsiteMode};
 use gtk::{gio, glib};
 
+use super::url_patterns::render_url_patterns;
 use super::websites::{render_exceptions, render_sites};
 use crate::editor::Editor;
 use crate::editor::draft::BlockDraft;
@@ -62,6 +63,10 @@ pub(crate) struct ImportFeedback {
     pub(crate) sites_over_limit: usize,
     pub(crate) added_exceptions: usize,
     pub(crate) exceptions_over_limit: usize,
+    pub(crate) added_url_patterns: usize,
+    pub(crate) url_patterns_over_limit: usize,
+    pub(crate) added_url_pattern_exceptions: usize,
+    pub(crate) url_pattern_exceptions_over_limit: usize,
     pub(crate) ignored_exceptions: usize,
     pub(crate) ignored_exceptions_reason: Option<IgnoredExceptionsReason>,
     pub(crate) ignored_window_titles: usize,
@@ -130,21 +135,36 @@ fn format_non_website_note(feedback: ImportFeedback) -> Option<String> {
 }
 
 pub(crate) fn format_import_feedback(feedback: ImportFeedback) -> String {
-    let mut msg = if feedback.added_exceptions > 0 {
-        format!(
-            "Imported {} and {}",
-            plural(feedback.added_sites, "website", "websites"),
-            plural(feedback.added_exceptions, "exception", "exceptions")
-        )
-    } else {
-        format!(
-            "Imported {}",
-            plural(feedback.added_sites, "website", "websites")
-        )
-    };
+    let mut imported_parts = Vec::new();
+    let total_exceptions = feedback.added_exceptions + feedback.added_url_pattern_exceptions;
+    if feedback.added_sites > 0
+        || (feedback.added_url_patterns == 0 && total_exceptions == 0)
+        || total_exceptions > 0
+    {
+        imported_parts.push(plural(feedback.added_sites, "website", "websites"));
+    }
+    if feedback.added_url_patterns > 0 {
+        imported_parts.push(plural(
+            feedback.added_url_patterns,
+            "URL pattern",
+            "URL patterns",
+        ));
+    }
+    if total_exceptions > 0 {
+        imported_parts.push(plural(total_exceptions, "exception", "exceptions"));
+    }
+    let mut msg = format!("Imported {}", join_english_list(&imported_parts));
     let over_limit = feedback.sites_over_limit + feedback.exceptions_over_limit;
     if over_limit > 0 {
         msg.push_str(&format!(", {over_limit} over the limit of {MAX_WEBSITES}"));
+    }
+    let pattern_over_limit =
+        feedback.url_patterns_over_limit + feedback.url_pattern_exceptions_over_limit;
+    if pattern_over_limit > 0 {
+        msg.push_str(&format!(
+            ", {pattern_over_limit} URL patterns over the limit of {}",
+            deepwork_core::model::MAX_URL_PATTERNS
+        ));
     }
     if feedback.ignored_exceptions > 0 {
         let count = plural(feedback.ignored_exceptions, "exception", "exceptions");
@@ -170,7 +190,7 @@ pub(crate) fn format_import_feedback(feedback: ImportFeedback) -> String {
             plural(feedback.skipped, "line", "lines")
         ));
     }
-    if feedback.added_sites > 0 || feedback.added_exceptions > 0 {
+    if feedback.added_sites > 0 || feedback.added_url_patterns > 0 || total_exceptions > 0 {
         msg.push_str(". Save to apply.");
     } else {
         msg.push('.');
@@ -205,32 +225,54 @@ fn build_import_file_dialog() -> gtk::FileDialog {
 
 fn apply_imported_list(draft: &mut BlockDraft, parsed: lists::ParsedDomainList) -> ImportFeedback {
     let (added_sites, sites_over_limit) = draft.import_unique_sites(parsed.domains);
-    let (added_exceptions, exceptions_over_limit, ignored_exceptions, ignored_exceptions_reason) =
-        if parsed.exceptions.is_empty() {
-            (0, 0, 0, None)
-        } else if draft.config.website_mode != WebsiteMode::Block {
-            (
-                0,
-                0,
-                parsed.exceptions.len(),
-                Some(IgnoredExceptionsReason::AllowOnlyMode),
-            )
-        } else if !draft.can_add_exceptions() {
-            (
-                0,
-                0,
-                parsed.exceptions.len(),
-                Some(IgnoredExceptionsReason::LockedBlock),
-            )
+    let (added_url_patterns, url_patterns_over_limit) =
+        draft.import_unique_url_patterns(parsed.url_patterns);
+    let (
+        added_exceptions,
+        exceptions_over_limit,
+        mut ignored_exceptions,
+        mut ignored_exceptions_reason,
+    ) = if parsed.exceptions.is_empty() {
+        (0, 0, 0, None)
+    } else if draft.config.website_mode != WebsiteMode::Block {
+        (
+            0,
+            0,
+            parsed.exceptions.len(),
+            Some(IgnoredExceptionsReason::AllowOnlyMode),
+        )
+    } else if !draft.can_add_exceptions() {
+        (
+            0,
+            0,
+            parsed.exceptions.len(),
+            Some(IgnoredExceptionsReason::LockedBlock),
+        )
+    } else {
+        let (added, over) = draft.import_unique_exceptions(parsed.exceptions);
+        (added, over, 0, None)
+    };
+    let (added_url_pattern_exceptions, url_pattern_exceptions_over_limit) =
+        if parsed.url_pattern_exceptions.is_empty() {
+            (0, 0)
+        } else if !draft.can_add_url_pattern_exceptions() {
+            ignored_exceptions += parsed.url_pattern_exceptions.len();
+            if ignored_exceptions_reason.is_none() {
+                ignored_exceptions_reason = Some(IgnoredExceptionsReason::LockedBlock);
+            }
+            (0, 0)
         } else {
-            let (added, over) = draft.import_unique_exceptions(parsed.exceptions);
-            (added, over, 0, None)
+            draft.import_unique_url_pattern_exceptions(parsed.url_pattern_exceptions)
         };
     ImportFeedback {
         added_sites,
         sites_over_limit,
         added_exceptions,
         exceptions_over_limit,
+        added_url_patterns,
+        url_patterns_over_limit,
+        added_url_pattern_exceptions,
+        url_pattern_exceptions_over_limit,
         ignored_exceptions,
         ignored_exceptions_reason,
         ignored_window_titles: parsed.ignored_window_titles,
@@ -251,6 +293,7 @@ fn handle_import_result(
             let feedback = apply_imported_list(&mut ed.draft.borrow_mut(), parsed);
             render_sites(ed);
             render_exceptions(ed);
+            render_url_patterns(ed);
             ed.site_error.clear();
             let msg = format_import_feedback(feedback);
             ed.site_status.set(&msg);

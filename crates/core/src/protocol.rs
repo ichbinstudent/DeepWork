@@ -774,6 +774,10 @@ pub struct ExtensionState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exceptions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub url_patterns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub url_pattern_exceptions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowlists: Vec<ExtensionAllowlist>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub domain_meta: BTreeMap<String, ExtensionBlockMeta>,

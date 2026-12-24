@@ -147,6 +147,157 @@ export function urlMatchesRule(parsedUrl, rawRule) {
 }
 
 /**
+ * Returns `true` when `raw` is a slash-delimited regex pattern (`/pattern/`).
+ */
+export function isRegexPattern(raw) {
+  return typeof raw === "string" && raw.length >= 2 && raw.startsWith("/") && raw.endsWith("/");
+}
+
+function wildcardToRegexSource(pattern) {
+  return pattern.split("*").map(escapeRegex).join(".*");
+}
+
+function decodedUrlHref(parsedUrl) {
+  try {
+    const decoded = decodeURI(parsedUrl.href);
+    return decoded !== parsedUrl.href ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Check whether a parsed `URL` matches an extension-enforced URL pattern
+ * (`/regex/` or host/keyword wildcard such as `*gambling*` or `news*.com`).
+ */
+export function urlMatchesPattern(parsedUrl, rawPattern) {
+  if (!parsedUrl || typeof rawPattern !== "string") {
+    return false;
+  }
+  const trimmed = rawPattern.trim();
+  if (!trimmed) {
+    return false;
+  }
+  if (isRegexPattern(trimmed)) {
+    const body = trimmed.slice(1, -1);
+    if (!body) {
+      return false;
+    }
+    try {
+      const re = new RegExp(body, "i");
+      if (re.test(parsedUrl.href)) {
+        return true;
+      }
+      const decoded = decodedUrlHref(parsedUrl);
+      return decoded !== null && re.test(decoded);
+    } catch {
+      return false;
+    }
+  }
+
+  let s = trimmed;
+  const schemeIdx = s.indexOf("://");
+  if (schemeIdx !== -1) {
+    s = s.slice(schemeIdx + 3);
+  }
+  const sepIdx = s.search(/[/?]/);
+  if (sepIdx !== -1) {
+    const hostPart = s.slice(0, sepIdx);
+    const restPart = s.slice(sepIdx);
+    const fullRest = (parsedUrl.pathname || "/") + (parsedUrl.search || "");
+    const restRe = new RegExp(`^${wildcardToRegexSource(restPart)}$`, "i");
+    if (!hostMatches(parsedUrl.hostname, hostPart)) {
+      return false;
+    }
+    if (restRe.test(fullRest)) {
+      return true;
+    }
+    try {
+      const decodedRest = decodeURI(fullRest);
+      return decodedRest !== fullRest && restRe.test(decodedRest);
+    } catch {
+      return false;
+    }
+  }
+
+  if (s.startsWith("*") && s.endsWith("*")) {
+    const re = new RegExp(wildcardToRegexSource(s), "i");
+    if (re.test(parsedUrl.href)) {
+      return true;
+    }
+    const decoded = decodedUrlHref(parsedUrl);
+    return decoded !== null && re.test(decoded);
+  }
+
+  return hostMatches(parsedUrl.hostname, s);
+}
+
+/**
+ * Convert an extension-enforced URL pattern (`/regex/` or host/keyword
+ * wildcard) into an MV3 `declarativeNetRequest` RE2 `regexFilter`.
+ * Returns `null` when the pattern should fall back to `webNavigation`.
+ */
+export function toDnrRegexFilter(rawPattern) {
+  if (typeof rawPattern !== "string") {
+    return null;
+  }
+  const trimmed = rawPattern.trim();
+  if (!trimmed || trimmed.length > 512) {
+    return null;
+  }
+  // MV3 DNR regexFilter requires printable ASCII.
+  if (!/^[\x20-\x7e]+$/.test(trimmed)) {
+    return null;
+  }
+
+  if (isRegexPattern(trimmed)) {
+    const body = trimmed.slice(1, -1);
+    if (!body) {
+      return null;
+    }
+    // Reject lookarounds or backreferences unsupported by RE2.
+    if (/\(\?[=!<]|\\[1-9]/.test(body)) {
+      return null;
+    }
+    try {
+      // Sanity-check syntax before emitting to DNR.
+      new RegExp(body, "i");
+    } catch {
+      return null;
+    }
+    return body;
+  }
+
+  let s = trimmed;
+  const schemeIdx = s.indexOf("://");
+  if (schemeIdx !== -1) {
+    s = s.slice(schemeIdx + 3);
+  }
+  if (!s.includes("*")) {
+    return null;
+  }
+
+  const sepIdx = s.search(/[/?]/);
+  if (sepIdx !== -1) {
+    const hostPart = s.slice(0, sepIdx).toLowerCase();
+    const restPart = s.slice(sepIdx);
+    const hostRe = hostPart.split("*").map(escapeRegex).join("[^/]*");
+    const restRe = restPart.split("*").map(escapeRegex).join(".*");
+    const combined = `^https?://([^/]*\\.)?${hostRe}${restRe}$`;
+    return combined.length <= 512 ? combined : null;
+  }
+
+  if (s.startsWith("*") && s.endsWith("*")) {
+    const combined = `^https?://${wildcardToRegexSource(s)}`;
+    return combined.length <= 512 ? combined : null;
+  }
+
+  const hostRe = s.toLowerCase().split("*").map(escapeRegex).join("[^/]*");
+  const combined = `^https?://([^/]*\\.)?${hostRe}([:/]|$)`;
+  return combined.length <= 512 ? combined : null;
+}
+
+/**
  * Compute a specificity score for a parsed rule so narrower path/subdomain
  * rules take precedence over broader parent rules.
  */
@@ -292,6 +443,37 @@ export function evaluateNavigation(urlString, state, options = {}) {
       meta,
       redirectUrl,
     };
+  }
+
+  // 1b. Evaluate extension-enforced URL patterns (regex & host-keyword wildcards)
+  // with pattern exceptions.
+  const urlPatterns = Array.isArray(state.url_patterns) ? state.url_patterns : [];
+  const urlPatternExceptions = Array.isArray(state.url_pattern_exceptions)
+    ? state.url_pattern_exceptions
+    : [];
+
+  let matchedPattern = null;
+  for (const raw of urlPatterns) {
+    if (urlMatchesPattern(parsed, raw)) {
+      matchedPattern = raw;
+      break;
+    }
+  }
+  if (matchedPattern !== null) {
+    const exceptedByPattern = urlPatternExceptions.some((ex) => urlMatchesPattern(parsed, ex));
+    if (!exceptedByPattern) {
+      const meta = resolveMeta(state, host, matchedPattern);
+      const redirectUrl = options.skipRedirectCheck
+        ? null
+        : resolveSafeRedirect(meta?.redirect_url, state);
+      return {
+        blocked: true,
+        host,
+        url: urlString,
+        meta,
+        redirectUrl,
+      };
+    }
   }
 
   // 2. Evaluate allowlist-mode blocks (fail-closed intersection).
@@ -501,6 +683,51 @@ export function buildDynamicRules(state, blockPageBaseUrl, maxRules = DEFAULT_MA
       action: { type: "redirect", redirect: { url: targetUrl } },
       condition: {
         urlFilter,
+        resourceTypes: ["main_frame"],
+      },
+    });
+  }
+
+  // Extension-enforced URL pattern exceptions (DNR regexFilter when compatible).
+  const urlPatternExceptions = Array.isArray(state.url_pattern_exceptions)
+    ? state.url_pattern_exceptions
+    : [];
+  for (const rawEx of urlPatternExceptions) {
+    const regexFilter = toDnrRegexFilter(rawEx);
+    if (!regexFilter) {
+      needsWebNavigationFallback = true;
+      continue;
+    }
+    pushRule({
+      priority: exceptionPriority,
+      action: { type: "allow" },
+      condition: {
+        regexFilter,
+        isUrlFilterCaseSensitive: false,
+        resourceTypes: ["main_frame"],
+      },
+    });
+  }
+
+  // Extension-enforced URL patterns (DNR regexFilter when compatible; falls back
+  // to webNavigation.onBeforeNavigate otherwise).
+  const urlPatterns = Array.isArray(state.url_patterns) ? state.url_patterns : [];
+  const basePatternPriority = allowlists.length === 1 ? 3 : 1;
+  for (const rawPat of urlPatterns) {
+    const regexFilter = toDnrRegexFilter(rawPat);
+    if (!regexFilter) {
+      needsWebNavigationFallback = true;
+      continue;
+    }
+    const meta = state.rule_meta?.[rawPat] || null;
+    const safeRedirect = resolveSafeRedirect(meta?.redirect_url, state);
+    const targetUrl = safeRedirect || buildBlockPageUrl(blockPageBaseUrl, "", meta);
+    pushRule({
+      priority: basePatternPriority,
+      action: { type: "redirect", redirect: { url: targetUrl } },
+      condition: {
+        regexFilter,
+        isUrlFilterCaseSensitive: false,
         resourceTypes: ["main_frame"],
       },
     });

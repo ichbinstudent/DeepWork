@@ -19,6 +19,8 @@ pub struct UsageLimitMeterability {
     pub has_bare_domain_rules: bool,
     /// Whether the block has any URL path or wildcard website rules (never metered).
     pub has_path_or_wildcard_rules: bool,
+    /// Whether the block has any extension-enforced URL pattern rules (never metered).
+    pub has_url_pattern_rules: bool,
     /// Whether the block has any window-title rules (never metered).
     pub has_window_title_rules: bool,
 }
@@ -59,6 +61,7 @@ impl UsageLimitMeterability {
         self.has_unmetered_apps()
             || self.has_unmetered_bare_domains()
             || self.has_path_or_wildcard_rules
+            || self.has_url_pattern_rules
             || self.has_window_title_rules
     }
 
@@ -67,6 +70,7 @@ impl UsageLimitMeterability {
         self.has_app_rules
             || self.has_bare_domain_rules
             || self.has_path_or_wildcard_rules
+            || self.has_url_pattern_rules
             || self.has_window_title_rules
     }
 
@@ -102,22 +106,26 @@ impl UsageLimitMeterability {
             self.has_unmetered_bare_domains(),
             self.has_unmetered_apps(),
             self.has_path_or_wildcard_rules,
+            self.has_url_pattern_rules,
             self.has_window_title_rules,
         ) {
-            (true, false, false, false) => format!(
+            (true, false, false, false, false) => format!(
                 "Automatic website usage limits aren't available on {os} yet. Add {add_hint} to turn on a daily usage limit."
             ),
-            (false, true, false, false) => format!(
+            (false, true, false, false, false) => format!(
                 "Automatic app usage limits aren't available on {os} yet. Add {add_hint} to turn on a daily usage limit."
             ),
-            (unmetered_web, unmetered_app, path, title) => build_combined_unsupported_reason(
-                os,
-                add_hint,
-                unmetered_web,
-                unmetered_app,
-                path,
-                title,
-            ),
+            (unmetered_web, unmetered_app, path, url_pattern, title) => {
+                build_combined_unsupported_reason(
+                    os,
+                    add_hint,
+                    unmetered_web,
+                    unmetered_app,
+                    path,
+                    url_pattern,
+                    title,
+                )
+            }
         };
         Some(reason)
     }
@@ -145,6 +153,9 @@ impl UsageLimitMeterability {
         if self.has_path_or_wildcard_rules {
             unmetered.push("URL path and wildcard rules".to_string());
         }
+        if self.has_url_pattern_rules {
+            unmetered.push("URL pattern rules (enforced via the browser extension)".to_string());
+        }
         if self.has_window_title_rules {
             unmetered.push("window title rules".to_string());
         }
@@ -161,20 +172,36 @@ fn build_combined_unsupported_reason(
     unmetered_web: bool,
     unmetered_app: bool,
     path: bool,
+    url_pattern: bool,
     title: bool,
 ) -> String {
     let mut sentences = Vec::new();
-    match (path, title) {
-        (true, true) => sentences.push(
+    match (path, url_pattern, title) {
+        (true, false, true) => sentences.push(
             "URL path, wildcard, and window title rules don't support usage metering.".to_string(),
         ),
-        (true, false) => {
+        (true, false, false) => {
             sentences.push("URL path and wildcard rules don't support usage metering.".to_string())
         }
-        (false, true) => {
+        (false, false, true) => {
             sentences.push("Window title rules don't support usage metering.".to_string())
         }
-        (false, false) => {}
+        (false, true, false) => sentences.push(
+            "URL pattern rules enforce through the companion browser extension and don't support usage metering."
+                .to_string(),
+        ),
+        (true, true, false) => sentences.push(
+            "URL path, wildcard, and extension URL pattern rules don't support usage metering."
+                .to_string(),
+        ),
+        (false, true, true) => sentences.push(
+            "Extension URL pattern and window title rules don't support usage metering.".to_string(),
+        ),
+        (true, true, true) => sentences.push(
+            "URL path, wildcard, extension URL pattern, and window title rules don't support usage metering."
+                .to_string(),
+        ),
+        (false, false, false) => {}
     }
     if unmetered_web {
         sentences.push(format!(
@@ -230,6 +257,7 @@ pub fn classify_usage_limit_meterability(
         || !cfg.apps.is_empty()
         || effective_lists.iter().any(|l| !l.apps.is_empty());
     let has_window_title_rules = !cfg.window_titles.is_empty();
+    let has_url_pattern_rules = !cfg.url_patterns.is_empty();
 
     let mut has_bare_domain_rules = cfg.allowed_websites().is_some();
     let mut has_path_or_wildcard_rules = false;
@@ -253,6 +281,7 @@ pub fn classify_usage_limit_meterability(
         has_app_rules,
         has_bare_domain_rules,
         has_path_or_wildcard_rules,
+        has_url_pattern_rules,
         has_window_title_rules,
     }
 }

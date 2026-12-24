@@ -124,6 +124,7 @@ impl<'a> CollectedEnforcingTargets<'a> {
         if let Some(idx) = block_index {
             self.block_indices.push(idx);
         }
+        collect_block_extension_url_patterns(plan, block, meta);
     }
 
     fn record_denied_website(
@@ -723,6 +724,24 @@ fn has_enforcing_path_exceptions(blocks: &[Block], enforcing: &HashSet<String>) 
                 .iter()
                 .any(|ex| is_path_or_wildcard_rule(ex))
     })
+}
+
+fn collect_block_extension_url_patterns(plan: &mut Plan, block: &Block, meta: &BlockMeta) {
+    for pattern in &block.config.url_patterns {
+        if !plan.extension_url_patterns.contains(pattern) {
+            plan.extension_url_patterns.push(pattern.clone());
+        }
+        plan.extension_pattern_meta
+            .entry(pattern.clone())
+            .or_insert_with(|| meta.clone());
+    }
+    if block.config.website_mode == WebsiteMode::Block {
+        for ex in &block.config.url_pattern_exceptions {
+            if !plan.extension_url_pattern_exceptions.contains(ex) {
+                plan.extension_url_pattern_exceptions.push(ex.clone());
+            }
+        }
+    }
 }
 
 fn collect_block_non_website_targets(

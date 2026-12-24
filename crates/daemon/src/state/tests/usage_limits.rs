@@ -1083,3 +1083,114 @@ fn persisted_block_with_existing_usage_limit_remains_editable_without_meterable_
     assert!(d.p.blocks[0].config.usage_limit_enabled);
     assert_eq!(d.p.blocks[0].config.usage_limit_minutes, 30);
 }
+
+#[test]
+fn periodic_usage_limit_exhausts_and_resets_at_next_local_hour() {
+    let zone = fixed_zone(0);
+    // Align to 15 minutes before the next hour boundary so 10 minutes of usage
+    // stays strictly inside the first hour before rolling over at `next_hour`.
+    let (hour_start, next_hour) =
+        deepwork_core::model::usage_period_bounds_in(T, 60, &zone).unwrap();
+    let start_t = hour_start + 45.0 * 60.0;
+
+    let mut d = Daemon::new_at(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("Linux"),
+        start_t,
+    );
+    d.follow_zone_with(zone.clone(), start_t);
+    let r = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Hourly".into(),
+                apps: vec!["discord".into()],
+                usage_limit_enabled: true,
+                usage_limit_minutes: 10,
+                usage_limit_period_minutes: 60,
+                ..Default::default()
+            },
+            password: None,
+        },
+        start_t,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    let id = r.data.as_str().unwrap().to_string();
+
+    d.tick(start_t, 1.0, 1.0);
+    // Record 10 minutes (600s) of usage in 5s increments.
+    let mut t = start_t;
+    for _ in 0..120 {
+        t += 5.0;
+        d.record_metered_usage(t, 5.0, HashSet::from([id.clone()]));
+    }
+    let before_reset = next_hour - 10.0;
+    let plan = d.tick(before_reset, 1.0, 1.0);
+    assert!(plan.apps.block.iter().any(|(a, _)| a == "discord"));
+    let st = d.block_status(&d.p.blocks[0], before_reset);
+    assert!(st.usage_exhausted);
+    assert_eq!(st.usage_left, 0.0);
+
+    // Advance past the top of the hour: enforcement stops and full 10m quota is restored.
+    let after_reset = next_hour + 1.0;
+    let plan = d.tick(after_reset, 11.0, 11.0);
+    assert!(plan.apps.is_empty());
+    assert!(plan.meter_apps.block.iter().any(|(bid, _)| bid == &id));
+    let st = d.block_status(&d.p.blocks[0], after_reset);
+    assert!(!st.active);
+    assert!(!st.usage_exhausted);
+    assert_eq!(st.usage_left, 600.0);
+}
+
+#[test]
+fn periodic_usage_limit_carries_over_across_clock_jump_and_locks_period() {
+    let zone = fixed_zone(0);
+    let mut d = Daemon::new_at(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("Linux"),
+        T,
+    );
+    d.follow_zone_with(zone.clone(), T);
+    let r = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "LockedHourly".into(),
+                websites: vec!["reddit.com".into()],
+                usage_limit_enabled: true,
+                usage_limit_minutes: 10,
+                usage_limit_period_minutes: 120,
+                lock: LockKind::Random,
+                protect_until: T + DAY,
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    let id = r.data.as_str().unwrap().to_string();
+
+    // Shortening period from 120m to 60m while locked is rejected.
+    let mut shorter = (*d.p.blocks[0].config).clone();
+    shorter.usage_limit_period_minutes = 60;
+    let r = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: shorter,
+            password: None,
+        },
+        T,
+    );
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::Locked));
+
+    // Exhaust quota in the current 2h bucket, then jump wall clock forward 6h without
+    // monotonic time advancing: usage must carry over into the new bucket.
+    let bucket_key = d.p.blocks[0].usage_period_key_in(T, &zone);
+    d.p.blocks[0].rt.usage_used.insert(bucket_key, 600.0);
+    let jumped = T + 6.0 * 3600.0;
+    let plan = d.tick(jumped, 6.0 * 3600.0, 1.0);
+    assert!(plan.domains.contains("reddit.com"));
+    assert!(d.p.blocks[0].usage_exhausted_in(jumped, &zone));
+}

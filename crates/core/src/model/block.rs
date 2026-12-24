@@ -11,8 +11,8 @@ use super::lock::{
     EXIT_COOLDOWN_MAX_LIFETIME, ExitCooldownAction, HARDCORE_LIST, LockKind, random_text,
 };
 use super::schedule::{
-    CompiledSchedule, TimeZone, current_zone, local_day_bounds_in, next_schedule_start_from,
-    next_schedule_start_in, schedule_window_in, today_key, today_key_in,
+    CompiledSchedule, TimeZone, current_zone, next_schedule_start_from, next_schedule_start_in,
+    schedule_window_in, today_key, usage_period_bounds_in, usage_period_key_in,
 };
 use super::validation::{
     domain_matches_set, is_bare_domain_rule, is_path_or_wildcard_rule, pomodoro_weakened,
@@ -46,8 +46,18 @@ pub enum AppMode {
 
 /// Upper limit for a block's own websites (imports can be large).
 pub const MAX_WEBSITES: usize = 20_000;
+/// Maximum number of extension-enforced URL patterns (or pattern exceptions) per block.
+pub const MAX_URL_PATTERNS: usize = 250;
+/// Maximum character length of a single extension-enforced URL pattern.
+pub const MAX_URL_PATTERN_LEN: usize = 256;
 pub const MAX_APPS: usize = 2_000;
 pub const MAX_WINDOW_TITLES: usize = 500;
+/// Default usage quota reset interval (1440 minutes = daily midnight reset).
+pub const DEFAULT_USAGE_LIMIT_PERIOD_MINUTES: u32 = 24 * 60;
+/// Minimum supported fixed usage quota reset interval (1 minute).
+pub const MIN_USAGE_LIMIT_PERIOD_MINUTES: u32 = 1;
+/// Maximum supported fixed usage quota reset interval (30 days in minutes).
+pub const MAX_USAGE_LIMIT_PERIOD_MINUTES: u32 = 30 * 24 * 60;
 /// Maximum number of pending one-off scheduled sessions stored per block.
 pub const MAX_ONE_OFF_SESSIONS: usize = 64;
 /// Maximum duration of a single manual block session (30 days).
@@ -154,6 +164,14 @@ pub struct BlockConfig {
     /// Domains excluded from this block's effective deny set in [`WebsiteMode::Block`].
     /// Never excludes domains from [`HARDCORE_LIST`] on hardcore blocks.
     pub website_exceptions: Vec<String>,
+    /// Extension-enforced URL patterns (regex `/pattern/` or host-keyword wildcards
+    /// such as `*gambling*`). Never written to `/etc/hosts`, SNI filters, or browser
+    /// enterprise policies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub url_patterns: Vec<String>,
+    /// Extension-enforced URL pattern exceptions overriding [`Self::url_patterns`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub url_pattern_exceptions: Vec<String>,
     /// Apps to block, or with [`AppMode::Allow`] the only ones allowed.
     pub apps: Vec<String>,
     pub app_mode: AppMode,
@@ -177,10 +195,17 @@ pub struct BlockConfig {
     pub cooldown_minutes: u32,
     /// Minutes per day the block may be paused.
     pub allowance_minutes: u32,
-    /// Whether automatic daily usage metering and enforcement is enabled.
+    /// Whether automatic usage metering and enforcement is enabled.
     pub usage_limit_enabled: bool,
-    /// Daily usage quota in minutes before the block enforces until midnight (0 = off).
+    /// Usage quota in minutes per reset period before the block enforces until
+    /// the next period boundary (0 = off).
     pub usage_limit_minutes: u32,
+    /// Fixed usage quota reset period in minutes (default 1440 = daily midnight reset).
+    #[serde(
+        default = "default_usage_limit_period_minutes",
+        skip_serializing_if = "is_default_usage_limit_period_minutes"
+    )]
+    pub usage_limit_period_minutes: u32,
     /// Pomodoro: focus minutes before a break (0 = off).
     pub break_every: u32,
     /// Pomodoro: break minutes.
@@ -209,6 +234,8 @@ impl Default for BlockConfig {
             websites: vec![],
             website_mode: WebsiteMode::Block,
             website_exceptions: vec![],
+            url_patterns: vec![],
+            url_pattern_exceptions: vec![],
             apps: vec![],
             app_mode: AppMode::Block,
             window_titles: vec![],
@@ -222,6 +249,7 @@ impl Default for BlockConfig {
             allowance_minutes: 0,
             usage_limit_enabled: false,
             usage_limit_minutes: 0,
+            usage_limit_period_minutes: DEFAULT_USAGE_LIMIT_PERIOD_MINUTES,
             break_every: 0,
             break_length: 0,
             long_break_length: 0,
@@ -241,6 +269,19 @@ impl BlockConfig {
             break_length: self.break_length,
             long_break_length: self.long_break_length,
             long_break_every: self.long_break_every,
+        }
+    }
+
+    /// Effective usage limit reset period in minutes, defaulting `0` to daily (`1440`)
+    /// and clamping to the supported range.
+    pub fn effective_usage_limit_period_minutes(&self) -> u32 {
+        if self.usage_limit_period_minutes == 0 {
+            DEFAULT_USAGE_LIMIT_PERIOD_MINUTES
+        } else {
+            self.usage_limit_period_minutes.clamp(
+                MIN_USAGE_LIMIT_PERIOD_MINUTES,
+                MAX_USAGE_LIMIT_PERIOD_MINUTES,
+            )
         }
     }
     /// Websites this block denies: its own (unless [`WebsiteMode::Allow`]) plus
@@ -399,7 +440,8 @@ impl BlockConfig {
         if self.allowed_websites().is_some() || self.allowed_apps().is_some() {
             return false;
         }
-        if !self.apps.is_empty() || !self.window_titles.is_empty() {
+        if !self.apps.is_empty() || !self.window_titles.is_empty() || !self.url_patterns.is_empty()
+        {
             return false;
         }
         if self.lock == LockKind::Hardcore
@@ -1437,16 +1479,26 @@ impl Block {
         (self.config.allowance_minutes as f64 * 60.0 - used).max(0.0)
     }
 
-    /// Whether this block has an active daily usage limit configured.
+    /// Whether this block has an active periodic usage limit configured.
     pub fn usage_limit_active(&self) -> bool {
         self.config.usage_limit_enabled && self.config.usage_limit_minutes > 0
     }
 
-    /// Active usage seconds metered today in `zone`.
+    /// Bucket key in [`BlockRuntime::usage_used`] for `now` in `zone`.
+    pub fn usage_period_key_in(&self, now: f64, zone: &TimeZone) -> String {
+        usage_period_key_in(
+            now,
+            self.config.effective_usage_limit_period_minutes(),
+            zone,
+        )
+    }
+
+    /// Active usage seconds metered in the current period in `zone`.
     pub fn usage_used_today_in(&self, now: f64, zone: &TimeZone) -> f64 {
+        let key = self.usage_period_key_in(now, zone);
         self.rt
             .usage_used
-            .get(&today_key_in(now, zone))
+            .get(&key)
             .copied()
             .unwrap_or(0.0)
             .max(0.0)
@@ -1501,6 +1553,18 @@ impl Block {
         if !self.usage_exhausted_in(now, zone) || self.rt.skip_until > now {
             return None;
         }
-        local_day_bounds_in(now, zone)
+        usage_period_bounds_in(
+            now,
+            self.config.effective_usage_limit_period_minutes(),
+            zone,
+        )
     }
+}
+
+fn default_usage_limit_period_minutes() -> u32 {
+    DEFAULT_USAGE_LIMIT_PERIOD_MINUTES
+}
+
+fn is_default_usage_limit_period_minutes(v: &u32) -> bool {
+    *v == DEFAULT_USAGE_LIMIT_PERIOD_MINUTES
 }
