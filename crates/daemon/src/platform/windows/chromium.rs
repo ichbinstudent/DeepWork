@@ -27,7 +27,9 @@ use windows_sys::Win32::System::Registry::{
     RegDeleteValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW,
 };
 
-use crate::browser::{CHROMIUM_MAX_ENTRIES, PolicyStore, chromium_policy};
+use crate::browser::{
+    CHROMIUM_ALLOW_MODE_CAPS, CHROMIUM_MAX_ENTRIES, PolicyStore, chromium_policy,
+};
 
 /// Minimum time after a write or stamp refresh before trusting a matching
 /// `KeyStamp`, so sub-millisecond edits cannot share a coarse Windows
@@ -245,13 +247,14 @@ fn capped_inputs<'a>(
     allowed: Option<&'a [String]>,
     exceptions: &'a [String],
 ) -> (&'a [String], Option<&'a [String]>, &'a [String]) {
+    let (allow_mode_domains, allowed_cap) = CHROMIUM_ALLOW_MODE_CAPS;
     let domain_cap = if allowed.is_some() {
-        CHROMIUM_MAX_ENTRIES.saturating_sub(1)
+        allow_mode_domains
     } else {
         CHROMIUM_MAX_ENTRIES
     };
     let top_domains = &domains[..domains.len().min(domain_cap)];
-    let top_allowed = allowed.map(|a| &a[..a.len().min(CHROMIUM_MAX_ENTRIES)]);
+    let top_allowed = allowed.map(|a| &a[..a.len().min(allowed_cap)]);
     let top_exceptions = if allowed.is_some() {
         &[]
     } else {

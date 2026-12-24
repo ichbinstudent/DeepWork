@@ -1507,7 +1507,7 @@ fn website_allowlist_parent_with_denied_subdomain_enforces_deny_precedence() {
     assert!(rules.is_blocked("deep.bad.example.com"));
     assert!(rules.is_blocked("other.org"));
 
-    // Chromium policy preserves "*" + denied subdomain in URLBlocklist and parent in URLAllowlist.
+    // Chromium policy preserves all websites + denied subdomain in URLBlocklist and parent in URLAllowlist.
     let chrome = crate::browser::chromium_policy(
         &plan.browser_priority,
         Some(&plan.allowed_priority),
@@ -1515,11 +1515,11 @@ fn website_allowlist_parent_with_denied_subdomain_enforces_deny_precedence() {
     );
     assert_eq!(
         chrome["URLBlocklist"],
-        serde_json::json!(["*", "bad.example.com"])
+        serde_json::json!(["http://*", "https://*", "bad.example.com"])
     );
     assert_eq!(
         chrome["URLAllowlist"],
-        serde_json::json!(["docs.rs", "example.com"])
+        serde_json::json!(["docs.rs", "example.com", "localhost", "127.0.0.1", "[::1]"])
     );
 
     // Firefox policy writes bad.example.com to Block and omits *://*.example.com/* from Exceptions.
@@ -1540,7 +1540,7 @@ fn website_allowlist_parent_with_denied_subdomain_enforces_deny_precedence() {
         .unwrap()
         .as_array()
         .unwrap();
-    assert!(block.contains(&serde_json::json!("<all_urls>")));
+    assert!(block.contains(&serde_json::json!("*://*/*")));
     assert!(block.contains(&serde_json::json!("*://bad.example.com/*")));
     assert!(block.contains(&serde_json::json!("*://*.bad.example.com/*")));
     assert!(exceptions.contains(&serde_json::json!("*://example.com/*")));

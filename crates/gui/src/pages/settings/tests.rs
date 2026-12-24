@@ -353,6 +353,7 @@ fn diagnostics_report_includes_system_and_browser_status_and_excludes_private_da
             ],
             firefox_skipped_non_admin: false,
             firefox_restart_required: true,
+            firefox_restart_to_unblock: false,
             chromium_blocked_truncated: 42,
             chromium_allowed_truncated: 0,
             firefox_blocked_truncated: 42,

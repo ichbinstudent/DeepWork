@@ -568,7 +568,12 @@ impl Enforcer {
         let browser_priority = plan.effective_browser_priority();
         let allow_active = !plan.allow_domains.is_empty();
         let allowed_arg = allow_active.then_some(plan.allowed_priority.as_slice());
-        let periodic_policies = (!browser_priority.is_empty() || allow_active)
+        let waits_for_firefox = self
+            .policies
+            .policies
+            .as_ref()
+            .is_some_and(Policies::waits_for_firefox);
+        let periodic_policies = (!browser_priority.is_empty() || allow_active || waits_for_firefox)
             && self.policies.last_policies_check.elapsed() > Duration::from_secs(5);
         let policy_options = PolicyOptions {
             defer_firefox_url_filter: plan.defer_firefox_url_filter,

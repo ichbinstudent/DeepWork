@@ -12,6 +12,13 @@ fn domains(d: &[&str]) -> Vec<String> {
     d.iter().map(|s| s.to_string()).collect()
 }
 
+/// The allowed websites in the registry: this computer is always among them.
+fn with_local(site: &str) -> Vec<String> {
+    let mut sites = vec![site];
+    sites.extend(crate::browser::LOCAL_HOSTS);
+    domains(&sites)
+}
+
 #[test]
 fn registry_policies_round_trip() {
     let root = format!(r"Software\DeepWorkTest{}", std::process::id());
@@ -220,7 +227,7 @@ fn registry_policies_detect_and_heal_live_tampering() {
         let key = Key::open(hkcu, &chrome, false).unwrap();
         assert_eq!(
             key.read_list("URLBlocklist").unwrap(),
-            ["*", "bad.example.com"]
+            ["http://*", "https://*", "bad.example.com"]
         );
     }
     assert!(!s.write(&denied, Some(&allowed), &[]).unwrap());
@@ -233,7 +240,10 @@ fn registry_policies_detect_and_heal_live_tampering() {
     assert!(s.write(&denied, Some(&allowed), &[]).unwrap());
     {
         let key = Key::open(hkcu, &chrome, false).unwrap();
-        assert_eq!(key.read_list("URLAllowlist").unwrap(), ["example.com"]);
+        assert_eq!(
+            key.read_list("URLAllowlist").unwrap(),
+            with_local("example.com")
+        );
     }
     assert!(!s.write(&denied, Some(&allowed), &[]).unwrap());
 
@@ -248,9 +258,12 @@ fn registry_policies_detect_and_heal_live_tampering() {
         assert_eq!(key.get("BuiltInDnsClientEnabled"), Some(Saved::Dword(0)));
         assert_eq!(
             key.read_list("URLBlocklist").unwrap(),
-            ["*", "bad.example.com"]
+            ["http://*", "https://*", "bad.example.com"]
         );
-        assert_eq!(key.read_list("URLAllowlist").unwrap(), ["example.com"]);
+        assert_eq!(
+            key.read_list("URLAllowlist").unwrap(),
+            with_local("example.com")
+        );
     }
 
     // Restore cleans up everything.
@@ -280,7 +293,10 @@ fn registry_policies_reconcile_stale_allowlist_after_daemon_restart() {
                 .unwrap()
         );
         let key = Key::open(hkcu, &chrome, false).unwrap();
-        assert_eq!(key.read_list("URLAllowlist").unwrap(), ["docs.rs"]);
+        assert_eq!(
+            key.read_list("URLAllowlist").unwrap(),
+            with_local("docs.rs")
+        );
     }
 
     // Daemon restarts (fresh RegistryPolicies with empty in-memory cache) and
@@ -497,12 +513,12 @@ fn registry_policies_fast_path_skips_rebuilds_and_list_reads_and_heals_tampering
     settle_stamps();
     {
         let sub = Key::open(hkcu, &format!(r"{}\URLBlocklist", keys[2]), true).unwrap();
-        sub.set_sz("2", "t9999.example.com").unwrap();
+        sub.set_sz("3", "t9999.example.com").unwrap();
     }
     assert!(s.write(&denied, Some(&allowed), &[]).unwrap());
     {
         let key = Key::open(hkcu, &keys[2], false).unwrap();
-        assert_eq!(key.read_list("URLBlocklist").unwrap()[1], denied[0]);
+        assert_eq!(key.read_list("URLBlocklist").unwrap()[2], denied[0]);
     }
 
     // Tamper 4 (post-settle): delete the Chromium browser key -> recreated & healed.

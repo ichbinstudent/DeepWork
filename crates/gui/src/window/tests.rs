@@ -2448,6 +2448,15 @@ fn browser_policy_banner_prioritizes_warnings_and_hides_when_clean() {
     assert!(b.title.contains("Restart Firefox"));
     assert_eq!(b.priority, gtk::AccessibleAnnouncementPriority::High);
 
+    // The block is over, but Firefox still has it.
+    let over = BrowserPolicyStatus {
+        firefox_restart_to_unblock: true,
+        ..Default::default()
+    };
+    let b = browser_policy_banner(&over).expect("unblock banner");
+    assert!(b.title.contains("Restart Firefox to open"));
+    assert_eq!(b.priority, gtk::AccessibleAnnouncementPriority::Medium);
+
     // Clear restart -> domain truncation takes priority.
     bp.firefox_restart_required = false;
     let b = browser_policy_banner(&bp).expect("truncation banner");

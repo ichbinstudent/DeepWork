@@ -594,6 +594,12 @@ pub(crate) fn write_status(s: &Status, t: f64, out: &mut impl Write) -> io::Resu
     for warning in format_runtime_warnings(s) {
         writeln!(out, "{warning}")?;
     }
+    if s.browser_policies.firefox_restart_to_unblock {
+        writeln!(
+            out,
+            "Restart Firefox to open the websites that were blocked."
+        )?;
+    }
     if s.frozen_until > t {
         writeln!(out, "❄  Frozen for {}", format_duration(s.frozen_until - t))?;
     }

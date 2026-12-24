@@ -22,7 +22,7 @@ function render(status) {
     ruleCountEl.textContent = "0";
     fallbackRowEl.hidden = true;
     hintEl.textContent =
-      "Waiting for deepwork-daemon native messaging host. Make sure the DeepWork service is running and the native host manifest is installed.";
+      "DeepWork isn't answering. Make sure it is installed and its service is running.";
     announce(formatPopupStatusAnnouncement(status));
     return;
   }
@@ -33,7 +33,7 @@ function render(status) {
   ruleCountEl.textContent = String(status.dnrRuleCount || status.blockedRuleCount || 0);
   fallbackRowEl.hidden = !status.needsWebNavigationFallback;
   hintEl.textContent =
-    "Read-only companion extension. Manage blocks in the DeepWork desktop app.";
+    "Shows DeepWork's own page on blocked websites. Manage your blocks in the DeepWork app.";
   announce(formatPopupStatusAnnouncement(status));
 }
 
