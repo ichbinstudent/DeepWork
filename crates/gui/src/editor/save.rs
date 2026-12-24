@@ -14,7 +14,8 @@ use deepwork_core::protocol::{ErrorCode, ExitCooldownAction};
 use gtk::{gdk, glib};
 
 use super::blocking_rules::{
-    commit_pending_app, commit_pending_exception, commit_pending_site, commit_pending_window_title,
+    commit_pending_app, commit_pending_exception, commit_pending_site, commit_pending_url_pattern,
+    commit_pending_url_pattern_exception, commit_pending_window_title,
 };
 use super::general::BlockPageWidgets;
 use super::lock::confirm_hardcore;
@@ -324,6 +325,14 @@ fn commit_pending_entries(ed: &Rc<Editor>) -> bool {
     }
     if !commit_pending_exception(ed) {
         ed.add_exception.grab_focus();
+        return false;
+    }
+    if !commit_pending_url_pattern(ed) {
+        ed.add_url_pattern.grab_focus();
+        return false;
+    }
+    if !commit_pending_url_pattern_exception(ed) {
+        ed.add_url_pattern_exception.grab_focus();
         return false;
     }
     if !commit_pending_app(ed) {

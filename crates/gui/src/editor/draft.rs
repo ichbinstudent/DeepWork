@@ -4,9 +4,10 @@ use std::collections::{HashMap, HashSet};
 
 use deepwork_core::lists;
 use deepwork_core::model::{
-    AppMode, BlockConfig, MAX_WEBSITES, MAX_WINDOW_TITLES, WebsiteMode, is_path_or_wildcard_rule,
-    normalize_app_rule, normalize_schedule, normalize_website_rule, normalize_window_title,
-    split_schedule_ranges, website_rule_has_wildcard, website_rule_host,
+    AppMode, BlockConfig, MAX_URL_PATTERNS, MAX_WEBSITES, MAX_WINDOW_TITLES, WebsiteMode,
+    is_path_or_wildcard_rule, normalize_app_rule, normalize_schedule, normalize_url_pattern_rule,
+    normalize_website_rule, normalize_window_title, split_schedule_ranges,
+    website_rule_has_wildcard, website_rule_host,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -594,6 +595,111 @@ impl BlockDraft {
         }
         self.config.window_titles.push(pattern);
         Ok(())
+    }
+
+    pub(super) fn removable_url_pattern(&self, pattern: &str) -> bool {
+        !self.locked || !self.original.url_patterns.iter().any(|p| p == pattern)
+    }
+
+    pub(super) fn remove_url_pattern(&mut self, pattern: &str) {
+        if self.removable_url_pattern(pattern) {
+            self.config.url_patterns.retain(|p| p != pattern);
+        }
+    }
+
+    pub(super) fn add_url_pattern(&mut self, raw: &str) -> Result<(), String> {
+        let pattern = normalize_url_pattern_rule(raw).map_err(|e| e.0)?;
+        if self.config.url_patterns.iter().any(|p| p == &pattern) {
+            return Ok(());
+        }
+        if self.config.url_patterns.len() >= MAX_URL_PATTERNS {
+            return Err(format!(
+                "A block can hold at most {MAX_URL_PATTERNS} URL pattern rules"
+            ));
+        }
+        self.config.url_patterns.push(pattern);
+        Ok(())
+    }
+
+    pub(super) fn import_unique_url_patterns(&mut self, patterns: Vec<String>) -> (usize, usize) {
+        let mut added = 0;
+        let mut dropped = 0;
+        for pattern in patterns {
+            if self.config.url_patterns.iter().any(|p| p == &pattern) {
+                continue;
+            }
+            if self.config.url_patterns.len() < MAX_URL_PATTERNS {
+                self.config.url_patterns.push(pattern);
+                added += 1;
+            } else {
+                dropped += 1;
+            }
+        }
+        (added, dropped)
+    }
+
+    pub(super) fn can_add_url_pattern_exceptions(&self) -> bool {
+        !self.locked
+    }
+
+    pub(super) fn removable_url_pattern_exception(&self, _pattern: &str) -> bool {
+        true
+    }
+
+    pub(super) fn remove_url_pattern_exception(&mut self, pattern: &str) {
+        if self.removable_url_pattern_exception(pattern) {
+            self.config.url_pattern_exceptions.retain(|p| p != pattern);
+        }
+    }
+
+    pub(super) fn add_url_pattern_exception(&mut self, raw: &str) -> Result<(), String> {
+        if !self.can_add_url_pattern_exceptions() {
+            return Err("You can't add URL pattern exceptions while this block is locked.".into());
+        }
+        let pattern = normalize_url_pattern_rule(raw).map_err(|e| e.0)?;
+        if self
+            .config
+            .url_pattern_exceptions
+            .iter()
+            .any(|p| p == &pattern)
+        {
+            return Ok(());
+        }
+        if self.config.url_pattern_exceptions.len() >= MAX_URL_PATTERNS {
+            return Err(format!(
+                "A block can hold at most {MAX_URL_PATTERNS} URL pattern exceptions"
+            ));
+        }
+        self.config.url_pattern_exceptions.push(pattern);
+        Ok(())
+    }
+
+    pub(super) fn import_unique_url_pattern_exceptions(
+        &mut self,
+        patterns: Vec<String>,
+    ) -> (usize, usize) {
+        if !self.can_add_url_pattern_exceptions() {
+            return (0, 0);
+        }
+        let mut added = 0;
+        let mut dropped = 0;
+        for pattern in patterns {
+            if self
+                .config
+                .url_pattern_exceptions
+                .iter()
+                .any(|p| p == &pattern)
+            {
+                continue;
+            }
+            if self.config.url_pattern_exceptions.len() < MAX_URL_PATTERNS {
+                self.config.url_pattern_exceptions.push(pattern);
+                added += 1;
+            } else {
+                dropped += 1;
+            }
+        }
+        (added, dropped)
     }
 }
 

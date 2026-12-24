@@ -375,8 +375,15 @@ impl Daemon {
         active_blocks: HashSet<String>,
         user_active: bool,
     ) {
-        let today = today_key(now);
-        self.sent_usage_warnings.retain(|(_, day, _)| day == &today);
+        let zone = current_zone();
+        let active_period_keys: HashSet<(String, String)> = self
+            .p
+            .blocks
+            .iter()
+            .map(|b| (b.id.clone(), b.usage_period_key_in(now, &zone)))
+            .collect();
+        self.sent_usage_warnings
+            .retain(|(id, key, _)| active_period_keys.contains(&(id.clone(), key.clone())));
         if !user_active {
             self.active_metered_blocks.clear();
             return;
@@ -384,7 +391,7 @@ impl Daemon {
         let dt = mono_dt.clamp(0.0, 5.0);
 
         let mut actively_metering = HashSet::new();
-        let mut pending_warnings: Vec<(String, u32)> = Vec::new();
+        let mut pending_warnings: Vec<(String, u32, u32)> = Vec::new();
         let warning_minutes = self.p.settings.warning_minutes.clone();
 
         for b in &mut self.p.blocks {
@@ -395,7 +402,8 @@ impl Daemon {
             {
                 continue;
             }
-            let update = accumulate_metered_usage(b, &today, dt, &self.boot_id);
+            let period_key = b.usage_period_key_in(now, &zone);
+            let update = accumulate_metered_usage(b, &period_key, dt, &self.boot_id);
             if update.actively_metering {
                 actively_metering.insert(b.id.clone());
             }
@@ -405,7 +413,7 @@ impl Daemon {
             if let Some(transition) = update.transition {
                 collect_usage_warnings(
                     b,
-                    &today,
+                    &period_key,
                     transition,
                     &warning_minutes,
                     &mut self.sent_usage_warnings,
@@ -418,14 +426,20 @@ impl Daemon {
         self.emit_usage_warnings(now, pending_warnings);
     }
 
-    fn emit_usage_warnings(&mut self, now: f64, pending_warnings: Vec<(String, u32)>) {
-        for (name, lead) in pending_warnings {
+    fn emit_usage_warnings(&mut self, now: f64, pending_warnings: Vec<(String, u32, u32)>) {
+        for (name, lead, period_minutes) in pending_warnings {
             let mins = minutes_text(lead);
+            let body = if period_minutes == deepwork_core::model::DEFAULT_USAGE_LIMIT_PERIOD_MINUTES
+            {
+                format!("{mins} of daily usage left before blocking starts.")
+            } else {
+                format!("{mins} of usage left in this period before blocking starts.")
+            };
             self.push_event(
                 now,
                 "usage_warning",
                 format!("{name} limit almost reached"),
-                format!("{mins} of daily usage left before blocking starts."),
+                body,
             );
         }
     }
@@ -495,15 +509,16 @@ fn accumulate_metered_usage(
 
 fn collect_usage_warnings(
     b: &Block,
-    today: &str,
+    period_key: &str,
     transition: (f64, f64, f64),
     warning_minutes: &[u32],
     sent_usage_warnings: &mut HashSet<(String, String, u32)>,
-    pending_warnings: &mut Vec<(String, u32)>,
+    pending_warnings: &mut Vec<(String, u32, u32)>,
 ) {
     let (prev, next, limit_secs) = transition;
     let prev_left = limit_secs - prev;
     let next_left = limit_secs - next;
+    let period_minutes = b.config.effective_usage_limit_period_minutes();
     for &lead in warning_minutes {
         if lead == 0 || lead > MAX_WARNING_MINUTES {
             continue;
@@ -512,9 +527,9 @@ fn collect_usage_warnings(
         if limit_secs > lead_secs
             && next_left <= lead_secs
             && prev_left > (lead_secs - 60.0).max(0.0)
-            && sent_usage_warnings.insert((b.id.clone(), today.to_string(), lead))
+            && sent_usage_warnings.insert((b.id.clone(), period_key.to_string(), lead))
         {
-            pending_warnings.push((b.config.name.clone(), lead));
+            pending_warnings.push((b.config.name.clone(), lead, period_minutes));
         }
     }
 }
@@ -704,7 +719,9 @@ fn expire_block_timers(
     }
     b.rt.allowance_used.retain(|k, _| k.as_str() > ctx.cutoff);
     let before_usage = b.rt.usage_used.len();
-    b.rt.usage_used.retain(|k, _| k.as_str() > ctx.cutoff);
+    let active_period_key = b.usage_period_key_in(now, &current_zone());
+    b.rt.usage_used
+        .retain(|k, _| k.as_str() > ctx.cutoff || k == &active_period_key);
     if b.rt.usage_used.len() != before_usage {
         runtime_dirty = true;
     }

@@ -228,6 +228,8 @@ impl Daemon {
 
         let blocked_rules = plan.effective_browser_priority().to_vec();
         let exceptions = plan.browser_exceptions.clone();
+        let url_patterns = plan.extension_url_patterns.clone();
+        let url_pattern_exceptions = plan.extension_url_pattern_exceptions.clone();
         let allowlists: Vec<ExtensionAllowlist> = plan
             .allow_domains
             .iter()
@@ -255,7 +257,13 @@ impl Daemon {
                 rule_meta.insert(k.clone(), ext_meta);
             }
         }
-        let active = !blocked_rules.is_empty() || !allowlists.is_empty();
+        for (k, v) in &plan.extension_pattern_meta {
+            rule_meta
+                .entry(k.clone())
+                .or_insert_with(|| block_meta_to_ext(v));
+        }
+        let active =
+            !blocked_rules.is_empty() || !allowlists.is_empty() || !url_patterns.is_empty();
 
         ExtensionState {
             now,
@@ -263,6 +271,8 @@ impl Daemon {
             plan_generation: self.plan_generation,
             blocked_rules,
             exceptions,
+            url_patterns,
+            url_pattern_exceptions,
             allowlists,
             domain_meta,
             rule_meta,

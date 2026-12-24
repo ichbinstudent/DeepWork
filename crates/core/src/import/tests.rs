@@ -91,6 +91,8 @@ fn decode_falls_back_to_cold_turkey_and_leechblock() {
             format: CompetitorFormat::ColdTurkey,
             imported_domains: 2,
             imported_exceptions: 1,
+            imported_url_patterns: 0,
+            imported_url_pattern_exceptions: 0,
             imported_window_titles: 1,
             imported_apps: 1,
             imported_usage_limits: 0,
@@ -116,6 +118,8 @@ fn decode_falls_back_to_cold_turkey_and_leechblock() {
             format: CompetitorFormat::LeechBlock,
             imported_domains: 2,
             imported_exceptions: 1,
+            imported_url_patterns: 0,
+            imported_url_pattern_exceptions: 0,
             imported_window_titles: 0,
             imported_apps: 0,
             imported_usage_limits: 1,
@@ -184,6 +188,8 @@ fn competitor_summary_clauses_formats_optional_fields_and_nouns() {
         format: CompetitorFormat::ColdTurkey,
         imported_domains: 1,
         imported_exceptions: 0,
+        imported_url_patterns: 0,
+        imported_url_pattern_exceptions: 0,
         imported_window_titles: 0,
         imported_apps: 0,
         imported_usage_limits: 0,
@@ -202,6 +208,8 @@ fn competitor_summary_clauses_formats_optional_fields_and_nouns() {
         format: CompetitorFormat::LeechBlock,
         imported_domains: 2,
         imported_exceptions: 1,
+        imported_url_patterns: 0,
+        imported_url_pattern_exceptions: 0,
         imported_window_titles: 1,
         imported_apps: 1,
         imported_usage_limits: 1,
@@ -223,6 +231,8 @@ fn competitor_summary_clauses_formats_optional_fields_and_nouns() {
         format: CompetitorFormat::ColdTurkey,
         imported_domains: 3,
         imported_exceptions: 2,
+        imported_url_patterns: 0,
+        imported_url_pattern_exceptions: 0,
         imported_window_titles: 2,
         imported_apps: 3,
         imported_usage_limits: 2,
@@ -244,6 +254,8 @@ fn competitor_summary_clauses_formats_optional_fields_and_nouns() {
         format: CompetitorFormat::ColdTurkey,
         imported_domains: 0,
         imported_exceptions: 0,
+        imported_url_patterns: 0,
+        imported_url_pattern_exceptions: 0,
         imported_window_titles: 1,
         imported_apps: 2,
         imported_usage_limits: 0,
@@ -282,7 +294,8 @@ fn decode_preserves_malformed_format_version_errors_for_syntax_and_non_object() 
     let err = decode_import_bytes(array_with_format_version).unwrap_err();
     assert!(matches!(err, ImportDecodeError::InvalidBackupJson(_)));
 
-    let ctb_only_unsupported = br#"{"name":"Empty","web":["chrome://settings","/regex/"]}"#;
+    let ctb_only_unsupported =
+        br#"{"name":"Empty","web":["chrome://settings","file:///etc/hosts"]}"#;
     let err = decode_import_bytes(ctb_only_unsupported).unwrap_err();
     assert!(
         matches!(err, ImportDecodeError::UnrecognizedFormat(ref msg) if msg.contains("2 unsupported rules skipped")),

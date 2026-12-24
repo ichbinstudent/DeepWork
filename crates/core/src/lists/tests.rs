@@ -206,9 +206,10 @@ not a domain
             "reddit.com/r/rust",
         ]
     );
+    assert_eq!(parsed.url_patterns, vec!["/regex.*pattern/", "*wildcard*"]);
     // Skipped: localhost, youtube.com/shorts#fragment, chrome://settings, file:///etc/hosts,
-    // printer.local, sub.localhost, /regex.*pattern/, *wildcard*, not a domain
-    assert_eq!(parsed.skipped, 9);
+    // printer.local, sub.localhost, not a domain
+    assert_eq!(parsed.skipped, 7);
 }
 
 #[test]
@@ -329,12 +330,14 @@ fn parse_competitor_import_cold_turkey_single_block() {
     assert_eq!(imported.format, CompetitorFormat::ColdTurkey);
     assert_eq!(imported.imported_domains, 3);
     assert_eq!(imported.imported_exceptions, 3);
+    assert_eq!(imported.imported_url_patterns, 1);
+    assert_eq!(imported.imported_url_pattern_exceptions, 0);
     assert_eq!(imported.imported_window_titles, 3);
     assert_eq!(imported.imported_apps, 1);
     assert_eq!(imported.imported_usage_limits, 0);
-    // Skipped: /.*gaming.*/, chrome://extensions, "ab" (short title), "deepwork-daemon" (protected app),
-    // 1 schedule, 1 folder = 6
-    assert_eq!(imported.skipped_rules, 6);
+    // Skipped: chrome://extensions, "ab" (short title), "deepwork-daemon" (protected app),
+    // 1 schedule, 1 folder = 5
+    assert_eq!(imported.skipped_rules, 5);
     assert_eq!(imported.bundle.format_version, EXPORT_FORMAT_VERSION);
     assert_eq!(imported.bundle.blocks.len(), 1);
     let block = &imported.bundle.blocks[0];
@@ -348,6 +351,7 @@ fn parse_competitor_import_cold_turkey_single_block() {
         block.config.website_exceptions,
         vec!["docs.reddit.com", "mail.google.com", "reddit.com/r/rust"]
     );
+    assert_eq!(block.config.url_patterns, vec!["/.*gaming.*/"]);
     assert_eq!(
         block.config.window_titles,
         vec!["Discord", "Steam", "*YouTube*"]
@@ -447,13 +451,15 @@ limitMins5=not-a-number\r\n";
     assert_eq!(imported.bundle.blocks.len(), 4);
     assert_eq!(imported.imported_domains, 6);
     assert_eq!(imported.imported_exceptions, 3);
-    assert_eq!(imported.imported_usage_limits, 2);
-    // Set 1 skipped: *, times1, regexpBlock1 = 3
+    assert_eq!(imported.imported_url_patterns, 1);
+    assert_eq!(imported.imported_url_pattern_exceptions, 1);
+    assert_eq!(imported.imported_usage_limits, 3);
+    // Set 1 skipped: *, times1 = 2 (regexpBlock1 preserved)
     // Set 2 unused (sites2 empty) -> 0
-    // Set 3 skipped: regexpAllow3 = 1 (limitMins3=2000 with limitPeriod3=86400 clamped to 1440)
-    // Set 4 skipped: hourly limitPeriod4=3600 -> 1
+    // Set 3 skipped: 0 (regexpAllow3 preserved, limitMins3=2000 with limitPeriod3=86400 clamped to 1440)
+    // Set 4 skipped: 0 (hourly limitPeriod4=3600 preserved as 60-minute period)
     // Set 5 skipped: invalid limitMins5 -> 1
-    assert_eq!(imported.skipped_rules, 6);
+    assert_eq!(imported.skipped_rules, 3);
 
     let b1 = &imported.bundle.blocks[0];
     assert_eq!(b1.config.name, "Social Media");
@@ -465,20 +471,28 @@ limitMins5=not-a-number\r\n";
         b1.config.website_exceptions,
         vec!["developers.facebook.com", "reddit.com/r/rust"]
     );
+    assert_eq!(b1.config.url_patterns, vec!["/.*shorts.*/"]);
     assert!(b1.config.usage_limit_enabled);
     assert_eq!(b1.config.usage_limit_minutes, 30);
+    assert_eq!(b1.config.usage_limit_period_minutes, 1440);
 
     let b2 = &imported.bundle.blocks[1];
     assert_eq!(b2.config.name, "LeechBlock Set 3");
     assert_eq!(b2.config.websites, vec!["news.ycombinator.com"]);
     assert_eq!(b2.config.website_exceptions, vec!["docs.ycombinator.com"]);
+    assert_eq!(
+        b2.config.url_pattern_exceptions,
+        vec!["/^https://ok\\.example//"]
+    );
     assert!(b2.config.usage_limit_enabled);
     assert_eq!(b2.config.usage_limit_minutes, 24 * 60);
+    assert_eq!(b2.config.usage_limit_period_minutes, 1440);
 
     let b3 = &imported.bundle.blocks[2];
     assert_eq!(b3.config.name, "Hourly Limit");
-    assert!(!b3.config.usage_limit_enabled);
-    assert_eq!(b3.config.usage_limit_minutes, 0);
+    assert!(b3.config.usage_limit_enabled);
+    assert_eq!(b3.config.usage_limit_minutes, 15);
+    assert_eq!(b3.config.usage_limit_period_minutes, 60);
 
     let b4 = &imported.bundle.blocks[3];
     assert_eq!(b4.config.name, "Invalid Limit");
@@ -498,7 +512,8 @@ fn parse_competitor_import_rejects_malformed_and_unknown_inputs() {
     // Native ExportBundle (even malformed) must not be misidentified as Cold Turkey.
     assert!(parse_competitor_import(br#"{"format_version": 1, "web": ["a.com"]}"#).is_err());
     // Competitor export with only unsupported rules returns an error.
-    let only_unsupported = br#"{"name": "Empty", "web": ["chrome://settings", "/regex/"]}"#;
+    let only_unsupported =
+        br#"{"name": "Empty", "web": ["chrome://settings", "file:///etc/hosts"]}"#;
     let err = parse_competitor_import(only_unsupported).unwrap_err();
     assert!(
         err.contains("2 unsupported rules skipped"),
@@ -517,7 +532,8 @@ fn parse_website_import_bytes_flattens_ctb_and_falls_back_to_text() {
     let parsed = parse_website_import_bytes(ctb);
     assert_eq!(parsed.domains, vec!["reddit.com", "youtube.com/shorts"]);
     assert_eq!(parsed.exceptions, vec!["docs.reddit.com"]);
-    assert_eq!(parsed.skipped, 1);
+    assert_eq!(parsed.url_patterns, vec!["/regex/"]);
+    assert_eq!(parsed.skipped, 0);
     assert_eq!(parsed.ignored_window_titles, 1);
     assert_eq!(parsed.ignored_apps, 1);
     assert_eq!(parsed.ignored_usage_limits, 0);
@@ -673,4 +689,61 @@ fn read_bounded_enforces_byte_limit() {
     let over = [b'a'; 17];
     let err = read_bounded(&over[..], 16).unwrap_err();
     assert!(err.contains("size limit"), "unexpected error: {err}");
+}
+
+#[test]
+fn leechblock_periodic_quota_and_regex_import_without_skips() {
+    let text = "\
+setName1=Hourly News
+sites1=news.ycombinator.com *gambling*
+limitMins1=10
+limitPeriod1=3600
+regexpBlock1=reddit\\.com/r/news
+regexpAllow1=reddit\\.com/r/news/wiki
+";
+    let imported = parse_competitor_import(text.as_bytes()).unwrap();
+    assert_eq!(imported.bundle.blocks.len(), 1);
+    assert_eq!(imported.skipped_rules, 0);
+    assert_eq!(imported.imported_usage_limits, 1);
+    assert_eq!(imported.imported_url_patterns, 2);
+    assert_eq!(imported.imported_url_pattern_exceptions, 1);
+
+    let cfg = &imported.bundle.blocks[0].config;
+    assert!(cfg.usage_limit_enabled);
+    assert_eq!(cfg.usage_limit_minutes, 10);
+    assert_eq!(cfg.usage_limit_period_minutes, 60);
+    assert_eq!(cfg.websites, vec!["news.ycombinator.com"]);
+    assert!(cfg.url_patterns.contains(&"*gambling*".to_string()));
+    assert!(
+        cfg.url_patterns
+            .contains(&r"/reddit\.com/r/news/".to_string())
+    );
+    assert_eq!(
+        cfg.url_pattern_exceptions,
+        vec![r"/reddit\.com/r/news/wiki/".to_string()]
+    );
+}
+
+#[test]
+fn cold_turkey_wildcard_and_regex_import_without_skips() {
+    let json = r#"{
+        "name": "Distractions",
+        "web": ["reddit.com", "*gambling*", "/youtube\\.com\\/shorts/", "@@*edu-allowed*"],
+        "windowTitles": [],
+        "apps": []
+    }"#;
+    let imported = parse_competitor_import(json.as_bytes()).unwrap();
+    assert_eq!(imported.bundle.blocks.len(), 1);
+    assert_eq!(imported.skipped_rules, 0);
+    assert_eq!(imported.imported_domains, 1);
+    assert_eq!(imported.imported_url_patterns, 2);
+    assert_eq!(imported.imported_url_pattern_exceptions, 1);
+
+    let cfg = &imported.bundle.blocks[0].config;
+    assert_eq!(cfg.websites, vec!["reddit.com"]);
+    assert_eq!(
+        cfg.url_patterns,
+        vec!["*gambling*", r"/youtube\.com\/shorts/"]
+    );
+    assert_eq!(cfg.url_pattern_exceptions, vec!["*edu-allowed*"]);
 }

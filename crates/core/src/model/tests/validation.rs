@@ -1646,6 +1646,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
         has_app_rules: true,
         has_bare_domain_rules: false,
         has_path_or_wildcard_rules: true,
+        has_url_pattern_rules: false,
         has_window_title_rules: true,
     };
     assert_eq!(meterable.unsupported_reason("Linux"), None);
@@ -1657,6 +1658,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
         has_app_rules: true,
         has_bare_domain_rules: true,
         has_path_or_wildcard_rules: false,
+        has_url_pattern_rules: false,
         has_window_title_rules: false,
     };
     assert_eq!(
@@ -1975,4 +1977,153 @@ fn try_visit_effective_websites_tagged_short_circuits_and_tags_sources() {
     assert!(m.has_bare_domain_rules);
     assert!(m.has_path_or_wildcard_rules);
     assert!(m.is_mixed());
+}
+
+#[test]
+fn url_pattern_validation_accepts_safe_patterns_and_rejects_redos() {
+    assert_eq!(
+        normalize_url_pattern_rule("  /reddit\\.com\\/r\\/news/  ").unwrap(),
+        r"/reddit\.com\/r\/news/"
+    );
+    assert_eq!(
+        normalize_url_pattern_rule("  *Gambling*  ").unwrap(),
+        "*gambling*"
+    );
+    assert_eq!(
+        normalize_url_pattern_rule("news*.com").unwrap(),
+        "news*.com"
+    );
+    assert_eq!(
+        normalize_regex_pattern("youtube\\.com/watch\\?v=abc").unwrap(),
+        "/youtube\\.com/watch\\?v=abc/"
+    );
+
+    // ReDoS, unsupported RE2 constructs, and malformed patterns must be rejected.
+    for bad in [
+        "",
+        "   ",
+        "//",
+        "*",
+        "***",
+        "example.com",     // bare domain belongs in websites, not url_patterns
+        "/(a+)+/",         // nested quantifier
+        "/(a*)*/",         // nested quantifier
+        "/(a|aa)+/",       // overlapping alternation inside repeat
+        "/(a?)+/",         // nullable quantified atom
+        "/(?=foo)bar/",    // lookahead
+        "/(?<!foo)bar/",   // lookbehind
+        "/(foo)\\1/",      // backreference
+        "/[unterminated/", // unclosed char class
+        "/(unterminated/", // unclosed group
+        "/a{100}/",        // excessive repetition bound
+        "/foo\nbar/",      // control char
+    ] {
+        assert!(
+            normalize_url_pattern_rule(bad).is_err(),
+            "expected url_pattern rejection for {bad:?}"
+        );
+    }
+
+    let too_long = format!("/{}/", "a".repeat(MAX_URL_PATTERN_LEN));
+    assert!(normalize_url_pattern_rule(&too_long).is_err());
+
+    let too_many = BlockConfig {
+        url_patterns: (0..=MAX_URL_PATTERNS)
+            .map(|i| format!("*keyword{i}*"))
+            .collect(),
+        ..Default::default()
+    };
+    assert!(validate_config(too_many).is_err());
+}
+
+#[test]
+fn periodic_usage_limit_validation_weakening_and_legacy_deserialization() {
+    // Legacy JSON without usage_limit_period_minutes / url_patterns deserializes cleanly.
+    let legacy_json = r#"{"name":"Legacy","websites":["reddit.com"],"usage_limit_enabled":true,"usage_limit_minutes":30}"#;
+    let legacy: BlockConfig = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(
+        legacy.usage_limit_period_minutes,
+        DEFAULT_USAGE_LIMIT_PERIOD_MINUTES
+    );
+    assert!(legacy.url_patterns.is_empty());
+    assert!(legacy.url_pattern_exceptions.is_empty());
+
+    // Zero period defaults to 1440; minutes are clamped to period.
+    let validated = validate_config(BlockConfig {
+        name: "Hourly".into(),
+        websites: vec!["reddit.com".into()],
+        usage_limit_enabled: true,
+        usage_limit_minutes: 90,
+        usage_limit_period_minutes: 60,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(validated.usage_limit_period_minutes, 60);
+    assert_eq!(validated.usage_limit_minutes, 60);
+
+    // Weakening checks: shortening period, removing url_patterns, or adding url_pattern_exceptions.
+    let old = validate_config(BlockConfig {
+        name: "Strict".into(),
+        websites: vec!["reddit.com".into()],
+        url_patterns: vec!["*gambling*".into(), "/news\\.example\\.com/".into()],
+        url_pattern_exceptions: vec!["*allowed*".into()],
+        usage_limit_enabled: true,
+        usage_limit_minutes: 10,
+        usage_limit_period_minutes: 120,
+        lock: LockKind::Strict,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Shortening period from 120m to 60m resets quota faster -> weakening.
+    let mut shorter_period = old.clone();
+    shorter_period.usage_limit_period_minutes = 60;
+    assert_eq!(
+        weakening_reasons(&old, &shorter_period, false),
+        vec!["shorten the usage limit reset period"]
+    );
+
+    // Lengthening period from 120m to 240m -> stricter (allowed).
+    let mut longer_period = old.clone();
+    longer_period.usage_limit_period_minutes = 240;
+    assert!(weakening_reasons(&old, &longer_period, false).is_empty());
+
+    // Removing a url_pattern -> weakening.
+    let mut removed_pat = old.clone();
+    removed_pat.url_patterns.pop();
+    assert_eq!(
+        weakening_reasons(&old, &removed_pat, false),
+        vec!["remove URL patterns"]
+    );
+
+    // Adding a url_pattern_exception -> weakening.
+    let mut added_exc = old.clone();
+    added_exc
+        .url_pattern_exceptions
+        .push("*another-allow*".into());
+    assert_eq!(
+        weakening_reasons(&old, &added_exc, false),
+        vec!["add URL pattern exceptions"]
+    );
+
+    // Adding a url_pattern and removing a url_pattern_exception -> stricter.
+    let mut stricter = old.clone();
+    stricter.url_patterns.push("*betting*".into());
+    stricter.url_pattern_exceptions.clear();
+    assert!(weakening_reasons(&old, &stricter, false).is_empty());
+
+    // Meterability classifies url_patterns as non-meterable extension rules.
+    let linux = crate::protocol::Capabilities::all("Linux");
+    let pattern_only = BlockConfig {
+        url_patterns: vec!["*gambling*".into()],
+        ..Default::default()
+    };
+    let m = classify_usage_limit_meterability(&pattern_only, &[], &linux);
+    assert!(m.has_url_pattern_rules);
+    assert!(!m.has_meterable_rules());
+    assert!(
+        m.unsupported_reason(&linux.os)
+            .unwrap()
+            .contains("browser extension")
+    );
 }
