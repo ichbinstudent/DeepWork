@@ -269,11 +269,79 @@ pub(crate) fn format_allow_subtitle(rule: &str) -> String {
     }
 }
 
-struct AppListPager {
-    entries: Rc<Vec<AppEntry>>,
+pub(super) struct PagedEntries {
+    entries: Vec<AppEntry>,
     haystacks: Rc<Vec<String>>,
     matching: Vec<usize>,
     materialized: usize,
+}
+
+impl PagedEntries {
+    pub(super) fn new(entries: Vec<AppEntry>, haystacks: Rc<Vec<String>>) -> Self {
+        let cap = entries.len();
+        Self {
+            entries,
+            haystacks,
+            matching: Vec::with_capacity(cap),
+            materialized: 0,
+        }
+    }
+
+    pub(super) fn reset_filter(&mut self, query: &str) -> usize {
+        let needle = query.to_lowercase();
+        self.matching.clear();
+        if needle.is_empty() {
+            self.matching.extend(0..self.entries.len());
+        } else {
+            for (idx, hay) in self.haystacks.iter().enumerate() {
+                if hay.contains(needle.as_str()) {
+                    self.matching.push(idx);
+                }
+            }
+        }
+        self.materialized = 0;
+        self.matching.len()
+    }
+
+    pub(super) fn reset_materialized(&mut self) {
+        self.materialized = 0;
+    }
+
+    pub(super) fn has_more(&self) -> bool {
+        self.materialized < self.matching.len()
+    }
+
+    pub(super) fn remaining(&self) -> usize {
+        self.matching.len().saturating_sub(self.materialized)
+    }
+
+    pub(super) fn take_next_page(&mut self, page_size: usize) -> (&[AppEntry], &[usize]) {
+        let start = self.materialized;
+        let end = (start + page_size).min(self.matching.len());
+        self.materialized = end;
+        (&self.entries, &self.matching[start..end])
+    }
+}
+
+fn build_more_row(remaining: usize, key: &str, on_activate: impl Fn() + 'static) -> adw::ButtonRow {
+    let next = remaining.min(APP_CHOOSER_PAGE_SIZE);
+    let more = adw::ButtonRow::builder()
+        .title(format!("Show {next} more ({remaining} remaining)"))
+        .build();
+    set_row_key(&more, key);
+    more.connect_activated(move |_| on_activate());
+    more
+}
+
+struct TabBuildContext {
+    mode: AppMode,
+    controller: Rc<PickerController>,
+    on_toggle: OnAppToggle,
+    search: gtk::SearchEntry,
+}
+
+struct AppListPager {
+    paged: PagedEntries,
     more_row: Option<adw::ButtonRow>,
     list: gtk::ListBox,
     mode: AppMode,
@@ -282,10 +350,7 @@ struct AppListPager {
 }
 
 struct UnavailableSectionState {
-    entries: Rc<Vec<AppEntry>>,
-    haystacks: Rc<Vec<String>>,
-    matching: Vec<usize>,
-    materialized: usize,
+    paged: PagedEntries,
     rows: Vec<gtk::Widget>,
     more_row: Option<adw::ButtonRow>,
     expander: adw::ExpanderRow,
@@ -304,8 +369,23 @@ impl UnavailableSectionState {
         if let Some(more) = self.more_row.take() {
             self.expander.remove(&more);
         }
-        self.materialized = 0;
+        self.paged.reset_materialized();
     }
+}
+
+struct UnavailableSection {
+    container: gtk::ListBox,
+    state: Rc<RefCell<UnavailableSectionState>>,
+    programmatic_expand: Rc<Cell<bool>>,
+    initial_matches: usize,
+}
+
+struct ChooseAppTabs {
+    installed_bin: adw::Bin,
+    running_bin: adw::Bin,
+    installed_names: Rc<RefCell<Option<TabSearchIndex>>>,
+    running_names: Rc<RefCell<Option<TabSearchIndex>>>,
+    stack: adw::ViewStack,
 }
 
 fn build_chooser_row(
@@ -387,28 +467,27 @@ fn build_chooser_row(
 
 fn append_next_page(pager: &Rc<RefCell<AppListPager>>) {
     let mut p = pager.borrow_mut();
-    if p.materialized >= p.matching.len() {
+    if !p.paged.has_more() {
         return;
     }
     if let Some(row) = p.more_row.take() {
         p.list.remove(&row);
     }
-    let end = (p.materialized + APP_CHOOSER_PAGE_SIZE).min(p.matching.len());
-    for i in p.materialized..end {
-        let entry = &p.entries[p.matching[i]];
-        let row = build_chooser_row(entry, p.mode, &p.controller, &p.on_toggle);
-        p.list.append(&row);
+    let (mode, controller, on_toggle, list) = (
+        p.mode,
+        p.controller.clone(),
+        p.on_toggle.clone(),
+        p.list.clone(),
+    );
+    let (entries, page) = p.paged.take_next_page(APP_CHOOSER_PAGE_SIZE);
+    for &idx in page {
+        let row = build_chooser_row(&entries[idx], mode, &controller, &on_toggle);
+        list.append(&row);
     }
-    p.materialized = end;
-    let remaining = p.matching.len() - p.materialized;
+    let remaining = p.paged.remaining();
     if remaining > 0 {
-        let next = remaining.min(APP_CHOOSER_PAGE_SIZE);
-        let more = adw::ButtonRow::builder()
-            .title(format!("Show {next} more ({remaining} remaining)"))
-            .build();
-        set_row_key(&more, "__more__");
         let pager_weak = Rc::downgrade(pager);
-        more.connect_activated(move |_| {
+        let more = build_more_row(remaining, "__more__", move || {
             if let Some(pager) = pager_weak.upgrade() {
                 append_next_page(&pager);
             }
@@ -420,25 +499,13 @@ fn append_next_page(pager: &Rc<RefCell<AppListPager>>) {
 
 fn reset_filter_and_render(pager: &Rc<RefCell<AppListPager>>, query: &str) -> usize {
     let matched = {
-        let mut p_guard = pager.borrow_mut();
-        let p = &mut *p_guard;
-        let needle = query.to_lowercase();
-        p.matching.clear();
-        if needle.is_empty() {
-            p.matching.extend(0..p.entries.len());
-        } else {
-            for (idx, hay) in p.haystacks.iter().enumerate() {
-                if hay.contains(needle.as_str()) {
-                    p.matching.push(idx);
-                }
-            }
-        }
+        let mut p = pager.borrow_mut();
+        let count = p.paged.reset_filter(query);
         while let Some(row) = p.list.row_at_index(0) {
             p.list.remove(&row);
         }
-        p.materialized = 0;
         p.more_row = None;
-        p.matching.len()
+        count
     };
     append_next_page(pager);
     matched
@@ -446,29 +513,32 @@ fn reset_filter_and_render(pager: &Rc<RefCell<AppListPager>>, query: &str) -> us
 
 fn append_next_unavailable_page(section: &Rc<RefCell<UnavailableSectionState>>) {
     let mut s = section.borrow_mut();
-    if !s.expander.is_expanded() || s.materialized >= s.matching.len() {
+    if !s.expander.is_expanded() || !s.paged.has_more() {
         return;
     }
     if let Some(more) = s.more_row.take() {
         s.expander.remove(&more);
     }
-    let end = (s.materialized + APP_CHOOSER_PAGE_SIZE).min(s.matching.len());
-    for i in s.materialized..end {
-        let entry = &s.entries[s.matching[i]];
-        let row = build_chooser_row(entry, s.mode, &s.controller, &s.on_toggle);
-        s.expander.add_row(&row);
-        s.rows.push(row.upcast());
+    let (mode, controller, on_toggle, expander) = (
+        s.mode,
+        s.controller.clone(),
+        s.on_toggle.clone(),
+        s.expander.clone(),
+    );
+    let mut added_rows = Vec::new();
+    {
+        let (entries, page) = s.paged.take_next_page(APP_CHOOSER_PAGE_SIZE);
+        for &idx in page {
+            let row = build_chooser_row(&entries[idx], mode, &controller, &on_toggle);
+            expander.add_row(&row);
+            added_rows.push(row.upcast());
+        }
     }
-    s.materialized = end;
-    let remaining = s.matching.len() - s.materialized;
+    s.rows.extend(added_rows);
+    let remaining = s.paged.remaining();
     if remaining > 0 {
-        let next = remaining.min(APP_CHOOSER_PAGE_SIZE);
-        let more = adw::ButtonRow::builder()
-            .title(format!("Show {next} more ({remaining} remaining)"))
-            .build();
-        set_row_key(&more, "__more_unavailable__");
         let section_weak = Rc::downgrade(section);
-        more.connect_activated(move |_| {
+        let more = build_more_row(remaining, "__more_unavailable__", move || {
             if let Some(section) = section_weak.upgrade() {
                 append_next_unavailable_page(&section);
             }
@@ -485,25 +555,13 @@ fn reset_unavailable_filter(
     compatible_matches: usize,
 ) -> usize {
     let (count, target_expanded, expander) = {
-        let mut s_guard = section.borrow_mut();
-        let s = &mut *s_guard;
-        let needle = query.to_lowercase();
-        s.matching.clear();
-        if needle.is_empty() {
-            s.matching.extend(0..s.entries.len());
-        } else {
-            for (idx, hay) in s.haystacks.iter().enumerate() {
-                if hay.contains(needle.as_str()) {
-                    s.matching.push(idx);
-                }
-            }
-        }
+        let mut s = section.borrow_mut();
         s.clear_rows();
-        let count = s.matching.len();
+        let count = s.paged.reset_filter(query);
         s.container.set_visible(count > 0);
         s.expander
             .set_title(&glib_escape(&format_unavailable_section_title(count)));
-        let auto_expand = !needle.is_empty() && compatible_matches == 0 && count > 0;
+        let auto_expand = !query.is_empty() && compatible_matches == 0 && count > 0;
         let target_expanded = auto_expand || s.user_expanded;
         (count, target_expanded, s.expander.clone())
     };
@@ -518,16 +576,72 @@ fn reset_unavailable_filter(
     count
 }
 
-#[allow(clippy::too_many_arguments)]
+fn build_unavailable_section(
+    unavailable_entries: Vec<AppEntry>,
+    haystacks: Rc<Vec<String>>,
+    tab_ctx: &TabBuildContext,
+    initial_query: &str,
+    initial_compatible_matches: usize,
+) -> UnavailableSection {
+    let container = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .valign(gtk::Align::Start)
+        .build();
+    container.add_css_class("boxed-list");
+
+    let expander = adw::ExpanderRow::builder()
+        .title(glib_escape(&format_unavailable_section_title(
+            unavailable_entries.len(),
+        )))
+        .subtitle(glib_escape("Only system-installed apps can be verified"))
+        .expanded(false)
+        .build();
+    container.append(&expander);
+
+    let programmatic_expand = Rc::new(Cell::new(false));
+    let state = Rc::new(RefCell::new(UnavailableSectionState {
+        paged: PagedEntries::new(unavailable_entries, haystacks),
+        rows: Vec::new(),
+        more_row: None,
+        expander: expander.clone(),
+        container: container.clone(),
+        mode: tab_ctx.mode,
+        controller: tab_ctx.controller.clone(),
+        on_toggle: tab_ctx.on_toggle.clone(),
+        user_expanded: false,
+    }));
+    {
+        let section = state.clone();
+        let programmatic_expand = programmatic_expand.clone();
+        expander.connect_expanded_notify(move |exp| {
+            if !programmatic_expand.get() {
+                section.borrow_mut().user_expanded = exp.is_expanded();
+            }
+            if exp.is_expanded() {
+                append_next_unavailable_page(&section);
+            }
+        });
+    }
+    let initial_matches = reset_unavailable_filter(
+        &state,
+        &programmatic_expand,
+        initial_query,
+        initial_compatible_matches,
+    );
+    UnavailableSection {
+        container,
+        state,
+        programmatic_expand,
+        initial_matches,
+    }
+}
+
 fn app_list(
     compatible_entries: Vec<AppEntry>,
     unavailable_entries: Vec<AppEntry>,
     index: TabSearchIndex,
     tab_label: &'static str,
-    mode: AppMode,
-    controller: Rc<PickerController>,
-    on_toggle: OnAppToggle,
-    search: &gtk::SearchEntry,
+    tab_ctx: &TabBuildContext,
 ) -> gtk::Widget {
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
@@ -535,7 +649,7 @@ fn app_list(
         .build();
     list.add_css_class("boxed-list");
 
-    let initial_query = search.text();
+    let initial_query = tab_ctx.search.text();
     let placeholder = gtk::Label::builder()
         .label(app_list_placeholder_text(initial_query.as_str(), tab_label))
         .margin_top(24)
@@ -545,73 +659,29 @@ fn app_list(
     list.set_placeholder(Some(&placeholder));
 
     let pager = Rc::new(RefCell::new(AppListPager {
-        matching: Vec::with_capacity(compatible_entries.len()),
-        entries: Rc::new(compatible_entries),
-        haystacks: index.compatible,
-        materialized: 0,
+        paged: PagedEntries::new(compatible_entries, index.compatible),
         more_row: None,
         list: list.clone(),
-        mode,
-        controller: controller.clone(),
-        on_toggle: on_toggle.clone(),
+        mode: tab_ctx.mode,
+        controller: tab_ctx.controller.clone(),
+        on_toggle: tab_ctx.on_toggle.clone(),
     }));
     let initial_compatible_matches = reset_filter_and_render(&pager, initial_query.as_str());
 
     let unavailable_section = if !unavailable_entries.is_empty() {
-        let unavailable_list = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .valign(gtk::Align::Start)
-            .build();
-        unavailable_list.add_css_class("boxed-list");
-
-        let expander = adw::ExpanderRow::builder()
-            .title(glib_escape(&format_unavailable_section_title(
-                unavailable_entries.len(),
-            )))
-            .subtitle(glib_escape("Only system-installed apps can be verified"))
-            .expanded(false)
-            .build();
-        unavailable_list.append(&expander);
-
-        let programmatic_expand = Rc::new(Cell::new(false));
-        let section = Rc::new(RefCell::new(UnavailableSectionState {
-            matching: Vec::with_capacity(unavailable_entries.len()),
-            entries: Rc::new(unavailable_entries),
-            haystacks: index.unavailable,
-            materialized: 0,
-            rows: Vec::new(),
-            more_row: None,
-            expander: expander.clone(),
-            container: unavailable_list.clone(),
-            mode,
-            controller,
-            on_toggle,
-            user_expanded: false,
-        }));
-        {
-            let section = section.clone();
-            let programmatic_expand = programmatic_expand.clone();
-            expander.connect_expanded_notify(move |exp| {
-                if !programmatic_expand.get() {
-                    section.borrow_mut().user_expanded = exp.is_expanded();
-                }
-                if exp.is_expanded() {
-                    append_next_unavailable_page(&section);
-                }
-            });
-        }
-        let initial_unavailable_matches = reset_unavailable_filter(
-            &section,
-            &programmatic_expand,
+        let section = build_unavailable_section(
+            unavailable_entries,
+            index.unavailable,
+            tab_ctx,
             initial_query.as_str(),
             initial_compatible_matches,
         );
         placeholder.set_label(&app_list_placeholder_text_with_unavailable(
             initial_query.as_str(),
             tab_label,
-            initial_unavailable_matches,
+            section.initial_matches,
         ));
-        Some((unavailable_list, section, programmatic_expand))
+        Some(section)
     } else {
         None
     };
@@ -622,13 +692,13 @@ fn app_list(
         .margin_start(12)
         .margin_end(12)
         .build();
-    if let Some((ref unavailable_list, _, _)) = unavailable_section {
+    if let Some(ref section) = unavailable_section {
         let content = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(18)
             .build();
         content.append(&list);
-        content.append(unavailable_list);
+        content.append(&section.container);
         clamp.set_child(Some(&content));
     } else {
         clamp.set_child(Some(&list));
@@ -649,8 +719,9 @@ fn app_list(
     {
         let pager = pager.clone();
         let scrolled_weak = scrolled.downgrade();
-        let unavailable_pair = unavailable_section.map(|(_, s, p)| (s, p));
-        search.connect_search_changed(move |s| {
+        let unavailable_pair =
+            unavailable_section.map(|section| (section.state, section.programmatic_expand));
+        tab_ctx.search.connect_search_changed(move |s| {
             let text = s.text();
             if let Some(scrolled) = scrolled_weak.upgrade() {
                 scrolled.vadjustment().set_value(0.0);
@@ -675,21 +746,17 @@ fn app_list(
     scrolled.upcast()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn populate_app_bin(
     bin: &adw::Bin,
     names: &Rc<RefCell<Option<TabSearchIndex>>>,
     entries: &[AppEntry],
     tab_label: &'static str,
-    mode: AppMode,
-    controller: Rc<PickerController>,
-    on_toggle: OnAppToggle,
-    search: &gtk::SearchEntry,
+    tab_ctx: &TabBuildContext,
 ) {
-    let (compatible, unavailable) = partition_entries_for_mode(entries, mode);
+    let (compatible, unavailable) = partition_entries_for_mode(entries, tab_ctx.mode);
     let index = TabSearchIndex {
-        compatible: app_haystacks(&compatible, mode),
-        unavailable: app_haystacks(&unavailable, mode),
+        compatible: app_haystacks(&compatible, tab_ctx.mode),
+        unavailable: app_haystacks(&unavailable, tab_ctx.mode),
     };
     *names.borrow_mut() = Some(index.clone());
     bin.set_child(Some(&app_list(
@@ -697,220 +764,151 @@ fn populate_app_bin(
         unavailable,
         index,
         tab_label,
-        mode,
-        controller,
-        on_toggle,
-        search,
+        tab_ctx,
     )));
 }
 
-fn build_choose_app_dialog(
+fn build_search_announcer(
     ctx: &Rc<Ctx>,
-    installed: &[AppEntry],
-    preloaded_running: Option<&[AppEntry]>,
-    mode: AppMode,
-    selected: Vec<String>,
-    fixed: Vec<String>,
-    on_toggle: OnAppToggle,
-) -> adw::Dialog {
-    let search = gtk::SearchEntry::builder()
-        .placeholder_text("Search apps")
-        .hexpand(true)
-        .build();
-    a11y::set_label(&search, "Search apps");
-    let stack = adw::ViewStack::new();
-    let dialog = adw::Dialog::builder()
-        .title("Choose apps")
-        .content_width(520)
-        .content_height(640)
-        .width_request(280)
-        .height_request(240)
-        .build();
-    let error = FormError::unbound();
-    let state = Rc::new(PickerController::new(selected, fixed, error.clone()));
-    let installed_names: Rc<RefCell<Option<TabSearchIndex>>> = Rc::default();
-    let running_names: Rc<RefCell<Option<TabSearchIndex>>> = Rc::default();
-    let debounce = DebounceTimer::new(&dialog, DEBOUNCE);
-    let schedule_announce = {
-        let (ctx, search, stack, installed_names, running_names, debounce) = (
+    dialog: &adw::Dialog,
+    search: &gtk::SearchEntry,
+    tabs: &ChooseAppTabs,
+) -> impl Fn() + Clone + 'static {
+    let debounce = DebounceTimer::new(dialog, DEBOUNCE);
+    let (ctx, search, stack, installed_names, running_names) = (
+        ctx.clone(),
+        search.clone(),
+        tabs.stack.clone(),
+        tabs.installed_names.clone(),
+        tabs.running_names.clone(),
+    );
+    move || {
+        let (ctx, search, stack, installed_names, running_names) = (
             ctx.clone(),
             search.clone(),
             stack.clone(),
             installed_names.clone(),
             running_names.clone(),
-            debounce,
         );
-        move || {
-            let (ctx, search, stack, installed_names, running_names) = (
-                ctx.clone(),
-                search.clone(),
-                stack.clone(),
-                installed_names.clone(),
-                running_names.clone(),
-            );
-            debounce.schedule(move || {
-                let query = search.text();
-                let (index, tab_label) = match stack.visible_child_name().as_deref() {
-                    Some("running") => (running_names.borrow().clone(), "running"),
-                    _ => (installed_names.borrow().clone(), "installed"),
-                };
-                let Some(index) = index else {
+        debounce.schedule(move || {
+            let query = search.text();
+            let (index, tab_label) = match stack.visible_child_name().as_deref() {
+                Some("running") => (running_names.borrow().clone(), "running"),
+                _ => (installed_names.borrow().clone(), "installed"),
+            };
+            let Some(index) = index else {
+                return;
+            };
+            let compatible_count = count_search_matches(&index.compatible, query.as_str());
+            let unavailable_count = count_search_matches(&index.unavailable, query.as_str());
+            let msg =
+                format_allow_search_announcement(compatible_count, unavailable_count, tab_label);
+            ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
+        });
+    }
+}
+
+fn spawn_app_scan_hydration(
+    ctx: &Rc<Ctx>,
+    dialog: &adw::Dialog,
+    tabs: &ChooseAppTabs,
+    tab_ctx: &TabBuildContext,
+    cached_installed: Option<Vec<AppEntry>>,
+    schedule_announce: impl Fn() + 'static,
+) {
+    let installed_cached = cached_installed.is_some();
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        // Picker opened before startup preloading finished: load both off the UI thread.
+        let scanned_installed = (!installed_cached).then(apps::scan_installed);
+        let scanned_running = apps::scan_running();
+        let _ = tx.send_blocking((scanned_installed, scanned_running));
+    });
+
+    let dialog_weak = dialog.downgrade();
+    let installed_weak = tabs.installed_bin.downgrade();
+    let running_weak = tabs.running_bin.downgrade();
+    let search_weak = tab_ctx.search.downgrade();
+    let stack_weak = tabs.stack.downgrade();
+    let installed_names = tabs.installed_names.clone();
+    let running_names = tabs.running_names.clone();
+    let mode = tab_ctx.mode;
+    let controller = tab_ctx.controller.clone();
+    let on_toggle = tab_ctx.on_toggle.clone();
+    let ctx_load = ctx.clone();
+
+    glib::spawn_future_local(async move {
+        let Ok((scanned_installed, scanned_running)) = rx.recv().await else {
+            return;
+        };
+        if dialog_weak.upgrade().is_none() {
+            return;
+        }
+        let (Some(running_bin), Some(search)) = (running_weak.upgrade(), search_weak.upgrade())
+        else {
+            return;
+        };
+        let hydrated_ctx = TabBuildContext {
+            mode,
+            controller,
+            on_toggle,
+            search: search.clone(),
+        };
+        let resolved_installed = match scanned_installed {
+            Some(scanned) => {
+                let Some(installed_bin) = installed_weak.upgrade() else {
                     return;
                 };
-                let compatible_count = count_search_matches(&index.compatible, query.as_str());
-                let unavailable_count = count_search_matches(&index.unavailable, query.as_str());
-                let msg = format_allow_search_announcement(
-                    compatible_count,
-                    unavailable_count,
-                    tab_label,
+                let resolved = apps::resolve_installed(scanned);
+                populate_app_bin(
+                    &installed_bin,
+                    &installed_names,
+                    &resolved,
+                    "installed",
+                    &hydrated_ctx,
                 );
-                ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
-            });
-        }
-    };
-
-    let installed_cached =
-        preloaded_running.is_some() || !installed.is_empty() || apps::is_installed_cached();
-    let installed_bin = adw::Bin::builder().vexpand(true).build();
-    if installed_cached {
-        populate_app_bin(
-            &installed_bin,
-            &installed_names,
-            installed,
-            "installed",
-            mode,
-            state.clone(),
-            on_toggle.clone(),
-            &search,
-        );
-    } else {
-        installed_bin.set_child(Some(&loading_view("Loading installed apps…")));
-    }
-    let running_bin = adw::Bin::builder().vexpand(true).build();
-    if let Some(running) = preloaded_running {
+                resolved
+            }
+            None => cached_installed.unwrap_or_default(),
+        };
+        let resolved_running = apps::resolve_running(scanned_running, &resolved_installed);
         populate_app_bin(
             &running_bin,
             &running_names,
-            running,
+            &resolved_running,
             "running",
-            mode,
-            state.clone(),
-            on_toggle.clone(),
-            &search,
+            &hydrated_ctx,
         );
-    } else {
-        running_bin.set_child(Some(&loading_view("Loading running apps…")));
-    }
-    stack.add_titled_with_icon(
-        &installed_bin,
-        Some("installed"),
-        "Installed",
-        "view-app-grid-symbolic",
-    );
-    stack.add_titled_with_icon(
-        &running_bin,
-        Some("running"),
-        "Running",
-        "media-playback-start-symbolic",
-    );
-
-    if preloaded_running.is_none() {
-        let (tx, rx) = async_channel::bounded(1);
-        std::thread::spawn(move || {
-            // Picker opened before startup preloading finished: load both off the UI thread.
-            let scanned_installed = (!installed_cached).then(apps::scan_installed);
-            let scanned_running = apps::scan_running();
-            let _ = tx.send_blocking((scanned_installed, scanned_running));
-        });
-        let cached_installed = installed_cached.then(|| installed.to_vec());
-        let dialog_weak = dialog.downgrade();
-        let installed_weak = installed_bin.downgrade();
-        let running_weak = running_bin.downgrade();
-        let search_weak = search.downgrade();
-        let stack_weak = stack.downgrade();
-        let installed_names = installed_names.clone();
-        let running_names = running_names.clone();
-        let schedule_announce = schedule_announce.clone();
-        let ctx_load = ctx.clone();
-        glib::spawn_future_local(async move {
-            let Ok((scanned_installed, scanned_running)) = rx.recv().await else {
-                return;
-            };
-            if dialog_weak.upgrade().is_none() {
-                return;
-            }
-            let (Some(running_bin), Some(search)) = (running_weak.upgrade(), search_weak.upgrade())
-            else {
-                return;
-            };
-            let resolved_installed = match scanned_installed {
-                Some(scanned) => {
-                    let Some(installed_bin) = installed_weak.upgrade() else {
-                        return;
-                    };
-                    let resolved = apps::resolve_installed(scanned);
-                    populate_app_bin(
-                        &installed_bin,
-                        &installed_names,
-                        &resolved,
-                        "installed",
-                        mode,
-                        state.clone(),
-                        on_toggle.clone(),
-                        &search,
-                    );
-                    resolved
-                }
-                None => cached_installed.unwrap_or_default(),
-            };
-            let resolved_running = apps::resolve_running(scanned_running, &resolved_installed);
-            populate_app_bin(
-                &running_bin,
-                &running_names,
-                &resolved_running,
-                "running",
-                mode,
-                state,
-                on_toggle,
-                &search,
-            );
-            let visible_tab = stack_weak.upgrade().and_then(|s| s.visible_child_name());
-            let is_running_tab = visible_tab.as_deref() == Some("running");
-            let visible_just_loaded = is_running_tab || !installed_cached;
-            if visible_just_loaded {
-                if !search.text().is_empty() {
-                    schedule_announce();
-                } else {
-                    let (index, tab_label) = if is_running_tab {
-                        (running_names.borrow().clone(), "running")
-                    } else {
-                        (installed_names.borrow().clone(), "installed")
-                    };
-                    let (compatible, unavailable) = index
-                        .map(|idx| (idx.compatible.len(), idx.unavailable.len()))
-                        .unwrap_or((0, 0));
-                    let msg =
-                        format_allow_apps_loaded_announcement(compatible, unavailable, tab_label);
-                    ctx_load.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
-                }
-            }
-        });
-    }
-    {
-        let schedule_announce = schedule_announce.clone();
-        search.connect_search_changed(move |_| schedule_announce());
-    }
-    {
-        let (search, schedule_announce) = (search.clone(), schedule_announce);
-        stack.connect_visible_child_name_notify(move |_| {
+        let visible_tab = stack_weak.upgrade().and_then(|s| s.visible_child_name());
+        let is_running_tab = visible_tab.as_deref() == Some("running");
+        let visible_just_loaded = is_running_tab || !installed_cached;
+        if visible_just_loaded {
             if !search.text().is_empty() {
                 schedule_announce();
+            } else {
+                let (index, tab_label) = if is_running_tab {
+                    (running_names.borrow().clone(), "running")
+                } else {
+                    (installed_names.borrow().clone(), "installed")
+                };
+                let (compatible, unavailable) = index
+                    .map(|idx| (idx.compatible.len(), idx.unavailable.len()))
+                    .unwrap_or((0, 0));
+                let msg = format_allow_apps_loaded_announcement(compatible, unavailable, tab_label);
+                ctx_load.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
             }
-        });
-    }
+        }
+    });
+}
 
+fn attach_choose_app_layout(
+    dialog: &adw::Dialog,
+    stack: &adw::ViewStack,
+    search: &gtk::SearchEntry,
+    error: &FormError,
+) {
     let switcher = adw::ViewSwitcher::builder()
-        .stack(&stack)
+        .stack(stack)
         .policy(adw::ViewSwitcherPolicy::Wide)
         .build();
     let compact_bp = adw::Breakpoint::new(
@@ -930,13 +928,115 @@ fn build_choose_app_dialog(
         .margin_end(12)
         .margin_top(6)
         .build();
-    search_box.append(&search);
+    search_box.append(search);
     search_box.append(error.widget());
     let tv = adw::ToolbarView::new();
     tv.add_top_bar(&header);
     tv.add_top_bar(&search_box);
-    tv.set_content(Some(&stack));
+    tv.set_content(Some(stack));
     dialog.set_child(Some(&tv));
+}
+
+fn build_choose_app_dialog(
+    ctx: &Rc<Ctx>,
+    installed: &[AppEntry],
+    preloaded_running: Option<&[AppEntry]>,
+    mode: AppMode,
+    selected: Vec<String>,
+    fixed: Vec<String>,
+    on_toggle: OnAppToggle,
+) -> adw::Dialog {
+    let search = gtk::SearchEntry::builder()
+        .placeholder_text("Search apps")
+        .hexpand(true)
+        .build();
+    a11y::set_label(&search, "Search apps");
+    let dialog = adw::Dialog::builder()
+        .title("Choose apps")
+        .content_width(520)
+        .content_height(640)
+        .width_request(280)
+        .height_request(240)
+        .build();
+    let error = FormError::unbound();
+    let tab_ctx = TabBuildContext {
+        mode,
+        controller: Rc::new(PickerController::new(selected, fixed, error.clone())),
+        on_toggle,
+        search: search.clone(),
+    };
+    let tabs = ChooseAppTabs {
+        installed_bin: adw::Bin::builder().vexpand(true).build(),
+        running_bin: adw::Bin::builder().vexpand(true).build(),
+        installed_names: Rc::default(),
+        running_names: Rc::default(),
+        stack: adw::ViewStack::new(),
+    };
+    let schedule_announce = build_search_announcer(ctx, &dialog, &search, &tabs);
+
+    let installed_cached =
+        preloaded_running.is_some() || !installed.is_empty() || apps::is_installed_cached();
+    if installed_cached {
+        populate_app_bin(
+            &tabs.installed_bin,
+            &tabs.installed_names,
+            installed,
+            "installed",
+            &tab_ctx,
+        );
+    } else {
+        tabs.installed_bin
+            .set_child(Some(&loading_view("Loading installed apps…")));
+    }
+    if let Some(running) = preloaded_running {
+        populate_app_bin(
+            &tabs.running_bin,
+            &tabs.running_names,
+            running,
+            "running",
+            &tab_ctx,
+        );
+    } else {
+        tabs.running_bin
+            .set_child(Some(&loading_view("Loading running apps…")));
+    }
+    tabs.stack.add_titled_with_icon(
+        &tabs.installed_bin,
+        Some("installed"),
+        "Installed",
+        "view-app-grid-symbolic",
+    );
+    tabs.stack.add_titled_with_icon(
+        &tabs.running_bin,
+        Some("running"),
+        "Running",
+        "media-playback-start-symbolic",
+    );
+
+    if preloaded_running.is_none() {
+        spawn_app_scan_hydration(
+            ctx,
+            &dialog,
+            &tabs,
+            &tab_ctx,
+            installed_cached.then(|| installed.to_vec()),
+            schedule_announce.clone(),
+        );
+    }
+    {
+        let schedule_announce = schedule_announce.clone();
+        search.connect_search_changed(move |_| schedule_announce());
+    }
+    {
+        let search = search.clone();
+        tabs.stack.connect_visible_child_name_notify(move |_| {
+            if !search.text().is_empty() {
+                schedule_announce();
+            }
+        });
+    }
+
+    attach_choose_app_layout(&dialog, &tabs.stack, &search, &error);
     present_dialog_with_focus(&dialog, &ctx.window, Some(&search));
     dialog
 }

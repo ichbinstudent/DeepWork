@@ -1,10 +1,12 @@
+use std::rc::Rc;
+
 use adw::prelude::*;
 use deepwork_core::lists::{LISTS, RemoteListFetch};
 use deepwork_core::model::{BlockConfig, CustomList, LockKind, MAX_WEBSITES, PomodoroOverride};
 use deepwork_core::protocol::{BlockStatus, ExitCooldownAction, UnlockScope};
 
 use super::apps::{
-    LINUX_ALLOW_UNAVAILABLE_SUBTITLE, format_allow_apps_loaded_announcement,
+    LINUX_ALLOW_UNAVAILABLE_SUBTITLE, PagedEntries, format_allow_apps_loaded_announcement,
     format_allow_search_announcement, format_allow_subtitle, format_apps_loaded_announcement,
     format_unavailable_section_title,
 };
@@ -459,6 +461,102 @@ fn format_allow_subtitles_and_announcements_avoid_raw_sandbox_prefixes_and_jargo
         format_allow_search_announcement(3, 1, "installed"),
         "3 matching installed apps, 1 unavailable"
     );
+}
+
+#[test]
+fn paged_entries_filters_case_insensitively_and_slices_pages() {
+    let make_entry = |name: &str, detail: &str| crate::apps::AppEntry {
+        name: name.into(),
+        icon: crate::apps::LazyIcon::none(),
+        rules: vec![detail.into()],
+        allow_path: None,
+        detail: detail.into(),
+    };
+    let entries = vec![
+        make_entry("Firefox", "firefox"),
+        make_entry("Discord", "discord"),
+        make_entry("Steam", "steam"),
+        make_entry("Firejail", "firejail"),
+        make_entry("Thunderbird", "thunderbird"),
+    ];
+    let haystacks = Rc::new(
+        entries
+            .iter()
+            .map(|e| format!("{} {}", e.name, e.detail).to_lowercase())
+            .collect(),
+    );
+    let mut paged = PagedEntries::new(entries, haystacks);
+
+    // Empty query matches all entries and paginates in fixed-size chunks.
+    assert_eq!(paged.reset_filter(""), 5);
+    assert!(paged.has_more());
+    assert_eq!(paged.remaining(), 5);
+
+    let (all, page1) = paged.take_next_page(2);
+    assert_eq!(
+        page1
+            .iter()
+            .map(|&i| all[i].name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Firefox", "Discord"]
+    );
+    assert!(paged.has_more());
+    assert_eq!(paged.remaining(), 3);
+
+    let (all, page2) = paged.take_next_page(2);
+    assert_eq!(
+        page2
+            .iter()
+            .map(|&i| all[i].name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Steam", "Firejail"]
+    );
+    assert!(paged.has_more());
+    assert_eq!(paged.remaining(), 1);
+
+    let (all, page3) = paged.take_next_page(2);
+    assert_eq!(
+        page3
+            .iter()
+            .map(|&i| all[i].name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Thunderbird"]
+    );
+    assert!(!paged.has_more());
+    assert_eq!(paged.remaining(), 0);
+
+    // Exhausted pager yields empty slices.
+    let (_, empty) = paged.take_next_page(2);
+    assert!(empty.is_empty());
+
+    // reset_materialized rewinds the cursor without changing the current matches.
+    paged.reset_materialized();
+    assert!(paged.has_more());
+    assert_eq!(paged.remaining(), 5);
+    let (all, rewound) = paged.take_next_page(1);
+    assert_eq!(all[rewound[0]].name, "Firefox");
+
+    // Substring filtering is case-insensitive and resets the pagination cursor.
+    assert_eq!(paged.reset_filter("FIRE"), 2);
+    assert!(paged.has_more());
+    assert_eq!(paged.remaining(), 2);
+    let (all, filtered_page) = paged.take_next_page(5);
+    assert_eq!(
+        filtered_page
+            .iter()
+            .map(|&i| all[i].name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Firefox", "Firejail"]
+    );
+    assert!(!paged.has_more());
+    assert_eq!(paged.remaining(), 0);
+
+    // Non-matching query yields zero matches and empty pages.
+    assert_eq!(paged.reset_filter("nonexistent"), 0);
+    assert!(!paged.has_more());
+    assert_eq!(paged.remaining(), 0);
+    let (_, none) = paged.take_next_page(2);
+    assert!(none.is_empty());
 }
 
 #[test]
