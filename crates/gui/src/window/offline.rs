@@ -131,7 +131,7 @@ pub(super) struct OfflinePage {
     pub(super) root: gtk::Widget,
     pub(super) retry_btn: gtk::Button,
     status_page: adw::StatusPage,
-    cmd_row: gtk::Box,
+    cmd_row: adw::WrapBox,
     cmd: gtk::Label,
     retry_status: gtk::Label,
 }
@@ -176,7 +176,6 @@ pub(super) fn offline_page(ctx: &Rc<Ctx>) -> OfflinePage {
         .wrap_mode(gtk::pango::WrapMode::WordChar)
         .css_classes(["monospace", "card"])
         .build();
-    cmd.set_margin_start(8);
     let copy_cmd = gtk::Button::builder()
         .label("Copy command")
         .valign(gtk::Align::Center)
@@ -194,10 +193,11 @@ pub(super) fn offline_page(ctx: &Rc<Ctx>) -> OfflinePage {
             }
         });
     }
-    let cmd_row = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .halign(gtk::Align::Center)
+    let cmd_row = adw::WrapBox::builder()
+        .child_spacing(8)
+        .line_spacing(8)
+        .align(0.5)
+        .justify(adw::JustifyMode::Fill)
         .margin_bottom(12)
         .build();
     cmd_row.append(&cmd);
@@ -234,7 +234,6 @@ pub(super) fn offline_page(ctx: &Rc<Ctx>) -> OfflinePage {
     let inner = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(12)
-        .halign(gtk::Align::Center)
         .build();
     inner.append(&cmd_row);
     inner.append(&retry);

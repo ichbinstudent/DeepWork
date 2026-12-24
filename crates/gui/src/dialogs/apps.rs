@@ -431,6 +431,11 @@ fn build_chooser_row(
             .active(checked)
             .valign(gtk::Align::Center)
             .build();
+        let verb = match mode {
+            AppMode::Block => "Block",
+            AppMode::Allow => "Allow",
+        };
+        a11y::set_label(&check, &format!("{verb} {}", e.name));
         if locked {
             check.set_sensitive(false);
             row.set_tooltip_text(Some("The block is locked, so this app can't be removed"));
