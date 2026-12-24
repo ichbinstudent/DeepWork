@@ -238,6 +238,7 @@ pub enum Request {
         minutes: u32,
     },
     SkipNextFreeze,
+    ResumeFreezeSchedule,
     SetSettings {
         settings: Settings,
     },
@@ -460,6 +461,8 @@ pub struct Status {
     pub freeze_skip_until: f64,
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub freeze_exit_cooldown_until: f64,
+    #[serde(default, skip_serializing_if = "FreezeGuardStatus::is_default")]
+    pub freeze_guard: FreezeGuardStatus,
     pub blocks: Vec<BlockStatus>,
     #[serde(default)]
     pub custom_lists: Vec<CustomList>,
@@ -481,6 +484,54 @@ pub struct Status {
     pub configs_omitted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_recovery: Option<StateRecoveryStatus>,
+}
+
+/// Why a block is currently preventing freeze schedule weakening or skipping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FreezeBlockGuardReason {
+    /// Block is locked (settings lock, commitment lock, or session lock for skips).
+    #[default]
+    Locked,
+    /// Block is currently active (in a session/window or usage-metering protected).
+    Active,
+    /// Unknown reason from a newer daemon.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Identifies a block that is currently preventing freeze schedule weakening or skipping.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FreezeBlockGuard {
+    pub block_name: String,
+    pub reason: FreezeBlockGuardReason,
+}
+
+/// Daemon-verified summary of active guards on recurring freeze schedule changes and skips.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FreezeGuardStatus {
+    /// Block preventing weakening edits to the freeze schedule (`check_settings_change`,
+    /// which excludes session-only locks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weaken_blocked_by: Option<FreezeBlockGuard>,
+    /// Block preventing skipping the next scheduled freeze (`skip_next_freeze`,
+    /// which also includes `session_locked` blocks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_blocked_by: Option<FreezeBlockGuard>,
+    /// True when the next scheduled freeze starts within the daemon's imminent guard window
+    /// and weakening or skipping requires the pre-freeze exit cooldown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub imminent_cooldown_required: bool,
+}
+
+impl FreezeGuardStatus {
+    pub fn is_default(&self) -> bool {
+        self.weaken_blocked_by.is_none()
+            && self.skip_blocked_by.is_none()
+            && !self.imminent_cooldown_required
+    }
 }
 
 /// Outcome of recovering missing or corrupted daemon state files at startup.

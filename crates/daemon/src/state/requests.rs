@@ -237,6 +237,7 @@ impl Daemon {
             Request::ResumeSchedule { id } => wrap(self.resume_schedule(&id)),
             Request::Freeze { minutes } => wrap(self.freeze(minutes, now)),
             Request::SkipNextFreeze => wrap(self.skip_next_freeze(now)),
+            Request::ResumeFreezeSchedule => wrap(self.resume_freeze_schedule()),
             Request::SetSettings { settings } => wrap(self.set_settings(settings, now)),
             Request::ImportConfig {
                 bundle,

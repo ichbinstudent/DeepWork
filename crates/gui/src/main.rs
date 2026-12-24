@@ -613,6 +613,23 @@ impl App {
                 let ctx = self.show(Some("freeze"));
                 ctx.skip_next_freeze();
             }
+            Action::ResumeFreezeSchedule => {
+                let locks_now = self.store.status().is_some_and(|s| {
+                    deepwork_core::model::freeze_restore_window_at(
+                        &s.settings,
+                        s.freeze_skip_until,
+                        deepwork_core::now(),
+                        &deepwork_core::model::current_zone(),
+                    )
+                    .is_some()
+                });
+                if locks_now {
+                    let ctx = self.show(Some("freeze"));
+                    ctx.resume_freeze_schedule();
+                } else {
+                    self.report(move |c| c.resume_freeze_schedule());
+                }
+            }
             Action::PauseSchedule(id) => {
                 with_block(&id, &|ctx, b| dialogs::pause_schedule(ctx, b));
             }

@@ -510,6 +510,9 @@ impl Client {
     pub fn skip_next_freeze(&self) -> Result<f64> {
         self.call(&Request::SkipNextFreeze)
     }
+    pub fn resume_freeze_schedule(&self) -> Result<()> {
+        self.call_unit(&Request::ResumeFreezeSchedule)
+    }
     pub fn export_config(&self, include_stats: bool) -> Result<ExportBundle> {
         self.call(&Request::ExportConfig { include_stats })
     }

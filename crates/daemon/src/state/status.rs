@@ -5,8 +5,8 @@ use deepwork_core::model::{
 #[cfg(test)]
 use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::protocol::{
-    BrowserPolicyStatus, Capabilities, ExtensionStatus, HardcoreStatus, NetStatus,
-    StateRecoveryStatus,
+    BrowserPolicyStatus, Capabilities, ExtensionStatus, FreezeGuardStatus, HardcoreStatus,
+    NetStatus, StateRecoveryStatus,
 };
 use serde::Serialize;
 
@@ -146,6 +146,7 @@ impl Daemon {
             } else {
                 0.0
             },
+            freeze_guard: self.freeze_guard_status_at(now, &zone, mow),
             blocks: self
                 .p
                 .blocks
@@ -249,6 +250,8 @@ pub(super) struct StatusWire<'a> {
     freeze_skip_until: f64,
     #[serde(skip_serializing_if = "is_zero_f64")]
     freeze_exit_cooldown_until: f64,
+    #[serde(skip_serializing_if = "FreezeGuardStatus::is_default")]
+    freeze_guard: FreezeGuardStatus,
     blocks: Vec<BlockStatusWire<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     custom_lists: Option<&'a [CustomList]>,
@@ -355,6 +358,7 @@ impl From<StatusWire<'_>> for Status {
             frozen_until,
             freeze_skip_until,
             freeze_exit_cooldown_until,
+            freeze_guard,
             blocks,
             custom_lists,
             settings,
@@ -373,6 +377,7 @@ impl From<StatusWire<'_>> for Status {
             frozen_until,
             freeze_skip_until,
             freeze_exit_cooldown_until,
+            freeze_guard,
             blocks: blocks.into_iter().map(BlockStatus::from).collect(),
             custom_lists: custom_lists.map(<[CustomList]>::to_vec).unwrap_or_default(),
             settings: settings.clone(),

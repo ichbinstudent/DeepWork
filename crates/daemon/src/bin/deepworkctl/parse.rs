@@ -199,6 +199,9 @@ pub(crate) enum FreezeCmd {
     Skip {
         yes: bool,
     },
+    Resume {
+        yes: bool,
+    },
 }
 
 fn parse_day_name(token: &str) -> Result<u32, String> {
@@ -452,6 +455,9 @@ pub(crate) fn parse_freeze_cmd(args: &[&str]) -> Result<FreezeCmd, String> {
         }),
         ["skip", rest @ ..] => Ok(FreezeCmd::Skip {
             yes: parse_yes_only("skip", rest)?,
+        }),
+        ["resume", rest @ ..] => Ok(FreezeCmd::Resume {
+            yes: parse_yes_only("resume", rest)?,
         }),
         ["set", rest @ ..] => {
             let mut enable = false;

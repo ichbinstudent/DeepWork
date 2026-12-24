@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use deepwork_core::client::ClientError;
-use deepwork_core::model::Settings;
+use deepwork_core::model::{
+    EXIT_COOLDOWN_SECONDS, Settings, current_zone, freeze_restore_window_at,
+};
 use deepwork_core::protocol::{ErrorCode, Status};
 
 use crate::announce::{Announcer, announce_widget};
@@ -19,7 +21,8 @@ use crate::window::Ctx;
 
 use super::state::{
     RemoteSync, SaveStart, ScheduleDraftState, WeakeningPromptCopy, freeze_cooldown_display,
-    next_freeze_display, schedule_presets, weakening_confirmation_copy,
+    freeze_guard_notice, next_freeze_display, restore_confirmation_copy, schedule_presets,
+    skip_blocked_message, weaken_blocked_message, weakening_confirmation_copy,
 };
 
 const COOLDOWN_ANNOUNCE_KEY: &str = "freeze_schedule_cooldown";
@@ -32,7 +35,13 @@ pub(super) struct ScheduleSection {
     state: Rc<RefCell<ScheduleDraftState>>,
     sched_switch: adw::SwitchRow,
     next_row: adw::ActionRow,
-    skip_btn: gtk::Button,
+    pub(super) skip_btn: gtk::Button,
+    pub(super) restore_btn: gtk::Button,
+    skip_in_flight: Rc<Cell<bool>>,
+    restore_in_flight: Rc<Cell<bool>>,
+    pub(super) guard_box: gtk::Box,
+    guard_icon: gtk::Image,
+    pub(super) guard_label: gtk::Label,
     grid: ScheduleGrid,
     pub(super) cooldown_box: gtk::Box,
     cooldown_label: gtk::Label,
@@ -70,8 +79,39 @@ impl ScheduleSection {
             .label("Skip next freeze")
             .valign(gtk::Align::Center)
             .build();
+        let restore_btn = gtk::Button::builder()
+            .label("Restore scheduled freeze")
+            .valign(gtk::Align::Center)
+            .visible(false)
+            .build();
         next_row.add_suffix(&skip_btn);
+        next_row.add_suffix(&restore_btn);
         root.add(&next_row);
+
+        let guard_icon = gtk::Image::builder()
+            .icon_name("dialog-warning-symbolic")
+            .valign(gtk::Align::Start)
+            .margin_top(2)
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        let guard_label = gtk::Label::builder()
+            .wrap(true)
+            .xalign(0.0)
+            .hexpand(true)
+            .max_width_chars(48)
+            .css_classes(["caption"])
+            .build();
+        let guard_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .margin_top(8)
+            .visible(false)
+            .accessible_role(gtk::AccessibleRole::Status)
+            .css_classes(["form-status"])
+            .build();
+        guard_box.append(&guard_icon);
+        guard_box.append(&guard_label);
+        root.add(&guard_box);
 
         let grid = ScheduleGrid::new();
         let grid_card = gtk::Box::builder()
@@ -139,6 +179,12 @@ impl ScheduleSection {
             sched_switch,
             next_row,
             skip_btn,
+            restore_btn,
+            skip_in_flight: Rc::new(Cell::new(false)),
+            restore_in_flight: Rc::new(Cell::new(false)),
+            guard_box,
+            guard_icon,
+            guard_label,
             grid,
             cooldown_box: cooldown_box.clone(),
             cooldown_label,
@@ -210,16 +256,56 @@ impl ScheduleSection {
                 display.can_skip,
                 &[self.sched_switch.upcast_ref()],
             );
-            if display.imminent {
-                self.skip_btn.add_css_class("suggested-action");
-            } else {
+            set_visible_with_fallback(
+                &self.restore_btn,
+                display.can_restore,
+                &[self.sched_switch.upcast_ref()],
+            );
+            if let Some(guard) = status.freeze_guard.skip_blocked_by.as_ref() {
+                set_sensitive_with_fallback(
+                    &self.skip_btn,
+                    false,
+                    &[self.sched_switch.upcast_ref()],
+                );
+                self.skip_btn
+                    .set_tooltip_text(Some(&skip_blocked_message(guard)));
                 self.skip_btn.remove_css_class("suggested-action");
+            } else {
+                set_sensitive_with_fallback(
+                    &self.skip_btn,
+                    !self.skip_in_flight.get(),
+                    &[self.sched_switch.upcast_ref()],
+                );
+                self.skip_btn.set_tooltip_text(None);
+                if display.imminent {
+                    self.skip_btn.add_css_class("suggested-action");
+                } else {
+                    self.skip_btn.remove_css_class("suggested-action");
+                }
             }
+            set_sensitive_with_fallback(
+                &self.restore_btn,
+                !self.restore_in_flight.get(),
+                &[self.sched_switch.upcast_ref()],
+            );
         } else {
             set_visible_with_fallback(&self.next_row, false, &[self.sched_switch.upcast_ref()]);
         }
 
         self.set_cooldown_until(status.freeze_exit_cooldown_until, now);
+        let cooldown_active = freeze_cooldown_display(self.cooldown_until.get(), now).is_some();
+        if let Some(notice) = freeze_guard_notice(
+            &status.freeze_guard,
+            cooldown_active,
+            freeze_supported,
+            frozen,
+        ) {
+            self.guard_icon.set_icon_name(Some(notice.icon_name));
+            self.guard_label.set_label(&notice.message);
+            self.guard_box.set_visible(true);
+        } else {
+            self.guard_box.set_visible(false);
+        }
     }
 
     pub(super) fn set_cooldown_until(&self, until: f64, now: f64) {
@@ -448,9 +534,9 @@ impl ScheduleSection {
         };
         self.sched_error.clear();
 
-        let current = ctx
-            .store
-            .status()
+        let status = ctx.store.status();
+        let current = status
+            .as_ref()
             .map(|s| s.settings.clone())
             .unwrap_or_default();
         let settings = Settings {
@@ -461,7 +547,33 @@ impl ScheduleSection {
         let focus_guard = AsyncFocusGuard::capture(btn);
 
         if let Some(prompt) = weakening_confirmation_copy(&current, &settings) {
-            self.present_weakening_confirm_dialog(ctx, settings, prompt, focus_guard);
+            if let Some(guard) = status
+                .as_ref()
+                .and_then(|s| s.freeze_guard.weaken_blocked_by.as_ref())
+            {
+                self.sched_error.set(&weaken_blocked_message(guard));
+                return;
+            }
+            let now = deepwork_core::now();
+            let cd_until = status
+                .as_ref()
+                .map_or(0.0, |s| s.freeze_exit_cooldown_until);
+            let cd = freeze_cooldown_display(cd_until, now);
+            if cd.as_ref().is_some_and(|d| !d.ready) {
+                self.set_cooldown_until(cd_until, now);
+                return;
+            }
+            let imminent_note = status
+                .as_ref()
+                .is_some_and(|s| s.freeze_guard.imminent_cooldown_required)
+                && cd.is_none();
+            self.present_weakening_confirm_dialog(
+                ctx,
+                settings,
+                prompt,
+                imminent_note,
+                focus_guard,
+            );
         } else {
             self.commit_save(ctx, settings, focus_guard);
         }
@@ -472,9 +584,19 @@ impl ScheduleSection {
         ctx: &Rc<Ctx>,
         settings: Settings,
         prompt: WeakeningPromptCopy,
+        imminent_cooldown_note: bool,
         focus_guard: AsyncFocusGuard,
     ) {
-        let d = adw::AlertDialog::new(Some(prompt.heading), Some(prompt.body));
+        let body = if imminent_cooldown_note {
+            format!(
+                "{} Because a scheduled freeze starts soon, confirming starts a {}-second \
+                 cooldown before the change can take effect.",
+                prompt.body, EXIT_COOLDOWN_SECONDS as u64
+            )
+        } else {
+            prompt.body.to_string()
+        };
+        let d = adw::AlertDialog::new(Some(prompt.heading), Some(&body));
         d.add_response("cancel", "Keep Schedule");
         d.add_response("confirm", prompt.confirm_label);
         d.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
@@ -553,20 +675,56 @@ impl ScheduleSection {
         self.on_skip_clicked(ctx, &self.skip_btn);
     }
 
+    pub(super) fn prompt_resume_freeze_schedule(&self, ctx: &Rc<Ctx>) {
+        self.on_restore_clicked(ctx, &self.restore_btn);
+    }
+
     fn on_skip_clicked(&self, ctx: &Rc<Ctx>, btn: &gtk::Button) {
+        if self.skip_in_flight.get() {
+            return;
+        }
+        let status = ctx.store.status();
+        if let Some(guard) = status
+            .as_ref()
+            .and_then(|s| s.freeze_guard.skip_blocked_by.as_ref())
+        {
+            self.sched_error.set(&skip_blocked_message(guard));
+            return;
+        }
+        let now = deepwork_core::now();
+        let cd_until = status
+            .as_ref()
+            .map_or(0.0, |s| s.freeze_exit_cooldown_until);
+        let cd = freeze_cooldown_display(cd_until, now);
+        if cd.as_ref().is_some_and(|d| !d.ready) {
+            self.sched_error.clear();
+            self.set_cooldown_until(cd_until, now);
+            return;
+        }
         if !btn.is_sensitive() {
             return;
         }
         let focus_guard = AsyncFocusGuard::capture(btn);
         self.sched_error.clear();
 
-        let d = adw::AlertDialog::new(
-            Some("Skip the next scheduled freeze?"),
-            Some(
+        let imminent_note = status
+            .as_ref()
+            .is_some_and(|s| s.freeze_guard.imminent_cooldown_required)
+            && cd.is_none();
+        let body = if imminent_note {
+            format!(
                 "Your computer won't lock during the next scheduled freeze window. Later windows \
-                 will still run.",
-            ),
-        );
+                 will still run. Because a scheduled freeze starts soon, confirming starts a \
+                 {}-second cooldown before the skip can take effect.",
+                EXIT_COOLDOWN_SECONDS as u64
+            )
+        } else {
+            "Your computer won't lock during the next scheduled freeze window. Later windows \
+             will still run."
+                .to_string()
+        };
+
+        let d = adw::AlertDialog::new(Some("Skip the next scheduled freeze?"), Some(&body));
         d.add_response("cancel", "Keep Schedule");
         d.add_response("skip", "Skip Next Freeze");
         d.set_response_appearance("skip", adw::ResponseAppearance::Destructive);
@@ -583,6 +741,7 @@ impl ScheduleSection {
                     focus_guard.restore_or_fallback(&[section.sched_switch.upcast_ref()]);
                     return;
                 }
+                section.skip_in_flight.set(true);
                 btn.set_sensitive(false);
                 let (btn2, section2, ctx3, focus_guard) = (
                     btn.clone(),
@@ -593,7 +752,12 @@ impl ScheduleSection {
                 ctx2.store.run_and_refresh(
                     move |c| c.skip_next_freeze().map(|_| ()),
                     move |res| {
-                        btn2.set_sensitive(true);
+                        section2.skip_in_flight.set(false);
+                        let still_blocked = ctx3
+                            .store
+                            .status()
+                            .is_some_and(|s| s.freeze_guard.skip_blocked_by.is_some());
+                        btn2.set_sensitive(!still_blocked);
                         match res {
                             Ok(()) => {
                                 ctx3.announce(
@@ -608,6 +772,77 @@ impl ScheduleSection {
                         focus_guard.restore_or_fallback(&[section2.sched_switch.upcast_ref()]);
                     },
                 );
+            },
+        );
+    }
+
+    fn on_restore_clicked(&self, ctx: &Rc<Ctx>, btn: &gtk::Button) {
+        if self.restore_in_flight.get() {
+            return;
+        }
+        let Some(status) = ctx.store.status() else {
+            return;
+        };
+        let now = deepwork_core::now();
+        if status.freeze_skip_until <= now {
+            return;
+        }
+        let focus_guard = AsyncFocusGuard::capture(btn);
+        self.sched_error.clear();
+
+        if let Some((_, end)) = freeze_restore_window_at(
+            &status.settings,
+            status.freeze_skip_until,
+            now,
+            &current_zone(),
+        ) {
+            let prompt = restore_confirmation_copy(end);
+            let d = adw::AlertDialog::new(Some(prompt.heading), Some(&prompt.body));
+            d.add_response("cancel", "Cancel");
+            d.add_response("restore", prompt.confirm_label);
+            d.set_response_appearance("restore", adw::ResponseAppearance::Destructive);
+            d.set_default_response(Some("cancel"));
+            d.set_close_response("cancel");
+
+            let (ctx2, section, btn) = (ctx.clone(), self.clone(), btn.clone());
+            present_alert_dialog_with_focus(
+                &d,
+                &ctx.window,
+                &[self.sched_switch.upcast_ref()],
+                move |resp| {
+                    if resp == "restore" {
+                        section.commit_restore(&ctx2, &btn, focus_guard.clone());
+                    } else {
+                        focus_guard.restore_or_fallback(&[section.sched_switch.upcast_ref()]);
+                    }
+                },
+            );
+        } else {
+            self.commit_restore(ctx, btn, focus_guard);
+        }
+    }
+
+    fn commit_restore(&self, ctx: &Rc<Ctx>, btn: &gtk::Button, focus_guard: AsyncFocusGuard) {
+        self.restore_in_flight.set(true);
+        btn.set_sensitive(false);
+        let (btn2, section2, ctx2) = (btn.clone(), self.clone(), ctx.clone());
+        ctx.store.run_and_refresh(
+            move |c| c.resume_freeze_schedule(),
+            move |res| {
+                section2.restore_in_flight.set(false);
+                btn2.set_sensitive(true);
+                match res {
+                    Ok(()) => {
+                        ctx2.announce(
+                            "Scheduled freeze restored.",
+                            gtk::AccessibleAnnouncementPriority::Medium,
+                        );
+                    }
+                    Err(e) => {
+                        section2.show_cooldown_or_error(&ctx2, &e);
+                    }
+                }
+                focus_guard.restore_or_fallback(&[section2.sched_switch.upcast_ref()]);
             },
         );
     }
@@ -654,6 +889,11 @@ impl ScheduleSection {
         let (s, ctx2) = (self.clone(), ctx.clone());
         self.skip_btn.connect_clicked(move |btn| {
             s.on_skip_clicked(&ctx2, btn);
+        });
+
+        let (s, ctx3) = (self.clone(), ctx.clone());
+        self.restore_btn.connect_clicked(move |btn| {
+            s.on_restore_clicked(&ctx3, btn);
         });
     }
 }
