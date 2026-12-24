@@ -59,7 +59,11 @@ SolidCompression=no
 Compression=lzma2/max
 SolidCompression=yes
 #endif
-WizardStyle=modern
+; Light or dark, as Windows is set.
+WizardStyle=modern dynamic
+; Drawn from assets/setup.svg and assets/icon.svg.
+WizardImageFile=setup.png
+WizardSmallImageFile=setup-small.png
 SetupLogging=yes
 #ifdef Sign
 ; Sign the installer and the uninstaller (package-windows.ps1 defines the

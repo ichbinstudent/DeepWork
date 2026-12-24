@@ -3,6 +3,7 @@
 use std::io::{self, Write};
 
 use deepwork_core::import::{CompetitorSummary, competitor_summary_clauses, import_report_clauses};
+use deepwork_core::lists::TargetOs;
 use deepwork_core::model::{CustomList, LockKind};
 use deepwork_core::protocol::{
     BlockStatus, BrowserPolicyStatus, Event, ImportReport, NetStatus, StateRecoveryOutcome,
@@ -163,7 +164,7 @@ fn format_targets(b: &BlockStatus) -> String {
     let apps = match b.config.allowed_apps() {
         Some([]) => Some("all apps".to_string()),
         Some(allowed) => Some(format!("all apps but {}", allowed.len())),
-        None => count(b.config.effective_apps().len(), "app"),
+        None => count(b.config.counted_apps(TargetOs::current()).len(), "app"),
     };
     let targets: Vec<String> = [
         sites,
@@ -188,7 +189,7 @@ pub(crate) fn format_filter_lists(custom: &[CustomList]) -> Vec<String> {
         .map(|l| {
             let parts = [
                 count(l.websites.len(), "website"),
-                count(l.apps.len(), "app"),
+                count(l.counted_apps(TargetOs::current()).len(), "app"),
             ];
             let contents: Vec<String> = parts.into_iter().flatten().collect();
             (l.id.to_string(), l.name.to_string(), contents.join(", "))

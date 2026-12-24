@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use deepwork_core::lists::TargetOs;
 use deepwork_core::model::BlockConfig;
 use deepwork_core::protocol::{BlockStatus, Capabilities, CooldownPhase, Status};
 use deepwork_core::{format_clock, format_time};
@@ -314,13 +315,17 @@ pub(crate) fn compute_enforcing_counts(
 
     let apps: BTreeSet<String> = enforcing
         .iter()
-        .flat_map(|b| b.config.effective_apps())
+        .flat_map(|b| b.config.counted_apps(TargetOs::current()))
         .collect();
     let allow_app_lists: Vec<&[String]> = enforcing
         .iter()
         .filter_map(|b| b.config.allowed_apps())
         .collect();
-    let allowed_count = count_allowed_apps(&apps, &allow_app_lists);
+    let blocked_rules: BTreeSet<String> = enforcing
+        .iter()
+        .flat_map(|b| b.config.effective_apps())
+        .collect();
+    let allowed_count = count_allowed_apps(&blocked_rules, &allow_app_lists);
 
     EnforcingCounts {
         site_count: sites.len(),

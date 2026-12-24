@@ -47,6 +47,7 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
 - **`deepworkctl status` and `lists`** keep their columns lined up and leave out what a block doesn't
   use. Commands in hints can be pasted, also for blocks with spaces in their names. `status` shows how
   much of a usage limit is left.
+- **Windows installer**: It shows DeepWork's own pictures and is dark when Windows is.
 - **Block page**: "Hide countdown" replaces "Pause countdown", which sounded like it pauses the block.
 
 ### Fixed
@@ -77,6 +78,10 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
 - **Hardcore mode** also refuses GRE tunnels over IPv6.
 - **Missing icons on Debian and Ubuntu** when recommended packages aren't installed: the package now
   asks for the library that draws them.
+- **App counts** on blocks and lists covered all systems and counted an app twice when it goes by two
+  names. They now count the apps of this system, each once.
+- **Protected browsers on Windows**: The app always listed five browsers. It now names those that are
+  installed.
 - **Tray icon on Windows**: It opens the app again after the window was closed from outside, for
   example by *End task*.
 - **Window titles in Store apps** (Windows) are found, also in programs that run as administrator.

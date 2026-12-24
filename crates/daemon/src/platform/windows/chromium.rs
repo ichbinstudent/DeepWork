@@ -36,13 +36,82 @@ use crate::browser::{
 /// `FILETIME` tick and bypass tamper detection.
 const STAMP_SETTLE_WINDOW: Duration = Duration::from_millis(50);
 
-/// Policy keys of the Chromium-based browsers that support policies.
-pub const BROWSER_KEYS: &[&str] = &[
-    r"SOFTWARE\Policies\Google\Chrome",
-    r"SOFTWARE\Policies\Microsoft\Edge",
-    r"SOFTWARE\Policies\BraveSoftware\Brave",
-    r"SOFTWARE\Policies\Chromium",
+/// A Chromium-based browser that reads policies from the registry.
+pub struct Browser {
+    pub name: &'static str,
+    /// Its policy key, which all its release channels share.
+    pub key: &'static str,
+    /// Its programs, one per release channel, below `Program Files` or, when
+    /// a person installed it just for themselves, their `AppData\Local`.
+    pub programs: &'static [&'static str],
+}
+
+pub const BROWSERS: &[Browser] = &[
+    Browser {
+        name: "Chrome",
+        key: r"SOFTWARE\Policies\Google\Chrome",
+        programs: &[
+            r"Google\Chrome\Application\chrome.exe",
+            r"Google\Chrome Beta\Application\chrome.exe",
+            r"Google\Chrome Dev\Application\chrome.exe",
+            r"Google\Chrome SxS\Application\chrome.exe",
+        ],
+    },
+    Browser {
+        name: "Edge",
+        key: r"SOFTWARE\Policies\Microsoft\Edge",
+        programs: &[
+            r"Microsoft\Edge\Application\msedge.exe",
+            r"Microsoft\Edge Beta\Application\msedge.exe",
+            r"Microsoft\Edge Dev\Application\msedge.exe",
+            r"Microsoft\Edge SxS\Application\msedge.exe",
+        ],
+    },
+    Browser {
+        name: "Brave",
+        key: r"SOFTWARE\Policies\BraveSoftware\Brave",
+        programs: &[
+            r"BraveSoftware\Brave-Browser\Application\brave.exe",
+            r"BraveSoftware\Brave-Browser-Beta\Application\brave.exe",
+            r"BraveSoftware\Brave-Browser-Nightly\Application\brave.exe",
+        ],
+    },
+    Browser {
+        name: "Chromium",
+        key: r"SOFTWARE\Policies\Chromium",
+        programs: &[r"Chromium\Application\chrome.exe"],
+    },
 ];
+
+/// The folders programs are installed in, for everyone and per person.
+fn program_folders() -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .collect();
+    let people = std::env::var_os("PUBLIC")
+        .and_then(|public| PathBuf::from(public).parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Users"));
+    if let Ok(entries) = fs::read_dir(people) {
+        folders.extend(entries.flatten().map(|e| e.path().join(r"AppData\Local")));
+    }
+    folders
+}
+
+/// Names of the browsers of `keys` with a program in one of `folders`.
+fn installed_browsers(keys: &[String], folders: &[PathBuf]) -> Vec<String> {
+    BROWSERS
+        .iter()
+        .filter(|b| keys.iter().any(|k| k == b.key))
+        .filter(|b| {
+            folders
+                .iter()
+                .any(|f| b.programs.iter().any(|p| f.join(p).is_file()))
+        })
+        .map(|b| b.name.to_string())
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(not(test), allow(dead_code))] // `User` is for tests
@@ -185,24 +254,10 @@ impl PolicyStore for RegistryPolicies {
         Ok(())
     }
 
+    /// The policies are written for all of them, so that one that is installed
+    /// during a block is covered too. Only those that are there are listed.
     fn browser_names(&self) -> Vec<String> {
-        self.keys
-            .iter()
-            .map(|k| {
-                let lower = k.to_ascii_lowercase();
-                if lower.contains("chrome") {
-                    "Chrome".to_string()
-                } else if lower.contains("edge") {
-                    "Edge".to_string()
-                } else if lower.contains("brave") {
-                    "Brave".to_string()
-                } else if lower.contains("chromium") {
-                    "Chromium".to_string()
-                } else {
-                    k.rsplit('\\').next().unwrap_or(k).to_string()
-                }
-            })
-            .collect()
+        installed_browsers(&self.keys, &program_folders())
     }
 }
 

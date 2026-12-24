@@ -54,6 +54,9 @@ and the service refuses it.
   doesn't end a scheduled block that is running, but later scheduled times move with it.
 
 **Windows:**
+- Firefox only gets its policy when it's installed for all users in the usual folder
+  (`C:\Program Files\Mozilla Firefox`). Copies from the Microsoft Store or in other folders are covered
+  by the hosts file alone, so blocks that allow only some websites don't work in them.
 - The network protections and hardcore mode aren't available yet.
 - Windows Fast Startup (hybrid shutdown) preserves kernel session state across a normal *Shut down*,
   so unlocking an *Until restart* lock requires a full **Restart** (not *Shut down* followed by

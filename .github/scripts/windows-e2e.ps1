@@ -432,10 +432,10 @@ $appsExit = Start-BlockExit 'Apps'
 $testExit = Start-BlockExit 'Test'
 
 # The app, from the installed copy (MSYS2 isn't on the PATH here, so the
-# bundle must be complete). Render all three pages in one launch.
+# bundle must be complete). Render every page in one launch.
 $shots = Join-Path $env:RUNNER_TEMP 'shots'
 New-Item -ItemType Directory -Force $shots | Out-Null
-$pages = @('focus', 'blocks', 'settings')
+$pages = @('focus', 'freeze', 'stats', 'settings')
 foreach ($page in $pages) {
     Remove-Item (Join-Path $shots "$page.png") -Force -ErrorAction SilentlyContinue
 }

@@ -801,3 +801,28 @@ fn removed_policy_names_collects_stale_cached_and_backup_keys() {
         BTreeSet::from(["StaleCachedOnly".to_string()])
     );
 }
+
+#[test]
+fn only_installed_browsers_are_listed() {
+    let dir = std::env::temp_dir().join(format!("dw-installed-browsers-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let for_everyone = dir.join("Program Files (x86)");
+    let for_one_person = dir.join(r"Users\kim\AppData\Local");
+    let put = |folder: &std::path::Path, program: &str| {
+        let file = folder.join(program);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "").unwrap();
+    };
+    let folders = [for_everyone.clone(), for_one_person.clone()];
+    let keys: Vec<String> = BROWSERS.iter().map(|b| b.key.to_string()).collect();
+    assert!(installed_browsers(&keys, &folders).is_empty());
+
+    put(&for_everyone, r"Microsoft\Edge\Application\msedge.exe");
+    put(&for_one_person, r"Google\Chrome SxS\Application\chrome.exe");
+    // A folder that an uninstalled browser left behind.
+    fs::create_dir_all(for_everyone.join(r"BraveSoftware\Brave-Browser\Application")).unwrap();
+    assert_eq!(installed_browsers(&keys, &folders), ["Chrome", "Edge"]);
+    assert_eq!(installed_browsers(&keys[1..], &folders), ["Edge"]);
+
+    let _ = fs::remove_dir_all(&dir);
+}

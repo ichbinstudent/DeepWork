@@ -65,9 +65,9 @@ pub fn platform(opts: &Options) -> Platform {
             chromium_store: (!opts.sandbox).then(|| {
                 Box::new(chromium::RegistryPolicies::new(
                     chromium::Hive::Machine,
-                    chromium::BROWSER_KEYS
+                    chromium::BROWSERS
                         .iter()
-                        .map(|k| k.to_string())
+                        .map(|b| b.key.to_string())
                         .collect(),
                     opts.state_dir.join("chromium-registry.orig.json"),
                 )) as Box<dyn PolicyStore>
@@ -153,10 +153,9 @@ fn log_to_file(path: &Path) {
     let _ = acl::make_private(path);
     // SAFETY: the handle is handed over to the process for good.
     unsafe { SetStdHandle(STD_ERROR_HANDLE, file.into_raw_handle()) };
-    eprintln!(
-        "--- service started (Unix time {:.0})",
-        deepwork_core::now()
-    );
+    let started =
+        deepwork_core::model::format_local_timestamp(deepwork_core::now(), "%Y-%m-%d %H:%M:%S %z");
+    eprintln!("--- service started {started}");
 }
 
 #[cfg(test)]

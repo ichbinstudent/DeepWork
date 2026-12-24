@@ -58,7 +58,7 @@ pub trait PolicyStore: Send {
         exceptions: &[String],
     ) -> std::io::Result<()>;
 
-    /// Human-readable names of browsers managed by this policy store.
+    /// Names of the installed browsers that read their policies here.
     fn browser_names(&self) -> Vec<String> {
         Vec::new()
     }
@@ -1040,8 +1040,8 @@ impl Policies {
         let Some(store) = &self.layout.chromium_store else {
             return outcome;
         };
-        outcome.detected = true;
         let names = store.browser_names();
+        outcome.detected = !names.is_empty();
         let store_err = store.apply(domains, allowed, exceptions).err();
         if let Some(e) = &store_err {
             outcome.errors.push(format!("chromium policy store: {e}"));

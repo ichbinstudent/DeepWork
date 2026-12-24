@@ -434,6 +434,36 @@ impl BlockConfig {
             .collect()
     }
 
+    /// The apps of [`BlockConfig::effective_apps`] as people count them: an
+    /// app that needs several rules is one app, and apps of filter lists that
+    /// don't exist on `os` are left out.
+    pub fn counted_apps(&self, os: crate::lists::TargetOs) -> BTreeSet<String> {
+        let lists = self.effective_lists();
+        let mut counted: BTreeSet<String> = lists
+            .iter()
+            .flat_map(|l| l.counted_apps(os))
+            .map(str::to_lowercase)
+            .collect();
+        if self.app_mode == AppMode::Block {
+            let in_lists: BTreeSet<String> = lists
+                .iter()
+                .flat_map(|l| l.apps_for(os))
+                .map(|a| a.rule.to_lowercase())
+                .collect();
+            let own = self.apps.iter().map(|a| a.to_lowercase());
+            counted.extend(own.filter(|a| !in_lists.contains(a)));
+        }
+        counted
+    }
+
+    /// How many websites and apps this block covers on this computer.
+    pub fn counts(&self, custom_lists: &[CustomList]) -> (usize, usize) {
+        (
+            self.effective_websites_with(custom_lists).len(),
+            self.counted_apps(crate::lists::TargetOs::current()).len(),
+        )
+    }
+
     /// With [`AppMode::Allow`], the rules of the only apps that may run
     /// (apps of [`BlockConfig::effective_apps`] are closed all the same).
     pub fn allowed_apps(&self) -> Option<&[String]> {

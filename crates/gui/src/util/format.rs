@@ -126,11 +126,7 @@ pub fn list_summary_for(l: &FilterList, os: TargetOs) -> String {
     if !l.websites.is_empty() {
         parts.push(plural(l.websites.len(), "website", "websites"));
     }
-    let app_count = l
-        .apps_for(os)
-        .map(|a| a.label.unwrap_or(a.rule))
-        .collect::<std::collections::BTreeSet<_>>()
-        .len();
+    let app_count = l.counted_apps(os).len();
     if app_count > 0 {
         parts.push(plural(app_count, "app", "apps"));
     }
@@ -163,7 +159,10 @@ pub fn block_summary(cfg: &BlockConfig) -> String {
     if !cfg.lists.is_empty() {
         parts.push(plural(cfg.lists.len(), "list", "lists"));
     }
-    let (sites, apps) = (cfg.effective_websites().len(), cfg.effective_apps().len());
+    let (sites, apps) = (
+        cfg.effective_websites().len(),
+        cfg.counted_apps(TargetOs::current()).len(),
+    );
     match cfg.allowed_websites() {
         Some(allowed) => parts.push(all_websites_but(allowed.len())),
         None if sites > 0 => parts.push(plural(sites, "website", "websites")),

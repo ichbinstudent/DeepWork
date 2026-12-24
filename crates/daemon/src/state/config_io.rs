@@ -688,15 +688,7 @@ impl Daemon {
             .p
             .blocks
             .iter()
-            .map(|b| {
-                (
-                    b.id.clone(),
-                    (
-                        b.config.effective_websites_with(&self.p.custom_lists).len(),
-                        b.config.effective_apps().len(),
-                    ),
-                )
-            })
+            .map(|b| (b.id.clone(), b.config.counts(&self.p.custom_lists)))
             .collect();
         self.compiled_schedules = self
             .p

@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
+use deepwork_core::lists::TargetOs;
 use deepwork_core::model::{BlockConfig, LockKind};
 use deepwork_core::protocol::Capabilities;
 
@@ -76,7 +77,7 @@ impl StarterTemplate {
             0
         };
         let apps = if caps.apps {
-            cfg.effective_apps().len()
+            cfg.counted_apps(TargetOs::current()).len()
         } else {
             0
         };
