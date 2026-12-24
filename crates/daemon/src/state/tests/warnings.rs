@@ -418,3 +418,158 @@ fn pomodoro_long_break_emits_break_end_warnings_at_long_break_end() {
     assert_eq!(w1.len(), 2);
     assert!(w1[1].body.contains("1 minute"));
 }
+
+#[test]
+fn tick_emits_scheduled_freeze_warning_once_per_lead_time() {
+    let start = T + 600.0;
+    let local_mow = deepwork_core::model::minute_of_week(start) as u32;
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    let settings = Settings {
+        freeze_schedule: vec![[local_mow, local_mow + 60]],
+        freeze_schedule_enabled: true,
+        ..d.p.settings.clone()
+    };
+    assert!(
+        d.handle(Request::SetSettings { settings }, start - 600.0)
+            .ok
+    );
+
+    // 10 minutes before freeze -> no warning.
+    d.tick(start - 600.0, 1.0, 1.0);
+    assert!(warning_events(&d).is_empty());
+
+    // 5 minutes before freeze -> 5-minute freeze warning fires once.
+    d.tick(start - 300.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 1);
+    assert_eq!(warning_events(&d)[0].title, "Freeze starts soon");
+    assert_eq!(
+        warning_events(&d)[0].body,
+        "Screen locks in 5 minutes. Save your work."
+    );
+
+    // Subsequent ticks within the 5-minute window do not duplicate.
+    d.tick(start - 299.0, 1.0, 1.0);
+    d.tick(start - 250.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 1);
+
+    // 1 minute before freeze -> 1-minute freeze warning fires once.
+    d.tick(start - 60.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 2);
+    assert_eq!(warning_events(&d)[1].title, "Freeze starts soon");
+    assert_eq!(
+        warning_events(&d)[1].body,
+        "Screen locks in 1 minute. Save your work."
+    );
+    d.tick(start - 59.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 2);
+
+    // At freeze start -> frozen begins, no extra warning.
+    let plan = d.tick(start, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 2);
+    assert!(plan.frozen);
+}
+
+#[test]
+fn clock_jump_suppresses_scheduled_freeze_warning_without_re_emitting() {
+    let start = T + 1800.0;
+    let local_mow = deepwork_core::model::minute_of_week(start) as u32;
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    let settings = Settings {
+        freeze_schedule: vec![[local_mow, local_mow + 60]],
+        freeze_schedule_enabled: true,
+        ..d.p.settings.clone()
+    };
+    assert!(
+        d.handle(Request::SetSettings { settings }, start - 600.0)
+            .ok
+    );
+
+    d.tick(start - 600.0, 1.0, 1.0);
+    assert!(warning_events(&d).is_empty());
+
+    // Jump forward 330s into remaining = 270s (inside 5-minute freeze window).
+    d.tick(start - 270.0, 330.0, 1.0);
+    assert!(warning_events(&d).is_empty());
+    // Next normal tick must also not emit the suppressed 5-minute freeze warning.
+    d.tick(start - 269.0, 1.0, 1.0);
+    assert!(warning_events(&d).is_empty());
+
+    // Naturally crossing the 1-minute lead time still emits the 1-minute freeze warning.
+    d.tick(start - 60.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 1);
+    assert_eq!(warning_events(&d)[0].title, "Freeze starts soon");
+    assert!(warning_events(&d)[0].body.contains("1 minute"));
+}
+
+#[test]
+fn pause_extending_past_active_window_warns_only_for_unpaused_next_schedule() {
+    let start = T + 600.0;
+    let local_mow = deepwork_core::model::minute_of_week(start) as u32;
+    // Window 1: [start, start + 10m], Window 2: [start + 13m, start + 43m].
+    let schedule = vec![
+        [local_mow, local_mow + 10],
+        [local_mow + 13, local_mow + 43],
+    ];
+    let window2_start = start + 13.0 * 60.0;
+
+    // Case 1: Pause extends past window 1 end (start + 10m) but ends before window 2 start.
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "SplitSched".into(),
+            websites: vec!["reddit.com".into()],
+            schedule: schedule.clone(),
+            schedule_enabled: true,
+            allowance_minutes: 30,
+            ..Default::default()
+        },
+        None,
+    );
+    // Enter window 1, then take a 5-minute break at start + 7m -> pause_until = start + 12m.
+    d.tick(start + 7.0 * 60.0, 1.0, 1.0);
+    assert!(
+        d.handle(Request::TakeBreak { id, minutes: 5 }, start + 7.0 * 60.0,)
+            .ok
+    );
+    // At start + 8m (still inside window 1, 5 minutes before window 2 start):
+    // must emit a Schedule warning for window 2, not a BreakEnd warning.
+    d.tick(window2_start - 300.0, 1.0, 1.0);
+    let w = warning_events(&d);
+    assert_eq!(w.len(), 1);
+    assert_eq!(w[0].title, "SplitSched starts soon");
+    assert!(w[0].body.contains("5 minutes"));
+
+    // Case 2: Pause extends past window 2 start as well -> next schedule is covered, no warning.
+    let (mut d2, id2) = daemon_with(
+        BlockConfig {
+            name: "CoveredSched".into(),
+            websites: vec!["reddit.com".into()],
+            schedule,
+            schedule_enabled: true,
+            allowance_minutes: 30,
+            ..Default::default()
+        },
+        None,
+    );
+    // Enter window 1, then take a 10-minute break at start + 7m -> pause_until = start + 17m.
+    d2.tick(start + 7.0 * 60.0, 1.0, 1.0);
+    assert!(
+        d2.handle(
+            Request::TakeBreak {
+                id: id2,
+                minutes: 10,
+            },
+            start + 7.0 * 60.0,
+        )
+        .ok
+    );
+    d2.tick(window2_start - 300.0, 1.0, 1.0);
+    assert!(warning_events(&d2).is_empty());
+}
