@@ -34,22 +34,24 @@ fn each_browser_gets_its_own_folder() {
         present_dialog_with_focus(&dialog, &ctx.window, Some(&first));
         pump_events();
         assert_controls_exposed(dialog.upcast_ref());
-        let shown = |title: &str| {
-            let row: adw::ActionRow = dialog.titled(title);
-            row.subtitle().unwrap().to_string()
-        };
         let folder = Path::new("/x & y");
-        assert_eq!(
-            shown("3. Choose “Load unpacked” and select this folder"),
-            folder.join("browser-extension").to_string_lossy()
-        );
-        let file = folder
-            .join("browser-extension-firefox")
-            .join("manifest.json");
-        assert_eq!(
-            shown("2. Choose “Load Temporary Add-on” and select this file"),
-            file.to_string_lossy()
-        );
+        for (title, path) in [
+            (
+                "3. Choose “Load unpacked” and select this folder",
+                folder.join("browser-extension"),
+            ),
+            (
+                "2. Choose “Load Temporary Add-on” and select this file",
+                folder
+                    .join("browser-extension-firefox")
+                    .join("manifest.json"),
+            ),
+        ] {
+            // The row's own subtitle has markup or not, depending on libadwaita.
+            let row: adw::ActionRow = dialog.titled(title);
+            let path = path.to_string_lossy();
+            assert!(row.has(|l: &gtk::Label| l.text() == *path), "{path}");
+        }
         first.emit_clicked();
         assert_eq!(first.label().unwrap(), "Copied");
     });
