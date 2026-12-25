@@ -151,7 +151,7 @@ fn schedule_paused_pill_and_idle_summary() {
     assert_eq!(schedule_paused_pill_text(&b, now), None);
 
     b.schedule_paused_until = now + 7200.0;
-    b.next_sched_start = Some(now + 10_800.0);
+    b.next_weekly_start = Some(now + 10_800.0);
     let pill_text = schedule_paused_pill_text(&b, now).expect("paused pill");
     assert!(pill_text.starts_with("Paused until "), "got: {pill_text}");
 
@@ -313,4 +313,96 @@ fn live_line_transitions_cooldown_to_claimable_at_zero_before_poll() {
     // Explicit daemon-reported claim window takes precedence.
     b.cooldown_claim_until = expired + 120.0;
     assert!(live_line(&b, expired).contains("· confirm unlock within 02:00"));
+}
+
+#[test]
+fn idle_block_summary_and_live_line_summarize_queued_sessions() {
+    let now = 1_800_000_000.0;
+    let s1 = now + 3600.0;
+    let e1 = s1 + 5400.0; // 1h 30m
+    let s2 = now + 10_800.0;
+    let e2 = s2 + 1800.0; // 30m
+    let s3 = now + 18_000.0;
+    let e3 = s3 + 3600.0; // 1h
+
+    let mut b = BlockStatus {
+        config: BlockConfig {
+            name: "Deep Work".into(),
+            websites: vec!["reddit.com".into()],
+            ..Default::default()
+        },
+        active: false,
+        window_end: Some(now + 1800.0),
+        ..Default::default()
+    };
+
+    // 0 queued sessions: neither idle_block_summary nor live_line mentions Scheduled.
+    assert!(!idle_block_summary(&b, now).contains("Scheduled:"));
+    b.active = true;
+    assert!(!live_line(&b, now).contains("Scheduled:"));
+
+    // 1 queued session: shows start time and duration without "+N more".
+    b.upcoming_sessions = vec![[s1, e1]];
+    let expected_single = format!("Scheduled: {} (1h 30m)", format_time(s1));
+    b.active = false;
+    assert!(
+        idle_block_summary(&b, now).contains(&expected_single),
+        "idle summary: {}",
+        idle_block_summary(&b, now)
+    );
+    b.active = true;
+    assert!(
+        live_line(&b, now).contains(&expected_single),
+        "active live_line: {}",
+        live_line(&b, now)
+    );
+
+    // Multiple queued sessions: shows next start time, duration, and "+N more".
+    b.upcoming_sessions = vec![[s1, e1], [s2, e2], [s3, e3]];
+    let expected_multi = format!("Scheduled: {} (1h 30m, +2 more)", format_time(s1));
+    b.active = false;
+    assert!(
+        idle_block_summary(&b, now).contains(&expected_multi),
+        "idle summary: {}",
+        idle_block_summary(&b, now)
+    );
+    b.active = true;
+    assert!(
+        live_line(&b, now).contains(&expected_multi),
+        "active live_line: {}",
+        live_line(&b, now)
+    );
+
+    // Active block on a break also preserves queued session summary.
+    b.paused = true;
+    b.pause_until = now + 300.0;
+    let break_line = live_line(&b, now);
+    assert!(break_line.starts_with("On a break · back in 05:00"));
+    assert!(
+        break_line.contains(&expected_multi),
+        "break live_line: {break_line}"
+    );
+}
+
+#[test]
+fn short_duration_leaves_out_zero_units() {
+    let short = |secs: f64| short_duration(secs);
+    assert_eq!(short(0.0), "0m");
+    assert_eq!(short(59.0), "0m");
+    assert_eq!(short(45.0 * 60.0), "45m");
+    assert_eq!(short(3600.0), "1h");
+    assert_eq!(short(3900.0), "1h 5m");
+    assert_eq!(short(2.0 * 86_400.0), "2d");
+    assert_eq!(short(2.0 * 86_400.0 + 3.0 * 3600.0), "2d 3h");
+}
+
+#[test]
+fn focus_total_counts_in_hours() {
+    assert_eq!(focus_total(-5.0), "0m");
+    assert_eq!(focus_total(59.0), "0m");
+    assert_eq!(focus_total(45.0 * 60.0), "45m");
+    assert_eq!(focus_total(3600.0), "1h");
+    assert_eq!(focus_total(3900.0), "1h 5m");
+    // Two weeks of work are "28h 10m", not "1d 4h".
+    assert_eq!(focus_total(28.0 * 3600.0 + 600.0), "28h 10m");
 }

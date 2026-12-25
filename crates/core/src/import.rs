@@ -202,8 +202,8 @@ pub fn import_report_clauses(report: &ImportReport) -> Vec<String> {
     }
     if report.stats_days_merged > 0 {
         parts.push(format!(
-            "{} merged",
-            plural_word(report.stats_days_merged, "stats day", "stats days")
+            "{} of statistics merged",
+            plural_word(report.stats_days_merged, "day", "days")
         ));
     }
     parts
@@ -260,8 +260,8 @@ pub fn competitor_summary_clauses(
     if summary.imported_usage_limits > 0 {
         parts.push(plural_word(
             summary.imported_usage_limits,
-            "daily limit",
-            "daily limits",
+            "usage limit",
+            "usage limits",
         ));
     }
     if parts.is_empty() {

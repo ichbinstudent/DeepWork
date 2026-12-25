@@ -109,6 +109,7 @@ impl Daemon {
         let jump = ClockJump {
             now,
             real_now,
+            ended: real_now.min(now),
             skew,
             real_now_mow: minute_of_week(real_now),
             old_key: today_key(real_now),
@@ -123,7 +124,7 @@ impl Daemon {
         }
         let active_scheduled_freeze_rem =
             self.scheduled_freeze_remaining(real_now, jump.real_now_mow);
-        self.shift_daemon_timers_for_clock_jump(real_now, skew);
+        self.shift_daemon_timers_for_clock_jump(jump.ended, skew);
         self.preserve_scheduled_freeze(now, active_scheduled_freeze_rem);
         self.runtime_dirty = true;
         if config_changed {
@@ -154,12 +155,12 @@ impl Daemon {
         true
     }
 
-    fn shift_daemon_timers_for_clock_jump(&mut self, real_now: f64, skew: f64) {
+    fn shift_daemon_timers_for_clock_jump(&mut self, ended: f64, skew: f64) {
         for (_, next) in self.p.guesses.values_mut() {
-            shift_if_after(next, real_now, skew);
+            shift_if_after(next, ended, skew);
         }
         for (_, next) in self.random_backoff.values_mut() {
-            shift_if_after(next, real_now, skew);
+            shift_if_after(next, ended, skew);
         }
         for c in self.challenges.values_mut() {
             c.issued_at += skew;
@@ -170,12 +171,17 @@ impl Daemon {
                 *ts += skew;
             }
         }
-        shift_if_after(&mut self.p.frozen_until, real_now, skew);
-        shift_if_after(&mut self.p.freeze_skip_until, real_now, skew);
+        shift_if_after(&mut self.p.frozen_until, ended, skew);
+        shift_if_after(&mut self.p.freeze_skip_until, ended, skew);
         if self.p.freeze_exit_cooldown_until > 0.0
-            && self.p.freeze_exit_cooldown_until + EXIT_COOLDOWN_GRACE > real_now
+            && self.p.freeze_exit_cooldown_until + EXIT_COOLDOWN_GRACE > ended
         {
             self.p.freeze_exit_cooldown_until += skew;
+        }
+        // Sessions in the history that are still running keep their length.
+        for rec in self.sessions.iter_mut().filter(|s| s.end_ts.is_none()) {
+            rec.start_ts += skew;
+            self.sessions_dirty = true;
         }
         // How long hardcore mode has been on stays the same.
         for t in [&mut self.p.hardcore_since, &mut self.p.hardcore_last] {
@@ -330,12 +336,17 @@ impl Daemon {
 struct ClockJump {
     now: f64,
     real_now: f64,
+    /// Timers up to here had ended and stay so: on the old clock and, if it
+    /// went back, on the new one as well.
+    ended: f64,
     skew: f64,
     real_now_mow: f64,
     old_key: String,
     new_key: String,
 }
 
+/// Moves a timer along with the clock. After a jump back, timers that ended
+/// lately have to move too: they'd lie in the future and start over.
 fn shift_if_after(ts: &mut f64, cutoff: f64, skew: f64) {
     if *ts > cutoff {
         *ts += skew;
@@ -396,7 +407,7 @@ pub(super) fn preserve_scheduled_window(
     true
 }
 
-fn shift_block_runtime_timers(rt: &mut BlockRuntime, real_now: f64, skew: f64) {
+fn shift_block_runtime_timers(rt: &mut BlockRuntime, ended: f64, skew: f64) {
     let BlockRuntime {
         session_start,
         session_until,
@@ -422,22 +433,28 @@ fn shift_block_runtime_timers(rt: &mut BlockRuntime, real_now: f64, skew: f64) {
         usage_used: _,
     } = rt;
 
+    // A running block keeps the time it has been on, and with it the rhythm of
+    // focus and breaks.
+    for ts in [session_start, cycle_start] {
+        if *ts > 0.0 {
+            *ts += skew;
+        }
+    }
+
     for ts in [
         session_until,
-        session_start,
         skip_until,
         schedule_paused_until,
-        cycle_start,
         pause_until,
         break_cooldown_until,
         session_unlocked_until,
         settings_unlocked_until,
         undo_grace_until,
     ] {
-        shift_if_after(ts, real_now, skew);
+        shift_if_after(ts, ended, skew);
     }
 
-    if *cooldown_unlock_at > 0.0 && *cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW > real_now {
+    if *cooldown_unlock_at > 0.0 && *cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW > ended {
         if *cooldown_unlock_first_ready_at <= 0.0 {
             *cooldown_unlock_first_ready_at = *cooldown_unlock_at;
         }
@@ -446,7 +463,7 @@ fn shift_block_runtime_timers(rt: &mut BlockRuntime, real_now: f64, skew: f64) {
     }
 
     for cd in exit_cooldowns.values_mut() {
-        if cd.until > 0.0 && cd.until + EXIT_COOLDOWN_GRACE > real_now {
+        if cd.until > 0.0 && cd.until + EXIT_COOLDOWN_GRACE > ended {
             cd.until += skew;
             if cd.first_ready_at > 0.0 {
                 cd.first_ready_at += skew;
@@ -457,17 +474,17 @@ fn shift_block_runtime_timers(rt: &mut BlockRuntime, real_now: f64, skew: f64) {
 
 pub(super) fn shift_block_config_timers(
     config: &mut Arc<BlockConfig>,
-    real_now: f64,
+    ended: f64,
     skew: f64,
 ) -> bool {
     let mut config_changed = false;
-    if config.protect_until > real_now {
+    if config.protect_until > ended {
         Arc::make_mut(config).protect_until += skew;
         config_changed = true;
     }
-    if config.one_off_sessions.iter().any(|s| s[1] > real_now) {
+    if config.one_off_sessions.iter().any(|s| s[1] > ended) {
         for s in &mut Arc::make_mut(config).one_off_sessions {
-            if s[1] > real_now {
+            if s[1] > ended {
                 s[0] += skew;
                 s[1] += skew;
             }
@@ -489,8 +506,8 @@ fn shift_block_for_clock_jump(
         Some(compiled) => b.sched_window_at(jump.real_now, compiled, jump.real_now_mow),
         None => b.sched_window(jump.real_now),
     };
-    shift_block_runtime_timers(&mut b.rt, jump.real_now, jump.skew);
-    let config_changed = shift_block_config_timers(&mut b.config, jump.real_now, jump.skew);
+    shift_block_runtime_timers(&mut b.rt, jump.ended, jump.skew);
+    let config_changed = shift_block_config_timers(&mut b.config, jump.ended, jump.skew);
     let preserved = window.and_then(|(start, end)| {
         let remaining = end - jump.real_now;
         (remaining > 0.0).then_some((jump.now - (jump.real_now - start), jump.now + remaining))

@@ -1,5 +1,5 @@
-//! "Activity & usage metering" preference section: OS idle pause and
-//! foreground-only app usage metering.
+//! "Activity and focus tracking" preference section: OS idle pause and
+//! active-window app usage tracking.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -29,19 +29,18 @@ pub(super) struct ActivitySection {
 impl ActivitySection {
     pub(super) fn new(ctx: &Rc<Ctx>) -> Self {
         let group = adw::PreferencesGroup::builder()
-            .title("Activity &amp; usage metering")
+            .title("Activity and focus tracking")
             .description(
-                "Controls how focus statistics and daily usage limits pause when you step away \
-                 or switch windows.",
+                "When statistics and usage limits stop counting, and what counts as a streak.",
             )
             .build();
-        let idle_timeout = adw::SpinRow::with_range(0.0, f64::from(MAX_IDLE_TIMEOUT_MINUTES), 1.0);
+        let idle_timeout = crate::util::number_row(0.0, f64::from(MAX_IDLE_TIMEOUT_MINUTES), 1.0);
         idle_timeout.set_title("Pause when idle (minutes)");
         idle_timeout.set_numeric(true);
         let foreground_apps = adw::SwitchRow::builder()
-            .title("Meter foreground apps only")
+            .title("Count active window only")
             .build();
-        let streak_goal = adw::SpinRow::with_range(
+        let streak_goal = crate::util::number_row(
             f64::from(MIN_STREAK_GOAL_MINUTES),
             f64::from(MAX_STREAK_GOAL_MINUTES),
             1.0,

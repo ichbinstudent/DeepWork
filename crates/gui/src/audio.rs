@@ -43,7 +43,7 @@ impl ChimeKind {
             "block_ended" => Some(Self::BlockEnded),
             "break_started" => Some(Self::BreakStarted),
             "break_ended" => Some(Self::BreakEnded),
-            "block_warning" => Some(Self::BlockWarning),
+            "block_warning" | "freeze_warning" => Some(Self::BlockWarning),
             _ => None,
         }
     }

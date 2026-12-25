@@ -127,6 +127,12 @@ pub(super) fn browser_policy_banner(bp: &BrowserPolicyStatus) -> Option<BrowserP
             alert_state: "browser_policy:firefox_restart_required".to_string(),
             priority: gtk::AccessibleAnnouncementPriority::High,
         })
+    } else if bp.firefox_restart_to_unblock {
+        Some(BrowserPolicyBanner {
+            title: "Restart Firefox to open the websites that were blocked.".to_string(),
+            alert_state: "browser_policy:firefox_restart_to_unblock".to_string(),
+            priority: gtk::AccessibleAnnouncementPriority::Medium,
+        })
     } else if has_truncation {
         Some(BrowserPolicyBanner {
             title: "Some domains exceed the 1,000-entry browser policy limit.".to_string(),
@@ -189,7 +195,7 @@ impl ShellBanners {
             .build();
         let ctx_settings = ctx.clone();
         browser_policy.connect_button_clicked(move |_| {
-            ctx_settings.go("settings");
+            ctx_settings.go_settings_tab("protection");
         });
 
         Self {

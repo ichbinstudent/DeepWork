@@ -59,7 +59,11 @@ SolidCompression=no
 Compression=lzma2/max
 SolidCompression=yes
 #endif
-WizardStyle=modern
+; Light or dark, as Windows is set.
+WizardStyle=modern dynamic
+; Drawn from assets/setup.svg and assets/icon.svg.
+WizardImageFile=setup.png
+WizardSmallImageFile=setup-small.png
 SetupLogging=yes
 #ifdef Sign
 ; Sign the installer and the uninstaller (package-windows.ps1 defines the
@@ -145,12 +149,37 @@ begin
   Result := Sys('cmd.exe', '/c tasklist /FI "IMAGENAME eq deepwork-daemon.exe" /NH | find /I "deepwork-daemon.exe"') = 0;
 end;
 
+function AppRunning: Boolean;
+begin
+  Result := Sys('cmd.exe', '/c tasklist /FI "IMAGENAME eq deepwork.exe" /NH | find /I "deepwork.exe"') = 0;
+end;
+
+{ Ask the app to quit (QUIT in crates/gui/src/platform/windows/tray.rs), so
+  that it turns notifications back on if a block had them off. Versions
+  before 0.5 ignore this and are ended by StopDeepWork. }
+procedure QuitApp;
+var
+  Tray: HWND;
+  I: Integer;
+begin
+  Tray := FindWindowByClassName('DeepWorkTray');
+  if Tray = 0 then
+    Exit;
+  PostMessage(Tray, $8003, 0, 0);
+  for I := 1 to 10 do begin
+    if not AppRunning then
+      Break;
+    Sleep(200);
+  end;
+end;
+
 { Stop the service (without it being restarted), the app and versions that
   ran the service from a scheduled task. }
 procedure StopDeepWork;
 var
   I: Integer;
 begin
+  QuitApp;
   if ServiceExists then begin
     Sys('sc.exe', 'failure ' + ServiceName + ' reset= 0 actions= ""');
     Sys('sc.exe', 'stop ' + ServiceName);
@@ -276,6 +305,7 @@ procedure StartService;
 var
   App, Daemon, Sid: String;
   I: Integer;
+  Running: Boolean;
 begin
   App := ExpandConstant('{app}');
   Daemon := App + '\deepwork-daemon.exe';
@@ -293,12 +323,18 @@ begin
   Sys('sc.exe', 'failure ' + ServiceName + ' reset= 86400 actions= restart/1000/restart/5000/restart/10000');
   Sys('sc.exe', 'failureflag ' + ServiceName + ' 1');
   Sys('sc.exe', 'start ' + ServiceName);
-  for I := 1 to 20 do begin
-    if Run(App + '\deepworkctl.exe', 'status') = 0 then
+  Running := False;
+  for I := 1 to 40 do begin
+    Running := Run(App + '\deepworkctl.exe', 'status') = 0;
+    if Running then
       Break;
     Sleep(250);
   end;
   AddToPath(App);
+  if not Running then
+    SuppressibleMsgBox('DeepWork is installed, but its service did not start, so nothing is blocked yet. '
+      + 'Restart the computer. If DeepWork still says that the service is not running, install it again.',
+      mbError, MB_OK, IDOK);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -322,20 +358,25 @@ end;
 
 function InitializeUninstall: Boolean;
 var
-  Code: Integer;
+  Code, I: Integer;
 begin
   Code := Run(ExpandConstant('{app}\deepworkctl.exe'), 'locked');
-  if Code = 1 then begin
-    Result := True;
-  end else if Code = 0 then begin
+  if (Code <> 0) and (Code <> 1) and ServiceExists then begin
+    { The service may have been stopped: start it and ask again. }
+    Sys('sc.exe', 'start ' + ServiceName);
+    for I := 1 to 10 do begin
+      Code := Run(ExpandConstant('{app}\deepworkctl.exe'), 'locked');
+      if (Code = 0) or (Code = 1) then
+        Break;
+      Sleep(1000);
+    end;
+  end;
+  { If the service still doesn't answer, "deepwork-daemon --cleanup" looks at
+    the saved blocks (CurUninstallStepChanged): it refuses while a lock is on. }
+  Result := Code <> 0;
+  if not Result then
     SuppressibleMsgBox('A block is locked, or the computer is frozen. DeepWork can be uninstalled once it has ended.',
       mbError, MB_OK, IDOK);
-    Result := False;
-  end else begin
-    SuppressibleMsgBox('Cannot reach the DeepWork service to verify lock state. Start the DeepWork service and try again.',
-      mbError, MB_OK, IDOK);
-    Result := False;
-  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -357,6 +398,9 @@ begin
       Abort;
     end;
     Sys('sc.exe', 'delete ' + ServiceName);
+    { How the service recognises a restart (volatile_boot_id_in in
+      crates/daemon/src/platform/windows/session.rs). }
+    RegDeleteKeyIncludingSubkeys(HKLM64, 'Software\DeepWork');
     RemoveFromPath(App);
   end;
   if CurUninstallStep = usPostUninstall then begin

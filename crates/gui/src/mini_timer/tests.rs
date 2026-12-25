@@ -40,6 +40,7 @@ fn make_status(blocks: Vec<BlockStatus>) -> Status {
         frozen_until: 0.0,
         freeze_skip_until: 0.0,
         freeze_exit_cooldown_until: 0.0,
+        freeze_guard: Default::default(),
         blocks,
         settings: Default::default(),
         net: NetStatus::default(),
@@ -90,6 +91,9 @@ fn focus_single_and_multi_block_states() {
     assert_eq!(single.phase_label, "Focus");
     assert_eq!(single.phase_css_class, "active");
     assert_eq!(single.title, "Deep Work");
+    assert_eq!(single.primary_block_name.as_deref(), Some("Deep Work"));
+    assert_eq!(single.overflow_count, 0);
+    assert_eq!(single.overflow_tooltip, None);
     assert_eq!(single.countdown, "25:00");
     assert!(single.is_active);
     assert!(single.can_add_time);
@@ -108,13 +112,134 @@ fn focus_single_and_multi_block_states() {
     let multi = derive_mini_timer_state(Some(&make_status(vec![b1, b2])), 0.0);
     assert_eq!(multi.phase, MiniTimerPhase::Focus);
     assert_eq!(multi.phase_css_class, "locked");
-    assert_eq!(multi.title, "2 blocks");
+    assert_eq!(multi.title, "Social");
+    assert_eq!(multi.primary_block_name.as_deref(), Some("Social"));
+    assert_eq!(multi.overflow_count, 1);
+    assert_eq!(
+        multi.overflow_tooltip.as_deref(),
+        Some("1 other active block:\nDeep Work — Focus")
+    );
     assert_eq!(multi.countdown, "1:00:00");
     assert_eq!(multi.primary_block_id.as_deref(), Some("b2"));
     assert!(multi.add_time_needs_confirm);
     assert!(matches!(
         multi.stop_control,
         MiniTimerStopControl::Unlock { ref block_id, state: UnlockActionState::Ready, .. } if block_id == "b2"
+    ));
+}
+
+#[test]
+fn mixed_phase_primary_break_overrides_background_enforcement() {
+    // Background block is actively enforcing and locked.
+    let mut background = make_block("b1", "Deep Work", true, true);
+    background.window_end = Some(1500.0);
+
+    // Primary block (later window_end) is paused on a manual break.
+    let mut primary_manual = make_block("b2", "Social", true, false);
+    primary_manual.window_end = Some(3600.0);
+    primary_manual.enforcing = false;
+    primary_manual.on_break = true;
+    primary_manual.paused = true;
+    primary_manual.pause_until = 300.0;
+
+    let manual_state = derive_mini_timer_state(
+        Some(&make_status(vec![background.clone(), primary_manual])),
+        0.0,
+    );
+    assert_eq!(manual_state.title, "Social");
+    assert_eq!(manual_state.primary_block_name.as_deref(), Some("Social"));
+    assert_eq!(manual_state.phase, MiniTimerPhase::Break);
+    assert_eq!(manual_state.phase_label, "Break");
+    assert_eq!(manual_state.phase_css_class, "break");
+    assert_eq!(manual_state.countdown, "05:00");
+    assert_eq!(manual_state.overflow_count, 1);
+    assert_eq!(
+        manual_state.overflow_tooltip.as_deref(),
+        Some("1 other active block:\nDeep Work — Focus")
+    );
+    assert!(matches!(
+        manual_state.break_control,
+        MiniTimerBreakControl::EndBreak { ref block_id, ref block_name }
+            if block_id == "b2" && block_name == "Social"
+    ));
+
+    // Primary block in Pomodoro short break while background block enforces.
+    let mut primary_short = make_block("p2", "Sprint", true, false);
+    primary_short.window_end = Some(3600.0);
+    primary_short.enforcing = false;
+    primary_short.on_break = true;
+    primary_short.pomodoro = Some((true, 240.0));
+    primary_short.pomodoro_detail = Some(PomodoroDetail {
+        phase: PomodoroPhase::ShortBreak,
+        seconds_until_switch: 240.0,
+        cycle: 2,
+        cycles_per_long_break: 4,
+        break_total_seconds: 300.0,
+    });
+    let short_state = derive_mini_timer_state(
+        Some(&make_status(vec![
+            background.clone(),
+            primary_short.clone(),
+        ])),
+        0.0,
+    );
+    assert_eq!(short_state.title, "Sprint");
+    assert_eq!(short_state.phase, MiniTimerPhase::PomodoroBreak);
+    assert_eq!(short_state.phase_label, "Pomodoro Break");
+    assert_eq!(short_state.phase_css_class, "break");
+    assert_eq!(short_state.countdown, "04:00");
+    assert_eq!(short_state.overflow_count, 1);
+    assert_eq!(
+        short_state.overflow_tooltip.as_deref(),
+        Some("1 other active block:\nDeep Work — Focus")
+    );
+
+    // Primary block in Pomodoro long break while background block enforces.
+    let mut primary_long = primary_short;
+    primary_long.pomodoro_detail.as_mut().unwrap().phase = PomodoroPhase::LongBreak;
+    primary_long
+        .pomodoro_detail
+        .as_mut()
+        .unwrap()
+        .seconds_until_switch = 900.0;
+    let long_state = derive_mini_timer_state(
+        Some(&make_status(vec![background.clone(), primary_long])),
+        0.0,
+    );
+    assert_eq!(long_state.title, "Sprint");
+    assert_eq!(long_state.phase, MiniTimerPhase::PomodoroBreak);
+    assert_eq!(long_state.phase_label, "Long Break");
+    assert_eq!(long_state.phase_css_class, "break");
+    assert_eq!(long_state.countdown, "15:00");
+    assert_eq!(long_state.overflow_count, 1);
+
+    // Primary unlocked focus while background block is locked -> primary phase_css_class is "active".
+    let mut primary_unlocked = make_block("b3", "Writing", true, false);
+    primary_unlocked.window_end = Some(3600.0);
+    primary_unlocked.config.allowance_minutes = 15;
+    primary_unlocked.allowance_left = 600.0;
+    let unlocked_state = derive_mini_timer_state(
+        Some(&make_status(vec![
+            background.clone(),
+            primary_unlocked.clone(),
+        ])),
+        0.0,
+    );
+    assert_eq!(unlocked_state.title, "Writing");
+    assert_eq!(unlocked_state.phase, MiniTimerPhase::Focus);
+    assert_eq!(unlocked_state.phase_css_class, "active");
+    assert!(matches!(
+        unlocked_state.break_control,
+        MiniTimerBreakControl::TakeBreak { ref tooltip, .. } if tooltip.contains("Writing")
+    ));
+
+    // Cooldown tooltip also includes primary block name in multi-block sessions.
+    primary_unlocked.break_cooldown_until = 180.0;
+    let cooldown_state =
+        derive_mini_timer_state(Some(&make_status(vec![background, primary_unlocked])), 0.0);
+    assert!(matches!(
+        cooldown_state.break_control,
+        MiniTimerBreakControl::Cooldown { ref tooltip, .. } if tooltip.contains("Writing")
     ));
 }
 
@@ -568,6 +693,90 @@ fn mini_timer_announces_initial_offline_on_startup_when_main_ui_hidden() {
         assert_eq!(
             startup[0].priority,
             gtk::AccessibleAnnouncementPriority::High
+        );
+
+        mini.hide(false);
+        crate::util::tests::pump_events();
+    });
+}
+
+#[test]
+fn mini_timer_multi_block_overflow_badge_tooltips_and_a11y_labels() {
+    run_on_gtk_thread(|| {
+        let app = test_app();
+        let store = Rc::new(Store::with_client(Client::new(
+            "/nonexistent/deepwork-mini-timer-overflow-test.sock",
+        )));
+        let mini = MiniTimer::new(&app, store.clone(), noop_callbacks());
+        mini.show(false);
+
+        let now = deepwork_core::now();
+
+        // Single-block session hides the overflow badge.
+        let mut b1 = make_block("b1", "Deep Work", true, false);
+        b1.window_end = Some(now + 1500.0);
+        store.set_status(Ok(make_status(vec![b1.clone()])), true);
+        assert_eq!(mini.title_label.label(), "Deep Work");
+        assert!(!mini.overflow_badge.get_visible());
+        crate::util::tests::assert_accessible_label(
+            &mini.add_time_btn,
+            "Add 15 minutes to Deep Work",
+        );
+
+        // Two-block session displays b2's name + "+1" badge and targets b2 in tooltips & a11y.
+        let mut b2 = make_block("b2", "Social", true, true);
+        b2.window_end = Some(now + 3600.0);
+        b2.config.allowance_minutes = 15;
+        b2.allowance_left = 600.0;
+        store.set_status(Ok(make_status(vec![b1.clone(), b2.clone()])), true);
+        assert_eq!(mini.title_label.label(), "Social");
+        assert!(mini.overflow_badge.get_visible());
+        assert_eq!(mini.overflow_badge.label(), "+1");
+        assert_eq!(
+            mini.overflow_badge.tooltip_text().as_deref(),
+            Some("1 other active block:\nDeep Work — Focus")
+        );
+        crate::util::tests::assert_accessible_label(&mini.add_time_btn, "Add 15 minutes to Social");
+        assert_eq!(
+            mini.add_time_btn.tooltip_text().as_deref(),
+            Some("Add 15 minutes to Social…")
+        );
+        assert!(
+            mini.break_btn
+                .tooltip_text()
+                .as_deref()
+                .is_some_and(|t| t.contains("Social")),
+            "break tooltip should include primary block name, got: {:?}",
+            mini.break_btn.tooltip_text()
+        );
+        assert!(
+            mini.stop_btn
+                .tooltip_text()
+                .as_deref()
+                .is_some_and(|t| t.contains("Social")),
+            "stop/unlock tooltip should include primary block name, got: {:?}",
+            mini.stop_btn.tooltip_text()
+        );
+
+        // Mixed-phase session: primary b2 paused on manual break while b1 enforces.
+        let mut b2_break = b2;
+        b2_break.enforcing = false;
+        b2_break.on_break = true;
+        b2_break.paused = true;
+        b2_break.pause_until = now + 300.0;
+        store.set_status(Ok(make_status(vec![b1, b2_break])), true);
+        assert_eq!(mini.title_label.label(), "Social");
+        assert_eq!(mini.phase_pill.label(), "Break");
+        assert_eq!(mini.break_btn.label().as_deref(), Some("End"));
+        assert_eq!(
+            mini.break_btn.tooltip_text().as_deref(),
+            Some("End break for Social")
+        );
+        assert!(mini.overflow_badge.get_visible());
+        assert_eq!(mini.overflow_badge.label(), "+1");
+        assert_eq!(
+            mini.overflow_badge.tooltip_text().as_deref(),
+            Some("1 other active block:\nDeep Work — Focus")
         );
 
         mini.hide(false);

@@ -1,9 +1,11 @@
 //! Pure state models and schedule helpers for the Freeze page.
 
 use deepwork_core::model::{
-    CompiledSchedule, EXIT_COOLDOWN_GRACE, Settings, current_zone, freeze_schedule_weakening,
-    normalize_schedule, validate_freeze_schedule,
+    CompiledSchedule, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_SECONDS, Settings, current_zone,
+    freeze_restore_window_at, freeze_schedule_weakening, normalize_schedule,
+    validate_freeze_schedule,
 };
+use deepwork_core::protocol::{FreezeBlockGuard, FreezeBlockGuardReason, FreezeGuardStatus};
 use deepwork_core::{describe_schedule, format_duration, format_time};
 
 use crate::util::MODE_DURATION;
@@ -26,7 +28,22 @@ pub(super) struct NextFreezeDisplay {
     pub(super) title: String,
     pub(super) subtitle: String,
     pub(super) can_skip: bool,
+    pub(super) can_restore: bool,
+    pub(super) restore_locks_until: Option<u64>,
     pub(super) imminent: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FreezeGuardNotice {
+    pub(super) icon_name: &'static str,
+    pub(super) message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RestorePromptCopy {
+    pub(super) heading: &'static str,
+    pub(super) body: String,
+    pub(super) confirm_label: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,7 +135,6 @@ impl ScheduleDraftState {
         &self.draft_ranges
     }
 
-    #[cfg(test)]
     pub(super) fn draft_enabled(&self) -> bool {
         self.draft_enabled
     }
@@ -298,10 +314,14 @@ pub(super) fn next_freeze_display(
             ),
             None => format!("Skipped until {}", format_time(freeze_skip_until)),
         };
+        let restore_locks_until = freeze_restore_window_at(settings, freeze_skip_until, now, &zone)
+            .map(|(_, end)| end.ceil() as u64);
         return Some(NextFreezeDisplay {
             title: "Next freeze skipped".into(),
             subtitle,
             can_skip: false,
+            can_restore: true,
+            restore_locks_until,
             imminent: false,
         });
     }
@@ -320,8 +340,124 @@ pub(super) fn next_freeze_display(
             format_duration(remaining)
         ),
         can_skip: true,
+        can_restore: false,
+        restore_locks_until: None,
         imminent,
     })
+}
+
+fn guard_reason_phrase(reason: FreezeBlockGuardReason) -> &'static str {
+    match reason {
+        FreezeBlockGuardReason::Locked | FreezeBlockGuardReason::Unknown => "locked",
+        FreezeBlockGuardReason::Active => "currently active",
+    }
+}
+
+/// Inline guidance explaining why weakening edits are blocked by a block lock.
+pub(super) fn weaken_blocked_message(guard: &FreezeBlockGuard) -> String {
+    format!(
+        "“{}” is {}, so weakening edits to the freeze schedule are paused. Strengthening edits \
+         are still allowed.",
+        guard.block_name,
+        guard_reason_phrase(guard.reason)
+    )
+}
+
+/// Inline guidance explaining why skipping the next freeze is blocked by a block lock.
+pub(super) fn skip_blocked_message(guard: &FreezeBlockGuard) -> String {
+    format!(
+        "“{}” is {}, so skipping the next freeze is paused right now.",
+        guard.block_name,
+        guard_reason_phrase(guard.reason)
+    )
+}
+
+/// Upfront inline guard notice for `ScheduleSection` derived from the daemon's
+/// `FreezeGuardStatus`, or `None` when no guard notice should be shown.
+pub(super) fn freeze_guard_notice(
+    guard: &FreezeGuardStatus,
+    cooldown_active: bool,
+    freeze_supported: bool,
+    frozen: bool,
+) -> Option<FreezeGuardNotice> {
+    if !freeze_supported || frozen {
+        return None;
+    }
+    match (&guard.weaken_blocked_by, &guard.skip_blocked_by) {
+        (Some(weaken), Some(skip)) if weaken.block_name == skip.block_name => {
+            let phrase = if matches!(
+                (weaken.reason, skip.reason),
+                (
+                    FreezeBlockGuardReason::Active,
+                    FreezeBlockGuardReason::Active
+                )
+            ) {
+                "currently active"
+            } else {
+                "locked"
+            };
+            Some(FreezeGuardNotice {
+                icon_name: "dialog-warning-symbolic",
+                message: format!(
+                    "“{}” is {phrase} — weakening edits and skipping the next freeze are paused. \
+                     Strengthening edits are still allowed.",
+                    weaken.block_name
+                ),
+            })
+        }
+        (Some(weaken), Some(skip)) => Some(FreezeGuardNotice {
+            icon_name: "dialog-warning-symbolic",
+            message: format!(
+                "Weakening edits are paused while “{}” is {}, and skipping is paused while “{}” \
+                 is {}. Strengthening edits are still allowed.",
+                weaken.block_name,
+                guard_reason_phrase(weaken.reason),
+                skip.block_name,
+                guard_reason_phrase(skip.reason)
+            ),
+        }),
+        (Some(weaken), None) => Some(FreezeGuardNotice {
+            icon_name: "dialog-warning-symbolic",
+            message: weaken_blocked_message(weaken),
+        }),
+        (None, Some(skip)) => {
+            let mut message = skip_blocked_message(skip);
+            if guard.imminent_cooldown_required && !cooldown_active {
+                message.push_str(&format!(
+                    " Weakening edits require a {}-second pre-freeze cooldown.",
+                    EXIT_COOLDOWN_SECONDS as u64
+                ));
+            }
+            Some(FreezeGuardNotice {
+                icon_name: "dialog-warning-symbolic",
+                message,
+            })
+        }
+        (None, None) if guard.imminent_cooldown_required && !cooldown_active => {
+            Some(FreezeGuardNotice {
+                icon_name: "alarm-symbolic",
+                message: format!(
+                    "A scheduled freeze starts soon — weakening the schedule or skipping requires \
+                     a {}-second pre-freeze cooldown before taking effect.",
+                    EXIT_COOLDOWN_SECONDS as u64
+                ),
+            })
+        }
+        (None, None) => None,
+    }
+}
+
+/// Confirmation dialog copy when restoring a skipped freeze during an active window.
+pub(super) fn restore_confirmation_copy(window_end: f64) -> RestorePromptCopy {
+    RestorePromptCopy {
+        heading: "Restore active freeze window?",
+        body: format!(
+            "A scheduled freeze window is active right now. Restoring it will lock your computer \
+             immediately until {}.",
+            format_time(window_end)
+        ),
+        confirm_label: "Restore & Lock Now",
+    }
 }
 
 /// Returns confirmation dialog copy when saving `new` weakens an active freeze

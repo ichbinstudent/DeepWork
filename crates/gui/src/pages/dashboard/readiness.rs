@@ -46,10 +46,7 @@ impl SetupReadinessCard {
         title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
 
         let description = gtk::Label::builder()
-            .label(
-                "Check browser policy status and optional network protections before your first \
-                 session.",
-            )
+            .label("What DeepWork can protect on this computer.")
             .xalign(0.0)
             .wrap(true)
             .wrap_mode(gtk::pango::WrapMode::WordChar)
@@ -75,7 +72,7 @@ impl SetupReadinessCard {
         let open_settings_btn = text_button_labeled("Open Settings", &["flat"], "Open Settings");
         {
             let ctx = ctx.clone();
-            open_settings_btn.connect_clicked(move |_| ctx.go("settings"));
+            open_settings_btn.connect_clicked(move |_| ctx.go_settings_tab("protection"));
         }
         let dismiss_btn =
             text_button_labeled("Dismiss", &["flat"], "Dismiss protection readiness card");
@@ -137,6 +134,7 @@ impl SetupReadinessCard {
 
         let warnings_list = gtk::ListBox::new();
         warnings_list.add_css_class("boxed-list");
+        a11y::set_label(&warnings_list, "Protection warnings");
         warnings_list.set_selection_mode(gtk::SelectionMode::None);
         warnings_list.set_margin_top(12);
         warnings_list.set_visible(false);

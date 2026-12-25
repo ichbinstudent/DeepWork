@@ -21,9 +21,9 @@ pub(super) fn build_block_page_group(ed: &Rc<Editor>, cfg: &BlockConfig) -> Bloc
     let locked = ed.draft.borrow().locked;
     let block_page = group(
         "Block page",
-        "Optional message or redirect for this block. Plain HTTP visits show the block page or \
-         redirect; HTTPS visits show the message in a desktop notification. Leave empty to use \
-         your global defaults.",
+        "What you see when this block stops you from opening a website. Secure (HTTPS) pages \
+         can't be replaced, so their message arrives as a notification. Leave empty to use the \
+         defaults from Settings.",
     );
     let message_row = adw::EntryRow::builder()
         .title("Custom message")
@@ -42,7 +42,7 @@ pub(super) fn build_block_page_group(ed: &Rc<Editor>, cfg: &BlockConfig) -> Bloc
     block_page.add(&message_error.list_row());
 
     let redirect_row = adw::EntryRow::builder()
-        .title("Redirect URL (http:// or https://)")
+        .title("Redirect to URL")
         .text(&cfg.redirect_url)
         .sensitive(!locked)
         .build();

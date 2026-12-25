@@ -1,10 +1,12 @@
 use std::fs;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::state::Plan;
 
 use super::super::*;
+use super::web_rules::RecordingNet;
 use super::{TestHarness, plan_for};
 
 #[test]
@@ -149,4 +151,31 @@ fn non_utf8_hosts_preserved_across_block_doh_toggle_and_unblock() {
     h.enforcer.apply(&Plan::default());
     assert_eq!(h.flushes.load(Ordering::SeqCst), 3);
     assert_eq!(fs::read(&h.hosts).unwrap(), original);
+}
+
+#[test]
+fn names_in_the_hosts_file_are_hidden_from_other_lookups() {
+    let mut h = TestHarness::immediate("hidden-names");
+    fs::write(&h.hosts, "127.0.0.1 localhost\n").unwrap();
+    let net = RecordingNet::default();
+    let hidden = Arc::clone(&net.hidden);
+    h.enforcer.platform.net = Some(Box::new(net));
+    let last = || hidden.lock().unwrap().last().cloned().unwrap();
+    let plan = plan_for(&["b.example", "a.example"], true);
+
+    h.enforcer.apply(&plan);
+    let names = last();
+    let at = |name: &str| names.iter().position(|n| n == name).unwrap();
+    assert!(at("dns.google") < at("b.example"));
+    assert!(at("m.b.example") < at("www.a.example"), "{names:?}");
+    let hosts = h.hosts_text();
+    for name in &names {
+        assert!(hosts.contains(&format!("0.0.0.0 {name}\n")), "{name}");
+    }
+    let calls = hidden.lock().unwrap().len();
+    h.enforcer.apply(&plan);
+    assert_eq!(hidden.lock().unwrap().len(), calls, "nothing changed");
+
+    h.enforcer.apply(&plan_for(&[], false));
+    assert_eq!(last(), [""; 0]);
 }

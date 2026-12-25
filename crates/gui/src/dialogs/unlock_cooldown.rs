@@ -505,7 +505,10 @@ pub(super) fn unlock_cooldown(
     then: Rc<dyn Fn()>,
 ) {
     let content = vbox(14);
-    let status_label = gtk::Label::builder().wrap(true).xalign(0.0).build();
+    let status_label = gtk::Label::builder()
+        .wrap(true)
+        .justify(gtk::Justification::Center)
+        .build();
     let timer_label = gtk::Label::builder()
         .css_classes(["duration-big", "numeric"])
         .wrap(true)
@@ -515,6 +518,7 @@ pub(super) fn unlock_cooldown(
     let detail_label = gtk::Label::builder()
         .css_classes(["muted-text"])
         .wrap(true)
+        .justify(gtk::Justification::Center)
         .halign(gtk::Align::Center)
         .build();
     let status_box = unlock_cooldown_status_box();

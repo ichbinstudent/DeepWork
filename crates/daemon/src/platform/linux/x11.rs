@@ -8,10 +8,11 @@
 //! needed. On Wayland sessions (or headless systems without an active X11
 //! display), [`X11WindowGuard::available`] returns `false`.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -63,6 +64,10 @@ pub(super) struct X11Target {
 /// Key identifying a cached X11 connection and its backoff state.
 type ConnectionKey = (Option<u32>, PathBuf);
 
+/// Device, inode and change time of a display's socket: another X server makes
+/// another one.
+type SocketId = (u64, u64, i64, i64);
+
 /// Linux X11 window-title enforcer and foreground-window inspector.
 pub struct X11WindowGuard {
     uid_min: u32,
@@ -70,6 +75,9 @@ pub struct X11WindowGuard {
     cached_targets: Option<(Instant, Vec<X11Target>)>,
     connections: HashMap<ConnectionKey, X11Connection>,
     reconnect_backoff: HashMap<ConnectionKey, Instant>,
+    /// Sockets that turned out to belong to XWayland. They aren't connected to
+    /// again: desktops start XWayland for each connection.
+    xwayland_sockets: RefCell<HashSet<SocketId>>,
     socket_dir: PathBuf,
     socket_timeout: Duration,
     reconnect_backoff_duration: Duration,
@@ -85,6 +93,7 @@ impl X11WindowGuard {
             cached_targets: None,
             connections: HashMap::new(),
             reconnect_backoff: HashMap::new(),
+            xwayland_sockets: RefCell::new(HashSet::new()),
             socket_dir: PathBuf::from("/tmp/.X11-unix"),
             socket_timeout: SOCKET_TIMEOUT,
             reconnect_backoff_duration: RECONNECT_BACKOFF,
@@ -150,10 +159,34 @@ impl X11WindowGuard {
         }
     }
 
+    fn is_known_xwayland(&self, socket_path: &Path) -> bool {
+        socket_id(socket_path).is_some_and(|id| self.xwayland_sockets.borrow().contains(&id))
+    }
+
+    fn remember_xwayland(&self, socket_path: &Path) {
+        self.xwayland_sockets
+            .borrow_mut()
+            .extend(socket_id(socket_path));
+    }
+
+    /// Whether every display is known to be XWayland, or there is none.
+    fn only_xwayland(&self) -> bool {
+        let Ok(sockets) = fs::read_dir(&self.socket_dir) else {
+            return true;
+        };
+        sockets
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|t| t.is_socket()))
+            .all(|socket| self.is_known_xwayland(&socket.path()))
+    }
+
     fn is_target_native_x11(&self, target: &X11Target) -> bool {
         let Some(socket_path) = display_socket_path_in(&self.socket_dir, &target.display) else {
             return false;
         };
+        if self.is_known_xwayland(&socket_path) {
+            return false;
+        }
         let Ok(stream) = UnixStream::connect(&socket_path) else {
             return false;
         };
@@ -169,22 +202,33 @@ impl X11WindowGuard {
         if cred.uid != 0 && cred.uid != allowed_uid {
             return false;
         }
+        drop(stream);
         let peer_pid = u32::try_from(cred.pid).ok().filter(|&p| p > 0);
         match peer_pid.and_then(|pid| is_xwayland_server_pid(Path::new("/proc"), pid)) {
-            Some(true) => false,
+            Some(true) => {
+                self.remember_xwayland(&socket_path);
+                false
+            }
             Some(false) => true,
             None => {
                 let auth = target
                     .xauthority
                     .as_deref()
                     .and_then(|p| read_xauthority_cookie(p, &target.display, target.uid));
-                X11Connection::connect_with_timeout(
+                match X11Connection::connect_with_timeout(
                     &socket_path,
                     auth.as_ref(),
                     target.uid,
                     self.socket_timeout,
-                )
-                .is_ok()
+                ) {
+                    Ok(_) => true,
+                    Err(err) => {
+                        if err.kind() == io::ErrorKind::Unsupported {
+                            self.remember_xwayland(&socket_path);
+                        }
+                        false
+                    }
+                }
             }
         }
     }
@@ -206,6 +250,9 @@ impl X11WindowGuard {
                 "unsupported X11 display",
             ));
         };
+        if self.is_known_xwayland(&socket_path) {
+            return Err(xwayland_skipped());
+        }
         let key: ConnectionKey = (target.uid, socket_path.clone());
 
         if let Some(mut conn) = self.connections.remove(&key) {
@@ -249,6 +296,9 @@ impl X11WindowGuard {
                 c
             }
             Err(err) => {
+                if err.kind() == io::ErrorKind::Unsupported {
+                    self.remember_xwayland(&socket_path);
+                }
                 self.record_connection_failure(key, &err);
                 return Err(err);
             }
@@ -265,6 +315,15 @@ impl X11WindowGuard {
             }
         }
     }
+}
+
+fn xwayland_skipped() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "XWayland display skipped")
+}
+
+fn socket_id(path: &Path) -> Option<SocketId> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    Some((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
 }
 
 fn is_timeout_error(err: &io::Error) -> bool {
@@ -314,6 +373,9 @@ impl WindowGuard for X11WindowGuard {
     fn available(&self) -> bool {
         if !self.connections.is_empty() {
             return true;
+        }
+        if self.only_xwayland() {
+            return false;
         }
         self.discover_targets()
             .iter()
@@ -729,23 +791,23 @@ fn socket_peer_cred(stream: &UnixStream) -> io::Result<libc::ucred> {
     Ok(cred)
 }
 
+/// The file name of a program, also while it's being replaced by an update.
+fn exe_name(exe_path: &Path) -> Option<&str> {
+    let name = exe_path.file_name()?.to_str()?;
+    Some(name.strip_suffix(" (deleted)").unwrap_or(name))
+}
+
 fn is_xwayland_exe(exe_uid: u32, exe_path: &Path) -> bool {
-    if exe_uid != 0 {
-        return false;
-    }
-    exe_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|name| name.strip_suffix(" (deleted)").unwrap_or(name))
-        == Some("Xwayland")
+    exe_uid == 0 && exe_name(exe_path) == Some("Xwayland")
 }
 
 /// Inspect `/proc/<pid>/exe` for the listening X11 server peer process.
 ///
 /// Returns `Some(true)` if the server executable is root-owned `Xwayland`,
-/// `Some(false)` if the executable was inspected and is not root-owned
-/// `Xwayland` (e.g. root or rootless `Xorg`), or `None` if `/proc/<pid>/exe`
-/// could not be read so the caller should fall back to `QueryExtension("XWAYLAND")`.
+/// `Some(false)` if it is another X server (`Xorg`, `Xvfb`, `Xvnc`, ...), or
+/// `None` if only `QueryExtension("XWAYLAND")` can tell: `/proc/<pid>/exe`
+/// could not be read, or another program made the socket. KWin and GNOME Shell
+/// do that for XWayland, and start it when something connects.
 fn is_xwayland_server_pid(proc_root: &Path, pid: u32) -> Option<bool> {
     if pid == 0 {
         return None;
@@ -753,7 +815,10 @@ fn is_xwayland_server_pid(proc_root: &Path, pid: u32) -> Option<bool> {
     let exe_path = proc_root.join(pid.to_string()).join("exe");
     let exe_meta = fs::metadata(&exe_path).ok()?;
     let exe_link = fs::read_link(&exe_path).ok()?;
-    Some(is_xwayland_exe(exe_meta.uid(), &exe_link))
+    if is_xwayland_exe(exe_meta.uid(), &exe_link) {
+        return Some(true);
+    }
+    exe_name(&exe_link)?.starts_with('X').then_some(false)
 }
 
 /// EWMH atoms interned once when establishing an [`X11Connection`].
@@ -817,10 +882,7 @@ impl X11Connection {
         let peer_pid = u32::try_from(cred.pid).ok().filter(|&p| p > 0);
         let xwayland_from_peer = peer_pid.and_then(|pid| is_xwayland_server_pid(proc_root, pid));
         if xwayland_from_peer == Some(true) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "XWayland display skipped",
-            ));
+            return Err(xwayland_skipped());
         }
 
         let (auth_name, auth_data) = match auth {
@@ -897,10 +959,7 @@ impl X11Connection {
             xres_opcode: None,
         };
         if xwayland_from_peer.is_none() && conn.has_extension(XWAYLAND_EXTENSION_NAME)? {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "XWayland display skipped",
-            ));
+            return Err(xwayland_skipped());
         }
         conn.atoms = EwmhAtoms {
             net_active_window: conn.intern_atom("_NET_ACTIVE_WINDOW", true)?,

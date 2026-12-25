@@ -88,15 +88,50 @@ fn desired_dnd_handles_overlapping_blocks_and_breaks() {
     assert!(!desired_dnd(Some(&paused_non_break), &pause_on_break));
 }
 
+fn started() -> DndStateMachine {
+    let mut sm = DndStateMachine::new();
+    assert_eq!(sm.start(false), DndAction::NoOp);
+    sm
+}
+
+#[test]
+fn state_machine_waits_for_the_backend() {
+    let mut sm = DndStateMachine::new();
+    // A block already runs while the desktop is still being probed.
+    assert_eq!(sm.set_desired(true), DndAction::NoOp);
+    assert_eq!(sm.set_desired(true), DndAction::NoOp);
+    assert_eq!(sm.start(false), DndAction::Acquire);
+    assert_eq!(sm.on_acquire_complete(Ok(false)), DndAction::NoOp);
+    assert!(sm.is_active());
+    assert_eq!(sm.set_desired(false), DndAction::Restore(false));
+}
+
+#[test]
+fn state_machine_undoes_what_a_killed_run_left_behind() {
+    // No block runs anymore: notifications come back.
+    let mut sm = DndStateMachine::new();
+    assert_eq!(sm.start(true), DndAction::Restore(false));
+    assert_eq!(sm.set_desired(false), DndAction::NoOp);
+    assert_eq!(sm.on_restore_complete(Ok(())), DndAction::NoOp);
+    assert_eq!(sm.set_desired(false), DndAction::NoOp);
+    assert_eq!(sm.shutdown_restore_target(), None);
+
+    // The block still runs: they are DeepWork's to turn back on at its end.
+    let mut sm = DndStateMachine::new();
+    assert_eq!(sm.set_desired(true), DndAction::NoOp);
+    assert_eq!(sm.start(true), DndAction::Restore(false));
+    assert_eq!(sm.on_restore_complete(Ok(())), DndAction::Acquire);
+    assert_eq!(sm.on_acquire_complete(Ok(false)), DndAction::NoOp);
+    assert_eq!(sm.set_desired(false), DndAction::Restore(false));
+}
+
 #[test]
 fn state_machine_acquires_and_restores_when_os_dnd_was_off() {
-    let mut sm = DndStateMachine::new();
+    let mut sm = started();
     assert!(!sm.is_active());
-    assert!(!sm.latest_desired());
 
     // Block starts -> acquire.
     assert_eq!(sm.set_desired(true), DndAction::Acquire);
-    assert!(sm.latest_desired());
     // Repeated poll while in flight is a no-op.
     assert_eq!(sm.set_desired(true), DndAction::NoOp);
     // OS reported DND was previously OFF (false), so DeepWork enabled it.
@@ -108,7 +143,6 @@ fn state_machine_acquires_and_restores_when_os_dnd_was_off() {
 
     // Block ends -> restore OS DND to false.
     assert_eq!(sm.set_desired(false), DndAction::Restore(false));
-    assert!(!sm.latest_desired());
     assert_eq!(sm.on_restore_complete(Ok(())), DndAction::NoOp);
     assert!(!sm.is_active());
     assert_eq!(sm.shutdown_restore_target(), None);
@@ -116,7 +150,7 @@ fn state_machine_acquires_and_restores_when_os_dnd_was_off() {
 
 #[test]
 fn state_machine_preserves_manually_enabled_os_dnd() {
-    let mut sm = DndStateMachine::new();
+    let mut sm = started();
 
     // Block starts -> acquire.
     assert_eq!(sm.set_desired(true), DndAction::Acquire);
@@ -135,7 +169,7 @@ fn state_machine_preserves_manually_enabled_os_dnd() {
 
 #[test]
 fn state_machine_handles_mid_flight_flip_and_shutdown_restore() {
-    let mut sm = DndStateMachine::new();
+    let mut sm = started();
 
     // Block starts, then user disables pref before acquire completes.
     assert_eq!(sm.set_desired(true), DndAction::Acquire);
@@ -157,7 +191,7 @@ fn state_machine_handles_mid_flight_flip_and_shutdown_restore() {
 
 #[test]
 fn state_machine_shutdown_does_not_overwrite_manual_dnd() {
-    let mut sm = DndStateMachine::new();
+    let mut sm = started();
     assert_eq!(sm.set_desired(true), DndAction::Acquire);
     assert_eq!(sm.on_acquire_complete(Ok(true)), DndAction::NoOp);
     assert_eq!(sm.shutdown_restore_target(), None);

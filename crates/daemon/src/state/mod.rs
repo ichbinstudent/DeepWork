@@ -383,15 +383,7 @@ impl Daemon {
         let block_counts = p
             .blocks
             .iter()
-            .map(|b| {
-                (
-                    b.id.clone(),
-                    (
-                        b.config.effective_websites_with(&p.custom_lists).len(),
-                        b.config.effective_apps().len(),
-                    ),
-                )
-            })
+            .map(|b| (b.id.clone(), b.config.counts(&p.custom_lists)))
             .collect();
         let compiled_schedules = p
             .blocks
@@ -471,12 +463,10 @@ impl Daemon {
     }
 
     fn block_counts_for(&self, b: &Block) -> (usize, usize) {
-        self.block_counts.get(&b.id).copied().unwrap_or_else(|| {
-            (
-                b.config.effective_websites_with(&self.p.custom_lists).len(),
-                b.config.effective_apps().len(),
-            )
-        })
+        self.block_counts
+            .get(&b.id)
+            .copied()
+            .unwrap_or_else(|| b.config.counts(&self.p.custom_lists))
     }
 
     pub(super) fn effective_zone(&self) -> TimeZone {

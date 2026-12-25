@@ -20,7 +20,7 @@ pub(super) struct WarningKey {
     pub(super) block_id: String,
     pub(super) kind: WarningKind,
     pub(super) target_sec: i64,
-    lead_minutes: u32,
+    pub(super) lead_minutes: u32,
 }
 
 struct WarningCandidate<'a> {
@@ -45,7 +45,7 @@ impl Daemon {
         }
         self.prune_sent_warnings(now);
 
-        let mut pending: Vec<(String, WarningKind, u32)> = Vec::new();
+        let mut pending: Vec<DueWarning> = Vec::new();
         for (b, &window) in self.p.blocks.iter().zip(windows) {
             if self.was_enforcing.contains(&b.id) {
                 continue;
@@ -93,9 +93,19 @@ impl Daemon {
                 },
             );
         }
-        for (name, kind, lead) in pending {
+        for DueWarning {
+            block_id,
+            name,
+            kind,
+            lead,
+        } in pending
+        {
             let (title, body) = format_warning_event(&name, kind, lead);
-            self.push_event(now, "block_warning", title, body);
+            let (id, name) = match kind {
+                WarningKind::FreezeStarting => (None, None),
+                WarningKind::Schedule | WarningKind::BreakEnd => (Some(block_id), Some(name)),
+            };
+            self.push_block_event(now, warning_event_kind(kind), title, body, id, name);
         }
     }
 
@@ -117,10 +127,17 @@ impl Daemon {
     }
 }
 
+struct DueWarning {
+    block_id: String,
+    name: String,
+    kind: WarningKind,
+    lead: u32,
+}
+
 fn collect_due_warnings(
     warning_minutes: &[u32],
     sent_warnings: &mut HashSet<WarningKey>,
-    pending: &mut Vec<(String, WarningKind, u32)>,
+    pending: &mut Vec<DueWarning>,
     now: f64,
     clock_jumped: bool,
     candidate: WarningCandidate<'_>,
@@ -143,9 +160,21 @@ fn collect_due_warnings(
                 lead_minutes: lead,
             };
             if sent_warnings.insert(key) && !clock_jumped {
-                pending.push((candidate.name.to_string(), candidate.kind, lead));
+                pending.push(DueWarning {
+                    block_id: candidate.block_id.to_string(),
+                    name: candidate.name.to_string(),
+                    kind: candidate.kind,
+                    lead,
+                });
             }
         }
+    }
+}
+
+fn warning_event_kind(kind: WarningKind) -> &'static str {
+    match kind {
+        WarningKind::Schedule | WarningKind::BreakEnd => "block_warning",
+        WarningKind::FreezeStarting => "freeze_warning",
     }
 }
 

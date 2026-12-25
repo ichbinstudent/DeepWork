@@ -1,18 +1,28 @@
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::rc::Rc;
 
-use deepwork_core::client::ClientError;
+use deepwork_core::client::{Client, ClientError};
 use deepwork_core::model::LockKind;
-use deepwork_core::protocol::{ErrorCode, Event};
+use deepwork_core::protocol::{Capabilities, ErrorCode, Event, Status};
 use gtk::gio;
+use gtk::prelude::*;
+
+use crate::audio::AudioController;
+use crate::dnd::DndController;
+use crate::hotkeys::HotkeyController;
+use crate::prefs::AudioPrefs;
+use crate::store::Store;
 
 use crate::platform::NotificationUrgency;
 use crate::platform::tray_menu::test_util::block;
 
 use super::{
-    APP_ACCELERATORS, NO_WINDOW_SHADOW_CSS, TraySkipScheduleDecision, TrayStartDecision,
-    about_version, build_notification, event_urgency, is_cooldown_error,
-    notification_default_action, notification_id, notification_priority, toast_message,
-    tray_skip_schedule_decision, tray_start_decision,
+    APP_ACCELERATORS, Duration, Instant, Launch, TraySkipScheduleDecision, TrayStartDecision,
+    USAGE, WINDOW_EDGE_CSS, WindowsNotificationFallback, about_version, build_notification,
+    event_urgency, is_cooldown_error, notification_default_action, notification_id,
+    notification_priority, notification_target_page, parse_args, still_on_screen, toast_message,
+    tray_skip_schedule_decision, tray_start_decision, windows_notification_fallback,
 };
 
 fn event(seq: u64, kind: &str) -> Event {
@@ -29,10 +39,20 @@ fn event(seq: u64, kind: &str) -> Event {
 
 #[test]
 fn event_urgency_allowlist_and_levels() {
-    assert_eq!(
-        event_urgency("hardcore_break"),
-        Some(NotificationUrgency::Warning)
-    );
+    for kind in [
+        "hardcore_break",
+        "freeze_warning",
+        "block_warning",
+        "usage_limit_reached",
+        "cooldown_ready",
+        "frozen",
+    ] {
+        assert_eq!(
+            event_urgency(kind),
+            Some(NotificationUrgency::Warning),
+            "expected Warning for {kind}"
+        );
+    }
     assert!(NotificationUrgency::Warning.is_urgent());
     assert!(NotificationUrgency::Error.is_urgent());
     assert!(!NotificationUrgency::Info.is_urgent());
@@ -43,14 +63,10 @@ fn event_urgency_allowlist_and_levels() {
         "window_blocked",
         "block_started",
         "block_ended",
-        "block_warning",
         "usage_warning",
-        "usage_limit_reached",
         "break_started",
         "break_ended",
-        "cooldown_ready",
         "cooldown_expired",
-        "frozen",
         "thawed",
         "clock",
     ] {
@@ -65,12 +81,86 @@ fn event_urgency_allowlist_and_levels() {
 }
 
 #[test]
-fn block_warning_events_use_distinct_notification_ids() {
-    let first = notification_id(&event(10, "block_warning"));
-    let second = notification_id(&event(11, "block_warning"));
-    assert_eq!(first, "deepwork-block-warning-10");
-    assert_eq!(second, "deepwork-block-warning-11");
-    assert_ne!(first, second);
+fn news_about_a_block_replaces_what_was_said_about_it_before() {
+    let about = |seq, kind: &str, block: &str| {
+        notification_id(&Event {
+            block_id: Some(block.into()),
+            ..event(seq, kind)
+        })
+    };
+    let first = about(10, "block_warning", "a");
+    for kind in [
+        "block_warning",
+        "block_started",
+        "block_ended",
+        "break_started",
+        "break_ended",
+        "usage_warning",
+        "usage_limit_reached",
+    ] {
+        assert_eq!(about(11, kind, "a"), first, "{kind}");
+        assert_ne!(about(11, kind, "b"), first, "{kind}");
+    }
+    assert_ne!(about(12, "hardcore_break", "a"), first);
+}
+
+#[test]
+fn news_about_the_freeze_replaces_its_warning_and_opens_freeze() {
+    let warning = notification_id(&event(20, "freeze_warning"));
+    for kind in ["freeze_warning", "frozen", "thawed"] {
+        assert_eq!(notification_id(&event(21, kind)), warning, "{kind}");
+    }
+
+    assert_eq!(
+        notification_default_action("freeze_warning"),
+        "app.open-freeze"
+    );
+    assert_eq!(notification_default_action("frozen"), "app.open-freeze");
+    assert_eq!(
+        notification_default_action("block_warning"),
+        "app.open-focus"
+    );
+
+    let ev = event(22, "freeze_warning");
+    let _notification = build_notification(
+        &ev.title,
+        &ev.body,
+        NotificationUrgency::Warning,
+        notification_default_action(&ev.kind),
+    );
+}
+
+#[test]
+fn windows_notification_fallback_routes_urgent_and_visible_info_alerts() {
+    assert_eq!(notification_target_page("app.open-focus"), Some("focus"));
+    assert_eq!(notification_target_page("app.open-freeze"), Some("freeze"));
+    assert_eq!(notification_target_page("app.show"), None);
+
+    // Delivered through the tray -> no fallback toast.
+    assert_eq!(
+        windows_notification_fallback(true, NotificationUrgency::Warning, Some("freeze"), false),
+        WindowsNotificationFallback::None
+    );
+
+    // Undelivered urgent alerts present the window on the target page with an in-app toast.
+    assert_eq!(
+        windows_notification_fallback(false, NotificationUrgency::Warning, Some("freeze"), false),
+        WindowsNotificationFallback::ShowWindowAndToast(Some("freeze"))
+    );
+    assert_eq!(
+        windows_notification_fallback(false, NotificationUrgency::Error, Some("focus"), true),
+        WindowsNotificationFallback::ShowWindowAndToast(Some("focus"))
+    );
+
+    // Undelivered Info alerts toast only when the window is already visible.
+    assert_eq!(
+        windows_notification_fallback(false, NotificationUrgency::Info, Some("focus"), true),
+        WindowsNotificationFallback::ToastVisibleWindow
+    );
+    assert_eq!(
+        windows_notification_fallback(false, NotificationUrgency::Info, Some("focus"), false),
+        WindowsNotificationFallback::None
+    );
 }
 
 #[test]
@@ -172,10 +262,13 @@ fn window_blocked_and_enforcement_events_open_focus() {
 
 #[test]
 fn cooldown_events_use_distinct_ids_and_open_focus_action() {
-    for kind in ["cooldown_ready", "cooldown_expired"] {
+    for (kind, expected_urgency) in [
+        ("cooldown_ready", NotificationUrgency::Warning),
+        ("cooldown_expired", NotificationUrgency::Info),
+    ] {
         let first = event(41, kind);
         let second = event(42, kind);
-        assert_eq!(event_urgency(kind), Some(NotificationUrgency::Info));
+        assert_eq!(event_urgency(kind), Some(expected_urgency));
         assert_eq!(notification_id(&first), format!("deepwork-{kind}-41"));
         assert_eq!(notification_id(&second), format!("deepwork-{kind}-42"));
         assert_ne!(notification_id(&first), notification_id(&second));
@@ -184,10 +277,18 @@ fn cooldown_events_use_distinct_ids_and_open_focus_action() {
         let _notification = build_notification(
             &first.title,
             &first.body,
-            NotificationUrgency::Info,
+            expected_urgency,
             notification_default_action(&first.kind),
         );
     }
+}
+
+#[test]
+fn a_repeated_notification_replaces_the_old_one_only_while_that_shows() {
+    let first = Instant::now();
+    assert!(still_on_screen(first, first));
+    assert!(still_on_screen(first, first + Duration::from_secs(3)));
+    assert!(!still_on_screen(first, first + Duration::from_secs(5)));
 }
 
 #[test]
@@ -235,11 +336,11 @@ fn toast_message_formats_errors_and_alerts() {
 #[test]
 fn no_window_shadow_css_targets_csd_windows() {
     assert!(
-        NO_WINDOW_SHADOW_CSS.contains("window.csd"),
+        WINDOW_EDGE_CSS.contains("window.csd"),
         "must target GTK's CSD window node"
     );
     assert!(
-        NO_WINDOW_SHADOW_CSS.contains("box-shadow: none"),
+        WINDOW_EDGE_CSS.contains("box-shadow: none"),
         "must clear the CSD window's box-shadow"
     );
 }
@@ -382,4 +483,112 @@ fn about_version_marks_zero_major_releases_as_beta() {
     assert_eq!(about_version("0.12.3-rc1"), "0.12.3-rc1 (beta)");
     assert_eq!(about_version("1.0.0"), "1.0.0");
     assert_eq!(about_version("2.4.1"), "2.4.1");
+}
+
+#[test]
+fn command_line_options() {
+    let parse = |args: &[&str]| parse_args(args.iter().map(ToString::to_string));
+    assert_eq!(parse(&[]), Launch::Run { background: false });
+    assert_eq!(parse(&["--background"]), Launch::Run { background: true });
+    assert_eq!(parse(&["--help"]), Launch::Print(USAGE.into()));
+    assert!(matches!(parse(&["--version"]), Launch::Print(v) if v.starts_with("deepwork ")));
+    #[cfg(not(windows))]
+    assert!(matches!(parse(&["--bogus"]), Launch::Wrong(m) if m.contains("“--bogus”")));
+}
+
+fn app_for_window_lifecycle() -> Rc<super::App> {
+    let app = crate::window::tests::test_app();
+    let store = Rc::new(Store::with_client(Client::new(
+        "/nonexistent/deepwork-gui-test.sock",
+    )));
+    store.set_ui_visible(true);
+    store.set_status(
+        Ok(Status {
+            version: deepwork_core::VERSION.into(),
+            capabilities: Capabilities::all("Linux"),
+            config_version: 1,
+            ..Default::default()
+        }),
+        false,
+    );
+    Rc::new(super::App {
+        app,
+        store,
+        hotkeys: HotkeyController::new(),
+        dnd: DndController::new(),
+        audio: AudioController::new_for_test(AudioPrefs::default()),
+        ui: RefCell::new(None),
+        mini_timer: RefCell::new(None),
+        keep_running: Rc::new(Cell::new(true)),
+        hook_runner: crate::hooks::HookRunner::new(),
+        #[cfg(not(windows))]
+        sent: RefCell::default(),
+    })
+}
+
+#[test]
+fn show_reuses_hidden_window_and_rebuilds_destroyed_window() {
+    if !crate::util::tests::has_display() {
+        return;
+    }
+    crate::util::tests::run_on_gtk_thread(|| {
+        let app = app_for_window_lifecycle();
+        let first = app.show(None);
+        crate::util::tests::pump_events();
+        assert!(first.window.is_realized());
+
+        first.window.close();
+        crate::util::tests::pump_events();
+        assert!(!first.window.is_visible());
+        assert!(first.window.is_realized());
+
+        let reopened = app.show(None);
+        crate::util::tests::pump_events();
+        assert!(Rc::ptr_eq(&first, &reopened));
+        assert!(reopened.window.is_visible());
+
+        reopened.window.destroy();
+        crate::util::tests::pump_events();
+        assert!(!reopened.window.is_realized());
+
+        let rebuilt = app.show(None);
+        crate::util::tests::pump_events();
+        assert!(!Rc::ptr_eq(&reopened, &rebuilt));
+        assert!(rebuilt.window.is_realized());
+        assert!(rebuilt.window.is_visible());
+        rebuilt.window.destroy();
+        crate::util::tests::pump_events();
+    });
+}
+
+#[test]
+fn readable_font_scales_the_windows_system_font() {
+    // 9 pt are 12 px and 10.5 pt are 14 px at 100 %.
+    assert_eq!(
+        crate::readable_font("Segoe UI 9").as_deref(),
+        Some("Segoe UI 10.5")
+    );
+    // Text size at 200 % in the Windows settings
+    assert_eq!(
+        crate::readable_font("Segoe UI 18").as_deref(),
+        Some("Segoe UI 21")
+    );
+    assert_eq!(crate::readable_font("Segoe UI"), None);
+    assert_eq!(crate::readable_font("Segoe UI 12px"), None);
+}
+
+/// GTK recolours symbolic icons by filling every shape in them: lines would
+/// turn into blots.
+#[test]
+fn symbolic_icons_only_use_filled_shapes() {
+    let icons =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/icons/scalable/actions");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(icons).unwrap() {
+        let path = entry.unwrap().path();
+        let svg = std::fs::read_to_string(&path).unwrap();
+        assert!(!svg.contains("stroke"), "{}", path.display());
+        seen += 1;
+    }
+    assert!(seen > 5);
 }

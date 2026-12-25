@@ -42,10 +42,10 @@ const PUBLIC: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;
 const PRIVATE: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
 /// A security descriptor made from SDDL, freed when dropped.
-struct Sd(PSECURITY_DESCRIPTOR);
+pub(super) struct Sd(PSECURITY_DESCRIPTOR);
 
 impl Sd {
-    fn new(sddl: &str) -> io::Result<Sd> {
+    pub(super) fn new(sddl: &str) -> io::Result<Sd> {
         let text = super::win32::wide(sddl);
         let mut sd: PSECURITY_DESCRIPTOR = null_mut();
         // SAFETY: valid NUL-terminated string and out pointer.
@@ -61,6 +61,23 @@ impl Sd {
             return Err(io::Error::last_os_error());
         }
         Ok(Sd(sd))
+    }
+
+    /// Valid as long as `self` is.
+    pub(super) fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
+        self.0
+    }
+
+    /// Build a `SECURITY_ATTRIBUTES` pointing to this security descriptor.
+    ///
+    /// The caller must keep `self` alive for as long as the returned
+    /// `SECURITY_ATTRIBUTES` (and its raw `lpSecurityDescriptor` pointer) is used.
+    pub(super) fn security_attributes(&self, inherit_handle: bool) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: i32::from(inherit_handle),
+        }
     }
 
     /// Give the object behind `handle` exactly this owner and these rules.
@@ -113,12 +130,8 @@ fn info(file: &fs::File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
 
 /// Create a folder with these permissions from the start.
 fn create_dir(path: &Path, sd: &Sd) -> io::Result<()> {
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd.0,
-        bInheritHandle: 0,
-    };
-    // SAFETY: valid path and security attributes.
+    let sa = sd.security_attributes(false);
+    // SAFETY: valid path and security attributes (`sd` outlives `sa`).
     if unsafe { CreateDirectoryW(wide(path).as_ptr(), &sa) } == 0 {
         return Err(io::Error::last_os_error());
     }

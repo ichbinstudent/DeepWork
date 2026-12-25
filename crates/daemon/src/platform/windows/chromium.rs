@@ -1,7 +1,7 @@
 //! Chromium policies in the Windows registry. Chrome, Edge, Brave and
 //! Chromium read them from `HKLM\SOFTWARE\Policies\<vendor>` and re-read
-//! them when Windows announces a policy refresh (otherwise only every 15
-//! minutes), so every change is followed by one. The URL blocklist is
+//! them when Windows announces that group policy changed (otherwise only every
+//! 15 minutes), so every change is announced. The URL blocklist is
 //! enforced inside the browser, so proxy and VPN extensions can't get around
 //! it.
 //!
@@ -10,6 +10,7 @@
 //! keys DeepWork created are only removed when nothing else was put in them.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::c_void;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -19,29 +20,102 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FILETIME};
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FILETIME, NTSTATUS};
 use windows_sys::Win32::System::GroupPolicy::{RP_FORCE, RefreshPolicyEx};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, KEY_WRITE, REG_DWORD,
     REG_OPTION_NON_VOLATILE, REG_SZ, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteTreeW,
     RegDeleteValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW,
 };
+use windows_sys::core::{GUID, s, w};
 
 use super::win32::{RegKey, wide};
-use crate::browser::{CHROMIUM_MAX_ENTRIES, PolicyStore, chromium_policy};
+use crate::browser::{
+    CHROMIUM_ALLOW_MODE_CAPS, CHROMIUM_MAX_ENTRIES, PolicyStore, chromium_policy,
+};
 
 /// Minimum time after a write or stamp refresh before trusting a matching
 /// `KeyStamp`, so sub-millisecond edits cannot share a coarse Windows
 /// `FILETIME` tick and bypass tamper detection.
 const STAMP_SETTLE_WINDOW: Duration = Duration::from_millis(50);
 
-/// Policy keys of the Chromium-based browsers that support policies.
-pub const BROWSER_KEYS: &[&str] = &[
-    r"SOFTWARE\Policies\Google\Chrome",
-    r"SOFTWARE\Policies\Microsoft\Edge",
-    r"SOFTWARE\Policies\BraveSoftware\Brave",
-    r"SOFTWARE\Policies\Chromium",
+/// A Chromium-based browser that reads policies from the registry.
+pub struct Browser {
+    pub name: &'static str,
+    /// Its policy key, which all its release channels share.
+    pub key: &'static str,
+    /// Its programs, one per release channel, below `Program Files` or, when
+    /// a person installed it just for themselves, their `AppData\Local`.
+    pub programs: &'static [&'static str],
+}
+
+pub const BROWSERS: &[Browser] = &[
+    Browser {
+        name: "Chrome",
+        key: r"SOFTWARE\Policies\Google\Chrome",
+        programs: &[
+            r"Google\Chrome\Application\chrome.exe",
+            r"Google\Chrome Beta\Application\chrome.exe",
+            r"Google\Chrome Dev\Application\chrome.exe",
+            r"Google\Chrome SxS\Application\chrome.exe",
+        ],
+    },
+    Browser {
+        name: "Edge",
+        key: r"SOFTWARE\Policies\Microsoft\Edge",
+        programs: &[
+            r"Microsoft\Edge\Application\msedge.exe",
+            r"Microsoft\Edge Beta\Application\msedge.exe",
+            r"Microsoft\Edge Dev\Application\msedge.exe",
+            r"Microsoft\Edge SxS\Application\msedge.exe",
+        ],
+    },
+    Browser {
+        name: "Brave",
+        key: r"SOFTWARE\Policies\BraveSoftware\Brave",
+        programs: &[
+            r"BraveSoftware\Brave-Browser\Application\brave.exe",
+            r"BraveSoftware\Brave-Browser-Beta\Application\brave.exe",
+            r"BraveSoftware\Brave-Browser-Nightly\Application\brave.exe",
+        ],
+    },
+    Browser {
+        name: "Chromium",
+        key: r"SOFTWARE\Policies\Chromium",
+        programs: &[r"Chromium\Application\chrome.exe"],
+    },
 ];
+
+/// The folders programs are installed in, for everyone and per person.
+fn program_folders() -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .collect();
+    let people = std::env::var_os("PUBLIC")
+        .and_then(|public| PathBuf::from(public).parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Users"));
+    if let Ok(entries) = fs::read_dir(people) {
+        folders.extend(entries.flatten().map(|e| e.path().join(r"AppData\Local")));
+    }
+    folders
+}
+
+/// Names of the browsers of `keys` with a program in one of `folders`.
+fn installed_browsers(keys: &[String], folders: &[PathBuf]) -> Vec<String> {
+    BROWSERS
+        .iter()
+        .filter(|b| keys.iter().any(|k| k == b.key))
+        .filter(|b| {
+            folders
+                .iter()
+                .any(|f| b.programs.iter().any(|p| f.join(p).is_file()))
+        })
+        .map(|b| b.name.to_string())
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(not(test), allow(dead_code))] // `User` is for tests
@@ -184,34 +258,97 @@ impl PolicyStore for RegistryPolicies {
         Ok(())
     }
 
+    /// The policies are written for all of them, so that one that is installed
+    /// during a block is covered too. Only those that are there are listed.
     fn browser_names(&self) -> Vec<String> {
-        self.keys
-            .iter()
-            .map(|k| {
-                let lower = k.to_ascii_lowercase();
-                if lower.contains("chrome") {
-                    "Chrome".to_string()
-                } else if lower.contains("edge") {
-                    "Edge".to_string()
-                } else if lower.contains("brave") {
-                    "Brave".to_string()
-                } else if lower.contains("chromium") {
-                    "Chromium".to_string()
-                } else {
-                    k.rsplit('\\').next().unwrap_or(k).to_string()
-                }
-            })
-            .collect()
+        installed_browsers(&self.keys, &program_folders())
     }
 }
 
-/// Tell running browsers to re-read their policies now. Runs in the
-/// background: a policy refresh can take a moment.
+/// Tell running browsers to re-read their policies now. A policy refresh
+/// alone doesn't: Windows only announces one that applied something, and
+/// these entries are in no group policy it knows. Runs in the background: a
+/// refresh can take a moment.
 fn announce_policy_change() {
     std::thread::spawn(|| {
-        // SAFETY: no pointers involved.
-        unsafe { RefreshPolicyEx(1, RP_FORCE) };
+        if !publish_policy_change() {
+            // SAFETY: no pointers involved.
+            unsafe { RefreshPolicyEx(1, RP_FORCE) };
+        }
     });
+}
+
+/// `WNF_GPOL_SYSTEM_CHANGES`: the notification behind `RegisterGPNotification`
+/// for the computer's policies.
+const POLICY_CHANGED: u64 = 0x0D89_1E2A_A3BC_0875;
+
+/// Announce changed policies the way the Group Policy service does. There is
+/// no documented call for that. The notification's data stays as it is.
+/// Returns whether it worked.
+fn publish_policy_change() -> bool {
+    type Query = unsafe extern "system" fn(
+        name: *const u64,
+        type_id: *const GUID,
+        scope: *const c_void,
+        change_stamp: *mut u32,
+        data: *mut c_void,
+        len: *mut u32,
+    ) -> NTSTATUS;
+    type Update = unsafe extern "system" fn(
+        name: *const u64,
+        data: *const c_void,
+        len: u32,
+        type_id: *const GUID,
+        scope: *const c_void,
+        matching_change_stamp: u32,
+        check_stamp: u32,
+    ) -> NTSTATUS;
+    // SAFETY: nul-terminated names of functions with the signatures above;
+    // ntdll is always loaded.
+    let (query, update) = unsafe {
+        let ntdll = GetModuleHandleW(w!("ntdll.dll"));
+        let Some(query) = GetProcAddress(ntdll, s!("NtQueryWnfStateData")) else {
+            return false;
+        };
+        let Some(update) = GetProcAddress(ntdll, s!("NtUpdateWnfStateData")) else {
+            return false;
+        };
+        (
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, Query>(query),
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, Update>(update),
+        )
+    };
+    // The most a notification can hold.
+    let mut data = [0u8; 4096];
+    let mut len = data.len() as u32;
+    let mut stamp = 0;
+    // SAFETY: valid name and out pointers, and a buffer of `len` bytes.
+    let read = unsafe {
+        query(
+            &POLICY_CHANGED,
+            null(),
+            null(),
+            &mut stamp,
+            data.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if read < 0 || len as usize > data.len() {
+        len = 0;
+    }
+    // SAFETY: a valid name and `len` readable bytes.
+    let status = unsafe {
+        update(
+            &POLICY_CHANGED,
+            data.as_ptr().cast(),
+            len,
+            null(),
+            null(),
+            0,
+            0,
+        )
+    };
+    status >= 0
 }
 
 /// Combine existing blocklist entries with newly blocked domains in O(M) time,
@@ -246,13 +383,14 @@ fn capped_inputs<'a>(
     allowed: Option<&'a [String]>,
     exceptions: &'a [String],
 ) -> (&'a [String], Option<&'a [String]>, &'a [String]) {
+    let (allow_mode_domains, allowed_cap) = CHROMIUM_ALLOW_MODE_CAPS;
     let domain_cap = if allowed.is_some() {
-        CHROMIUM_MAX_ENTRIES.saturating_sub(1)
+        allow_mode_domains
     } else {
         CHROMIUM_MAX_ENTRIES
     };
     let top_domains = &domains[..domains.len().min(domain_cap)];
-    let top_allowed = allowed.map(|a| &a[..a.len().min(CHROMIUM_MAX_ENTRIES)]);
+    let top_allowed = allowed.map(|a| &a[..a.len().min(allowed_cap)]);
     let top_exceptions = if allowed.is_some() {
         &[]
     } else {
@@ -643,7 +781,7 @@ impl RegistryPolicies {
     }
 }
 
-fn check(code: u32) -> io::Result<()> {
+pub(super) fn check(code: u32) -> io::Result<()> {
     if code == ERROR_SUCCESS {
         Ok(())
     } else {
@@ -652,14 +790,14 @@ fn check(code: u32) -> io::Result<()> {
 }
 
 /// An open registry key, closed on drop via [`RegKey`].
-struct Key(RegKey);
+pub(super) struct Key(RegKey);
 
 impl Key {
-    fn handle(&self) -> HKEY {
+    pub(super) fn handle(&self) -> HKEY {
         self.0.0
     }
 
-    fn open(parent: HKEY, path: &str, write: bool) -> Option<Key> {
+    pub(super) fn open(parent: HKEY, path: &str, write: bool) -> Option<Key> {
         let sam = KEY_READ | KEY_WOW64_64KEY | if write { KEY_WRITE } else { 0 };
         let mut h: HKEY = null_mut();
         // SAFETY: valid path and out pointer.
@@ -667,7 +805,7 @@ impl Key {
         (code == ERROR_SUCCESS).then_some(Key(RegKey(h)))
     }
 
-    fn create(parent: HKEY, path: &str) -> io::Result<Key> {
+    pub(super) fn create(parent: HKEY, path: &str) -> io::Result<Key> {
         let mut h: HKEY = null_mut();
         // SAFETY: valid path and out pointer.
         check(unsafe {
@@ -800,7 +938,7 @@ impl Key {
         }
     }
 
-    fn set_sz(&self, name: &str, value: &str) -> io::Result<()> {
+    pub(super) fn set_sz(&self, name: &str, value: &str) -> io::Result<()> {
         let data = wide(value);
         // SAFETY: `data` is a NUL-terminated UTF-16 string of the given size.
         check(unsafe {
@@ -815,7 +953,7 @@ impl Key {
         })
     }
 
-    fn set_dword(&self, name: &str, value: u32) -> io::Result<()> {
+    pub(super) fn set_dword(&self, name: &str, value: u32) -> io::Result<()> {
         // SAFETY: four bytes of data.
         check(unsafe {
             RegSetValueExW(
@@ -834,7 +972,7 @@ impl Key {
         unsafe { RegDeleteValueW(self.handle(), wide(name).as_ptr()) };
     }
 
-    fn delete_tree(&self, name: &str) {
+    pub(super) fn delete_tree(&self, name: &str) {
         // SAFETY: valid name; a missing subkey is fine.
         unsafe { RegDeleteTreeW(self.handle(), wide(name).as_ptr()) };
     }

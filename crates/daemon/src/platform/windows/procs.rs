@@ -58,7 +58,8 @@ use deepwork_core::model::{is_protected_process, window_title_matches};
 use deepwork_core::windows::{owned_by_system, sid_string};
 
 use super::win32::{
-    SpawnSessionHelperError, format_helper_command_line, spawn_session_helper, wide,
+    SpawnSessionHelperError, format_helper_command_line, session_helper_security_descriptor,
+    spawn_session_helper, wide,
 };
 use crate::platform::session_guard::{
     HelperControl, SessionActivityReport, SessionGuardBackend, SessionGuardManager, SpawnedHelper,
@@ -71,10 +72,18 @@ use crate::procs::Proc;
 /// their windows.
 pub const CLOSE_WINDOWS: &str = "--close-windows";
 
+/// `deepwork-daemon --close-window-titles HEX_JSON`: one-shot user-session
+/// fallback that closes visible windows matching the encoded title rules.
+pub const CLOSE_WINDOW_TITLES: &str = "--close-window-titles";
+
 /// `deepwork-daemon --session-guard`: persistent user-session helper that
 /// answers session-activity queries and window-title close requests over
 /// newline-delimited JSON on stdin/stdout.
 pub const SESSION_GUARD: &str = "--session-guard";
+
+/// Maximum hex-encoded rule payload length per one-shot `--close-window-titles`
+/// invocation, keeping the Win32 command line well under the 32,767-char limit.
+const MAX_ONE_SHOT_TITLE_HEX_LEN: usize = 16_384;
 
 /// `DESKTOP_READOBJECTS` access mask for `OpenInputDesktop`.
 const DESKTOP_READOBJECTS: u32 = 0x0001;
@@ -488,6 +497,111 @@ pub fn close_windows_command(pids: Option<String>) {
     println!("asked {} windows to close", close_windows(&pids));
 }
 
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    let (pairs, rem) = s.as_bytes().as_chunks::<2>();
+    if !rem.is_empty() {
+        return None;
+    }
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(pairs.len());
+    for &[hi, lo] in pairs {
+        out.push((nibble(hi)? << 4) | nibble(lo)?);
+    }
+    Some(out)
+}
+
+/// Encode `rules` into one or more hex-encoded JSON payloads, each kept within
+/// `max_hex_len` characters so Win32 command-line limits are never exceeded.
+fn encode_title_rule_batches(rules: &[(String, String)], max_hex_len: usize) -> Vec<String> {
+    if rules.is_empty() {
+        return Vec::new();
+    }
+    let mut batches = Vec::new();
+    let mut start = 0usize;
+    while start < rules.len() {
+        let mut end = start + 1;
+        while end < rules.len() {
+            let Ok(json) = serde_json::to_vec(&rules[start..=end]) else {
+                break;
+            };
+            if json.len() * 2 > max_hex_len {
+                break;
+            }
+            end += 1;
+        }
+        if let Ok(json) = serde_json::to_vec(&rules[start..end]) {
+            batches.push(encode_hex(&json));
+        }
+        start = end;
+    }
+    batches
+}
+
+/// Best-effort one-shot window-title close fallback inside `session`, reusing
+/// [`spawn_session_helper`] when the persistent `--session-guard` worker is
+/// temporarily unavailable.
+fn close_window_titles_in(session: u32, rules: &[(String, String)]) {
+    if rules.is_empty() {
+        return;
+    }
+    // SAFETY: no preconditions.
+    if session_of(unsafe { GetCurrentProcessId() }) == Some(session) {
+        let _ = close_windows_by_title(rules);
+        return;
+    }
+    for payload in encode_title_rule_batches(rules, MAX_ONE_SHOT_TITLE_HEX_LEN) {
+        match spawn_session_helper(session, &[CLOSE_WINDOW_TITLES, &payload], None) {
+            Ok(helper) => {
+                std::thread::spawn(move || watch(&helper));
+            }
+            Err(SpawnSessionHelperError::CurrentExe(_)) => break,
+            Err(SpawnSessionHelperError::UserToken(err)) => {
+                eprintln!(
+                    "deepwork: cannot run one-shot window-title check in session {session}: {err}"
+                );
+                break;
+            }
+            Err(SpawnSessionHelperError::Spawn(err)) => {
+                eprintln!(
+                    "deepwork: cannot spawn one-shot window-title helper in session {session}: {err}"
+                );
+                break;
+            }
+        }
+    }
+}
+
+/// The [`CLOSE_WINDOW_TITLES`] one-shot fallback command.
+pub fn close_window_titles_command(encoded: Option<String>) {
+    let Some(encoded) = encoded else {
+        return;
+    };
+    let Some(bytes) = decode_hex(&encoded) else {
+        eprintln!("deepwork: invalid --close-window-titles payload");
+        return;
+    };
+    let Ok(rules) = serde_json::from_slice::<Vec<(String, String)>>(&bytes) else {
+        eprintln!("deepwork: cannot parse --close-window-titles rules");
+        return;
+    };
+    let _ = close_windows_by_title(&rules);
+}
+
 /// Ask every window of these processes to close, like a click on its close
 /// button. Returns how many were asked.
 fn close_windows(pids: &[u32]) -> usize {
@@ -552,12 +666,17 @@ fn hosts(window: HWND, pids: &HashSet<u32>) -> bool {
 /// Termination handle for a spawned Windows `--session-guard` helper process.
 struct WindowsHelperControl {
     process: Mutex<Option<OwnedHandle>>,
+    /// Windows ends the helper when this is closed, also when the service is
+    /// killed. Each helper has its own: a job only takes processes of one
+    /// session.
+    _job: Option<OwnedHandle>,
 }
 
 impl WindowsHelperControl {
-    fn new(process: OwnedHandle) -> Self {
+    fn new(process: OwnedHandle, job: Option<OwnedHandle>) -> Self {
         Self {
             process: Mutex::new(Some(process)),
+            _job: job,
         }
     }
 }
@@ -574,8 +693,8 @@ impl HelperControl for WindowsHelperControl {
 }
 
 /// Create an anonymous Windows Job Object configured with
-/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so all assigned session helpers exit
-/// automatically if the Session 0 service stops or crashes.
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so the session helper assigned to it
+/// exits automatically if the Session 0 service stops or crashes.
 fn create_kill_on_close_job() -> Option<OwnedHandle> {
     // SAFETY: valid pointers and struct size; handle is wrapped in OwnedHandle.
     unsafe {
@@ -741,19 +860,19 @@ fn preferred_session_token(session: u32) -> Result<OwnedHandle, String> {
 
 /// Spawn a persistent `--session-guard` helper inside `session` wired to two
 /// private anonymous pipes (stdin and stdout) on `winsta0\default`.
-fn spawn_persistent_session_helper(
-    session: u32,
-    job: Option<&OwnedHandle>,
-) -> Result<SpawnedHelper, String> {
+fn spawn_persistent_session_helper(session: u32) -> Result<SpawnedHelper, String> {
     let me = std::env::current_exe().map_err(|e| format!("cannot locate current_exe: {e}"))?;
     let exe = wide(&me.to_string_lossy());
     let mut line = wide(&format_helper_command_line(&me, &[SESSION_GUARD]));
     let mut desktop = wide(r"winsta0\default");
+    let helper_sd = session_helper_security_descriptor()
+        .map_err(|e| format!("cannot build session guard security descriptor: {e}"))?;
+    let helper_sa = helper_sd.security_attributes(false);
     let token = preferred_session_token(session)?;
 
-    // SAFETY: valid Win32 handles, NUL-terminated UTF-16 strings, and out
-    // pointers, all alive during the calls; every handle is wrapped in
-    // OwnedHandle and closed.
+    // SAFETY: valid Win32 handles, NUL-terminated UTF-16 strings, security
+    // attributes (`helper_sd` outlives `helper_sa`), and out pointers, all
+    // alive during the calls; every handle is wrapped in OwnedHandle and closed.
     unsafe {
         let (stdin_read, stdin_write) = create_inheritable_pipe("stdin", "stdin_write", true)?;
         let (stdout_read, stdout_write) = create_inheritable_pipe("stdout", "stdout_read", false)?;
@@ -770,8 +889,8 @@ fn spawn_persistent_session_helper(
             token.as_raw_handle() as HANDLE,
             exe.as_ptr(),
             line.as_mut_ptr(),
-            null(),
-            null(),
+            &helper_sa,
+            &helper_sa,
             1,
             CREATE_NO_WINDOW,
             null(),
@@ -793,7 +912,8 @@ fn spawn_persistent_session_helper(
         drop(OwnedHandle::from_raw_handle(info.hThread as RawHandle));
         let process = OwnedHandle::from_raw_handle(info.hProcess as RawHandle);
 
-        if let Some(job) = job
+        let job = create_kill_on_close_job();
+        if let Some(job) = &job
             && AssignProcessToJobObject(
                 job.as_raw_handle() as HANDLE,
                 process.as_raw_handle() as HANDLE,
@@ -808,22 +928,12 @@ fn spawn_persistent_session_helper(
         Ok(SpawnedHelper {
             stdin: Box::new(File::from(stdin_write)),
             stdout: Box::new(BufReader::new(File::from(stdout_read))),
-            control: Arc::new(WindowsHelperControl::new(process)),
+            control: Arc::new(WindowsHelperControl::new(process, job)),
         })
     }
 }
 
-struct WindowsGuardBackend {
-    job: Option<OwnedHandle>,
-}
-
-impl WindowsGuardBackend {
-    fn new() -> Self {
-        Self {
-            job: create_kill_on_close_job(),
-        }
-    }
-}
+struct WindowsGuardBackend;
 
 impl SessionGuardBackend for WindowsGuardBackend {
     fn current_session_id(&self) -> Option<u32> {
@@ -844,7 +954,16 @@ impl SessionGuardBackend for WindowsGuardBackend {
     }
 
     fn spawn_helper(&self, session_id: u32) -> Result<SpawnedHelper, String> {
-        spawn_persistent_session_helper(session_id, self.job.as_ref())
+        spawn_persistent_session_helper(session_id)
+    }
+
+    fn close_titles_fallback(
+        &self,
+        session_id: u32,
+        rules: &[(String, String)],
+    ) -> Vec<WindowClose> {
+        close_window_titles_in(session_id, rules);
+        Vec::new()
     }
 }
 
@@ -863,7 +982,7 @@ pub struct WindowsWindowGuard {
 impl WindowsWindowGuard {
     pub fn new() -> Self {
         Self {
-            manager: SessionGuardManager::new(WindowsGuardBackend::new()),
+            manager: SessionGuardManager::new(WindowsGuardBackend),
         }
     }
 }

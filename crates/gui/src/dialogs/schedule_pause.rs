@@ -359,10 +359,10 @@ fn open_pause_dialog(ctx: &Rc<Ctx>, block: &BlockStatus) {
     content.append(&cal);
 
     let time_group = adw::PreferencesGroup::new();
-    let hour_row = adw::SpinRow::with_range(0.0, 23.0, 1.0);
+    let hour_row = crate::util::number_row(0.0, 23.0, 1.0);
     hour_row.set_title("Resume hour (24h)");
     hour_row.set_value(init_hour);
-    let min_row = adw::SpinRow::with_range(0.0, 59.0, 5.0);
+    let min_row = crate::util::number_row(0.0, 59.0, 5.0);
     min_row.set_title("Resume minute");
     min_row.set_value(init_min);
     time_group.add(&hour_row);
@@ -471,13 +471,47 @@ pub fn resume_schedule(ctx: &Rc<Ctx>, block: &BlockStatus) {
     );
 }
 
-/// Confirm and cancel an upcoming one-off scheduled session, opening the live
-/// exit cooldown dialog for active unlocked blocks or `ErrorCode::Cooldown`.
+fn unlock_scope_for_cancel_scheduled(block: &BlockStatus) -> Option<UnlockScope> {
+    if block.settings_locked || block.commitment_locked {
+        Some(UnlockScope::Settings)
+    } else {
+        None
+    }
+}
+
+/// Confirm and cancel an upcoming one-off scheduled session, prompting to unlock
+/// first when settings or commitment lock is active, or opening the live exit
+/// cooldown dialog for active unlocked blocks / `ErrorCode::Cooldown`.
 pub fn cancel_scheduled_session(
     ctx: &Rc<Ctx>,
     block: &BlockStatus,
     start_ts: f64,
-    trigger: &gtk::Button,
+    trigger: &impl IsA<gtk::Widget>,
+) {
+    let trigger_widget = trigger.upcast_ref::<gtk::Widget>();
+    if let Some(scope) = unlock_scope_for_cancel_scheduled(block) {
+        let (ctx2, id, trigger_weak) = (ctx.clone(), block.id.clone(), trigger_widget.downgrade());
+        unlock_then(
+            ctx,
+            block,
+            scope,
+            Rc::new(move || {
+                if let Some(b) = ctx2.store.block(&id) {
+                    let upgraded = trigger_weak.upgrade();
+                    run_cancel_scheduled_session(&ctx2, &b, start_ts, upgraded.as_ref());
+                }
+            }),
+        );
+        return;
+    }
+    run_cancel_scheduled_session(ctx, block, start_ts, Some(trigger_widget));
+}
+
+fn run_cancel_scheduled_session(
+    ctx: &Rc<Ctx>,
+    block: &BlockStatus,
+    start_ts: f64,
+    trigger: Option<&gtk::Widget>,
 ) {
     let id = block.id.clone();
     let name = block.config.name.clone();
@@ -497,7 +531,7 @@ pub fn cancel_scheduled_session(
         return;
     }
 
-    let focus_guard = AsyncFocusGuard::capture(trigger);
+    let focus_guard = trigger.map(AsyncFocusGuard::capture);
     let heading = format!("Cancel scheduled session for “{name}”?");
     let body = format!(
         "The scheduled session starting at {} will be removed and won't start automatically.",
@@ -510,13 +544,17 @@ pub fn cancel_scheduled_session(
     d.set_default_response(Some("keep"));
     d.set_close_response("keep");
 
-    let (ctx2, trigger) = (ctx.clone(), trigger.clone());
+    let (ctx2, trigger) = (ctx.clone(), trigger.cloned());
     present_alert_dialog_with_focus(&d, &ctx.window, &[], move |resp| {
         if resp != "cancel" {
-            focus_guard.restore();
+            if let Some(ref guard) = focus_guard {
+                guard.restore();
+            }
             return;
         }
-        trigger.set_sensitive(false);
+        if let Some(ref t) = trigger {
+            t.set_sensitive(false);
+        }
         let trigger_ok = trigger.clone();
         let trigger_err = trigger.clone();
         let ctx_err = Rc::clone(&ctx2);
@@ -529,11 +567,19 @@ pub fn cancel_scheduled_session(
                 op: Arc::clone(&op),
                 success_toast: success_toast.clone(),
             },
-            move || trigger_ok.set_sensitive(true),
+            move || {
+                if let Some(ref t) = trigger_ok {
+                    t.set_sensitive(true);
+                }
+            },
             move |msg| {
-                trigger_err.set_sensitive(true);
+                if let Some(ref t) = trigger_err {
+                    t.set_sensitive(true);
+                }
                 ctx_err.toast_error(&msg);
-                focus_guard.restore();
+                if let Some(ref guard) = focus_guard {
+                    guard.restore();
+                }
             },
         );
     });
@@ -571,6 +617,28 @@ mod tests {
         assert_eq!(
             unlock_scope_for_schedule_pause(&block),
             Some(UnlockScope::Session)
+        );
+    }
+
+    #[test]
+    fn unlock_scope_for_cancel_scheduled_checks_settings_and_commitment_locks() {
+        let mut block = BlockStatus::default();
+        assert_eq!(unlock_scope_for_cancel_scheduled(&block), None);
+
+        block.session_locked = true;
+        assert_eq!(unlock_scope_for_cancel_scheduled(&block), None);
+
+        block.settings_locked = true;
+        assert_eq!(
+            unlock_scope_for_cancel_scheduled(&block),
+            Some(UnlockScope::Settings)
+        );
+
+        block.settings_locked = false;
+        block.commitment_locked = true;
+        assert_eq!(
+            unlock_scope_for_cancel_scheduled(&block),
+            Some(UnlockScope::Settings)
         );
     }
 

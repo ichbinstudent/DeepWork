@@ -90,7 +90,7 @@ fn compute_pause_row_display_paused_state() {
 
     let mut block = scheduled_block("Social Media", LockKind::Password);
     block.schedule_paused_until = paused_until;
-    block.next_sched_start = Some(next_start);
+    block.next_weekly_start = Some(next_start);
 
     assert_eq!(
         compute_pause_row_display(&block, now),
@@ -109,7 +109,7 @@ fn compute_pause_row_display_paused_state() {
         }
     );
 
-    block.next_sched_start = None;
+    block.next_weekly_start = None;
     let display_no_next = compute_pause_row_display(&block, now);
     assert_eq!(display_no_next.subtitle, "Resumes automatically");
 }
@@ -190,7 +190,9 @@ fn compute_pause_row_display_default_state() {
 
     let mut block = scheduled_block("Games", LockKind::None);
     block.schedule_paused_until = now; // expired pause falls through to default
-    block.next_sched_start = Some(next_start);
+    block.next_weekly_start = Some(next_start);
+    // A one-off session before that isn't what "Skip next" skips.
+    block.next_sched_start = Some(now + 60.0);
 
     assert_eq!(
         compute_pause_row_display(&block, now),
@@ -209,7 +211,7 @@ fn compute_pause_row_display_default_state() {
         }
     );
 
-    block.next_sched_start = None;
+    block.next_weekly_start = None;
     assert_eq!(
         compute_pause_row_display(&block, now).subtitle,
         "Pause until a date or skip the next occurrence without turning the schedule off."
@@ -305,7 +307,7 @@ fn time_spin_exposes_value_text_preserves_invalid_input_and_clears_on_step() {
 
         // Linking a visible format hint sets DescribedBy on both spin buttons.
         let hint = gtk::Label::new(Some(
-            "Use 24-hour HH:MM format (00:00 to 23:59 start, 00:01 to 24:00 end)",
+            "Use 24-hour times such as 09:00 or 17:30. 24:00 ends at midnight.",
         ));
         a11y::set_described_by(start.widget(), &[hint.upcast_ref()]);
         a11y::set_described_by(end.widget(), &[hint.upcast_ref()]);
@@ -386,4 +388,32 @@ fn confirm_clear_schedule_cancel_restores_trigger_focus() {
         ctx.window.close();
         crate::util::tests::pump_events();
     });
+}
+
+#[test]
+fn editor_queued_sessions_sig_detects_session_and_lock_changes() {
+    use super::EditorQueuedSessionsSig;
+
+    let s1 = 1_800_000_000.0;
+    let s2 = s1 + 7200.0;
+    let mut b = scheduled_block("Deep Work", LockKind::Password);
+    b.upcoming_sessions = vec![[s1, s1 + 1800.0]];
+
+    let sig1 = EditorQueuedSessionsSig::from_status(&b);
+    assert_eq!(sig1, EditorQueuedSessionsSig::from_status(&b));
+
+    // Adding a second queued session changes the signature.
+    b.upcoming_sessions.push([s2, s2 + 3600.0]);
+    let sig2 = EditorQueuedSessionsSig::from_status(&b);
+    assert_ne!(sig1, sig2);
+
+    // Changing lock state (settings_locked) changes the signature.
+    b.settings_locked = true;
+    let sig3 = EditorQueuedSessionsSig::from_status(&b);
+    assert_ne!(sig2, sig3);
+
+    // Switching from interactive to strict lock changes the signature.
+    b.config.lock = LockKind::Strict;
+    let sig4 = EditorQueuedSessionsSig::from_status(&b);
+    assert_ne!(sig3, sig4);
 }

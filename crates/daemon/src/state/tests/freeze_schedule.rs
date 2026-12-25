@@ -113,26 +113,29 @@ fn scheduled_freeze_emits_advance_warnings_and_suppresses_duplicates_on_clock_ju
 
     // 7 minutes before start: no warning yet.
     d.tick(base + 3.0 * 60.0, 1.0, 1.0);
+    assert!(freeze_warning_events(&d).is_empty());
     assert!(warning_events(&d).is_empty());
 
     // 5 minutes before start: emits one 5-minute warning.
     d.tick(base + 5.0 * 60.0, 1.0, 1.0);
-    let evs = warning_events(&d);
+    let evs = freeze_warning_events(&d);
     assert_eq!(evs.len(), 1);
+    assert!(warning_events(&d).is_empty());
+    assert_eq!(evs[0].kind, "freeze_warning");
     assert_eq!(evs[0].title, "Freeze starts soon");
     assert!(evs[0].body.contains("5 minutes"), "body: {}", evs[0].body);
 
     // Another tick 10s later: deduplicated, still 1 warning.
     d.tick(base + 5.0 * 60.0 + 10.0, 10.0, 10.0);
-    assert_eq!(warning_events(&d).len(), 1);
+    assert_eq!(freeze_warning_events(&d).len(), 1);
 
     // Clock jump straight into the 1-minute warning window suppresses the alert.
     d.tick(base + 9.0 * 60.0, 230.0, 1.0);
-    assert_eq!(warning_events(&d).len(), 1);
+    assert_eq!(freeze_warning_events(&d).len(), 1);
 
     // Subsequent normal tick inside the same 1-minute window stays deduplicated.
     d.tick(base + 9.0 * 60.0 + 5.0, 5.0, 5.0);
-    assert_eq!(warning_events(&d).len(), 1);
+    assert_eq!(freeze_warning_events(&d).len(), 1);
 }
 
 #[test]
@@ -1054,4 +1057,225 @@ fn scheduled_freeze_blocks_merge_edits_but_allows_add_and_skip() {
     assert_eq!(report.blocks_skipped, 1);
     assert_eq!(report.blocks_updated, 0);
     assert_eq!(d.p.blocks.len(), 2);
+}
+
+#[test]
+fn freeze_guard_status_distinguishes_weaken_skip_and_imminent_and_omits_default_on_wire() {
+    use deepwork_core::protocol::{FreezeBlockGuard, FreezeBlockGuardReason};
+
+    let mut d = daemon_with_caps(Capabilities::all("Linux"));
+    let zone = system_zone();
+    let base = (T / 60.0).floor() * 60.0;
+    let m = minute_of_week_in(base, &zone).floor() as u32;
+    assert!(m + 240 <= WEEK_MINUTES);
+
+    // 1. Disabled freeze schedule -> default freeze_guard omitted from wire JSON.
+    let wire_json = serde_json::to_string(&d.status_wire(base, None)).unwrap();
+    assert!(
+        !wire_json.contains("freeze_guard"),
+        "default freeze_guard must be omitted on the wire: {wire_json}"
+    );
+    assert!(d.status(base).freeze_guard.is_default());
+
+    // 2. Enabled schedule far in the future (60m away), no active/locked blocks -> default.
+    let far_settings = Settings {
+        freeze_schedule: vec![[m + 60, m + 120]],
+        freeze_schedule_enabled: true,
+        ..Settings::default()
+    };
+    assert!(
+        d.handle(
+            Request::SetSettings {
+                settings: far_settings.clone()
+            },
+            base
+        )
+        .ok
+    );
+    assert!(d.status(base).freeze_guard.is_default());
+
+    // 3. Imminent freeze window (10m away <= 15m guard): imminent_cooldown_required is true.
+    let imminent_at = base + 50.0 * 60.0;
+    let guard = d.status(imminent_at).freeze_guard;
+    assert!(guard.weaken_blocked_by.is_none());
+    assert!(guard.skip_blocked_by.is_none());
+    assert!(guard.imminent_cooldown_required);
+
+    // 4. Running Random block with settings scope unlocked (session_locked=true, settings_locked=false):
+    //    skip_blocked_by is Locked (session_locked), while weaken_blocked_by is Active (in_window).
+    let id_sess = d
+        .handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Deep Focus".into(),
+                    websites: vec!["reddit.com".into()],
+                    lock: LockKind::Random,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            base,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id_sess.clone(),
+                minutes: 30,
+                pomodoro: None,
+            },
+            base
+        )
+        .ok
+    );
+    // Advance past undo grace window and unlock settings scope while keeping session locked.
+    let after_grace = base + 30.0;
+    d.p.blocks
+        .iter_mut()
+        .find(|b| b.id == id_sess)
+        .unwrap()
+        .rt
+        .settings_unlocked_until = after_grace + 300.0;
+    let guard_sess = d.status(after_grace).freeze_guard;
+    assert_eq!(
+        guard_sess.weaken_blocked_by,
+        Some(FreezeBlockGuard {
+            block_name: "Deep Focus".into(),
+            reason: FreezeBlockGuardReason::Active,
+        })
+    );
+    assert_eq!(
+        guard_sess.skip_blocked_by,
+        Some(FreezeBlockGuard {
+            block_name: "Deep Focus".into(),
+            reason: FreezeBlockGuardReason::Locked,
+        })
+    );
+
+    // 5. Settings-locked block (protect_until) reports Locked for both weaken and skip.
+    let mut d_prot = daemon_with_caps(Capabilities::all("Linux"));
+    assert!(
+        d_prot
+            .handle(
+                Request::SetSettings {
+                    settings: far_settings,
+                },
+                base
+            )
+            .ok
+    );
+    assert!(
+        d_prot
+            .handle(
+                Request::CreateBlock {
+                    config: BlockConfig {
+                        name: "Protected".into(),
+                        websites: vec!["reddit.com".into()],
+                        lock: LockKind::Random,
+                        protect_until: base + DAY,
+                        ..Default::default()
+                    },
+                    password: None,
+                },
+                base,
+            )
+            .ok
+    );
+    let guard_prot = d_prot.status(base).freeze_guard;
+    let expected = Some(FreezeBlockGuard {
+        block_name: "Protected".into(),
+        reason: FreezeBlockGuardReason::Locked,
+    });
+    assert_eq!(guard_prot.weaken_blocked_by, expected);
+    assert_eq!(guard_prot.skip_blocked_by, expected);
+    assert!(!guard_prot.imminent_cooldown_required);
+}
+
+#[test]
+fn resume_freeze_schedule_clears_skip_and_warnings_under_locks_and_locks_immediately_in_window() {
+    let mut d = daemon_with_caps(Capabilities::all("Linux"));
+    let zone = system_zone();
+    let base = (T / 60.0).floor() * 60.0;
+    let m = minute_of_week_in(base, &zone).floor() as u32;
+    assert!(m + 240 <= WEEK_MINUTES);
+
+    let settings = Settings {
+        freeze_schedule: vec![[m + 60, m + 120]],
+        freeze_schedule_enabled: true,
+        ..Settings::default()
+    };
+    assert!(
+        d.handle(
+            Request::SetSettings {
+                settings: settings.clone()
+            },
+            base
+        )
+        .ok
+    );
+
+    // Skip the upcoming window.
+    let skip_res = d.handle(Request::SkipNextFreeze, base);
+    assert!(skip_res.ok, "{:?}", skip_res.error);
+    let skip_until = skip_res.data.as_f64().unwrap();
+    assert_eq!(d.status(base).freeze_skip_until, skip_until);
+
+    // Add a protected/locked block: ResumeFreezeSchedule must still succeed because it strengthens commitment.
+    assert!(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Locked Block".into(),
+                    websites: vec!["reddit.com".into()],
+                    lock: LockKind::Random,
+                    protect_until: base + DAY,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            base,
+        )
+        .ok
+    );
+
+    // Seed a FreezeStarting warning to ensure resume clears it.
+    d.sent_warnings.insert(crate::state::warnings::WarningKey {
+        kind: crate::state::warnings::WarningKind::FreezeStarting,
+        block_id: String::new(),
+        target_sec: (base + 3600.0) as i64,
+        lead_minutes: 5,
+    });
+
+    // Resume BEFORE the window starts: clears skip and warnings, does not freeze yet.
+    let resume_before = d.handle(Request::ResumeFreezeSchedule, base + 10.0);
+    assert!(resume_before.ok, "{:?}", resume_before.error);
+    assert_eq!(d.p.freeze_skip_until, 0.0);
+    assert_eq!(d.status(base + 10.0).freeze_skip_until, 0.0);
+    assert!(d.status(base + 10.0).frozen_until == 0.0);
+    assert!(
+        !d.sent_warnings
+            .iter()
+            .any(|k| k.kind == crate::state::warnings::WarningKind::FreezeStarting)
+    );
+
+    // Now test resuming DURING an active skipped window: immediately triggers scheduled freeze!
+    let mut d2 = daemon_with_caps(Capabilities::all("Linux"));
+    assert!(d2.handle(Request::SetSettings { settings }, base).ok);
+    let skip2 = d2.handle(Request::SkipNextFreeze, base);
+    assert!(skip2.ok);
+    let inside_window = base + 75.0 * 60.0;
+    assert_eq!(
+        d2.status(inside_window).frozen_until,
+        0.0,
+        "skipped window should not freeze"
+    );
+    let resume_inside = d2.handle(Request::ResumeFreezeSchedule, inside_window);
+    assert!(resume_inside.ok, "{:?}", resume_inside.error);
+    assert!(
+        d2.status(inside_window).frozen_until > inside_window,
+        "resuming during skipped window must lock immediately"
+    );
 }

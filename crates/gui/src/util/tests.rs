@@ -71,31 +71,89 @@ pub(crate) fn assert_checked_state(
     );
 }
 
-/// Assert that `widget`'s `Label` property equals `expected`.
-pub(crate) fn assert_accessible_label(widget: &impl IsA<gtk::Widget>, expected: &str) {
+/// What's wrong with `widget`'s `Label` property if it isn't `expected`.
+fn wrong_accessible_label(widget: &gtk::Widget, expected: &str) -> Option<gtk::glib::GString> {
     use gtk::glib::translate::{FromGlibPtrFull, IntoGlib, ToGlibPtr};
 
-    let accessible = widget
-        .upcast_ref::<gtk::Widget>()
-        .upcast_ref::<gtk::Accessible>();
+    let accessible = widget.upcast_ref::<gtk::Accessible>();
+    let expected = std::ffi::CString::new(expected).expect("label without interior NUL");
+    unsafe {
+        let ptr = gtk::ffi::gtk_test_accessible_check_property(
+            accessible.to_glib_none().0,
+            gtk::AccessibleProperty::Label.into_glib(),
+            expected.as_ptr(),
+        );
+        Option::from_glib_full(ptr)
+    }
+}
+
+/// Assert that `widget`'s `Label` property equals `expected`, and counts.
+pub(crate) fn assert_accessible_label(widget: &impl IsA<gtk::Widget>, expected: &str) {
+    let widget = widget.upcast_ref::<gtk::Widget>();
+    let accessible = widget.upcast_ref::<gtk::Accessible>();
     assert!(
         gtk::test_accessible_has_property(accessible, gtk::AccessibleProperty::Label),
         "expected AccessibleProperty::Label to be set"
     );
-    let expected_c = std::ffi::CString::new(expected).expect("label without interior NUL");
-    let err: Option<gtk::glib::GString> = unsafe {
-        let ptr = gtk::ffi::gtk_test_accessible_check_property(
-            accessible.to_glib_none().0,
-            gtk::AccessibleProperty::Label.into_glib(),
-            expected_c.as_ptr(),
-        );
-        Option::from_glib_full(ptr)
-    };
+    let err = wrong_accessible_label(widget, expected);
     assert!(
         err.is_none(),
         "unexpected accessible label: {}",
         err.unwrap_or_default()
     );
+    assert!(
+        !gtk::test_accessible_has_relation(accessible, gtk::AccessibleRelation::LabelledBy),
+        "the LabelledBy relation wins over the label {expected:?}"
+    );
+}
+
+/// Assert that assistive technologies can see every control within `root`, and
+/// hear the names that buttons were given.
+pub(crate) fn assert_controls_exposed(root: &gtk::Widget) {
+    fn check(widget: &gtk::Widget, hidden: bool) {
+        let accessible = widget.upcast_ref::<gtk::Accessible>();
+        // The text and buttons in a field speak through the field around them.
+        let part_of_field = widget.parent().is_some_and(|parent| {
+            parent.is::<gtk::SpinButton>()
+                || widget.is::<gtk::Text>() && parent.is::<gtk::Editable>()
+        });
+        let hidden = hidden
+            || (!part_of_field
+                && matches!(
+                    accessible.accessible_role(),
+                    gtk::AccessibleRole::Presentation | gtk::AccessibleRole::None
+                ));
+        assert!(
+            !(hidden && widget.is_focusable()),
+            "{} in {} can have the focus but is hidden from assistive technologies",
+            widget.type_(),
+            widget.parent().map_or("nothing", |p| p.type_().name())
+        );
+        let text = match widget.downcast_ref::<gtk::Button>() {
+            Some(button) => button.label(),
+            None => widget
+                .downcast_ref::<gtk::CheckButton>()
+                .and_then(|check| check.label()),
+        };
+        if (widget.is::<gtk::Button>() || widget.is::<gtk::CheckButton>())
+            && gtk::test_accessible_has_property(accessible, gtk::AccessibleProperty::Label)
+            && gtk::test_accessible_has_relation(accessible, gtk::AccessibleRelation::LabelledBy)
+        {
+            let err = wrong_accessible_label(widget, text.as_deref().unwrap_or_default());
+            assert!(
+                err.is_none(),
+                "the text {text:?} wins over the name of a {}: {}",
+                widget.type_(),
+                err.unwrap_or_default()
+            );
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            check(&c, hidden);
+            child = c.next_sibling();
+        }
+    }
+    check(root, false);
 }
 
 /// Assert that `widget`'s `Level` property equals `expected`.

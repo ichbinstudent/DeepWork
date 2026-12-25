@@ -14,6 +14,7 @@ use crate::hotkeys::HotkeyController;
 use crate::store::Store;
 
 pub(super) type GoTo = Box<dyn Fn(&str)>;
+type SettingsTabFn = Rc<dyn Fn(&str)>;
 pub type DiscardAction = Rc<dyn Fn()>;
 pub type ConfirmDiscardFn = Rc<dyn Fn(DiscardAction)>;
 
@@ -112,7 +113,9 @@ pub struct Ctx {
     announcer: RefCell<Announcer>,
     refreshing_custom_lists: CustomListRefreshGuard,
     skip_next_freeze: RefCell<Option<Rc<dyn Fn()>>>,
+    resume_freeze_schedule: RefCell<Option<Rc<dyn Fn()>>>,
     toggle_mini_timer: RefCell<Option<Rc<dyn Fn()>>>,
+    settings_tab: RefCell<Option<SettingsTabFn>>,
 }
 
 impl Ctx {
@@ -143,7 +146,9 @@ impl Ctx {
             announcer: RefCell::new(Announcer::new()),
             refreshing_custom_lists: CustomListRefreshGuard::default(),
             skip_next_freeze: RefCell::new(None),
+            resume_freeze_schedule: RefCell::new(None),
             toggle_mini_timer: RefCell::new(None),
+            settings_tab: RefCell::new(None),
         });
         let ctx_pop = Rc::downgrade(&ctx);
         ctx.blocks_nav.connect_popped(move |nav, popped| {
@@ -456,6 +461,21 @@ impl Ctx {
         }
     }
 
+    /// Register the Freeze page callback that handles restoring a skipped freeze
+    /// (with confirmation if restoring locks the screen immediately).
+    pub fn set_resume_freeze_schedule(&self, handler: Rc<dyn Fn()>) {
+        *self.resume_freeze_schedule.borrow_mut() = Some(handler);
+    }
+
+    /// Invoke the Freeze page restore-scheduled-freeze flow.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn resume_freeze_schedule(&self) {
+        let handler = self.resume_freeze_schedule.borrow().clone();
+        if let Some(f) = handler {
+            f();
+        }
+    }
+
     /// Register the app-level callback that toggles the floating mini-timer window.
     pub fn set_toggle_mini_timer(&self, handler: Rc<dyn Fn()>) {
         *self.toggle_mini_timer.borrow_mut() = Some(handler);
@@ -466,6 +486,20 @@ impl Ctx {
         let handler = self.toggle_mini_timer.borrow().clone();
         if let Some(f) = handler {
             f();
+        }
+    }
+
+    /// Register the Settings page callback that selects a category tab by name.
+    pub fn set_settings_tab(&self, handler: Rc<dyn Fn(&str)>) {
+        *self.settings_tab.borrow_mut() = Some(handler);
+    }
+
+    /// Switch to the Settings page and open a specific category tab by name.
+    pub fn go_settings_tab(&self, tab: &str) {
+        self.go("settings");
+        let handler = self.settings_tab.borrow().clone();
+        if let Some(f) = handler {
+            f(tab);
         }
     }
 }

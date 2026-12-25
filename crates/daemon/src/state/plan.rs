@@ -32,6 +32,7 @@ enum Transition {
     BreakStarted {
         id: String,
         name: String,
+        trigger: SessionTrigger,
         resume: Option<f64>,
     },
     BreakEnded {
@@ -290,13 +291,13 @@ impl Daemon {
         let frozen_until = self.effective_frozen_until_at(now, mow);
         let frozen = frozen_until > now;
         if !self.was_frozen && frozen {
-            self.open_session(
+            let resumed = self.open_session(
                 FREEZE_SESSION_BLOCK_ID.into(),
                 "Freeze".into(),
                 SessionTrigger::Freeze,
                 now,
             );
-            if self.p.frozen_until <= now {
+            if self.p.frozen_until <= now && !resumed {
                 self.push_event(
                     now,
                     "frozen",
@@ -402,6 +403,7 @@ impl Daemon {
                         snap.transitions.push(Transition::BreakStarted {
                             id: b.id.clone(),
                             name: b.config.name.clone(),
+                            trigger: session_trigger(b, now),
                             resume: break_resume_time(b, now, window, non_manual_active),
                         });
                     }
@@ -418,15 +420,10 @@ impl Daemon {
                                 until: window.map(|(_, end)| end),
                             });
                         } else {
-                            let trigger = if b.session_active(now) {
-                                SessionTrigger::Manual
-                            } else {
-                                SessionTrigger::Scheduled
-                            };
                             snap.transitions.push(Transition::BlockStarted {
                                 id: b.id.clone(),
                                 name: b.config.name.clone(),
-                                trigger,
+                                trigger: session_trigger(b, now),
                             });
                         }
                     } else if was_on_break {
@@ -450,7 +447,9 @@ impl Daemon {
         for t in transitions {
             match t {
                 Transition::BlockStarted { id, name, trigger } => {
-                    self.open_session(id.clone(), name.clone(), trigger, now);
+                    if self.open_session(id.clone(), name.clone(), trigger, now) {
+                        continue;
+                    }
                     self.push_block_event(
                         now,
                         "block_started",
@@ -461,22 +460,18 @@ impl Daemon {
                     );
                 }
                 Transition::UsageLimitReached { id, name, until } => {
-                    self.open_session(id.clone(), name.clone(), SessionTrigger::UsageLimit, now);
-                    let body = match until {
-                        Some(end) => {
-                            let at = format_time(end);
-                            if at.is_empty() {
-                                "Daily usage limit reached. Blocked until midnight.".into()
-                            } else {
-                                format!("Daily usage limit reached. Blocked until {at}.")
-                            }
-                        }
-                        None => "Daily usage limit reached. Blocked until tomorrow.".into(),
+                    let trigger = SessionTrigger::UsageLimit;
+                    if self.open_session(id.clone(), name.clone(), trigger, now) {
+                        continue;
+                    }
+                    let body = match until.map(format_time).filter(|at| !at.is_empty()) {
+                        Some(at) => format!("Blocked until {at}."),
+                        None => "Blocked until the limit starts over.".into(),
                     };
                     self.push_block_event(
                         now,
                         "usage_limit_reached",
-                        format!("{name} daily limit reached"),
+                        format!("{name}: usage limit reached"),
                         body,
                         Some(id),
                         Some(name),
@@ -493,7 +488,15 @@ impl Daemon {
                         Some(name),
                     );
                 }
-                Transition::BreakStarted { id, name, resume } => {
+                Transition::BreakStarted {
+                    id,
+                    name,
+                    trigger,
+                    resume,
+                } => {
+                    if self.open_session(id.clone(), name.clone(), trigger, now) {
+                        continue;
+                    }
                     let body = match resume {
                         Some(until) => format!("Blocking resumes at {}.", format_time(until)),
                         None => "Blocking is paused for a break.".into(),
@@ -712,6 +715,14 @@ impl Daemon {
             );
             b.settings_locked_for_window(now, boot_id, in_window, in_undo_grace)
         });
+    }
+}
+
+fn session_trigger(b: &Block, now: f64) -> SessionTrigger {
+    if b.session_active(now) {
+        SessionTrigger::Manual
+    } else {
+        SessionTrigger::Scheduled
     }
 }
 

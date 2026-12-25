@@ -48,6 +48,20 @@ pub(super) enum SpawnSessionHelperError {
     Spawn(std::io::Error),
 }
 
+/// Protected process and primary thread security descriptor for user-session
+/// helpers (`--session-guard`, `--lock-screen`, and one-shot close helpers):
+/// owned by `SYSTEM` (`O:SY`), protected DACL (`D:P`), granting full access
+/// (`GA`) only to `SYSTEM` (`SY`) and Builtin Administrators (`BA`). Standard
+/// users are omitted, denying `PROCESS_TERMINATE`, `PROCESS_SUSPEND_RESUME`,
+/// `PROCESS_VM_WRITE`, `WRITE_DAC`, and `WRITE_OWNER`.
+const SESSION_HELPER_SDDL: &str = "O:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)";
+
+/// Build the protected security descriptor applied to user-session helper
+/// process and primary thread objects.
+pub(super) fn session_helper_security_descriptor() -> std::io::Result<super::acl::Sd> {
+    super::acl::Sd::new(SESSION_HELPER_SDDL)
+}
+
 /// Spawn the current executable inside `session` on `winsta0\default` with
 /// `CREATE_NO_WINDOW`.
 ///
@@ -62,10 +76,13 @@ pub(super) fn spawn_session_helper(
     let exe = wide(&me.to_string_lossy());
     let mut line = wide(&format_helper_command_line(&me, args));
     let mut desktop = wide(r"winsta0\default");
+    let helper_sd = session_helper_security_descriptor().map_err(SpawnSessionHelperError::Spawn)?;
+    let helper_sa = helper_sd.security_attributes(false);
 
-    // SAFETY: valid Win32 handles, NUL-terminated UTF-16 strings, and out
-    // pointers, all alive during the calls; every handle is wrapped in
-    // `OwnedHandle` and closed on drop.
+    // SAFETY: valid Win32 handles, NUL-terminated UTF-16 strings, security
+    // attributes (`helper_sd` outlives `helper_sa`), and out pointers, all
+    // alive during the calls; every handle is wrapped in `OwnedHandle` and
+    // closed on drop.
     unsafe {
         let token = match token {
             Some(token) => token,
@@ -90,8 +107,8 @@ pub(super) fn spawn_session_helper(
             token.as_raw_handle() as HANDLE,
             exe.as_ptr(),
             line.as_mut_ptr(),
-            null(),
-            null(),
+            &helper_sa,
+            &helper_sa,
             0,
             CREATE_NO_WINDOW,
             null(),

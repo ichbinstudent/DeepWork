@@ -13,7 +13,7 @@ use crate::announce::{announce_widget, count_search_matches, format_search_annou
 use crate::apps::{self, AppEntry};
 use crate::util::{
     FormError, decorative_gicon, glib_escape, has_focus_within, plural, present_dialog_with_focus,
-    set_row_key,
+    set_row_key, wire_search_escape,
 };
 use crate::window::Ctx;
 
@@ -205,7 +205,7 @@ pub(crate) fn entry_effective_rules(entry: &AppEntry, mode: AppMode) -> Option<V
 
 pub(crate) fn app_list_placeholder_text(query: &str, tab_label: &str) -> String {
     if query.is_empty() {
-        "Nothing here".to_string()
+        format!("No {tab_label} apps found")
     } else {
         format_search_announcement(0, tab_label)
     }
@@ -462,13 +462,13 @@ fn build_chooser_row(
             AppMode::Block => "Block",
             AppMode::Allow => "Allow",
         };
-        a11y::set_label(&check, &format!("{verb} {}", e.name));
         if locked {
             check.set_sensitive(false);
             row.set_tooltip_text(Some("The block is locked, so this app can't be removed"));
         }
         row.add_suffix(&check);
         row.set_activatable_widget(Some(&check));
+        a11y::set_label(&check, &format!("{verb} {}", e.name));
         controller.register_check(lower_rules, &check);
         let (e, controller, on_toggle) = (e.clone(), controller.clone(), on_toggle.clone());
         check.connect_toggled(move |c| {
@@ -678,6 +678,7 @@ fn build_unavailable_section(
         .valign(gtk::Align::Start)
         .build();
     container.add_css_class("boxed-list");
+    a11y::set_label(&container, "Unavailable apps");
 
     let expander = adw::ExpanderRow::builder()
         .title(glib_escape(&format_unavailable_section_title(
@@ -736,8 +737,12 @@ fn app_list(
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .valign(gtk::Align::Start)
+        // The placeholder counts as the last child, so the last row keeps its
+        // separator, which would stick out of the rounded corners.
+        .overflow(gtk::Overflow::Hidden)
         .build();
     list.add_css_class("boxed-list");
+    a11y::set_label(&list, tab_label);
 
     let initial_query = tab_ctx.search.text();
     let placeholder = gtk::Label::builder()
@@ -1043,8 +1048,8 @@ fn build_choose_app_dialog(
     a11y::set_label(&search, "Search apps");
     let dialog = adw::Dialog::builder()
         .title("Choose apps")
-        .content_width(520)
-        .content_height(640)
+        .content_width(crate::util::text_px(520))
+        .content_height(crate::util::text_px(640))
         .width_request(280)
         .height_request(240)
         .build();
@@ -1126,6 +1131,14 @@ fn build_choose_app_dialog(
         });
     }
 
+    {
+        let dialog = dialog.downgrade();
+        wire_search_escape(&search, move || {
+            if let Some(dialog) = dialog.upgrade() {
+                dialog.close();
+            }
+        });
+    }
     attach_choose_app_layout(&dialog, &tabs.stack, &search, &error);
     present_dialog_with_focus(&dialog, &ctx.window, Some(&search));
     dialog

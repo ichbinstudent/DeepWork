@@ -13,9 +13,13 @@ use super::draft::{RangeLockState, per_day_schedule_ranges};
 use super::{Editor, boxed_list, group};
 use crate::a11y;
 use crate::dialogs;
+use crate::queued_sessions::{
+    QueuedSessionCancelMode, derive_cancel_mode, derive_queued_sessions_state,
+};
 use crate::util::{
     FormError, WrappingActionRow, decorative_icon, icon_button, pill, rebuild_listbox,
-    schedule_paused_pill_text, set_control_name, set_row_key, text_button_labeled,
+    schedule_paused_pill_text, set_control_name, set_row_key, set_visible_with_fallback,
+    text_button_labeled,
 };
 use crate::widgets::schedule::ScheduleGrid;
 use crate::window::Ctx;
@@ -158,6 +162,7 @@ fn make_time_spin(
         .update_policy(gtk::SpinButtonUpdatePolicy::IfValid)
         .width_chars(5)
         .build();
+    crate::util::ignore_wheel(&spin);
     let state = Rc::new(RefCell::new(TimeSpinState::new(initial)));
     {
         let state = state.clone();
@@ -318,7 +323,7 @@ impl ScheduleView {
 }
 
 fn build_ranges_list() -> gtk::ListBox {
-    let ranges_list = boxed_list();
+    let ranges_list = boxed_list("Scheduled times");
     ranges_list.set_placeholder(Some(
         &gtk::Label::builder()
             .label("No scheduled times yet. Add a range above or select slots in the grid.")
@@ -368,7 +373,7 @@ fn render_schedule_ranges(view: &ScheduleView) {
                 let rm = icon_button("user-trash-symbolic", tooltip);
                 set_control_name(&rm, "remove");
                 let rm_label = format!("Remove {} {time_str}", FULL_DAY_NAMES[day_idx]);
-                rm.update_property(&[gtk::accessible::Property::Label(&rm_label)]);
+                a11y::set_label(&rm, &rm_label);
                 rm.set_sensitive(lock_state != RangeLockState::Locked);
                 let view_rm = view.clone();
                 rm.connect_clicked(move |_| {
@@ -479,7 +484,7 @@ fn build_day_toggles(schedule_error: &FormError) -> (adw::WrapBox, Vec<gtk::Togg
             .active(idx < 5)
             .build();
         btn.add_css_class("schedule-day-btn");
-        btn.update_property(&[gtk::accessible::Property::Label(FULL_DAY_NAMES[idx])]);
+        a11y::set_label(&btn, FULL_DAY_NAMES[idx]);
         let err = schedule_error.clone();
         btn.connect_toggled(move |_| err.clear());
         day_box.append(&btn);
@@ -602,7 +607,7 @@ fn build_time_input_row(
         .valign(gtk::Align::Center)
         .build();
     let format_hint = gtk::Label::builder()
-        .label("Use 24-hour HH:MM format (00:00 to 23:59 start, 00:01 to 24:00 end)")
+        .label("Use 24-hour times such as 09:00 or 17:30. 24:00 ends at midnight.")
         .xalign(0.0)
         .wrap(true)
         .css_classes(["caption", "muted-text"])
@@ -671,23 +676,25 @@ fn wire_schedule_toggle(
     range_builder: &gtk::Box,
     schedule_error: &FormError,
 ) {
-    let initially_enabled = view.sched_switch.is_active();
-    grid_card.set_sensitive(initially_enabled);
-    range_builder.set_sensitive(initially_enabled);
-    view.ranges_list.set_sensitive(initially_enabled);
+    // The times only matter while the schedule is on.
+    let times: [gtk::Widget; 3] = [
+        grid_card.clone().upcast(),
+        range_builder.clone().upcast(),
+        view.ranges_list.clone().upcast(),
+    ];
+    for widget in &times {
+        widget.set_visible(view.sched_switch.is_active());
+    }
 
     let ed = view.ed.clone();
-    let card = grid_card.clone();
-    let builder = range_builder.clone();
-    let list = view.ranges_list.clone();
     let schedule_error = schedule_error.clone();
     let hint = sched_hint.clone();
     view.sched_switch.connect_active_notify(move |s| {
         let active = s.is_active();
         ed.draft.borrow_mut().config.schedule_enabled = active;
-        card.set_sensitive(active);
-        builder.set_sensitive(active);
-        list.set_sensitive(active);
+        for widget in &times {
+            widget.set_visible(active);
+        }
         if !active {
             schedule_error.clear();
         }
@@ -700,11 +707,7 @@ pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, a
         let draft = ed.draft.borrow();
         (draft.config.clone(), draft.original.clone(), draft.locked)
     };
-    let sched_group = group(
-        "Schedule",
-        "Turn the block on automatically. Drag, click, or use arrow keys and Space on the grid, \
-         or add time ranges below.",
-    );
+    let sched_group = group("Schedule", "Turn the block on automatically at set times.");
     let sched_switch = adw::SwitchRow::builder()
         .title("Block on a schedule")
         .subtitle(schedule_subtitle(
@@ -761,6 +764,14 @@ pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, a
         .build();
     grid_card.add_css_class("schedule-card");
     grid_card.append(&view.grid.widget);
+    grid_card.append(
+        &gtk::Label::builder()
+            .label("Click or drag to select times, or use the arrow keys and Space.")
+            .wrap(true)
+            .justify(gtk::Justification::Center)
+            .css_classes(["caption", "muted-text"])
+            .build(),
+    );
     grid_card.append(&build_preset_row(&view));
     sched_group.add(&grid_card);
 
@@ -769,6 +780,12 @@ pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, a
     sched_group.add(&range_builder);
     sched_group.add(&view.ranges_list);
     render_schedule_ranges(&view);
+
+    if let Some(ref block_id) = ed.id {
+        let queued_section =
+            build_queued_sessions_section(ed, block_id, view.sched_switch.upcast_ref());
+        sched_group.add(&queued_section);
+    }
 
     wire_schedule_toggle(
         &view,
@@ -800,7 +817,7 @@ fn compute_pause_row_display(block: &BlockStatus, now: f64) -> PauseRowDisplay {
     let skip_a11y_label = format!("Skip next scheduled window for {}", block.config.name);
     let resume_a11y_label = format!("Resume schedule for {}", block.config.name);
     if let Some(paused_text) = schedule_paused_pill_text(block, now) {
-        let subtitle = match block.next_sched_start {
+        let subtitle = match block.next_weekly_start {
             Some(next) => format!("Next window: {}", format_time(next)),
             None => "Resumes automatically".to_string(),
         };
@@ -843,7 +860,7 @@ fn compute_pause_row_display(block: &BlockStatus, now: f64) -> PauseRowDisplay {
             resume_a11y_label,
         }
     } else {
-        let subtitle = match block.next_sched_start {
+        let subtitle = match block.next_weekly_start {
             Some(next) => format!("Next scheduled window: {}", format_time(next)),
             None => {
                 "Pause until a date or skip the next occurrence without turning the schedule off."
@@ -994,6 +1011,177 @@ fn build_schedule_pause_row(ed: &Rc<Editor>, block_id: &str) -> gtk::ListBoxRow 
     sync();
     ed.ctx.store.subscribe_ui(sync);
     wrap_row.row
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EditorQueuedSessionsSig {
+    block_name: String,
+    upcoming_sessions_sec: Vec<(i64, i64)>,
+    cancel_mode: QueuedSessionCancelMode,
+}
+
+impl EditorQueuedSessionsSig {
+    fn from_status(b: &BlockStatus) -> Self {
+        Self {
+            block_name: b.config.name.clone(),
+            upcoming_sessions_sec: b
+                .upcoming_sessions
+                .iter()
+                .map(|&[s, e]| (s.round() as i64, e.round() as i64))
+                .collect(),
+            cancel_mode: derive_cancel_mode(b),
+        }
+    }
+}
+
+struct QueuedSectionWeakWidgets {
+    section: glib::WeakRef<gtk::Box>,
+    heading: glib::WeakRef<gtk::Label>,
+    notice: glib::WeakRef<gtk::Label>,
+    list: glib::WeakRef<gtk::ListBox>,
+    fallback: glib::WeakRef<gtk::Widget>,
+}
+
+impl QueuedSectionWeakWidgets {
+    fn upgrade(&self) -> Option<QueuedSectionWidgets> {
+        Some(QueuedSectionWidgets {
+            section: self.section.upgrade()?,
+            heading: self.heading.upgrade()?,
+            notice: self.notice.upgrade()?,
+            list: self.list.upgrade()?,
+            fallback: self.fallback.upgrade()?,
+        })
+    }
+}
+
+struct QueuedSectionWidgets {
+    section: gtk::Box,
+    heading: gtk::Label,
+    notice: gtk::Label,
+    list: gtk::ListBox,
+    fallback: gtk::Widget,
+}
+
+fn build_queued_sessions_section(
+    ed: &Rc<Editor>,
+    block_id: &str,
+    hide_fallback: &gtk::Widget,
+) -> gtk::Box {
+    let section = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .margin_top(16)
+        .visible(false)
+        .build();
+    let heading = gtk::Label::builder()
+        .label("Scheduled one-off sessions")
+        .xalign(0.0)
+        .css_classes(["heading"])
+        .build();
+    let notice = gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .visible(false)
+        .css_classes(["caption", "muted-text"])
+        .build();
+    let list = boxed_list("Upcoming sessions");
+
+    section.append(&heading);
+    section.append(&notice);
+    section.append(&list);
+
+    let sync = {
+        let ctx_weak = Rc::downgrade(&ed.ctx);
+        let id = block_id.to_string();
+        let widgets_weak = QueuedSectionWeakWidgets {
+            section: section.downgrade(),
+            heading: heading.downgrade(),
+            notice: notice.downgrade(),
+            list: list.downgrade(),
+            fallback: hide_fallback.downgrade(),
+        };
+        let last_sig: RefCell<Option<Option<EditorQueuedSessionsSig>>> = RefCell::new(None);
+        move || {
+            let (Some(ctx), Some(widgets)) = (ctx_weak.upgrade(), widgets_weak.upgrade()) else {
+                return;
+            };
+            let Some(block) = ctx.store.block(&id) else {
+                if *last_sig.borrow() != Some(None) {
+                    set_visible_with_fallback(&widgets.section, false, &[&widgets.fallback]);
+                    rebuild_listbox(&widgets.list, &[&widgets.fallback], |_| {});
+                    *last_sig.borrow_mut() = Some(None);
+                }
+                return;
+            };
+            let Some(state) = derive_queued_sessions_state(&block) else {
+                if *last_sig.borrow() != Some(None) {
+                    set_visible_with_fallback(&widgets.section, false, &[&widgets.fallback]);
+                    rebuild_listbox(&widgets.list, &[&widgets.fallback], |_| {});
+                    *last_sig.borrow_mut() = Some(None);
+                }
+                return;
+            };
+
+            let sig = EditorQueuedSessionsSig::from_status(&block);
+            if last_sig.borrow().as_ref() == Some(&Some(sig.clone())) {
+                return;
+            }
+            *last_sig.borrow_mut() = Some(Some(sig));
+
+            widgets.heading.set_label(&state.editor_heading);
+            if let Some(explanation) = state.cancel_mode.explanation() {
+                widgets.notice.set_label(explanation);
+                widgets.notice.set_visible(true);
+            } else {
+                widgets.notice.set_visible(false);
+            }
+
+            rebuild_listbox(&widgets.list, &[&widgets.fallback], |l| {
+                for item in &state.items {
+                    let subtitle = format!("Duration: {}", item.duration_label);
+                    let wrap_row =
+                        WrappingActionRow::new(&item.start_label, Some(&subtitle), false);
+                    set_row_key(
+                        &wrap_row.row,
+                        &format!("queued-{}", item.start_ts.round() as i64),
+                    );
+                    match &state.cancel_mode {
+                        QueuedSessionCancelMode::StrictLocked {
+                            indicator,
+                            explanation,
+                        } => {
+                            let lock_pill = pill(indicator, "locked");
+                            lock_pill.set_tooltip_text(Some(explanation));
+                            a11y::set_label(&lock_pill, &item.locked_accessible_label);
+                            wrap_row.add_action(&lock_pill);
+                        }
+                        QueuedSessionCancelMode::Direct
+                        | QueuedSessionCancelMode::UnlockRequired { .. } => {
+                            let cancel_btn = text_button_labeled(
+                                "Cancel",
+                                &["flat"],
+                                &item.cancel_accessible_label,
+                            );
+                            set_control_name(&cancel_btn, "cancel-scheduled");
+                            let (ctx, id, start_ts) = (ctx.clone(), id.clone(), item.start_ts);
+                            cancel_btn.connect_clicked(move |btn| {
+                                if let Some(b) = ctx.store.block(&id) {
+                                    dialogs::cancel_scheduled_session(&ctx, &b, start_ts, btn);
+                                }
+                            });
+                            wrap_row.add_action(&cancel_btn);
+                        }
+                    }
+                    l.append(&wrap_row.row);
+                }
+            });
+            widgets.section.set_visible(true);
+        }
+    };
+    sync();
+    ed.ctx.store.subscribe_ui(sync);
+    section
 }
 
 #[cfg(test)]

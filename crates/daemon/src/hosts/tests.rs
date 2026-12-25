@@ -173,3 +173,24 @@ fn byte_native_helpers_match_string_helpers_and_preserve_non_utf8() {
     assert!(blocked.starts_with(latin1));
     assert_eq!(apply_section_bytes(&blocked, &[]), latin1);
 }
+
+#[test]
+fn main_names_are_the_most_important_ones() {
+    let domains: Vec<String> = ["www.b.example", "b.example"]
+        .into_iter()
+        .map(String::from)
+        .chain((0..MAX_MAIN_NAMES).map(|i| format!("site{i}.example")))
+        .collect();
+    let names = main_names(&domains, &["dns.google", "b.example"]);
+    assert_eq!(names[..3], ["dns.google", "b.example", "www.b.example"]);
+    assert_eq!(names.len(), MAX_MAIN_NAMES);
+    let unique: BTreeSet<&String> = names.iter().collect();
+    assert_eq!(unique.len(), names.len());
+    let section = render_section_bytes(&domains, &["dns.google", "b.example"]);
+    let section = String::from_utf8(section).unwrap();
+    let written: BTreeSet<&str> = section
+        .lines()
+        .filter_map(|line| line.strip_prefix("0.0.0.0 "))
+        .collect();
+    assert!(names.iter().all(|name| written.contains(name.as_str())));
+}

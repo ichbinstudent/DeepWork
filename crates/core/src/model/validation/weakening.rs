@@ -225,12 +225,12 @@ fn check_limits_and_protection_weakening(
     let new_usage_limit = new.usage_limit_enabled && new.usage_limit_minutes > 0;
     if old_usage_limit {
         if !new_usage_limit {
-            reasons.push("turn off the daily usage limit");
+            reasons.push("turn off the usage limit");
         } else {
             let old_period = old.effective_usage_limit_period_minutes();
             let new_period = new.effective_usage_limit_period_minutes();
             if new.usage_limit_minutes > old.usage_limit_minutes {
-                reasons.push("increase the daily usage limit");
+                reasons.push("increase the usage limit");
             }
             if new_period < old_period {
                 reasons.push("shorten the usage limit reset period");

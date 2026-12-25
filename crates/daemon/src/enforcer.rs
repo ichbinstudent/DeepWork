@@ -263,10 +263,13 @@ pub struct Enforcer {
 }
 
 /// When open connections to newly blocked sites are cut (seconds after the
-/// block started). A page that reconnects right away may still reach the
-/// site while DNS caches catch up with the hosts file, so it is repeated a
-/// few times. Not more often: the addresses can be shared with other sites.
-const CUT_AT: [u64; 6] = [0, 2, 5, 15, 30, 60];
+/// block started). A page that reconnects may still reach the site as long
+/// as the browser remembers its address: for a minute, and Firefox on
+/// Windows for as long as the site allows, which is rarely more than five
+/// minutes. Firefox even uses an address once more after that time, hence
+/// the cuts soon after each other at both points. Not more often: the
+/// addresses can be shared with other sites.
+const CUT_AT: [u64; 10] = [0, 2, 5, 15, 30, 62, 67, 125, 305, 310];
 
 impl Enforcer {
     pub fn new(platform: Platform, opts: &Options) -> Self {
@@ -333,6 +336,11 @@ impl Enforcer {
         caps.usage_limit_apps = caps.apps;
         caps.usage_limit_websites = caps.https_filter;
         caps
+    }
+
+    /// See [`Platform::refresh_session_capabilities`].
+    pub fn refresh_session_capabilities(&self, caps: &mut Capabilities) {
+        self.platform.refresh_session_capabilities(caps);
     }
 
     pub fn boot_id(&self) -> String {
@@ -432,6 +440,7 @@ impl Enforcer {
         if diff.unblocked {
             // Stop cutting and cancel in-flight lookups once any site is unblocked.
             self.dns_cut.cancel();
+            self.platform.system.cut_connections(&[]);
         } else {
             // Drain any results that arrived since the previous tick before
             // starting a new lookup batch that would supersede the current one.
@@ -510,6 +519,9 @@ impl Enforcer {
                 let exact: &[&str] = if plan.block_doh { DOH_HOSTS } else { &[] };
                 self.hosts.cached_section =
                     Some(hosts::render_section_bytes(&plan.priority, exact));
+                if let Some(net) = self.platform.net.as_mut() {
+                    net.hide_names(hosts::main_names(&plan.priority, exact));
+                }
             }
             match self.hosts.sync_hosts(force_hosts) {
                 Ok(true) => self.platform.system.flush_dns(),
@@ -568,7 +580,12 @@ impl Enforcer {
         let browser_priority = plan.effective_browser_priority();
         let allow_active = !plan.allow_domains.is_empty();
         let allowed_arg = allow_active.then_some(plan.allowed_priority.as_slice());
-        let periodic_policies = (!browser_priority.is_empty() || allow_active)
+        let waits_for_firefox = self
+            .policies
+            .policies
+            .as_ref()
+            .is_some_and(Policies::waits_for_firefox);
+        let periodic_policies = (!browser_priority.is_empty() || allow_active || waits_for_firefox)
             && self.policies.last_policies_check.elapsed() > Duration::from_secs(5);
         let policy_options = PolicyOptions {
             defer_firefox_url_filter: plan.defer_firefox_url_filter,
@@ -772,6 +789,7 @@ impl Enforcer {
     pub fn cleanup(&mut self) -> std::io::Result<()> {
         self.plan_snapshot.last_plan = None;
         self.dns_cut.cancel();
+        self.platform.system.cut_connections(&[]);
         self.last_lock = None;
         self.last_lock_error = None;
         if let Some(admin) = self.platform.admin.as_mut() {

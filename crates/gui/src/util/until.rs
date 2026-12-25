@@ -97,10 +97,15 @@ impl UntilPicker {
         init_now: f64,
         init_target: LocalDateTimeTarget,
     ) -> Self {
-        let hour = adw::SpinRow::with_range(0.0, 23.0, 1.0);
+        let hour = crate::util::number_row(0.0, 23.0, 1.0);
         hour.set_title(config.hour_title);
-        let minute = adw::SpinRow::with_range(0.0, 59.0, 5.0);
+        let minute = crate::util::number_row(0.0, 59.0, 5.0);
         minute.set_title(config.minute_title);
+        // Read like a clock: 18:04, not 18:4.
+        minute.connect_output(|row| {
+            row.set_text(&format!("{:02}", row.value() as u32));
+            true
+        });
         let date_row = adw::ActionRow::builder().title(config.date_title).build();
         let calendar = gtk::Calendar::new();
         a11y::set_label(&calendar, config.calendar_label);
@@ -115,7 +120,7 @@ impl UntilPicker {
         let popover = gtk::Popover::builder().child(&pop_box).build();
         popover.set_default_widget(Some(&done_button));
         let date_button = gtk::MenuButton::builder()
-            .icon_name("x-office-calendar-symbolic")
+            .icon_name("dw-calendar-symbolic")
             .tooltip_text(config.date_button_label)
             .popover(&popover)
             .valign(gtk::Align::Center)

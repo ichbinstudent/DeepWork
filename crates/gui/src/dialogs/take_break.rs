@@ -50,7 +50,7 @@ pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
             .xalign(0.0)
             .build(),
     );
-    let mins = adw::SpinRow::with_range(1.0, left_min as f64, 1.0);
+    let mins = crate::util::number_row(1.0, left_min as f64, 1.0);
     mins.set_title("Break length (minutes)");
     mins.set_value(left_min.min(5) as f64);
     let group = adw::PreferencesGroup::new();

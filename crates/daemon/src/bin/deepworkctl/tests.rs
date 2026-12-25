@@ -1,5 +1,9 @@
 use super::*;
 
+fn format_status_line(b: &BlockStatus, now: f64) -> String {
+    format_status_lines(std::slice::from_ref(b), now).remove(0)
+}
+
 #[test]
 fn add_arguments() {
     let cfg = parse_add(
@@ -27,6 +31,10 @@ fn add_arguments() {
     );
     assert!(parse_add("x", &[]).is_err());
     assert!(parse_add("x", &["list:nope"]).is_err());
+    assert_eq!(
+        parse_add("x", &["a.com", "--app", "steam"]).unwrap_err(),
+        "unknown add option “--app”"
+    );
     assert_eq!(parse_add("x", &["@chat"]).unwrap().lists, ["chat"]);
     assert!(parse_add("x", &["--lock", "hardcore", "a.com"]).is_err());
     const ONLY_1: &str = if cfg!(target_os = "linux") {
@@ -728,7 +736,7 @@ fn bounded_bundle_reader_falls_back_to_cold_turkey_and_leechblock() {
     assert_eq!(summary.format, lists::CompetitorFormat::LeechBlock);
     assert_eq!(
         format_competitor_import_note(&summary),
-        "Converted from LeechBlock NG: 2 domains, 1 exception, 1 daily limit, 1 unsupported rule skipped"
+        "Converted from LeechBlock NG: 2 domains, 1 exception, 1 usage limit, 1 unsupported rule skipped"
     );
 
     // Native ExportBundle takes precedence and has no competitor summary.
@@ -755,16 +763,111 @@ fn sample_block(id: &str, name: &str) -> BlockStatus {
 
 #[test]
 fn help_dispatch_and_usage_text() {
-    assert_eq!(usage_exit(&["--help"]), (0, UsageOutput::Stdout));
-    assert_eq!(usage_exit(&["-h"]), (0, UsageOutput::Stdout));
-    assert_eq!(usage_exit(&["help"]), (0, UsageOutput::Stdout));
+    for args in [&["--help"][..], &["-h"], &["help"]] {
+        assert_eq!(usage_for(args).as_deref(), Ok(USAGE));
+    }
 
-    assert_eq!(usage_exit(&["bogus"]), (2, UsageOutput::Stderr));
-    assert_eq!(usage_exit(&["start"]), (2, UsageOutput::Stderr));
-    assert_eq!(usage_exit(&["help", "extra"]), (2, UsageOutput::Stderr));
+    let unknown = usage_for(&["bogus"]).unwrap_err();
+    assert!(unknown.contains("unknown command “bogus”"), "{unknown}");
+    assert!(usage_for(&["help", "bogus"]).is_err());
+    let wrong = usage_for(&["stop"]).unwrap_err();
+    assert!(
+        wrong.contains("wrong arguments for “stop”\nusage:\n  deepworkctl stop <block>"),
+        "{wrong}"
+    );
+
+    // Help for one command, with every form of it.
+    for args in [&["start", "--help"][..], &["help", "start"]] {
+        let help = usage_for(args).unwrap();
+        assert_eq!(help.matches("  deepworkctl start <block>").count(), 3);
+        assert!(help.contains("start a block now"), "{help}");
+        assert!(!help.contains("cancel-scheduled"), "{help}");
+    }
+    let list = usage_for(&["list", "-h"]).unwrap();
+    assert!(list.contains("list refresh") && !list.contains("deepworkctl lists"));
+    assert!(usage_for(&["doctor", "--help"]).is_ok());
 
     assert!(USAGE.contains("random-text, password, or cooldown lock"));
     assert!(USAGE.contains("--help"));
+}
+
+#[test]
+fn hints_can_be_pasted_into_a_shell() {
+    assert_eq!(shell_quote("Social"), "Social");
+    assert_eq!(shell_quote("My games"), "\"My games\"");
+    assert_eq!(shell_quote(""), "\"\"");
+    #[cfg(unix)]
+    {
+        assert_eq!(shell_quote("$HOME & co"), "'$HOME & co'");
+        assert_eq!(shell_quote("Don't! ever"), r"'Don'\''t! ever'");
+    }
+
+    let blocks = [
+        sample_block("id1", "My games"),
+        sample_block("id2", "Social"),
+        sample_block("id3", "social"),
+    ];
+    assert_eq!(block_key(&blocks, "My games", "id1"), "\"My games\"");
+    assert_eq!(block_key(&blocks, "Social", "id2"), "id2");
+}
+
+#[test]
+fn status_lines_up_names_and_states() {
+    let now = 1_000.0;
+    let mut long = sample_block("id1", "Deep focus and some more writing");
+    long.config.websites = vec!["reddit.com".into()];
+    long.config.apps = vec!["steam".into(), "discord".into()];
+    let mut active = sample_block("id2", "Work");
+    active.active = true;
+    active.window_end = Some(now + 7_800.0);
+    let lines = format_status_lines(&[long, active], now);
+    assert!(
+        lines[0].contains("  1 website, 2 apps   [id1]"),
+        "{lines:?}"
+    );
+    assert!(lines[1].contains("  blocks nothing   [id2]"), "{lines:?}");
+    let column = |line: &str, text: &str| line[..line.find(text).unwrap()].chars().count();
+    assert_eq!(column(&lines[0], "off"), column(&lines[1], "active, 2 h"));
+    assert_eq!(
+        column(&lines[0], "1 website"),
+        column(&lines[1], "blocks nothing")
+    );
+}
+
+#[test]
+fn status_shows_how_much_of_a_usage_limit_is_left() {
+    let now = 1_000.0;
+    let mut b = sample_block("id1", "Videos");
+    b.usage_left = 1_800.0;
+    assert!(!format_status_line(&b, now).contains("usage limit"));
+
+    b.config.usage_limit_enabled = true;
+    b.config.usage_limit_minutes = 60;
+    let line = format_status_line(&b, now);
+    assert!(line.contains("off (usage limit: 30 min left)"), "{line}");
+
+    b.active = true;
+    b.window_end = Some(now + 7_800.0);
+    b.usage_left = 0.0;
+    b.usage_exhausted = true;
+    let line = format_status_line(&b, now);
+    assert!(line.contains("left (usage limit reached)"), "{line}");
+}
+
+#[test]
+fn filter_lists_line_up_with_custom_ones() {
+    let built_in = format_filter_lists(&[]);
+    assert_eq!(built_in.len(), deepwork_core::lists::LISTS.len());
+    assert!(built_in.iter().all(|l| !l.contains(" 0 ")), "{built_in:?}");
+    let custom = deepwork_core::model::CustomList {
+        id: "my-very-long-list-id".into(),
+        name: "Mine".into(),
+        websites: vec!["reddit.com".into()],
+        ..Default::default()
+    };
+    let lines = format_filter_lists(&[custom]);
+    assert_eq!(lines[built_in.len() + 1], "Custom lists:");
+    assert!(lines.last().unwrap().ends_with("1 website"), "{lines:?}");
 }
 
 #[test]
@@ -1066,11 +1169,9 @@ fn run_dispatches_offline_commands_and_argument_errors() {
         &["unlock"][..],
         &["help", "extra"][..],
     ] {
-        assert_eq!(
-            run(&client, argv),
-            Err(CliExit::silent(2)),
-            "expected exit 2 for {argv:?}"
-        );
+        let exit = run(&client, argv).expect_err("wrong arguments");
+        assert_eq!(exit.code, 2, "expected exit 2 for {argv:?}");
+        assert!(exit.message.is_some(), "expected a message for {argv:?}");
     }
 
     // `locked` exits with code 2 when the daemon cannot be reached.
@@ -1521,11 +1622,10 @@ fn status_formatting_break_allowance_and_cooldown() {
 fn run_dispatches_break_and_end_break_argument_errors() {
     let client = Client::new("/nonexistent/deepworkctl-unit-test.sock");
 
-    assert_eq!(run(&client, &["end-break"]), Err(CliExit::silent(2)));
-    assert_eq!(
-        run(&client, &["end-break", "Social", "extra"]),
-        Err(CliExit::silent(2))
-    );
+    for argv in [&["end-break"][..], &["end-break", "Social", "extra"]] {
+        let exit = run(&client, argv).expect_err("wrong arguments");
+        assert_eq!(exit.code, 2, "for {argv:?}");
+    }
 
     for (argv, expected_substr) in [
         (&["break"][..], "usage: deepworkctl break"),
@@ -1797,6 +1897,18 @@ fn freeze_schedule_subcommands_parse_and_validate() {
         Ok(FreezeCmd::Skip { yes: true })
     );
     assert_eq!(
+        parse_freeze_cmd(&["resume"]),
+        Ok(FreezeCmd::Resume { yes: false })
+    );
+    assert_eq!(
+        parse_freeze_cmd(&["resume", "--yes"]),
+        Ok(FreezeCmd::Resume { yes: true })
+    );
+    assert_eq!(
+        parse_freeze_cmd(&["resume", "-y"]),
+        Ok(FreezeCmd::Resume { yes: true })
+    );
+    assert_eq!(
         parse_freeze_cmd(&["--yes", "30"]),
         Ok(FreezeCmd::Now {
             target: DurationArg::Minutes(30),
@@ -1836,10 +1948,12 @@ fn freeze_schedule_subcommands_parse_and_validate() {
     assert!(parse_freeze_cmd(&["set"]).is_err());
     // Extra args on simple subcommands rejected.
     assert!(parse_freeze_cmd(&["skip", "extra"]).is_err());
+    assert!(parse_freeze_cmd(&["resume", "extra"]).is_err());
     assert!(parse_freeze_cmd(&["disable", "extra"]).is_err());
     assert!(parse_freeze_cmd(&["clear", "extra"]).is_err());
     assert!(USAGE.contains("freeze show"));
     assert!(USAGE.contains("freeze skip [--yes]"));
+    assert!(USAGE.contains("freeze resume [--yes]"));
     assert!(USAGE.contains("freeze disable [--yes]"));
     assert!(USAGE.contains("freeze clear [--yes]"));
 }

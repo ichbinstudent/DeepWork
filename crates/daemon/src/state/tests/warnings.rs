@@ -46,6 +46,12 @@ fn tick_emits_block_warning_once_per_lead_time_for_scheduled_start() {
     // 5 minutes before start -> exactly one 5-minute warning for Deep Focus.
     d.tick(start - 300.0, 1.0, 1.0);
     assert_eq!(warning_events(&d).len(), 1);
+    assert_eq!(warning_events(&d)[0].kind, "block_warning");
+    assert_eq!(
+        warning_events(&d)[0].block_id,
+        Some(d.p.blocks[0].id.clone())
+    );
+    assert!(freeze_warning_events(&d).is_empty());
     assert!(warning_events(&d)[0].title.contains("Deep Focus"));
     assert!(warning_events(&d)[0].body.contains("5 minutes"));
 
@@ -125,6 +131,8 @@ fn tick_emits_block_warning_for_pomodoro_break_end() {
     // 5 minutes before break ends -> one 5-minute warning.
     d.tick(break_end - 300.0, 1.0, 1.0);
     assert_eq!(warning_events(&d).len(), 1);
+    assert_eq!(warning_events(&d)[0].kind, "block_warning");
+    assert!(freeze_warning_events(&d).is_empty());
     assert!(warning_events(&d)[0].title.contains("Pomodoro"));
     assert!(warning_events(&d)[0].body.contains("5 minutes"));
     d.tick(break_end - 299.0, 1.0, 1.0);
@@ -440,36 +448,42 @@ fn tick_emits_scheduled_freeze_warning_once_per_lead_time() {
 
     // 10 minutes before freeze -> no warning.
     d.tick(start - 600.0, 1.0, 1.0);
+    assert!(freeze_warning_events(&d).is_empty());
     assert!(warning_events(&d).is_empty());
 
     // 5 minutes before freeze -> 5-minute freeze warning fires once.
     d.tick(start - 300.0, 1.0, 1.0);
-    assert_eq!(warning_events(&d).len(), 1);
-    assert_eq!(warning_events(&d)[0].title, "Freeze starts soon");
+    assert_eq!(freeze_warning_events(&d).len(), 1);
+    assert!(warning_events(&d).is_empty());
+    assert_eq!(freeze_warning_events(&d)[0].kind, "freeze_warning");
+    assert_eq!(freeze_warning_events(&d)[0].title, "Freeze starts soon");
     assert_eq!(
-        warning_events(&d)[0].body,
+        freeze_warning_events(&d)[0].body,
         "Screen locks in 5 minutes. Save your work."
     );
 
     // Subsequent ticks within the 5-minute window do not duplicate.
     d.tick(start - 299.0, 1.0, 1.0);
     d.tick(start - 250.0, 1.0, 1.0);
-    assert_eq!(warning_events(&d).len(), 1);
+    assert_eq!(freeze_warning_events(&d).len(), 1);
 
     // 1 minute before freeze -> 1-minute freeze warning fires once.
     d.tick(start - 60.0, 1.0, 1.0);
-    assert_eq!(warning_events(&d).len(), 2);
-    assert_eq!(warning_events(&d)[1].title, "Freeze starts soon");
+    assert_eq!(freeze_warning_events(&d).len(), 2);
+    assert!(warning_events(&d).is_empty());
+    assert_eq!(freeze_warning_events(&d)[1].kind, "freeze_warning");
+    assert_eq!(freeze_warning_events(&d)[1].title, "Freeze starts soon");
     assert_eq!(
-        warning_events(&d)[1].body,
+        freeze_warning_events(&d)[1].body,
         "Screen locks in 1 minute. Save your work."
     );
     d.tick(start - 59.0, 1.0, 1.0);
-    assert_eq!(warning_events(&d).len(), 2);
+    assert_eq!(freeze_warning_events(&d).len(), 2);
 
     // At freeze start -> frozen begins, no extra warning.
     let plan = d.tick(start, 1.0, 1.0);
-    assert_eq!(warning_events(&d).len(), 2);
+    assert_eq!(freeze_warning_events(&d).len(), 2);
+    assert!(warning_events(&d).is_empty());
     assert!(plan.frozen);
 }
 
@@ -493,20 +507,22 @@ fn clock_jump_suppresses_scheduled_freeze_warning_without_re_emitting() {
     );
 
     d.tick(start - 600.0, 1.0, 1.0);
-    assert!(warning_events(&d).is_empty());
+    assert!(freeze_warning_events(&d).is_empty());
 
     // Jump forward 330s into remaining = 270s (inside 5-minute freeze window).
     d.tick(start - 270.0, 330.0, 1.0);
-    assert!(warning_events(&d).is_empty());
+    assert!(freeze_warning_events(&d).is_empty());
     // Next normal tick must also not emit the suppressed 5-minute freeze warning.
     d.tick(start - 269.0, 1.0, 1.0);
-    assert!(warning_events(&d).is_empty());
+    assert!(freeze_warning_events(&d).is_empty());
 
     // Naturally crossing the 1-minute lead time still emits the 1-minute freeze warning.
     d.tick(start - 60.0, 1.0, 1.0);
-    assert_eq!(warning_events(&d).len(), 1);
-    assert_eq!(warning_events(&d)[0].title, "Freeze starts soon");
-    assert!(warning_events(&d)[0].body.contains("1 minute"));
+    assert_eq!(freeze_warning_events(&d).len(), 1);
+    assert!(warning_events(&d).is_empty());
+    assert_eq!(freeze_warning_events(&d)[0].kind, "freeze_warning");
+    assert_eq!(freeze_warning_events(&d)[0].title, "Freeze starts soon");
+    assert!(freeze_warning_events(&d)[0].body.contains("1 minute"));
 }
 
 #[test]

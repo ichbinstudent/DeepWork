@@ -21,6 +21,9 @@ serde_json.workspace = true
 [build-dependencies]
 glib-build-tools = "0.22.8"
 
+[target.'cfg(unix)'.dependencies]
+glib-unix = "0.22.8"
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",

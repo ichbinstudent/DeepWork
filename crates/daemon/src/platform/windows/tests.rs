@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use windows_sys::Win32::System::Registry::{
-    HKEY_CURRENT_USER, KEY_WOW64_64KEY, RegDeleteKeyExW, RegDeleteTreeW,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, RegDeleteKeyExW, RegDeleteTreeW,
 };
 use windows_sys::Win32::System::RemoteDesktop::{
     WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSActive, WTSDisconnected, WTSListen,
@@ -9,7 +9,7 @@ use windows_sys::Win32::System::RemoteDesktop::{
 
 use super::session::{
     LOCK_SCREEN, filter_active_user_sessions, format_registry_boot_id, format_volatile_boot_id,
-    session_flags_is_locked, volatile_boot_id_in,
+    read_registry_dword, session_flags_is_locked, volatile_boot_id_in,
 };
 use super::win32::{format_helper_command_line, wide};
 use super::{Options, platform};
@@ -32,6 +32,19 @@ fn registry_boot_id_formatting_is_stable_and_distinct() {
     assert_eq!(format_registry_boot_id(42), "win-boot-42");
     assert_eq!(format_registry_boot_id(u32::MAX), "win-boot-4294967295");
     assert_ne!(format_registry_boot_id(42), format_registry_boot_id(43));
+}
+
+#[test]
+fn registry_numbers_are_read_and_anything_else_is_not() {
+    let read = |name| {
+        let key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+        read_registry_dword(HKEY_LOCAL_MACHINE, key, name)
+    };
+    assert_eq!(read("CurrentMajorVersionNumber"), Some(10));
+    assert_eq!(read("CurrentBuild"), None, "this one is text");
+    assert_eq!(read("DeepWorkTestNoSuchValue"), None);
+    let none = r"SOFTWARE\DeepWorkTestNoSuchKey";
+    assert_eq!(read_registry_dword(HKEY_LOCAL_MACHINE, none, "x"), None);
 }
 
 #[test]

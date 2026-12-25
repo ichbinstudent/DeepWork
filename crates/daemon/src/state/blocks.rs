@@ -389,10 +389,7 @@ impl Daemon {
             None => {}
         }
         let id = b.id.clone();
-        let counts = (
-            b.config.effective_websites_with(&self.p.custom_lists).len(),
-            b.config.effective_apps().len(),
-        );
+        let counts = b.config.counts(&self.p.custom_lists);
         let compiled = CompiledSchedule::new(&b.config.schedule);
         self.p.blocks.push(b);
         self.block_counts.insert(id.clone(), counts);
@@ -548,10 +545,7 @@ impl Daemon {
         boot: String,
         now: f64,
     ) -> R<()> {
-        let counts = (
-            new.effective_websites_with(&self.p.custom_lists).len(),
-            new.effective_apps().len(),
-        );
+        let counts = new.counts(&self.p.custom_lists);
         let compiled = CompiledSchedule::new(&new.schedule);
         let clear_guesses = password_hash.is_some() || new.lock != LockKind::Password;
         let b = self.block_mut(id)?;

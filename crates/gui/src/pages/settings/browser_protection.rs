@@ -39,6 +39,7 @@ impl BrowserProtectionSection {
 
         let browser_list = gtk::ListBox::new();
         browser_list.add_css_class("boxed-list");
+        crate::a11y::set_label(&browser_list, "Browsers");
         browser_list.set_selection_mode(gtk::SelectionMode::None);
         browser_list.set_margin_top(12);
         browser_list.set_visible(false);
@@ -46,6 +47,7 @@ impl BrowserProtectionSection {
 
         let browser_warnings = gtk::ListBox::new();
         browser_warnings.add_css_class("boxed-list");
+        crate::a11y::set_label(&browser_warnings, "Browser warnings");
         browser_warnings.set_selection_mode(gtk::SelectionMode::None);
         browser_warnings.set_margin_top(12);
         browser_warnings.set_visible(false);

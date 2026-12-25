@@ -504,7 +504,7 @@ fn strict_and_hardcore_metering_blocks_lock_today_and_unlock_at_midnight() {
         assert!(!del.ok, "{lock:?}");
         assert_eq!(del.error_code, Some(ErrorCode::Locked), "{lock:?}");
 
-        // UnlockChallenge returns a clear daily-limit message instead of formatting protect_until = 0.
+        // UnlockChallenge returns a clear usage-limit message instead of formatting protect_until = 0.
         let ch = d.handle(
             Request::UnlockChallenge {
                 id: id.clone(),
@@ -516,8 +516,8 @@ fn strict_and_hardcore_metering_blocks_lock_today_and_unlock_at_midnight() {
         assert_eq!(ch.error_code, Some(ErrorCode::Locked), "{lock:?}");
         let err = ch.error.as_deref().unwrap_or("");
         assert!(
-            err.contains("daily usage limit"),
-            "expected daily usage limit message for {lock:?}, got: {err}"
+            err.contains("usage limit starts over"),
+            "expected usage limit message for {lock:?}, got: {err}"
         );
         assert!(
             !err.contains("1970") && !err.contains("1969"),
@@ -1086,7 +1086,7 @@ fn persisted_block_with_existing_usage_limit_remains_editable_without_meterable_
 
 #[test]
 fn periodic_usage_limit_exhausts_and_resets_at_next_local_hour() {
-    let zone = fixed_zone(0);
+    let zone = system_zone();
     // Align to 15 minutes before the next hour boundary so 10 minutes of usage
     // stays strictly inside the first hour before rolling over at `next_hour`.
     let (hour_start, next_hour) =
@@ -1144,7 +1144,7 @@ fn periodic_usage_limit_exhausts_and_resets_at_next_local_hour() {
 
 #[test]
 fn periodic_usage_limit_carries_over_across_clock_jump_and_locks_period() {
-    let zone = fixed_zone(0);
+    let zone = system_zone();
     let mut d = Daemon::new_at(
         Persisted::default(),
         "boot-1".into(),

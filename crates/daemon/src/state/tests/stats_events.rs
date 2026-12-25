@@ -361,7 +361,7 @@ fn record_site_blocks_formats_single_and_merged_allowlist_metadata() {
     assert_eq!(events[1].kind, "site_blocked");
     assert_eq!(events[1].title, "social.example is blocked");
     assert!(events[1].body.contains("Blocked by “Strict Study”"));
-    assert!(events[1].body.contains("1 h 00 min"));
+    assert!(events[1].body.contains("1 h"));
     assert!(!events[1].body.contains("break available"));
     assert_ne!(events[1].body, "Blocked by DeepWork.");
 }

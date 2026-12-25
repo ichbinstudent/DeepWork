@@ -29,17 +29,69 @@ fn times() {
 fn schedule_descriptions() {
     let weekdays: Vec<[u32; 2]> = (0..5).map(|d| [d * 1440 + 540, d * 1440 + 1020]).collect();
     assert_eq!(describe_schedule(&weekdays), "Weekdays 09:00–17:00");
-    assert_eq!(describe_schedule(&[[0, 7 * 1440]]), "Every day all day");
+    assert_eq!(describe_schedule(&[[0, 7 * 1440]]), "All day, every day");
     assert_eq!(
         describe_schedule(&[[5 * 1440 + 600, 5 * 1440 + 720]]),
         "Sat 10:00–12:00"
     );
-    assert_eq!(describe_schedule(&[[0, 60], [1440, 1560]]), "3 h per week");
+    assert_eq!(describe_schedule(&[]), "No times selected");
+}
+
+#[test]
+fn schedule_summary_names_two_kinds_of_days() {
+    let day = |d: u32, from: u32, to: u32| [d * 1440 + from, d * 1440 + to];
+    let mut week: Vec<_> = (0..5).map(|d| day(d, 540, 1020)).collect();
+    week.extend([day(5, 600, 900), day(6, 600, 900)]);
+    assert_eq!(
+        describe_schedule(&week),
+        "Weekdays 09:00–17:00, weekends 10:00–15:00"
+    );
+    assert_eq!(
+        describe_schedule(&[[0, 60], [1440, 1560]]),
+        "Mon 00:00–01:00, Tue 00:00–02:00"
+    );
+    let run: Vec<_> = (0..4).map(|d| day(d, 540, 1020)).collect();
+    assert_eq!(describe_schedule(&run), "Mon–Thu 09:00–17:00");
+    assert_eq!(
+        describe_schedule(&[day(0, 540, 600), day(2, 540, 600)]),
+        "Mon, Wed 09:00–10:00"
+    );
+
+    // More than that is a number of hours.
+    let varied: Vec<_> = (0..3).map(|d| day(d, 540, 600 + d * 60)).collect();
+    assert_eq!(describe_schedule(&varied), "6 h per week");
+    let short: Vec<_> = (0..3).map(|d| day(d, 540, 545 + d)).collect();
+    assert_eq!(describe_schedule(&short), "18 min per week");
+}
+
+#[test]
+fn schedule_summary_keeps_nights_in_one_piece() {
+    // 22:00–06:00 every night, as the grid stores it: Sunday's night starts over
+    // at the beginning of the week.
+    let mut nights = vec![[0, 360]];
+    nights.extend((0..6).map(|d| [d * 1440 + 1320, d * 1440 + 1800]));
+    nights.push([6 * 1440 + 1320, 7 * 1440]);
+    assert_eq!(describe_schedule(&nights), "Every day 22:00–06:00");
+
+    assert_eq!(
+        describe_schedule(&[[4 * 1440 + 1320, 5 * 1440 + 120]]),
+        "Fri 22:00–02:00"
+    );
+    // Up to midnight isn't a night.
+    assert_eq!(describe_schedule(&[[1200, 1440]]), "Mon 20:00–24:00");
+    // A whole weekend is two full days.
+    assert_eq!(
+        describe_schedule(&[[5 * 1440, 7 * 1440]]),
+        "Weekends all day"
+    );
 }
 
 #[test]
 fn durations() {
-    assert_eq!(format_duration(3900.0), "1 h 05 min");
+    assert_eq!(format_duration(3900.0), "1 h 5 min");
+    assert_eq!(format_duration(3600.0), "1 h");
+    assert_eq!(format_duration(2.0 * 86_400.0), "2 d");
+    assert_eq!(format_duration(2.0 * 86_400.0 + 3600.0), "2 d 1 h");
     assert_eq!(format_duration(59.0), "59 s");
     assert_eq!(format_clock(3725.0), "1:02:05");
     assert_eq!(format_clock(65.0), "01:05");
