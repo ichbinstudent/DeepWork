@@ -305,6 +305,7 @@ procedure StartService;
 var
   App, Daemon, Sid: String;
   I: Integer;
+  Running: Boolean;
 begin
   App := ExpandConstant('{app}');
   Daemon := App + '\deepwork-daemon.exe';
@@ -322,12 +323,18 @@ begin
   Sys('sc.exe', 'failure ' + ServiceName + ' reset= 86400 actions= restart/1000/restart/5000/restart/10000');
   Sys('sc.exe', 'failureflag ' + ServiceName + ' 1');
   Sys('sc.exe', 'start ' + ServiceName);
-  for I := 1 to 20 do begin
-    if Run(App + '\deepworkctl.exe', 'status') = 0 then
+  Running := False;
+  for I := 1 to 40 do begin
+    Running := Run(App + '\deepworkctl.exe', 'status') = 0;
+    if Running then
       Break;
     Sleep(250);
   end;
   AddToPath(App);
+  if not Running then
+    SuppressibleMsgBox('DeepWork is installed, but its service did not start, so nothing is blocked yet. '
+      + 'Restart the computer. If DeepWork still says that the service is not running, install it again.',
+      mbError, MB_OK, IDOK);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
