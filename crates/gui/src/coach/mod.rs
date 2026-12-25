@@ -627,7 +627,9 @@ pub fn show_review_dialog(ctx: &Rc<Ctx>, review: &PostSessionReview) {
     footer.append(&done_btn);
 
     let dialog = dialog_shell_with_footer("Post-Session Review", 500, &content, &widgets![footer]);
-    done_btn.connect_clicked(with!([dialog], move |_| dialog.close()));
+    done_btn.connect_clicked(with!([dialog], move |_| {
+        dialog.close();
+    }));
     present_dialog_with_focus(&dialog, &ctx.window, Some(&done_btn));
 }
 
@@ -726,7 +728,9 @@ pub fn open_parking_lot_dialog(ctx: &Rc<Ctx>) {
         let close_btn = text_button("Close", &["pill", "suggested-action"]);
         footer.append(&close_btn);
         let dialog = dialog_shell_with_footer("Parking Lot", 500, &content, &widgets![footer]);
-        close_btn.connect_clicked(with!([dialog], move |_| dialog.close()));
+        close_btn.connect_clicked(with!([dialog], move |_| {
+            dialog.close();
+        }));
         present_dialog_with_focus(&dialog, &ctx.window, Some(&close_btn));
     }));
 }

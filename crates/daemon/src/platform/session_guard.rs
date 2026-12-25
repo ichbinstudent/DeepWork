@@ -146,13 +146,9 @@ pub fn write_bounded_line<W: Write>(
     writer.flush()
 }
 
-/// Main request/response loop run inside the persistent `--session-guard`
-/// user-session helper process.
-///
-/// Reads newline-delimited [`GuardRequest`] JSON lines from `reader`, invokes
-/// `query_activity` or `close_titles`, and writes newline-delimited
-/// [`GuardResponse`] JSON lines to `writer`. Exits cleanly with `Ok(())` when
-/// `reader` reaches EOF.
+/// Convenience wrapper around [`run_session_guard_loop_with_minimize`] used in
+/// tests that do not exercise [`GuardRequest::MinimizePid`].
+#[cfg(test)]
 pub fn run_session_guard_loop<R, W, FActivity, FClose>(
     reader: R,
     writer: W,
@@ -168,7 +164,13 @@ where
     run_session_guard_loop_with_minimize(reader, writer, query_activity, close_titles, |_| false)
 }
 
-/// Like [`run_session_guard_loop`], also handling [`GuardRequest::MinimizePid`].
+/// Main request/response loop run inside the persistent `--session-guard`
+/// user-session helper process.
+///
+/// Reads newline-delimited [`GuardRequest`] JSON lines from `reader`, invokes
+/// `query_activity`, `close_titles`, or `minimize_pid`, and writes
+/// newline-delimited [`GuardResponse`] JSON lines to `writer`. Exits cleanly
+/// with `Ok(())` when `reader` reaches EOF.
 pub fn run_session_guard_loop_with_minimize<R, W, FActivity, FClose, FMinimize>(
     mut reader: R,
     mut writer: W,
