@@ -81,21 +81,35 @@ fn event_urgency_allowlist_and_levels() {
 }
 
 #[test]
-fn block_warning_events_use_distinct_notification_ids() {
-    let first = notification_id(&event(10, "block_warning"));
-    let second = notification_id(&event(11, "block_warning"));
-    assert_eq!(first, "deepwork-block-warning-10");
-    assert_eq!(second, "deepwork-block-warning-11");
-    assert_ne!(first, second);
+fn news_about_a_block_replaces_what_was_said_about_it_before() {
+    let about = |seq, kind: &str, block: &str| {
+        notification_id(&Event {
+            block_id: Some(block.into()),
+            ..event(seq, kind)
+        })
+    };
+    let first = about(10, "block_warning", "a");
+    for kind in [
+        "block_warning",
+        "block_started",
+        "block_ended",
+        "break_started",
+        "break_ended",
+        "usage_warning",
+        "usage_limit_reached",
+    ] {
+        assert_eq!(about(11, kind, "a"), first, "{kind}");
+        assert_ne!(about(11, kind, "b"), first, "{kind}");
+    }
+    assert_ne!(about(12, "hardcore_break", "a"), first);
 }
 
 #[test]
-fn freeze_warning_events_use_distinct_notification_ids_and_open_freeze() {
-    let first = notification_id(&event(20, "freeze_warning"));
-    let second = notification_id(&event(21, "freeze_warning"));
-    assert_eq!(first, "deepwork-freeze-warning-20");
-    assert_eq!(second, "deepwork-freeze-warning-21");
-    assert_ne!(first, second);
+fn news_about_the_freeze_replaces_its_warning_and_opens_freeze() {
+    let warning = notification_id(&event(20, "freeze_warning"));
+    for kind in ["freeze_warning", "frozen", "thawed"] {
+        assert_eq!(notification_id(&event(21, kind)), warning, "{kind}");
+    }
 
     assert_eq!(
         notification_default_action("freeze_warning"),
@@ -561,4 +575,20 @@ fn readable_font_scales_the_windows_system_font() {
     );
     assert_eq!(crate::readable_font("Segoe UI"), None);
     assert_eq!(crate::readable_font("Segoe UI 12px"), None);
+}
+
+/// GTK recolours symbolic icons by filling every shape in them: lines would
+/// turn into blots.
+#[test]
+fn symbolic_icons_only_use_filled_shapes() {
+    let icons =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/icons/scalable/actions");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(icons).unwrap() {
+        let path = entry.unwrap().path();
+        let svg = std::fs::read_to_string(&path).unwrap();
+        assert!(!svg.contains("stroke"), "{}", path.display());
+        seen += 1;
+    }
+    assert!(seen > 5);
 }

@@ -140,18 +140,25 @@ fn event_urgency(kind: &str) -> Option<NotificationUrgency> {
     }
 }
 
+/// A notification replaces an earlier one with the same id.
 fn notification_id(ev: &deepwork_core::protocol::Event) -> String {
-    match ev.kind.as_str() {
-        // Shared id per kind so repeated "app blocked" / "site blocked" / "window blocked" messages replace each other.
-        "app_blocked" => "deepwork-app_blocked".to_string(),
-        "site_blocked" => "deepwork-site_blocked".to_string(),
-        "window_blocked" => "deepwork-window_blocked".to_string(),
-        // Distinct id per warning event so simultaneous warnings for different
-        // blocks or scheduled freezes do not overwrite each other.
-        "block_warning" => format!("deepwork-block-warning-{}", ev.seq),
-        "freeze_warning" => format!("deepwork-freeze-warning-{}", ev.seq),
-        "usage_warning" => format!("deepwork-usage-warning-{}", ev.seq),
-        "usage_limit_reached" => format!("deepwork-usage-limit-reached-{}", ev.seq),
+    match (ev.kind.as_str(), &ev.block_id) {
+        // Only the last of these counts.
+        ("app_blocked" | "site_blocked" | "window_blocked", _) => format!("deepwork-{}", ev.kind),
+        // One for each block, and one for the freeze: what's new makes the
+        // warning before it outdated, and some desktops show warnings until
+        // they're closed.
+        (
+            "block_warning"
+            | "block_started"
+            | "block_ended"
+            | "break_started"
+            | "break_ended"
+            | "usage_warning"
+            | "usage_limit_reached",
+            Some(block),
+        ) => format!("deepwork-block-{block}"),
+        ("freeze_warning" | "frozen" | "thawed", _) => "deepwork-freeze".to_string(),
         _ => format!("deepwork-{}-{}", ev.kind, ev.seq),
     }
 }
@@ -328,7 +335,7 @@ struct App {
     keep_running: Rc<Cell<bool>>,
     /// Unprivileged background runner for user-configured lifecycle hooks.
     hook_runner: hooks::HookRunner,
-    /// When the last notification with each id was sent.
+    /// When each notification that may still be on the screen was sent.
     #[cfg(not(windows))]
     sent: RefCell<HashMap<String, Instant>>,
 }
@@ -507,8 +514,9 @@ impl App {
         #[cfg(not(windows))]
         {
             let now = Instant::now();
-            let last = self.sent.borrow_mut().insert(id.to_string(), now);
-            if last.is_some_and(|last| !still_on_screen(last, now)) {
+            let mut sent = self.sent.borrow_mut();
+            sent.retain(|_, last| still_on_screen(*last, now));
+            if sent.insert(id.to_string(), now).is_none() {
                 self.app.withdraw_notification(id);
             }
             let n = build_notification(title, body, urgency, default_action);

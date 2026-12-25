@@ -81,6 +81,8 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
   the screen. *Show timer in top bar* is gone where the desktop can't show it (KDE Plasma and Xfce).
 - **KDE Plasma**: The tray icon was black on a dark panel, and some symbols in the app were missing or
   in colour. When a blocked app or site was opened again, no notification showed.
+- **Outdated notifications on Linux**: Warnings such as "Starting in 5 min" or "Your computer will stay
+  locked" stayed on the screen after the block or freeze had started or ended.
 - **Changes of the system clock**: An ended freeze or editing lock came back when the clock was set
   back, for example by a flat clock battery or by another system on the same computer. A clock change
   could also put a running block into a break early; it now keeps its rhythm of focus and breaks.

@@ -47,6 +47,10 @@ fn tick_emits_block_warning_once_per_lead_time_for_scheduled_start() {
     d.tick(start - 300.0, 1.0, 1.0);
     assert_eq!(warning_events(&d).len(), 1);
     assert_eq!(warning_events(&d)[0].kind, "block_warning");
+    assert_eq!(
+        warning_events(&d)[0].block_id,
+        Some(d.p.blocks[0].id.clone())
+    );
     assert!(freeze_warning_events(&d).is_empty());
     assert!(warning_events(&d)[0].title.contains("Deep Focus"));
     assert!(warning_events(&d)[0].body.contains("5 minutes"));
