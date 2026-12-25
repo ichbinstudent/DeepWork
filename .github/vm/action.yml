@@ -1,0 +1,8 @@
+name: Run scripts from the branch
+description: Temporary.
+inputs:
+  name: { required: true, description: Name of the machine }
+  token: { required: true, description: Token to read the branch }
+runs:
+  using: node24
+  main: loop.js
