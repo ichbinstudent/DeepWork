@@ -1,11 +1,14 @@
 //! Shared target-time ("Until") picker widget and duration/until mode constants.
 
+use crate::util::vbox;
+use gdk::{Key, ModifierType};
+use glib::Propagation;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::until::{LocalDateTimeTarget, default_until_target, next_local_occurrence};
-use gtk::{gdk, glib};
+use gtk::{Align, gdk, glib};
 
 use crate::a11y;
 
@@ -110,20 +113,16 @@ impl UntilPicker {
         let calendar = gtk::Calendar::new();
         a11y::set_label(&calendar, config.calendar_label);
         let done_button = text_button("Done", &["suggested-action"]);
-        done_button.set_halign(gtk::Align::End);
-        let pop_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(6)
-            .build();
-        pop_box.append(&calendar);
-        pop_box.append(&done_button);
+        done_button.set_halign(Align::End);
+        let pop_box = vbox(6).build();
+        append!(pop_box; calendar, done_button);
         let popover = gtk::Popover::builder().child(&pop_box).build();
         popover.set_default_widget(Some(&done_button));
         let date_button = gtk::MenuButton::builder()
             .icon_name("dw-calendar-symbolic")
             .tooltip_text(config.date_button_label)
             .popover(&popover)
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .build();
         a11y::set_label(&date_button, config.date_button_label);
         date_button.add_css_class("flat");
@@ -138,16 +137,11 @@ impl UntilPicker {
         group.add(&date_row);
         let error = FormError::new(&group);
 
-        let container = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(8)
-            .visible(false)
-            .build();
+        let container = vbox(8).visible(false).build();
         if let Some(leading) = config.leading {
             container.append(leading);
         }
-        container.append(&group);
-        container.append(error.widget());
+        append!(container; group, error.widget());
 
         let updating = Rc::new(Cell::new(true));
         hour.set_value(f64::from(init_target.hour));
@@ -245,16 +239,13 @@ impl UntilPicker {
         let calendar_key_ctrl = gtk::EventControllerKey::new();
         {
             calendar_key_ctrl.connect_key_pressed(with!([confirm], move |_, key, _, mods| {
-                let blocked_mods = gdk::ModifierType::CONTROL_MASK
-                    | gdk::ModifierType::ALT_MASK
-                    | gdk::ModifierType::SUPER_MASK;
-                if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
-                    && !mods.intersects(blocked_mods)
-                {
+                let blocked_mods =
+                    ModifierType::CONTROL_MASK | ModifierType::ALT_MASK | ModifierType::SUPER_MASK;
+                if matches!(key, Key::Return | Key::KP_Enter) && !mods.intersects(blocked_mods) {
                     confirm();
-                    glib::Propagation::Stop
+                    Propagation::Stop
                 } else {
-                    glib::Propagation::Proceed
+                    Propagation::Proceed
                 }
             }));
             calendar.add_controller(calendar_key_ctrl.clone());

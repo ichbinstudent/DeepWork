@@ -13,7 +13,8 @@ use adw::prelude::*;
 use deepwork_core::format_duration;
 use deepwork_core::model::{LockKind, today_key};
 use deepwork_core::protocol::{BlockStatus, Status};
-use gtk::gio;
+use gtk::pango::WrapMode;
+use gtk::{Align, Justification, Orientation, PolicyType, SelectionMode, gio};
 
 use crate::a11y;
 use crate::backup;
@@ -26,10 +27,10 @@ use crate::queued_sessions::{
 };
 use crate::starters::StarterSection;
 use crate::util::{
-    AsyncFocusGuard, WrappingActionRow, badge, decorative_icon, decorative_lock_icon, dot,
-    icon_button, icon_button_labeled, idle_block_summary, live_line, pill, rebuild_listbox,
-    row_key, set_control_name, set_row_key, set_visible_with_fallback, text_button,
-    text_button_labeled, usage_quota_label,
+    AsyncFocusGuard, Margins, WrappingActionRow, badge, decorative_icon, decorative_lock_icon, dot,
+    hbox, icon_button, icon_button_labeled, idle_block_summary, live_line, pill, rebuild_listbox,
+    row_key, set_control_name, set_row_key, set_visible_with_fallback, start_label, text_button,
+    text_button_labeled, usage_quota_label, vbox, wrap_label,
 };
 use crate::widgets::ring::{COMPACT_MAX_DIAMETER, Ring};
 use crate::window::Ctx;
@@ -186,7 +187,7 @@ pub(super) fn build_schedule_menu_button(
     let menu_btn = gtk::MenuButton::builder()
         .label(state.button_label)
         .tooltip_text(state.tooltip)
-        .valign(gtk::Align::Center)
+        .valign(Align::Center)
         .build();
     menu_btn.add_css_class("flat");
     a11y::set_label(&menu_btn, &state.accessible_label);
@@ -248,10 +249,7 @@ pub(super) fn build_queued_sessions_menu_button(
     state: &QueuedSessionsViewState,
     on_cancel: impl Fn(f64, &gtk::MenuButton) + 'static,
 ) -> gtk::MenuButton {
-    let pill_box = gtk::Box::builder()
-        .spacing(4)
-        .valign(gtk::Align::Center)
-        .build();
+    let pill_box = hbox(4).valign(Align::Center).build();
     pill_box.append(&pill(&state.pill_label, "break"));
     if let Some(ref extra) = state.extra_badge {
         pill_box.append(&pill(extra, "break"));
@@ -260,69 +258,39 @@ pub(super) fn build_queued_sessions_menu_button(
     let menu_btn = gtk::MenuButton::builder()
         .child(&pill_box)
         .tooltip_text(&state.button_tooltip)
-        .valign(gtk::Align::Center)
+        .valign(Align::Center)
         .build();
     menu_btn.add_css_class("flat");
     a11y::set_label(&menu_btn, &state.button_accessible_label);
     set_control_name(&menu_btn, "queued-sessions");
 
-    let content = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(8)
-        .margin_top(10)
-        .margin_bottom(10)
-        .margin_start(12)
-        .margin_end(12)
-        .build();
+    let content = vbox(8).margins(10, 12).build();
 
-    let heading = gtk::Label::builder()
-        .label(&state.popover_heading)
-        .xalign(0.0)
+    let heading = start_label(&state.popover_heading)
         .css_classes(["heading"])
         .build();
     content.append(&heading);
 
     if let Some(explanation) = state.cancel_mode.explanation() {
-        let notice = gtk::Label::builder()
-            .label(explanation)
-            .xalign(0.0)
-            .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
+        let notice = wrap_label(explanation)
             .max_width_chars(34)
             .css_classes(["caption", "muted-text"])
             .build();
         content.append(&notice);
     }
 
-    let list_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(6)
-        .build();
+    let list_box = vbox(6).build();
 
     let on_cancel = Rc::new(on_cancel);
     for item in &state.items {
-        let row = gtk::Box::builder()
-            .spacing(12)
-            .valign(gtk::Align::Center)
-            .build();
+        let row = hbox(12).valign(Align::Center).build();
 
-        let text = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(1)
-            .hexpand(true)
-            .valign(gtk::Align::Center)
-            .build();
-        let start_lbl = gtk::Label::builder()
-            .label(&item.start_label)
-            .xalign(0.0)
-            .build();
-        let dur_lbl = gtk::Label::builder()
-            .label(&item.duration_label)
-            .xalign(0.0)
+        let text = vbox(1).hexpand(true).valign(Align::Center).build();
+        let start_lbl = start_label(&item.start_label).build();
+        let dur_lbl = start_label(&item.duration_label)
             .css_classes(["caption", "muted-text"])
             .build();
-        text.append(&start_lbl);
-        text.append(&dur_lbl);
+        append!(text; start_lbl, dur_lbl);
         row.append(&text);
 
         match &state.cancel_mode {
@@ -355,8 +323,8 @@ pub(super) fn build_queued_sessions_menu_button(
     }
 
     let scroller = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
         .propagate_natural_height(true)
         .propagate_natural_width(true)
         .max_content_height(QUEUED_SESSIONS_POPOVER_MAX_HEIGHT)
@@ -445,41 +413,33 @@ struct HeroWidgets {
 
 impl HeroWidgets {
     fn new(ctx: &Rc<Ctx>, create_actions: &adw::WrapBox, quick_start_btn: &gtk::Button) -> Self {
-        let hero = gtk::Box::builder().spacing(32).build();
+        let hero = hbox(32).build();
         hero.add_css_class("hero");
         let ring = Ring::new(176);
         hero.append(&ring.widget);
-        let info = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(6)
-            .valign(gtk::Align::Center)
-            .hexpand(true)
-            .build();
+        let info = vbox(6).valign(Align::Center).hexpand(true).build();
         let title = a11y::heading_label("", 1, "hero-title");
         title.set_xalign(0.0);
         title.set_wrap(true);
-        title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        title.set_wrap_mode(WrapMode::WordChar);
         let subtitle = gtk::Label::builder()
             .xalign(0.0)
             .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .wrap_mode(WrapMode::WordChar)
             .css_classes(["hero-subtitle"])
             .build();
-        info.append(&title);
-        info.append(&subtitle);
-        info.append(create_actions);
-        info.append(quick_start_btn);
+        append!(info; title, subtitle, create_actions, quick_start_btn);
         hero.append(&info);
 
         ctx.narrow.add_setter(
             &hero,
             "orientation",
-            Some(&gtk::Orientation::Vertical.to_value()),
+            Some(&Orientation::Vertical.to_value()),
         );
         ctx.compact.add_setter(
             &hero,
             "orientation",
-            Some(&gtk::Orientation::Vertical.to_value()),
+            Some(&Orientation::Vertical.to_value()),
         );
         ctx.compact.connect_apply(with!([ring], move |_| {
             ring.set_max_diameter(Some(COMPACT_MAX_DIAMETER));
@@ -580,24 +540,24 @@ impl ListWidgets {
         idle: &[&BlockStatus],
         now: f64,
     ) {
-        let running_fallbacks: [&gtk::Widget; 4] = [
-            self.search.search_entry.upcast_ref(),
-            self.others_list.upcast_ref(),
-            self.create_btn.upcast_ref(),
-            self.new_btn.upcast_ref(),
+        let running_fallbacks = widgets![
+            self.search.search_entry,
+            self.others_list,
+            self.create_btn,
+            self.new_btn
         ];
-        let idle_fallbacks: [&gtk::Widget; 4] = [
-            self.search.search_entry.upcast_ref(),
-            self.running_list.upcast_ref(),
-            self.create_btn.upcast_ref(),
-            self.new_btn.upcast_ref(),
+        let idle_fallbacks = widgets![
+            self.search.search_entry,
+            self.running_list,
+            self.create_btn,
+            self.new_btn
         ];
-        let empty_fallbacks: [&gtk::Widget; 5] = [
-            self.search.search_entry.upcast_ref(),
-            self.running_list.upcast_ref(),
-            self.others_list.upcast_ref(),
-            self.create_btn.upcast_ref(),
-            self.new_btn.upcast_ref(),
+        let empty_fallbacks = widgets![
+            self.search.search_entry,
+            self.running_list,
+            self.others_list,
+            self.create_btn,
+            self.new_btn
         ];
 
         let query = self.search.query();
@@ -666,11 +626,11 @@ impl ListWidgets {
         }
 
         let has_blocks = !status.blocks.is_empty();
-        let header_fallbacks: [&gtk::Widget; 4] = [
-            self.others_list.upcast_ref(),
-            self.running_list.upcast_ref(),
-            self.create_btn.upcast_ref(),
-            self.new_btn.upcast_ref(),
+        let header_fallbacks = widgets![
+            self.others_list,
+            self.running_list,
+            self.create_btn,
+            self.new_btn
         ];
         self.search.sync_availability(has_blocks, &header_fallbacks);
         set_visible_with_fallback(&self.start_session_btn, idle.len() >= 2, &header_fallbacks);
@@ -678,11 +638,7 @@ impl ListWidgets {
         self.rebuild_filtered(ctx, active, idle, now);
 
         if has_blocks {
-            let empty_hide_fallbacks: [&gtk::Widget; 3] = [
-                self.running_list.upcast_ref(),
-                self.others_list.upcast_ref(),
-                self.new_btn.upcast_ref(),
-            ];
+            let empty_hide_fallbacks = widgets![self.running_list, self.others_list, self.new_btn];
             set_visible_with_fallback(&self.create_btn, false, &empty_hide_fallbacks);
             set_visible_with_fallback(&self.import_btn, false, &empty_hide_fallbacks);
             set_visible_with_fallback(&self.create_actions, false, &empty_hide_fallbacks);
@@ -743,11 +699,11 @@ impl DashboardUpdater {
 
         let frozen = s.frozen_until > now;
         let (last_id, last_minutes) = self.last_start_cache.borrow().clone();
-        let hide_fallbacks: [&gtk::Widget; 4] = [
-            self.lists.running_list.upcast_ref(),
-            self.lists.others_list.upcast_ref(),
-            self.lists.create_btn.upcast_ref(),
-            self.lists.new_btn.upcast_ref(),
+        let hide_fallbacks = widgets![
+            self.lists.running_list,
+            self.lists.others_list,
+            self.lists.create_btn,
+            self.lists.new_btn
         ];
         self.quick_start.sync(
             frozen,
@@ -784,10 +740,10 @@ fn build_create_button(ctx: &Rc<Ctx>) -> gtk::Button {
     let create_btn = text_button("Create Your First Block", &["pill", "suggested-action"]);
     if let Some(lbl) = create_btn.child().and_downcast::<gtk::Label>() {
         lbl.set_wrap(true);
-        lbl.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        lbl.set_justify(gtk::Justification::Center);
+        lbl.set_wrap_mode(WrapMode::WordChar);
+        lbl.set_justify(Justification::Center);
     }
-    create_btn.set_halign(gtk::Align::Start);
+    create_btn.set_halign(Align::Start);
     create_btn.connect_clicked(with!([ctx], move |_| editor::open(&ctx, None)));
     create_btn
 }
@@ -796,10 +752,10 @@ fn build_import_button(ctx: &Rc<Ctx>) -> gtk::Button {
     let import_btn = text_button("Import from Cold Turkey, LeechBlock, or backup", &["pill"]);
     if let Some(lbl) = import_btn.child().and_downcast::<gtk::Label>() {
         lbl.set_wrap(true);
-        lbl.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        lbl.set_justify(gtk::Justification::Center);
+        lbl.set_wrap_mode(WrapMode::WordChar);
+        lbl.set_justify(Justification::Center);
     }
-    import_btn.set_halign(gtk::Align::Start);
+    import_btn.set_halign(Align::Start);
     import_btn.connect_clicked(with!([ctx], move |_| backup::import_dialog(&ctx)));
     import_btn
 }
@@ -810,8 +766,7 @@ fn build_empty_actions(create_btn: &gtk::Button, import_btn: &gtk::Button) -> ad
         .line_spacing(8)
         .margin_top(14)
         .build();
-    actions.append(create_btn);
-    actions.append(import_btn);
+    append!(actions; create_btn, import_btn);
     actions
 }
 
@@ -839,42 +794,26 @@ fn build_audio_header_button(ctx: &Rc<Ctx>) -> gtk::MenuButton {
     let initial = ctx.audio.prefs();
     let initial_playing = ctx.audio.is_ambient_playing();
 
-    let popover_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(12)
-        .margin_top(12)
-        .margin_bottom(12)
-        .margin_start(12)
-        .margin_end(12)
-        .width_request(264)
-        .build();
+    let popover_box = vbox(12).margins(12, 12).width_request(264).build();
     popover_box.add_css_class("audio-popover");
 
     // Top row: heading + play/pause switch.
-    let top_row = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .build();
-    let heading = gtk::Label::builder()
-        .label("Focus sounds")
-        .xalign(0.0)
+    let top_row = hbox(8).build();
+    let heading = start_label("Focus sounds")
         .hexpand(true)
         .css_classes(["heading"])
         .build();
     let play_switch = gtk::Switch::builder()
         .active(initial_playing)
-        .valign(gtk::Align::Center)
+        .valign(Align::Center)
         .tooltip_text("Play or pause ambient sound")
         .build();
     a11y::set_label(&play_switch, "Play ambient focus sound");
-    top_row.append(&heading);
-    top_row.append(&play_switch);
+    append!(top_row; heading, play_switch);
     popover_box.append(&top_row);
 
     // Soundscape radio choices.
-    let sound_label = gtk::Label::builder()
-        .label("Soundscape")
-        .xalign(0.0)
+    let sound_label = start_label("Soundscape")
         .css_classes(["caption", "muted-text"])
         .build();
     popover_box.append(&sound_label);
@@ -901,13 +840,8 @@ fn build_audio_header_button(ctx: &Rc<Ctx>) -> gtk::MenuButton {
     popover_box.append(&sound_group);
 
     // Volume slider.
-    let vol_header = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .build();
-    let vol_title = gtk::Label::builder()
-        .label("Volume")
-        .xalign(0.0)
+    let vol_header = hbox(8).build();
+    let vol_title = start_label("Volume")
         .hexpand(true)
         .css_classes(["caption", "muted-text"])
         .build();
@@ -918,10 +852,9 @@ fn build_audio_header_button(ctx: &Rc<Ctx>) -> gtk::MenuButton {
         .css_classes(["caption", "numeric", "muted-text"])
         .build();
     a11y::hide_from_screen_reader(&vol_pct);
-    vol_header.append(&vol_title);
-    vol_header.append(&vol_pct);
+    append!(vol_header; vol_title, vol_pct);
 
-    let vol_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 5.0);
+    let vol_scale = gtk::Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 5.0);
     vol_scale.set_draw_value(false);
     vol_scale.set_hexpand(true);
     vol_scale.set_value(f64::from(initial.ambient_volume));
@@ -929,35 +862,23 @@ fn build_audio_header_button(ctx: &Rc<Ctx>) -> gtk::MenuButton {
     a11y::set_progress_range(&vol_scale, 0.0, 100.0);
     a11y::set_value_text(&vol_scale, &initial_pct);
 
-    let vol_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(4)
-        .build();
-    vol_box.append(&vol_header);
-    vol_box.append(&vol_scale);
+    let vol_box = vbox(4).build();
+    append!(vol_box; vol_header, vol_scale);
     popover_box.append(&vol_box);
 
     // Mute all audio row.
-    let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+    let sep = gtk::Separator::new(Orientation::Horizontal);
     popover_box.append(&sep);
 
-    let mute_row = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .build();
-    let mute_label = gtk::Label::builder()
-        .label("Mute all audio")
-        .xalign(0.0)
-        .hexpand(true)
-        .build();
+    let mute_row = hbox(8).build();
+    let mute_label = start_label("Mute all audio").hexpand(true).build();
     let mute_switch = gtk::Switch::builder()
         .active(initial.muted)
-        .valign(gtk::Align::Center)
+        .valign(Align::Center)
         .tooltip_text("Mute chimes and ambient sounds")
         .build();
     a11y::set_label(&mute_switch, "Mute all audio");
-    mute_row.append(&mute_label);
-    mute_row.append(&mute_switch);
+    append!(mute_row; mute_label, mute_switch);
     popover_box.append(&mute_row);
 
     let popover = gtk::Popover::builder().child(&popover_box).build();
@@ -966,7 +887,7 @@ fn build_audio_header_button(ctx: &Rc<Ctx>) -> gtk::MenuButton {
     let menu_btn = gtk::MenuButton::builder()
         .icon_name(audio_header_icon(initial.muted, initial_playing))
         .tooltip_text(&initial_tip)
-        .valign(gtk::Align::Center)
+        .valign(Align::Center)
         .popover(&popover)
         .build();
     menu_btn.add_css_class("flat");
@@ -1053,7 +974,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let mini_timer_btn = gtk::ToggleButton::builder()
         .icon_name("dw-clock-symbolic")
         .tooltip_text("Floating mini-timer")
-        .valign(gtk::Align::Center)
+        .valign(Align::Center)
         .active(ctx.store.mini_timer_visible())
         .build();
     mini_timer_btn.add_css_class("flat");
@@ -1088,7 +1009,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     ctx.compact
         .add_setter(&header, "show-title", Some(&false.to_value()));
 
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 28);
+    let content = vbox(28).build();
 
     // ---------------------------------------------------------------- hero
     let create_btn = build_create_button(ctx);
@@ -1111,7 +1032,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .title("Running now")
         .build();
     let running_list = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
+        .selection_mode(SelectionMode::None)
         .build();
     running_list.add_css_class("boxed-list");
     a11y::set_label(&running_list, "Running now");
@@ -1132,7 +1053,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     others.set_header_suffix(Some(&start_session_btn));
 
     let others_list = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
+        .selection_mode(SelectionMode::None)
         .build();
     others_list.add_css_class("boxed-list");
     a11y::set_label(&others_list, "Your blocks");
@@ -1145,8 +1066,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     }));
 
     others.add(&others_list);
-    content.append(&others);
-    content.append(&search.search_empty);
+    append!(content; others, search.search_empty);
 
     readiness.set_focus_fallbacks(vec![
         create_btn.clone().upcast(),

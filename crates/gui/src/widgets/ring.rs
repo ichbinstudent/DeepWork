@@ -4,8 +4,9 @@ use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
 use std::rc::Rc;
 
-use gtk::gdk;
+use gtk::pango::WrapMode;
 use gtk::prelude::*;
+use gtk::{AccessibleRole, Align, Orientation, gdk};
 
 use crate::a11y;
 use crate::theme::{FOCUS_RING_WIDTH, RING_TRACK_ALPHA};
@@ -168,14 +169,14 @@ pub struct Ring {
 }
 
 fn ring_diameter(center: &gtk::Box, min_size: i32) -> i32 {
-    let (_, nat_w, _, _) = center.measure(gtk::Orientation::Horizontal, -1);
-    let (_, nat_h, _, _) = center.measure(gtk::Orientation::Vertical, -1);
+    let (_, nat_w, _, _) = center.measure(Orientation::Horizontal, -1);
+    let (_, nat_h, _, _) = center.measure(Orientation::Vertical, -1);
     ring_diameter_from_extents(nat_w, nat_h, min_size)
 }
 
 impl Ring {
     pub fn new(min_size: i32) -> Self {
-        let area = a11y::drawing_area(gtk::AccessibleRole::ProgressBar);
+        let area = a11y::drawing_area(AccessibleRole::ProgressBar);
         area.set_content_width(min_size);
         area.set_content_height(min_size);
         connect_theme_redraw(&area);
@@ -244,35 +245,34 @@ impl Ring {
         ));
         let time = gtk::Label::builder()
             .css_classes(["ring-time"])
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
-            .accessible_role(gtk::AccessibleRole::Presentation)
+            .wrap_mode(WrapMode::WordChar)
+            .accessible_role(AccessibleRole::Presentation)
             .build();
         let caption = gtk::Label::builder()
             .css_classes(["ring-caption"])
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
-            .accessible_role(gtk::AccessibleRole::Presentation)
+            .wrap_mode(WrapMode::WordChar)
+            .accessible_role(AccessibleRole::Presentation)
             .build();
         let center = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .halign(gtk::Align::Center)
-            .valign(gtk::Align::Center)
-            .accessible_role(gtk::AccessibleRole::Presentation)
+            .orientation(Orientation::Vertical)
+            .halign(Align::Center)
+            .valign(Align::Center)
+            .accessible_role(AccessibleRole::Presentation)
             .build();
         a11y::hide_from_screen_reader(&time);
         a11y::hide_from_screen_reader(&caption);
         a11y::hide_from_screen_reader(&center);
-        center.append(&time);
-        center.append(&caption);
+        append!(center; time, caption);
         let overlay = gtk::Overlay::builder()
             .child(&area)
-            .halign(gtk::Align::Center)
-            .valign(gtk::Align::Center)
+            .halign(Align::Center)
+            .valign(Align::Center)
             .build();
         overlay.add_overlay(&center);
         let widget = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .halign(gtk::Align::Center)
-            .valign(gtk::Align::Center)
+            .orientation(Orientation::Vertical)
+            .halign(Align::Center)
+            .valign(Align::Center)
             .build();
         widget.append(&overlay);
         let ring = Self {
@@ -317,34 +317,33 @@ impl Ring {
                 self.overlay.set_child(gtk::Widget::NONE);
                 self.widget.remove(&self.overlay);
                 self.widget.set_spacing(LINEAR_SPACING);
-                self.widget.set_halign(gtk::Align::Fill);
+                self.widget.set_halign(Align::Fill);
                 self.widget.set_hexpand(true);
-                self.center.set_halign(gtk::Align::Fill);
+                self.center.set_halign(Align::Fill);
                 self.time.set_xalign(0.0);
                 self.time.set_wrap(true);
                 self.caption.set_xalign(0.0);
                 self.caption.set_wrap(true);
                 self.area.set_hexpand(true);
-                self.area.set_halign(gtk::Align::Fill);
+                self.area.set_halign(Align::Fill);
                 self.area.set_content_width(0);
                 self.area.set_content_height(LINEAR_AREA_HEIGHT);
-                self.widget.append(&self.center);
-                self.widget.append(&self.area);
+                append!(self.widget; self.center, self.area);
                 self.area.queue_draw();
             }
             RingLayout::Circular => {
                 self.widget.remove(&self.center);
                 self.widget.remove(&self.area);
                 self.widget.set_spacing(0);
-                self.widget.set_halign(gtk::Align::Center);
+                self.widget.set_halign(Align::Center);
                 self.widget.set_hexpand(false);
-                self.center.set_halign(gtk::Align::Center);
+                self.center.set_halign(Align::Center);
                 self.time.set_xalign(0.5);
                 self.time.set_wrap(false);
                 self.caption.set_xalign(0.5);
                 self.caption.set_wrap(false);
                 self.area.set_hexpand(false);
-                self.area.set_halign(gtk::Align::Center);
+                self.area.set_halign(Align::Center);
                 self.overlay.set_child(Some(&self.area));
                 self.overlay.add_overlay(&self.center);
                 self.widget.append(&self.overlay);
@@ -527,20 +526,11 @@ mod tests {
                 RingMode::Focus,
             );
             assert_eq!(ring.layout(), RingLayout::Circular);
-            assert_eq!(
-                ring.area.accessible_role(),
-                gtk::AccessibleRole::ProgressBar
-            );
-            assert_eq!(
-                ring.time.accessible_role(),
-                gtk::AccessibleRole::Presentation
-            );
-            assert_eq!(
-                ring.caption.accessible_role(),
-                gtk::AccessibleRole::Presentation
-            );
-            assert_eq!(ring.time.wrap_mode(), gtk::pango::WrapMode::WordChar);
-            assert_eq!(ring.caption.wrap_mode(), gtk::pango::WrapMode::WordChar);
+            assert_eq!(ring.area.accessible_role(), AccessibleRole::ProgressBar);
+            assert_eq!(ring.time.accessible_role(), AccessibleRole::Presentation);
+            assert_eq!(ring.caption.accessible_role(), AccessibleRole::Presentation);
+            assert_eq!(ring.time.wrap_mode(), WrapMode::WordChar);
+            assert_eq!(ring.caption.wrap_mode(), WrapMode::WordChar);
 
             // Tight budget smaller than min_size forces Linear mode.
             ring.set_max_diameter(Some(120));
@@ -549,18 +539,9 @@ mod tests {
             assert!(ring.caption.wraps());
             assert_eq!(ring.area.content_width(), 0);
             assert_eq!(ring.area.content_height(), LINEAR_AREA_HEIGHT);
-            assert_eq!(
-                ring.area.accessible_role(),
-                gtk::AccessibleRole::ProgressBar
-            );
-            assert_eq!(
-                ring.time.accessible_role(),
-                gtk::AccessibleRole::Presentation
-            );
-            assert_eq!(
-                ring.caption.accessible_role(),
-                gtk::AccessibleRole::Presentation
-            );
+            assert_eq!(ring.area.accessible_role(), AccessibleRole::ProgressBar);
+            assert_eq!(ring.time.accessible_role(), AccessibleRole::Presentation);
+            assert_eq!(ring.caption.accessible_role(), AccessibleRole::Presentation);
 
             // Clearing budget returns to Circular mode and keeps roles intact.
             ring.set_max_diameter(None);
@@ -568,10 +549,7 @@ mod tests {
             assert!(!ring.time.wraps());
             assert!(!ring.caption.wraps());
             assert!(ring.area.content_width() >= 176);
-            assert_eq!(
-                ring.area.accessible_role(),
-                gtk::AccessibleRole::ProgressBar
-            );
+            assert_eq!(ring.area.accessible_role(), AccessibleRole::ProgressBar);
         });
     }
 }

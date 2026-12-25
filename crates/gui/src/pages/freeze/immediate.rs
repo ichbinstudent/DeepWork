@@ -74,11 +74,7 @@ impl ImmediateSection {
             .orientation(gtk::Orientation::Vertical)
             .spacing(14)
             .build();
-        root.append(&mode_switch.widget);
-        root.append(&toggles.widget);
-        root.append(&immediate_group);
-        root.append(until.widget());
-        root.append(&go);
+        append!(root; mode_switch.widget, toggles.widget, immediate_group, until.widget(), go);
 
         let section = Self {
             root,

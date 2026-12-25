@@ -1,5 +1,6 @@
 //! Multi-block focus session start dialog.
 
+use gtk::Align;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -12,12 +13,12 @@ use deepwork_core::protocol::BlockStatus;
 use crate::a11y;
 use crate::announce::announce_widget;
 use crate::dialogs::timers::DebounceTimer;
-use crate::dialogs::{DEBOUNCE, big_button, dialog_shell_with_footer, vbox};
+use crate::dialogs::{DEBOUNCE, big_button, dialog_box, dialog_shell_with_footer};
 use crate::pages::dashboard::block_matches_search;
 use crate::util::{
     AsyncFocusGuard, MODE_CHOICES, decorative_icon, decorative_lock_icon, dot, glib_escape,
     idle_block_summary, plural, present_dialog_with_focus, row_key, set_row_key,
-    set_sensitive_with_fallback, text_button, wire_search_escape,
+    set_sensitive_with_fallback, start_label, text_button, wire_search_escape,
 };
 use crate::window::Ctx;
 
@@ -115,22 +116,18 @@ impl SessionChecklist {
             .spacing(8)
             .build();
         let initial_label = format!("0 of {} selected", blocks.len());
-        let selection_label = gtk::Label::builder()
-            .label(&initial_label)
-            .xalign(0.0)
+        let selection_label = start_label(&initial_label)
             .hexpand(true)
             .accessible_role(gtk::AccessibleRole::Status)
             .css_classes(["muted-text", "caption"])
             .build();
         let select_all_btn = text_button("Select all", &["flat"]);
         let clear_sel_btn = text_button("Clear", &["flat"]);
-        selection_bar.append(&selection_label);
-        selection_bar.append(&select_all_btn);
-        selection_bar.append(&clear_sel_btn);
+        append!(selection_bar; selection_label, select_all_btn, clear_sel_btn);
 
         let checklist = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::None)
-            .valign(gtk::Align::Start)
+            .valign(Align::Start)
             .overflow(gtk::Overflow::Hidden)
             .build();
         checklist.add_css_class("boxed-list");
@@ -154,9 +151,7 @@ impl SessionChecklist {
             if b.config.lock != LockKind::None {
                 row.add_suffix(&decorative_lock_icon(b.config.lock));
             }
-            let check = gtk::CheckButton::builder()
-                .valign(gtk::Align::Center)
-                .build();
+            let check = gtk::CheckButton::builder().valign(Align::Center).build();
             row.add_suffix(&check);
             row.set_activatable_widget(Some(&check));
             a11y::set_label(&check, &format!("Select {}", b.config.name));
@@ -202,9 +197,7 @@ impl SessionChecklist {
     }
 
     pub(super) fn append_to(&self, content: &gtk::Box) {
-        content.append(&self.filter_entry);
-        content.append(&self.selection_bar);
-        content.append(&self.scroller);
+        append!(content; self.filter_entry, self.selection_bar, self.scroller);
     }
 
     pub(super) fn connect_selection(&self, on_changed: Rc<dyn Fn()>) {
@@ -303,22 +296,14 @@ impl SessionChecklist {
             set_sensitive_with_fallback(
                 &self.select_all_btn,
                 false,
-                &[
-                    self.clear_sel_btn.upcast_ref(),
-                    self.filter_entry.upcast_ref(),
-                    self.checklist.upcast_ref(),
-                ],
+                &widgets![self.clear_sel_btn, self.filter_entry, self.checklist],
             );
         }
         if !can_clear {
             set_sensitive_with_fallback(
                 &self.clear_sel_btn,
                 false,
-                &[
-                    self.select_all_btn.upcast_ref(),
-                    self.filter_entry.upcast_ref(),
-                    self.checklist.upcast_ref(),
-                ],
+                &widgets![self.select_all_btn, self.filter_entry, self.checklist],
             );
         }
 
@@ -500,7 +485,7 @@ pub fn start_session(ctx: &Rc<Ctx>, blocks: &[BlockStatus]) {
     }
     let init_now = deepwork_core::now();
     let blocks_rc = Rc::new(blocks.to_vec());
-    let content = vbox(16);
+    let content = dialog_box(16);
 
     let heading = a11y::heading_label("Choose blocks to start", 2, "title-4");
     heading.set_wrap(true);
@@ -524,7 +509,7 @@ pub fn start_session(ctx: &Rc<Ctx>, blocks: &[BlockStatus]) {
     content.append(&lock_group);
 
     let go = big_button("Start session", "suggested-action");
-    let dialog = dialog_shell_with_footer("Start session", 480, &content, &[go.upcast_ref()]);
+    let dialog = dialog_shell_with_footer("Start session", 480, &content, &widgets![go]);
     let debounce = DebounceTimer::new(&dialog, DEBOUNCE);
     {
         let dialog = dialog.downgrade();

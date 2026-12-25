@@ -1,5 +1,6 @@
 //! Locked-block banner and unlock-and-reopen flow for the block editor.
 
+use gtk::Align;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -60,14 +61,14 @@ pub(super) fn build_locked_banner(
         .wrap_mode(gtk::pango::WrapMode::WordChar)
         .xalign(0.0)
         .hexpand(true)
-        .valign(gtk::Align::Center)
+        .valign(Align::Center)
         .build();
     bar.append(&label);
 
     if let Some(b) = existing.filter(|b| b.settings_locked && is_unlockable_lock(b.config.lock)) {
         let btn = gtk::Button::builder()
             .label("Unlock…")
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .build();
         let (ctx, b, ed_unlock) = (ed.ctx.clone(), b.clone(), ed.clone());
         btn.connect_clicked(move |_| {

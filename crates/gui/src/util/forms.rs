@@ -1,5 +1,7 @@
 //! Persistent inline form validation errors and status banners.
 
+use crate::util::hbox;
+use gtk::{AccessibleAnnouncementPriority, AccessibleRole, Align};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -33,9 +35,9 @@ impl FormError {
     pub fn unbound() -> Self {
         let icon = gtk::Image::builder()
             .icon_name("dialog-error-symbolic")
-            .valign(gtk::Align::Start)
+            .valign(Align::Start)
             .margin_top(2)
-            .accessible_role(gtk::AccessibleRole::Presentation)
+            .accessible_role(AccessibleRole::Presentation)
             .build();
         let label = gtk::Label::builder()
             .wrap(true)
@@ -44,14 +46,8 @@ impl FormError {
             .max_width_chars(36)
             .css_classes(["caption"])
             .build();
-        let container = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(6)
-            .visible(false)
-            .css_classes(["form-error"])
-            .build();
-        container.append(&icon);
-        container.append(&label);
+        let container = hbox(6).visible(false).css_classes(["form-error"]).build();
+        append!(container; icon, label);
         Self {
             target: Rc::new(RefCell::new(None)),
             container,
@@ -108,20 +104,16 @@ impl FormError {
             crate::announce::announce_widget(
                 announcer,
                 message,
-                gtk::AccessibleAnnouncementPriority::High,
+                AccessibleAnnouncementPriority::High,
             );
         } else if self.container.is_mapped() {
             crate::announce::announce_widget(
                 &self.container,
                 message,
-                gtk::AccessibleAnnouncementPriority::High,
+                AccessibleAnnouncementPriority::High,
             );
         } else if let Some(root) = self.container.root() {
-            crate::announce::announce_widget(
-                &root,
-                message,
-                gtk::AccessibleAnnouncementPriority::High,
-            );
+            crate::announce::announce_widget(&root, message, AccessibleAnnouncementPriority::High);
         }
     }
 
@@ -178,9 +170,9 @@ impl FormStatus {
     pub fn new() -> Self {
         let icon = gtk::Image::builder()
             .icon_name("dialog-information-symbolic")
-            .valign(gtk::Align::Start)
+            .valign(Align::Start)
             .margin_top(2)
-            .accessible_role(gtk::AccessibleRole::Presentation)
+            .accessible_role(AccessibleRole::Presentation)
             .build();
         let label = gtk::Label::builder()
             .wrap(true)
@@ -191,16 +183,12 @@ impl FormStatus {
             .build();
         let dismiss =
             icon_button_labeled("window-close-symbolic", "Dismiss", "Dismiss status message");
-        let container = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(8)
+        let container = hbox(8)
             .visible(false)
-            .accessible_role(gtk::AccessibleRole::Status)
+            .accessible_role(AccessibleRole::Status)
             .css_classes(["form-status"])
             .build();
-        container.append(&icon);
-        container.append(&label);
-        container.append(&dismiss);
+        append!(container; icon, label, dismiss);
         let status = Self {
             container,
             label,
@@ -239,7 +227,7 @@ impl FormStatus {
         crate::announce::announce_widget(
             &self.container,
             message,
-            gtk::AccessibleAnnouncementPriority::Medium,
+            AccessibleAnnouncementPriority::Medium,
         );
     }
 

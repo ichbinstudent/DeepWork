@@ -16,12 +16,13 @@ mod undo_grace;
 mod unlock;
 mod unlock_cooldown;
 
+use gtk::{Align, Orientation};
 use std::rc::Rc;
 use std::time::Duration;
 
 use adw::prelude::*;
 
-use crate::util::{present_alert_dialog_with_focus, text_px};
+use crate::util::{present_alert_dialog_with_focus, text_px, vbox};
 use crate::window::Ctx;
 
 pub use apps::choose_app;
@@ -99,7 +100,7 @@ pub(super) fn dialog_shell_with_footer(
     footer: &[&gtk::Widget],
 ) -> adw::Dialog {
     let bar = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
+        .orientation(Orientation::Vertical)
         .margin_top(6)
         .margin_bottom(14)
         .margin_start(24)
@@ -115,10 +116,9 @@ pub(super) fn dialog_shell_with_footer(
     dialog
 }
 
-pub(super) fn vbox(spacing: i32) -> gtk::Box {
-    gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(spacing)
+/// The content of a dialog: widgets below each other.
+pub(super) fn dialog_box(spacing: i32) -> gtk::Box {
+    vbox(spacing)
         .margin_top(12)
         .margin_bottom(24)
         .margin_start(24)
@@ -151,7 +151,7 @@ pub(super) fn bind_spin_activate(spin: &adw::SpinRow, default_btn: &gtk::Button)
 pub(super) fn big_button(label: &str, class: &str) -> gtk::Button {
     let b = gtk::Button::builder()
         .label(label)
-        .halign(gtk::Align::Center)
+        .halign(Align::Center)
         .margin_top(6)
         .build();
     b.add_css_class("pill");
@@ -168,21 +168,20 @@ pub(super) fn explain(ctx: &Rc<Ctx>, heading: &str, body: &str) {
 }
 
 pub(super) fn loading_view(label: &str) -> gtk::Widget {
-    let content = vbox(12);
-    content.set_halign(gtk::Align::Center);
-    content.set_valign(gtk::Align::Center);
+    let content = dialog_box(12);
+    content.set_halign(Align::Center);
+    content.set_valign(Align::Center);
     content.set_vexpand(true);
     let spinner = adw::Spinner::builder()
         .width_request(32)
         .height_request(32)
-        .halign(gtk::Align::Center)
+        .halign(Align::Center)
         .build();
-    content.append(&spinner);
-    content.append(
-        &gtk::Label::builder()
+    append!(
+        content; spinner, gtk::Label::builder()
             .label(label)
             .css_classes(["muted-text"])
-            .build(),
+            .build()
     );
     content.upcast()
 }

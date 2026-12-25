@@ -1,3 +1,4 @@
+use gtk::{Align, Justification};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use super::exit_cooldown::{
 };
 use super::timers::attach_periodic_timer;
 use super::undo_grace::confirm_undo_grace;
-use super::{dialog_shell, vbox};
+use super::{dialog_box, dialog_shell};
 use crate::a11y;
 use crate::util::{
     AsyncFocusGuard, FormError, present_alert_dialog_with_focus, present_dialog_with_focus,
@@ -266,26 +267,22 @@ impl CooldownDialogController {
         self.countdown.set_label(&view.countdown);
         self.detail.set_label(&view.detail);
         let busy = self.phase.get().is_busy();
-        set_sensitive_with_fallback(
-            &self.confirm,
-            view.can_stop && !busy,
-            &[self.keep.upcast_ref()],
-        );
+        set_sensitive_with_fallback(&self.confirm, view.can_stop && !busy, &widgets![self.keep]);
         set_visible_with_fallback(
             &self.extend,
             view.show_extend,
-            &[self.confirm.upcast_ref(), self.keep.upcast_ref()],
+            &widgets![self.confirm, self.keep],
         );
         set_sensitive_with_fallback(
             &self.extend,
             view.show_extend && !busy,
-            &[self.confirm.upcast_ref(), self.keep.upcast_ref()],
+            &widgets![self.confirm, self.keep],
         );
-        set_visible_with_fallback(&self.restart, view.show_restart, &[self.keep.upcast_ref()]);
+        set_visible_with_fallback(&self.restart, view.show_restart, &widgets![self.keep]);
         set_sensitive_with_fallback(
             &self.restart,
             view.show_restart && !busy,
-            &[self.keep.upcast_ref()],
+            &widgets![self.keep],
         );
         self.ctx.announce_change(
             EXIT_COOLDOWN_ANNOUNCE_KEY,
@@ -316,7 +313,7 @@ impl CooldownDialogController {
                 self.update_phase(DialogPhase::finish_idle);
                 self.refresh_ui();
                 if let Some(guard) = focus_guard {
-                    guard.restore_or_fallback(&[self.keep.upcast_ref()]);
+                    guard.restore_or_fallback(&widgets![self.keep]);
                 }
             }
             Err(e) => {
@@ -329,7 +326,7 @@ impl CooldownDialogController {
                     self.error.set(&msg);
                     self.refresh_ui();
                     if let Some(guard) = focus_guard {
-                        guard.restore_or_fallback(&[self.keep.upcast_ref()]);
+                        guard.restore_or_fallback(&widgets![self.keep]);
                     }
                 }
             }
@@ -399,8 +396,7 @@ impl CooldownDialogController {
                         ctrl.refresh_ui();
                     }
                 }
-                focus_guard
-                    .restore_or_fallback(&[ctrl.confirm.upcast_ref(), ctrl.keep.upcast_ref()]);
+                focus_guard.restore_or_fallback(&widgets![ctrl.confirm, ctrl.keep]);
             },
         );
     }
@@ -543,7 +539,7 @@ pub(super) fn confirm_blocks_action_with_cooldown(
     op: CooldownOp,
     on_success: impl Fn() + 'static,
 ) {
-    let content = vbox(18);
+    let content = dialog_box(18);
 
     let heading = a11y::heading_label(&spec.heading, 2, "title-4");
     heading.set_wrap(true);
@@ -552,30 +548,29 @@ pub(super) fn confirm_blocks_action_with_cooldown(
     let desc = gtk::Label::builder()
         .label(&spec.description)
         .wrap(true)
-        .justify(gtk::Justification::Center)
+        .justify(Justification::Center)
         .build();
     content.append(&desc);
 
     let countdown = gtk::Label::builder()
         .label("Starting cooldown…")
         .wrap(true)
-        .justify(gtk::Justification::Center)
+        .justify(Justification::Center)
         .css_classes(["duration-big"])
         .build();
     let detail = gtk::Label::builder()
         .label("Waiting for the service…")
         .wrap(true)
-        .justify(gtk::Justification::Center)
+        .justify(Justification::Center)
         .css_classes(["muted-text"])
         .build();
     let timer_box = exit_cooldown_status_box();
-    timer_box.append(&countdown);
-    timer_box.append(&detail);
+    append!(timer_box; countdown, detail);
     content.append(&timer_box);
 
     let extend = gtk::Button::builder()
         .label("Extend 1 min")
-        .halign(gtk::Align::Center)
+        .halign(Align::Center)
         .visible(false)
         .build();
     extend.add_css_class("pill");
@@ -583,7 +578,7 @@ pub(super) fn confirm_blocks_action_with_cooldown(
 
     let restart = gtk::Button::builder()
         .label("Restart Cooldown")
-        .halign(gtk::Align::Center)
+        .halign(Align::Center)
         .visible(false)
         .build();
     restart.add_css_class("pill");
@@ -596,7 +591,7 @@ pub(super) fn confirm_blocks_action_with_cooldown(
         .child_spacing(12)
         .line_spacing(8)
         .align(0.5)
-        .halign(gtk::Align::Center)
+        .halign(Align::Center)
         .margin_top(6)
         .build();
     let keep = gtk::Button::builder().label("Keep Running").build();
@@ -610,8 +605,7 @@ pub(super) fn confirm_blocks_action_with_cooldown(
     if spec.destructive {
         confirm.add_css_class("destructive-action");
     }
-    buttons.append(&keep);
-    buttons.append(&confirm);
+    append!(buttons; keep, confirm);
     content.append(&buttons);
 
     let dialog = dialog_shell(&spec.window_title, 420, &content);

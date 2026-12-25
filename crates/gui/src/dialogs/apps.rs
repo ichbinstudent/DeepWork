@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::model::{AppMode, FLATPAK_PREFIX, SNAP_PREFIX, parse_snap_app_id};
-use gtk::glib;
+use gtk::{AccessibleAnnouncementPriority, Align, SelectionMode, glib};
 
 use super::timers::DebounceTimer;
 use super::{DEBOUNCE, loading_view};
@@ -13,7 +13,7 @@ use crate::announce::{announce_widget, count_search_matches, format_search_annou
 use crate::apps::{self, AppEntry};
 use crate::util::{
     FormError, decorative_gicon, glib_escape, has_focus_within, plural, present_dialog_with_focus,
-    set_row_key, wire_search_escape,
+    set_row_key, vbox, wire_search_escape,
 };
 use crate::window::Ctx;
 
@@ -454,7 +454,7 @@ fn build_chooser_row(
         let (locked, checked) = controller.is_locked_and_checked(&lower_rules);
         let check = gtk::CheckButton::builder()
             .active(checked)
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .build();
         let verb = match mode {
             AppMode::Block => "Block",
@@ -555,7 +555,7 @@ fn append_next_page(pager: &Rc<RefCell<AppListPager>>) {
         let _ = target.grab_focus();
     }
     if let Some(msg) = announcement {
-        announce_widget(&list, &msg, gtk::AccessibleAnnouncementPriority::Medium);
+        announce_widget(&list, &msg, AccessibleAnnouncementPriority::Medium);
     }
 }
 
@@ -632,7 +632,7 @@ fn append_next_unavailable_page(section: &Rc<RefCell<UnavailableSectionState>>) 
         let _ = target.grab_focus();
     }
     if let Some(msg) = announcement {
-        announce_widget(&expander, &msg, gtk::AccessibleAnnouncementPriority::Medium);
+        announce_widget(&expander, &msg, AccessibleAnnouncementPriority::Medium);
     }
 }
 
@@ -672,8 +672,8 @@ fn build_unavailable_section(
     initial_compatible_matches: usize,
 ) -> UnavailableSection {
     let container = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .valign(gtk::Align::Start)
+        .selection_mode(SelectionMode::None)
+        .valign(Align::Start)
         .build();
     container.add_css_class("boxed-list");
     a11y::set_label(&container, "Unavailable apps");
@@ -729,8 +729,8 @@ fn app_list(
     tab_ctx: &TabBuildContext,
 ) -> gtk::Widget {
     let list = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .valign(gtk::Align::Start)
+        .selection_mode(SelectionMode::None)
+        .valign(Align::Start)
         // The placeholder counts as the last child, so the last row keeps its
         // separator, which would stick out of the rounded corners.
         .overflow(gtk::Overflow::Hidden)
@@ -782,12 +782,8 @@ fn app_list(
         .margin_end(12)
         .build();
     if let Some(ref section) = unavailable_section {
-        let content = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(18)
-            .build();
-        content.append(&list);
-        content.append(&section.container);
+        let content = vbox(18).build();
+        append!(content; list, section.container);
         clamp.set_child(Some(&content));
     } else {
         clamp.set_child(Some(&list));
@@ -887,7 +883,7 @@ fn build_search_announcer(
             let unavailable_count = count_search_matches(&index.unavailable, query.as_str());
             let msg =
                 format_allow_search_announcement(compatible_count, unavailable_count, tab_label);
-            ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
+            ctx.announce(&msg, AccessibleAnnouncementPriority::Medium);
         });
     }
 }
@@ -979,7 +975,7 @@ fn spawn_app_scan_hydration(
                     .map(|idx| (idx.compatible.len(), idx.unavailable.len()))
                     .unwrap_or((0, 0));
                 let msg = format_allow_apps_loaded_announcement(compatible, unavailable, tab_label);
-                ctx_load.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
+                ctx_load.announce(&msg, AccessibleAnnouncementPriority::Medium);
             }
         }
     });
@@ -1005,15 +1001,12 @@ fn attach_choose_app_layout(
     );
     dialog.add_breakpoint(compact_bp);
     let header = adw::HeaderBar::builder().title_widget(&switcher).build();
-    let search_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(6)
+    let search_box = vbox(6)
         .margin_start(12)
         .margin_end(12)
         .margin_top(6)
         .build();
-    search_box.append(search);
-    search_box.append(error.widget());
+    append!(search_box; search, error.widget());
     let tv = adw::ToolbarView::new();
     tv.add_top_bar(&header);
     tv.add_top_bar(&search_box);

@@ -1,5 +1,6 @@
 //! Hero section and active-freeze announcements for the Freeze page.
 
+use gtk::{AccessibleAnnouncementPriority, Align, Justification};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -23,23 +24,23 @@ impl HeroSection {
     pub(super) fn new() -> Self {
         let icon = decorative_icon("dw-snowflake-symbolic");
         icon.set_pixel_size(64);
-        icon.set_halign(gtk::Align::Center);
+        icon.set_halign(Align::Center);
         let title = a11y::heading_label("Freeze", 1, "title-1");
         title.set_wrap(true);
-        title.set_justify(gtk::Justification::Center);
-        title.set_halign(gtk::Align::Center);
+        title.set_justify(Justification::Center);
+        title.set_halign(Align::Center);
         let desc = gtk::Label::builder()
             .label(DESCRIPTION)
             .wrap(true)
-            .justify(gtk::Justification::Center)
+            .justify(Justification::Center)
             .css_classes(["muted-text"])
-            .halign(gtk::Align::Center)
+            .halign(Align::Center)
             .build();
         let countdown = gtk::Label::builder()
             .css_classes(["duration-big"])
             .wrap(true)
-            .justify(gtk::Justification::Center)
-            .halign(gtk::Align::Center)
+            .justify(Justification::Center)
+            .halign(Align::Center)
             .visible(false)
             .build();
 
@@ -49,10 +50,7 @@ impl HeroSection {
             .margin_top(12)
             .margin_bottom(6)
             .build();
-        root.append(&icon);
-        root.append(&title);
-        root.append(&desc);
-        root.append(&countdown);
+        append!(root; icon, title, desc, countdown);
 
         Self {
             root,
@@ -81,7 +79,7 @@ impl HeroSection {
                 Some(&format!(
                     "Frozen until {until}. Your computer stays locked."
                 )),
-                gtk::AccessibleAnnouncementPriority::Medium,
+                AccessibleAnnouncementPriority::Medium,
             );
         } else {
             self.title.set_label("Freeze");
@@ -89,7 +87,7 @@ impl HeroSection {
                 "freeze_state",
                 "not_frozen",
                 Some("Freeze ended."),
-                gtk::AccessibleAnnouncementPriority::Medium,
+                AccessibleAnnouncementPriority::Medium,
             );
         }
     }

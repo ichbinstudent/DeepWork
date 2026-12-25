@@ -1,5 +1,6 @@
 //! Schedule grid and time-range controls for the block editor.
 
+use glib::Propagation;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -7,7 +8,7 @@ use adw::prelude::*;
 use deepwork_core::model::LockKind;
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{describe_schedule, format_time};
-use gtk::glib;
+use gtk::{AccessibleAnnouncementPriority, Align, glib};
 
 use super::draft::{RangeLockState, per_day_schedule_ranges};
 use super::{Editor, boxed_list, group};
@@ -17,9 +18,9 @@ use crate::queued_sessions::{
     QueuedSessionCancelMode, derive_cancel_mode, derive_queued_sessions_state,
 };
 use crate::util::{
-    FormError, WrappingActionRow, decorative_icon, icon_button, pill, rebuild_listbox,
-    schedule_paused_pill_text, set_control_name, set_row_key, set_visible_with_fallback,
-    text_button_labeled,
+    FormError, Margins, WrappingActionRow, decorative_icon, hbox, icon_button, pill,
+    rebuild_listbox, schedule_paused_pill_text, set_control_name, set_row_key,
+    set_visible_with_fallback, start_label, text_button_labeled, vbox,
 };
 use crate::widgets::schedule::ScheduleGrid;
 use crate::window::Ctx;
@@ -166,13 +167,13 @@ fn make_time_spin(
     let state = Rc::new(RefCell::new(TimeSpinState::new(initial)));
     spin.connect_output(with!([state], move |s| {
         if state.borrow().invalid_text {
-            return glib::Propagation::Stop;
+            return Propagation::Stop;
         }
         let mins = s.value().round().clamp(0.0, 1440.0) as u32;
         let formatted = state.borrow_mut().commit_value(mins);
         a11y::set_value_text(s, &formatted);
         set_spin_text_programmatic(s, &state, &formatted);
-        glib::Propagation::Stop
+        Propagation::Stop
     }));
     spin.connect_input(move |s| match parse_hm(&s.text(), allow_24) {
         Ok(mins) => Some(Ok(mins as f64)),
@@ -290,7 +291,7 @@ impl ScheduleView {
                         view_undo.sync_schedule(&merged, sched_locked, true);
                         view_undo.ed.ctx.announce(
                             "Restored previous schedule",
-                            gtk::AccessibleAnnouncementPriority::Medium,
+                            AccessibleAnnouncementPriority::Medium,
                         );
                     }),
                 );
@@ -313,10 +314,7 @@ fn build_ranges_list() -> gtk::ListBox {
         &gtk::Label::builder()
             .label("No scheduled times yet. Add a range above or select slots in the grid.")
             .wrap(true)
-            .margin_top(14)
-            .margin_bottom(14)
-            .margin_start(12)
-            .margin_end(12)
+            .margins(14, 12)
             .css_classes(["muted-text"])
             .build(),
     ));
@@ -328,51 +326,47 @@ fn render_schedule_ranges(view: &ScheduleView) {
         let draft = view.ed.draft.borrow();
         per_day_schedule_ranges(&draft.config.schedule)
     };
-    rebuild_listbox(
-        &view.ranges_list,
-        &[view.add_range_btn.upcast_ref()],
-        |list| {
-            for (day_idx, start_min, end_min) in &ranges {
-                let day_idx = *day_idx;
-                let start_min = *start_min;
-                let end_min = *end_min;
-                let weekly_range = [
-                    day_idx as u32 * 1440 + start_min,
-                    day_idx as u32 * 1440 + end_min,
-                ];
-                let time_str = format!("{}–{}", format_hm(start_min), format_hm(end_min));
-                let row = adw::ActionRow::builder()
-                    .title(FULL_DAY_NAMES[day_idx])
-                    .subtitle(&time_str)
-                    .build();
-                set_row_key(&row, &format!("{day_idx}:{start_min}-{end_min}"));
-                let lock_state = view.ed.draft.borrow().range_lock_state(weekly_range);
-                if lock_state != RangeLockState::Unlocked {
-                    row.add_suffix(&pill("Locked", "locked"));
-                }
-                let tooltip = match lock_state {
-                    RangeLockState::Locked => "Locked ranges can't be removed",
-                    RangeLockState::PartiallyLocked => "Remove unlocked time from range",
-                    RangeLockState::Unlocked => "Remove time range",
-                };
-                let rm = icon_button("user-trash-symbolic", tooltip);
-                set_control_name(&rm, "remove");
-                let rm_label = format!("Remove {} {time_str}", FULL_DAY_NAMES[day_idx]);
-                a11y::set_label(&rm, &rm_label);
-                rm.set_sensitive(lock_state != RangeLockState::Locked);
-                rm.connect_clicked(with!([view], move |_| {
-                    let (merged, sched_locked) = {
-                        let mut draft = view.ed.draft.borrow_mut();
-                        let m = draft.remove_schedule_range(weekly_range);
-                        (m, draft.schedule_locked())
-                    };
-                    view.sync_schedule(&merged, sched_locked, true);
-                }));
-                row.add_suffix(&rm);
-                list.append(&row);
+    rebuild_listbox(&view.ranges_list, &widgets![view.add_range_btn], |list| {
+        for (day_idx, start_min, end_min) in &ranges {
+            let day_idx = *day_idx;
+            let start_min = *start_min;
+            let end_min = *end_min;
+            let weekly_range = [
+                day_idx as u32 * 1440 + start_min,
+                day_idx as u32 * 1440 + end_min,
+            ];
+            let time_str = format!("{}–{}", format_hm(start_min), format_hm(end_min));
+            let row = adw::ActionRow::builder()
+                .title(FULL_DAY_NAMES[day_idx])
+                .subtitle(&time_str)
+                .build();
+            set_row_key(&row, &format!("{day_idx}:{start_min}-{end_min}"));
+            let lock_state = view.ed.draft.borrow().range_lock_state(weekly_range);
+            if lock_state != RangeLockState::Unlocked {
+                row.add_suffix(&pill("Locked", "locked"));
             }
-        },
-    );
+            let tooltip = match lock_state {
+                RangeLockState::Locked => "Locked ranges can't be removed",
+                RangeLockState::PartiallyLocked => "Remove unlocked time from range",
+                RangeLockState::Unlocked => "Remove time range",
+            };
+            let rm = icon_button("user-trash-symbolic", tooltip);
+            set_control_name(&rm, "remove");
+            let rm_label = format!("Remove {} {time_str}", FULL_DAY_NAMES[day_idx]);
+            a11y::set_label(&rm, &rm_label);
+            rm.set_sensitive(lock_state != RangeLockState::Locked);
+            rm.connect_clicked(with!([view], move |_| {
+                let (merged, sched_locked) = {
+                    let mut draft = view.ed.draft.borrow_mut();
+                    let m = draft.remove_schedule_range(weekly_range);
+                    (m, draft.schedule_locked())
+                };
+                view.sync_schedule(&merged, sched_locked, true);
+            }));
+            row.add_suffix(&rm);
+            list.append(&row);
+        }
+    });
 }
 
 fn confirm_clear_schedule(view: &ScheduleView) {
@@ -506,7 +500,7 @@ fn connect_overnight_hint(
                 } else {
                     "Same-day time range"
                 };
-                ctx.announce(msg, gtk::AccessibleAnnouncementPriority::Medium);
+                ctx.announce(msg, AccessibleAnnouncementPriority::Medium);
             }
         }
     };
@@ -582,49 +576,38 @@ fn build_time_input_row(
         .build();
     let from_lbl = gtk::Label::builder()
         .label("Start time")
-        .valign(gtk::Align::Center)
+        .valign(Align::Center)
         .build();
     let to_lbl = gtk::Label::builder()
         .label("End time")
-        .valign(gtk::Align::Center)
+        .valign(Align::Center)
         .build();
-    let format_hint = gtk::Label::builder()
-        .label("Use 24-hour times such as 09:00 or 17:30. 24:00 ends at midnight.")
-        .xalign(0.0)
-        .wrap(true)
-        .css_classes(["caption", "muted-text"])
-        .build();
+    let format_hint =
+        start_label("Use 24-hour times such as 09:00 or 17:30. 24:00 ends at midnight.")
+            .wrap(true)
+            .css_classes(["caption", "muted-text"])
+            .build();
     a11y::set_labelled_by(start_spin.widget(), &[from_lbl.upcast_ref()]);
     a11y::set_labelled_by(end_spin.widget(), &[to_lbl.upcast_ref()]);
     a11y::set_described_by(start_spin.widget(), &[format_hint.upcast_ref()]);
     a11y::set_described_by(end_spin.widget(), &[format_hint.upcast_ref()]);
-    let start_pair = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    start_pair.append(&from_lbl);
-    start_pair.append(start_spin.widget());
-    let end_pair = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    end_pair.append(&to_lbl);
-    end_pair.append(end_spin.widget());
-    time_row.append(&start_pair);
-    time_row.append(&end_pair);
-    time_row.append(add_range_btn);
+    let start_pair = hbox(8).build();
+    append!(start_pair; from_lbl, start_spin.widget());
+    let end_pair = hbox(8).build();
+    append!(end_pair; to_lbl, end_spin.widget());
+    append!(time_row; start_pair, end_pair, add_range_btn);
     (time_row, format_hint)
 }
 
 fn build_range_builder(view: &ScheduleView, schedule_error: &FormError) -> gtk::Box {
     // Native keyboard- and single-pointer-accessible time-range builder.
-    let range_builder = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(10)
-        .margin_top(12)
-        .build();
+    let range_builder = vbox(10).margin_top(12).build();
     range_builder.add_css_class("schedule-range-builder");
 
     let (day_box, day_buttons) = build_day_toggles(schedule_error);
     range_builder.append(&day_box);
 
-    let overnight_hint = gtk::Label::builder()
-        .label("Overnight: continues into the next day")
-        .xalign(0.0)
+    let overnight_hint = start_label("Overnight: continues into the next day")
         .wrap(true)
         .visible(false)
         .css_classes(["caption", "muted-text"])
@@ -644,10 +627,7 @@ fn build_range_builder(view: &ScheduleView, schedule_error: &FormError) -> gtk::
     );
 
     let (time_row, format_hint) = build_time_input_row(&start_spin, &end_spin, &view.add_range_btn);
-    range_builder.append(&time_row);
-    range_builder.append(&format_hint);
-    range_builder.append(&overnight_hint);
-    range_builder.append(schedule_error.widget());
+    append!(range_builder; time_row, format_hint, overnight_hint, schedule_error.widget());
     range_builder
 }
 
@@ -725,7 +705,7 @@ pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, a
 
     let add_range_btn = gtk::Button::builder()
         .label("Add range")
-        .valign(gtk::Align::Center)
+        .valign(Align::Center)
         .build();
     add_range_btn.add_css_class("suggested-action");
 
@@ -739,22 +719,16 @@ pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, a
     };
     view.connect_grid_changed();
 
-    let grid_card = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(12)
-        .margin_top(12)
-        .build();
+    let grid_card = vbox(12).margin_top(12).build();
     grid_card.add_css_class("schedule-card");
-    grid_card.append(&view.grid.widget);
-    grid_card.append(
-        &gtk::Label::builder()
+    append!(
+        grid_card; view.grid.widget, gtk::Label::builder()
             .label("Click or drag to select times, or use the arrow keys and Space.")
             .wrap(true)
             .justify(gtk::Justification::Center)
             .css_classes(["caption", "muted-text"])
-            .build(),
+            .build(), build_preset_row(&view)
     );
-    grid_card.append(&build_preset_row(&view));
     sched_group.add(&grid_card);
 
     let schedule_error = FormError::unbound();
@@ -1049,15 +1023,8 @@ fn build_queued_sessions_section(
     block_id: &str,
     hide_fallback: &gtk::Widget,
 ) -> gtk::Box {
-    let section = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(6)
-        .margin_top(16)
-        .visible(false)
-        .build();
-    let heading = gtk::Label::builder()
-        .label("Scheduled one-off sessions")
-        .xalign(0.0)
+    let section = vbox(6).margin_top(16).visible(false).build();
+    let heading = start_label("Scheduled one-off sessions")
         .css_classes(["heading"])
         .build();
     let notice = gtk::Label::builder()
@@ -1069,9 +1036,7 @@ fn build_queued_sessions_section(
         .build();
     let list = boxed_list("Upcoming sessions");
 
-    section.append(&heading);
-    section.append(&notice);
-    section.append(&list);
+    append!(section; heading, notice, list);
 
     let sync = {
         let ctx_weak = Rc::downgrade(&ed.ctx);

@@ -16,7 +16,7 @@ use super::{
 use crate::block_actions::UnlockActionState;
 use crate::queued_sessions::derive_queued_sessions_state;
 use crate::util::tests::{Find, assert_accessible_label, pump_events, run_on_gtk_thread};
-use crate::util::{WrappingActionRow, dot, rebuild_listbox, set_row_key};
+use crate::util::{WrappingActionRow, dot, rebuild_listbox, set_row_key, vbox};
 use crate::widgets::ring::{RingColor, RingMode};
 use adw::prelude::*;
 use deepwork_core::model::{
@@ -27,6 +27,7 @@ use deepwork_core::protocol::{
     ExtensionStatus, HardcoreStatus, Status,
 };
 use deepwork_core::{format_clock, format_time};
+use gtk::SelectionMode;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -1175,12 +1176,11 @@ fn schedule_menu_focus_survives_rebuild_listbox_when_closed_and_open_gtk() {
         };
 
         let list = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
+            .selection_mode(SelectionMode::None)
             .build();
         let fallback_btn = gtk::Button::with_label("Fallback");
-        let root_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        root_box.append(&fallback_btn);
-        root_box.append(&list);
+        let root_box = vbox(8).build();
+        append!(root_box; fallback_btn, list);
 
         let win = adw::Window::builder()
             .default_width(500)
@@ -1192,19 +1192,17 @@ fn schedule_menu_focus_survives_rebuild_listbox_when_closed_and_open_gtk() {
 
         let (r1, _m1) = make_row("work", "Work");
         let (r2, m2) = make_row("social", "Social");
-        list.append(&r1);
-        list.append(&r2);
+        append!(list; r1, r2);
         pump_events();
 
         // 1. Focus on closed schedule menu button survives rebuild_listbox.
         assert!(m2.grab_focus());
         pump_events();
 
-        rebuild_listbox(&list, &[fallback_btn.upcast_ref()], |l| {
+        rebuild_listbox(&list, &widgets![fallback_btn], |l| {
             let (ra, _) = make_row("work", "Work");
             let (rb, _) = make_row("social", "Social");
-            l.append(&ra);
-            l.append(&rb);
+            append!(l; ra, rb);
         });
         pump_events();
 
@@ -1221,11 +1219,10 @@ fn schedule_menu_focus_survives_rebuild_listbox_when_closed_and_open_gtk() {
         open_menu.popup();
         pump_events();
 
-        rebuild_listbox(&list, &[fallback_btn.upcast_ref()], |l| {
+        rebuild_listbox(&list, &widgets![fallback_btn], |l| {
             let (ra, _) = make_row("work", "Work");
             let (rb, _) = make_row("social", "Social");
-            l.append(&ra);
-            l.append(&rb);
+            append!(l; ra, rb);
         });
         pump_events();
 
@@ -1359,12 +1356,11 @@ fn queued_sessions_menu_focus_survives_rebuild_listbox_when_closed_and_open_gtk(
         };
 
         let list = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
+            .selection_mode(SelectionMode::None)
             .build();
         let fallback_btn = gtk::Button::with_label("Fallback");
-        let root_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        root_box.append(&fallback_btn);
-        root_box.append(&list);
+        let root_box = vbox(8).build();
+        append!(root_box; fallback_btn, list);
 
         let win = adw::Window::builder()
             .default_width(500)
@@ -1376,19 +1372,17 @@ fn queued_sessions_menu_focus_survives_rebuild_listbox_when_closed_and_open_gtk(
 
         let (r1, _m1) = make_row("work", "Work");
         let (r2, m2) = make_row("social", "Social");
-        list.append(&r1);
-        list.append(&r2);
+        append!(list; r1, r2);
         pump_events();
 
         // 1. Focus on closed queued-sessions button survives rebuild_listbox.
         assert!(m2.grab_focus());
         pump_events();
 
-        rebuild_listbox(&list, &[fallback_btn.upcast_ref()], |l| {
+        rebuild_listbox(&list, &widgets![fallback_btn], |l| {
             let (ra, _) = make_row("work", "Work");
             let (rb, _) = make_row("social", "Social");
-            l.append(&ra);
-            l.append(&rb);
+            append!(l; ra, rb);
         });
         pump_events();
 
@@ -1405,11 +1399,10 @@ fn queued_sessions_menu_focus_survives_rebuild_listbox_when_closed_and_open_gtk(
         open_menu.popup();
         pump_events();
 
-        rebuild_listbox(&list, &[fallback_btn.upcast_ref()], |l| {
+        rebuild_listbox(&list, &widgets![fallback_btn], |l| {
             let (ra, _) = make_row("work", "Work");
             let (rb, _) = make_row("social", "Social");
-            l.append(&ra);
-            l.append(&rb);
+            append!(l; ra, rb);
         });
         pump_events();
 

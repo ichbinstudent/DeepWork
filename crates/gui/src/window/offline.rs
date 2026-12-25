@@ -1,5 +1,6 @@
 //! Offline and loading pages plus OS-specific service troubleshooting copy.
 
+use gtk::{Align, Justification};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -7,7 +8,7 @@ use deepwork_core::client::ClientError;
 
 use super::ctx::Ctx;
 use crate::block_actions::{OfflineCategory, classify_offline_error};
-use crate::util::AsyncFocusGuard;
+use crate::util::{AsyncFocusGuard, vbox};
 
 #[cfg(not(windows))]
 pub(super) const START_SERVICE: &str = "sudo systemctl enable --now deepwork";
@@ -160,13 +161,13 @@ impl OfflinePage {
 pub(super) fn offline_page(ctx: &Rc<Ctx>) -> OfflinePage {
     let retry = gtk::Button::builder()
         .label("Try again")
-        .halign(gtk::Align::Center)
+        .halign(Align::Center)
         .build();
     retry.add_css_class("pill");
     retry.add_css_class("suggested-action");
     let copy_diag = gtk::Button::builder()
         .label("Copy diagnostics")
-        .halign(gtk::Align::Center)
+        .halign(Align::Center)
         .build();
     copy_diag.add_css_class("pill");
     let cmd = gtk::Label::builder()
@@ -178,7 +179,7 @@ pub(super) fn offline_page(ctx: &Rc<Ctx>) -> OfflinePage {
         .build();
     let copy_cmd = gtk::Button::builder()
         .label("Copy command")
-        .valign(gtk::Align::Center)
+        .valign(Align::Center)
         .build();
     copy_cmd.connect_clicked(with!([ctx, cmd], move |_| {
         let text = cmd.label();
@@ -196,8 +197,7 @@ pub(super) fn offline_page(ctx: &Rc<Ctx>) -> OfflinePage {
         .justify(adw::JustifyMode::Fill)
         .margin_bottom(12)
         .build();
-    cmd_row.append(&cmd);
-    cmd_row.append(&copy_cmd);
+    append!(cmd_row; cmd, copy_cmd);
     copy_diag.connect_clicked(with!([ctx], move |_| {
         let status = ctx.store.status();
         let caps = ctx.store.capabilities();
@@ -215,24 +215,17 @@ pub(super) fn offline_page(ctx: &Rc<Ctx>) -> OfflinePage {
     }));
     let retry_status = gtk::Label::builder()
         .wrap(true)
-        .justify(gtk::Justification::Center)
+        .justify(Justification::Center)
         .css_classes(["caption", "muted-text"])
         .visible(false)
         .build();
     let guide = gtk::LinkButton::builder()
         .uri(crate::TROUBLESHOOTING_URL)
         .label("Troubleshooting guide")
-        .halign(gtk::Align::Center)
+        .halign(Align::Center)
         .build();
-    let inner = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(12)
-        .build();
-    inner.append(&cmd_row);
-    inner.append(&retry);
-    inner.append(&copy_diag);
-    inner.append(&retry_status);
-    inner.append(&guide);
+    let inner = vbox(12).build();
+    append!(inner; cmd_row, retry, copy_diag, retry_status, guide);
     let initial = offline_presentation(None);
     let status = adw::StatusPage::builder()
         .icon_name(initial.icon)
@@ -291,23 +284,20 @@ pub(super) fn loading_page() -> gtk::Widget {
     let spinner = adw::Spinner::builder()
         .width_request(32)
         .height_request(32)
-        .halign(gtk::Align::Center)
+        .halign(Align::Center)
         .build();
     let label = gtk::Label::builder()
         .label("Connecting to DeepWork service…")
         .wrap(true)
-        .justify(gtk::Justification::Center)
+        .justify(Justification::Center)
         .css_classes(["muted-text"])
         .build();
-    let inner = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(12)
-        .halign(gtk::Align::Center)
-        .valign(gtk::Align::Center)
+    let inner = vbox(12)
+        .halign(Align::Center)
+        .valign(Align::Center)
         .vexpand(true)
         .build();
-    inner.append(&spinner);
-    inner.append(&label);
+    append!(inner; spinner, label);
     let tv = adw::ToolbarView::new();
     tv.add_top_bar(&adw::HeaderBar::new());
     tv.set_content(Some(&inner));

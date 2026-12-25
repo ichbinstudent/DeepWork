@@ -2,6 +2,7 @@ use super::super::lists::set_row_key;
 use super::super::tests::{pump_events, run_on_gtk_thread};
 use super::*;
 use crate::util::tests::Find;
+use crate::util::{hbox, vbox};
 
 #[test]
 fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
@@ -10,7 +11,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
             .default_width(500)
             .default_height(400)
             .build();
-        let root_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        let root_box = vbox(12).build();
         let btn_a = gtk::Button::with_label("Action A");
         let btn_b = gtk::Button::with_label("Action B");
         let entry = gtk::Entry::new();
@@ -88,7 +89,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         // 4. AsyncFocusGuard::capture_any restores to preferred target (e.g. entry on unlock error).
         assert!(btn_a.grab_focus());
         pump_events();
-        let guard = AsyncFocusGuard::capture_any(&[btn_a.upcast_ref(), entry.upcast_ref()], &entry);
+        let guard = AsyncFocusGuard::capture_any(&widgets![btn_a, entry], &entry);
         assert!(guard.had_focus());
         btn_a.set_sensitive(false);
         entry.set_sensitive(false);
@@ -117,12 +118,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(set_visible_with_fallback(
             &hidden_target,
             false,
-            &[
-                invisible_fb.upcast_ref(),
-                insensitive_fb.upcast_ref(),
-                fb_list.upcast_ref(),
-                fb_btn.upcast_ref()
-            ]
+            &widgets![invisible_fb, insensitive_fb, fb_list, fb_btn]
         ));
         pump_events();
         assert!(!hidden_target.is_visible());
@@ -136,7 +132,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(set_visible_with_fallback(
             &hidden_target,
             false,
-            &[fb_list.upcast_ref(), fb_btn.upcast_ref()]
+            &widgets![fb_list, fb_btn]
         ));
         pump_events();
         assert!(has_focus_within(&fb_btn));
@@ -148,7 +144,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(!set_visible_with_fallback(
             &hidden_target,
             false,
-            &[fb_btn.upcast_ref()]
+            &widgets![fb_btn]
         ));
         pump_events();
         assert!(has_focus_within(&btn_b));
@@ -158,9 +154,8 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         pump_events();
         let keep = gtk::Button::with_label("Keep Running");
         let stop = gtk::Button::with_label("Stop Block");
-        let dbox = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        dbox.append(&keep);
-        dbox.append(&stop);
+        let dbox = hbox(8).build();
+        append!(dbox; keep, stop);
         let dialog = adw::Dialog::builder().title("Confirm").child(&dbox).build();
         present_dialog_with_focus(&dialog, &win, Some(&keep));
         pump_events();
@@ -176,11 +171,11 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         let guard = AsyncFocusGuard::capture(&btn_a);
         btn_a.set_sensitive(false);
         pump_events();
-        assert!(guard.restore_or_fallback(&[
-            invisible_fb.upcast_ref(),
-            insensitive_fb.upcast_ref(),
-            fb_list.upcast_ref(),
-            fb_btn.upcast_ref()
+        assert!(guard.restore_or_fallback(&widgets![
+            invisible_fb,
+            insensitive_fb,
+            fb_list,
+            fb_btn
         ]));
         pump_events();
         assert!(has_focus_within(&fb_row));
@@ -193,7 +188,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         btn_a.set_sensitive(false);
         pump_events();
         btn_a.set_sensitive(true);
-        assert!(guard.restore_or_fallback(&[fb_btn.upcast_ref()]));
+        assert!(guard.restore_or_fallback(&widgets![fb_btn]));
         pump_events();
         assert!(has_focus_within(&btn_a));
 
@@ -203,7 +198,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         pump_events();
         assert!(btn_b.grab_focus());
         pump_events();
-        assert!(!guard.restore_or_fallback(&[fb_btn.upcast_ref()]));
+        assert!(!guard.restore_or_fallback(&widgets![fb_btn]));
         pump_events();
         assert!(has_focus_within(&btn_b));
         btn_a.set_sensitive(true);
@@ -218,7 +213,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         root_box.remove(&transient_btn);
         drop(transient_btn);
         pump_events();
-        assert!(guard.restore_or_fallback(&[fb_btn.upcast_ref()]));
+        assert!(guard.restore_or_fallback(&widgets![fb_btn]));
         pump_events();
         assert!(has_focus_within(&fb_btn));
 
@@ -228,28 +223,20 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(set_sensitive_with_fallback(
             &btn_a,
             false,
-            &[
-                invisible_fb.upcast_ref(),
-                insensitive_fb.upcast_ref(),
-                fb_btn.upcast_ref()
-            ]
+            &widgets![invisible_fb, insensitive_fb, fb_btn]
         ));
         pump_events();
         assert!(!btn_a.is_sensitive());
         assert!(has_focus_within(&fb_btn));
 
-        assert!(!set_sensitive_with_fallback(
-            &btn_a,
-            true,
-            &[btn_b.upcast_ref()]
-        ));
+        assert!(!set_sensitive_with_fallback(&btn_a, true, &widgets![btn_b]));
         assert!(btn_a.is_sensitive());
         assert!(has_focus_within(&fb_btn));
 
         assert!(!set_sensitive_with_fallback(
             &btn_a,
             false,
-            &[btn_b.upcast_ref()]
+            &widgets![btn_b]
         ));
         pump_events();
         assert!(has_focus_within(&fb_btn));
@@ -269,7 +256,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(set_banner_revealed_with_fallback(
             &banner,
             false,
-            &[fb_btn.upcast_ref()]
+            &widgets![fb_btn]
         ));
         pump_events();
         assert!(!banner.is_revealed());
@@ -278,7 +265,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(!set_banner_revealed_with_fallback(
             &banner,
             true,
-            &[btn_a.upcast_ref()]
+            &widgets![btn_a]
         ));
         pump_events();
         assert!(banner.is_revealed());
@@ -287,7 +274,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(!set_banner_revealed_with_fallback(
             &banner,
             false,
-            &[fb_btn.upcast_ref()]
+            &widgets![fb_btn]
         ));
         pump_events();
         assert!(has_focus_within(&btn_b));
@@ -304,7 +291,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         present_alert_dialog_with_focus(
             &alert,
             &win,
-            &[fb_btn.upcast_ref()],
+            &widgets![fb_btn],
             with!([got_resp], move |resp| {
                 *got_resp.borrow_mut() = resp.to_string();
             }),
@@ -324,7 +311,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         present_alert_dialog_with_focus(
             &alert2,
             &win,
-            &[fb_btn.upcast_ref()],
+            &widgets![fb_btn],
             with!([btn_a], move |resp| {
                 if resp == "remove" {
                     btn_a.set_visible(false);
@@ -393,7 +380,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(set_sensitive_with_fallback(
             &btn_b,
             false,
-            &[invisible_fb.upcast_ref(), fb_btn.upcast_ref()]
+            &widgets![invisible_fb, fb_btn]
         ));
         pump_events();
         assert!(!btn_b.is_sensitive());
@@ -406,7 +393,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(!set_sensitive_with_fallback(
             &btn_b,
             false,
-            &[fb_btn.upcast_ref()]
+            &widgets![fb_btn]
         ));
         pump_events();
         assert!(has_focus_within(&btn_a));
@@ -416,9 +403,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         let primary_btn = gtk::Button::with_label("Start Cooldown");
         let extend_btn = gtk::Button::with_label("Extend 5 min");
         let cancel_btn = gtk::Button::with_label("Cancel Cooldown");
-        root_box.append(&primary_btn);
-        root_box.append(&extend_btn);
-        root_box.append(&cancel_btn);
+        append!(root_box; primary_btn, extend_btn, cancel_btn);
         pump_events();
 
         assert!(primary_btn.grab_focus());
@@ -426,7 +411,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(set_visible_with_fallback(
             &primary_btn,
             false,
-            &[cancel_btn.upcast_ref(), extend_btn.upcast_ref()]
+            &widgets![cancel_btn, extend_btn]
         ));
         pump_events();
         assert!(has_focus_within(&cancel_btn));
@@ -437,7 +422,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(set_visible_with_fallback(
             &extend_btn,
             false,
-            &[primary_btn.upcast_ref(), cancel_btn.upcast_ref()]
+            &widgets![primary_btn, cancel_btn]
         ));
         pump_events();
         assert!(has_focus_within(&primary_btn));
@@ -447,7 +432,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(set_visible_with_fallback(
             &cancel_btn,
             false,
-            &[primary_btn.upcast_ref(), extend_btn.upcast_ref()]
+            &widgets![primary_btn, extend_btn]
         ));
         pump_events();
         assert!(has_focus_within(&primary_btn));

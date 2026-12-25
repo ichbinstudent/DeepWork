@@ -7,7 +7,9 @@ use deepwork_core::model::LockKind;
 use deepwork_core::protocol::{BlockStatus, UnlockScope};
 
 use super::unlock_cooldown::unlock_cooldown;
-use super::{big_button, dialog_shell, explain, for_each_text_descendant, loading_view, vbox};
+use super::{
+    big_button, dialog_box, dialog_shell, explain, for_each_text_descendant, loading_view,
+};
 use crate::a11y;
 use crate::util::{AsyncFocusGuard, FormError, present_dialog_with_focus};
 use crate::window::Ctx;
@@ -191,9 +193,7 @@ impl UnlockSubmit {
             return;
         }
         let focus_guard = match &self.input {
-            Some(input) => {
-                AsyncFocusGuard::capture_any(&[self.go.upcast_ref(), input.upcast_ref()], input)
-            }
+            Some(input) => AsyncFocusGuard::capture_any(&widgets![self.go, input], input),
             None => AsyncFocusGuard::capture(&self.go),
         };
         self.in_flight.set(true);
@@ -427,7 +427,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
 
     stack.add_named(&loading_view("Loading challenge…"), Some("loading"));
 
-    let content = vbox(14);
+    let content = dialog_box(14);
     let instruction = gtk::Label::builder()
         .label(format!(
             "To unlock {} for “{}” for {}, type the characters below exactly as shown. Pasting is turned off.",
@@ -462,8 +462,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
             entry_error.set(PASTE_DISABLED_MSG);
         })),
     );
-    content.append(&entry);
-    content.append(entry_error.widget());
+    append!(content; entry, entry_error.widget());
     let progress = gtk::Label::builder()
         .xalign(1.0)
         .css_classes(["muted-text", "numeric", "caption"])
@@ -537,7 +536,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
 }
 
 fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: Rc<dyn Fn()>) {
-    let content = vbox(14);
+    let content = dialog_box(14);
     content.append(
         &gtk::Label::builder()
             .label(format!(

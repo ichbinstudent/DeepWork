@@ -1,7 +1,7 @@
 use super::*;
-use crate::util::has_focus_within;
 use crate::util::tests::Find;
 use crate::util::tests::{assert_accessible_label, pump_events, run_on_gtk_thread};
+use crate::util::{has_focus_within, vbox};
 
 #[test]
 fn blocking_limits_scroller_is_focusable_labeled_and_rows_stay_static() {
@@ -26,7 +26,7 @@ fn blocking_limits_sets_initial_focus_on_scroller_and_restores_trigger_focus() {
             .default_height(320)
             .build();
         let trigger = gtk::Button::with_label("Blocking limits");
-        let root_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        let root_box = vbox(12).build();
         root_box.append(&trigger);
         win.set_content(Some(&root_box));
         win.present();

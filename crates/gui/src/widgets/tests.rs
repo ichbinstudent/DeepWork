@@ -3,6 +3,7 @@ use crate::hooks::HOOK_EVENTS;
 use crate::prefs::HookSet;
 use crate::util::tests::{Find, assert_accessible_label, run_on_gtk_thread};
 use adw::prelude::*;
+use gdk::{Key, ModifierType};
 use gtk::gdk;
 use std::rc::Rc;
 
@@ -107,34 +108,16 @@ fn callout_state_escape_dismisses_and_resets_on_target_change() {
 
 #[test]
 fn unmodified_escape_ignores_modified_shortcuts() {
-    assert!(is_unmodified_escape(
-        gdk::Key::Escape,
-        gdk::ModifierType::empty()
-    ));
-    assert!(is_unmodified_escape(
-        gdk::Key::Escape,
-        gdk::ModifierType::LOCK_MASK
-    ));
+    assert!(is_unmodified_escape(Key::Escape, ModifierType::empty()));
+    assert!(is_unmodified_escape(Key::Escape, ModifierType::LOCK_MASK));
+    assert!(!is_unmodified_escape(Key::Escape, ModifierType::SHIFT_MASK));
     assert!(!is_unmodified_escape(
-        gdk::Key::Escape,
-        gdk::ModifierType::SHIFT_MASK
+        Key::Escape,
+        ModifierType::CONTROL_MASK
     ));
-    assert!(!is_unmodified_escape(
-        gdk::Key::Escape,
-        gdk::ModifierType::CONTROL_MASK
-    ));
-    assert!(!is_unmodified_escape(
-        gdk::Key::Escape,
-        gdk::ModifierType::ALT_MASK
-    ));
-    assert!(!is_unmodified_escape(
-        gdk::Key::Escape,
-        gdk::ModifierType::SUPER_MASK
-    ));
-    assert!(!is_unmodified_escape(
-        gdk::Key::Return,
-        gdk::ModifierType::empty()
-    ));
+    assert!(!is_unmodified_escape(Key::Escape, ModifierType::ALT_MASK));
+    assert!(!is_unmodified_escape(Key::Escape, ModifierType::SUPER_MASK));
+    assert!(!is_unmodified_escape(Key::Return, ModifierType::empty()));
 }
 
 #[test]

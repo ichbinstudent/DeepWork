@@ -45,9 +45,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .margin_start(18)
         .margin_end(18)
         .build();
-    inner.append(&hero.root);
-    inner.append(&immediate.root);
-    inner.append(&schedule.root);
+    append!(inner; hero.root, immediate.root, schedule.root);
 
     let clamp = adw::Clamp::builder()
         .maximum_size(720)

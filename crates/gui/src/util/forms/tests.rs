@@ -1,5 +1,6 @@
 use super::super::tests::run_on_gtk_thread;
 use super::*;
+use gtk::{AccessibleAnnouncementPriority, AccessibleRole};
 
 #[test]
 fn form_error_lifecycle_and_delegates() {
@@ -27,7 +28,7 @@ fn form_error_lifecycle_and_delegates() {
             .and_then(|w| w.downcast::<gtk::Image>().ok())
             .unwrap();
         assert_eq!(icon.icon_name().as_deref(), Some("dialog-error-symbolic"));
-        assert_eq!(icon.accessible_role(), gtk::AccessibleRole::Presentation);
+        assert_eq!(icon.accessible_role(), AccessibleRole::Presentation);
 
         let label = icon
             .next_sibling()
@@ -101,10 +102,7 @@ fn form_status_lifecycle_and_dismiss() {
         let status = FormStatus::new();
         assert!(!status.widget().is_visible());
         assert!(status.widget().has_css_class("form-status"));
-        assert_eq!(
-            status.widget().accessible_role(),
-            gtk::AccessibleRole::Status
-        );
+        assert_eq!(status.widget().accessible_role(), AccessibleRole::Status);
 
         status.set("Imported 3 websites, skipped 1 line. Save to apply.");
         assert!(status.widget().is_visible());
@@ -119,7 +117,7 @@ fn form_status_lifecycle_and_dismiss() {
             icon.icon_name().as_deref(),
             Some("dialog-information-symbolic")
         );
-        assert_eq!(icon.accessible_role(), gtk::AccessibleRole::Presentation);
+        assert_eq!(icon.accessible_role(), AccessibleRole::Presentation);
 
         let label = icon
             .next_sibling()
@@ -156,10 +154,7 @@ fn form_status_lifecycle_and_dismiss() {
             status.widget().clone().upcast::<gtk::Widget>()
         );
         assert_eq!(recorded[0].message, "Saved 2 websites");
-        assert_eq!(
-            recorded[0].priority,
-            gtk::AccessibleAnnouncementPriority::Medium
-        );
+        assert_eq!(recorded[0].priority, AccessibleAnnouncementPriority::Medium);
         win.close();
         while ctx.pending() {
             ctx.iteration(false);
@@ -196,10 +191,7 @@ fn unbound_form_error_announces_high_priority_on_mapped_container() {
             err.widget().clone().upcast::<gtk::Widget>()
         );
         assert_eq!(mapped[0].message, "Couldn't reach the DeepWork service");
-        assert_eq!(
-            mapped[0].priority,
-            gtk::AccessibleAnnouncementPriority::High
-        );
+        assert_eq!(mapped[0].priority, AccessibleAnnouncementPriority::High);
 
         win.close();
         while ctx.pending() {

@@ -1,5 +1,7 @@
 //! Summary tiles, focus chart/table, and top-blocked sections for the Statistics page.
 
+use gtk::pango::WrapMode;
+use gtk::{AccessibleRole, Align, Orientation, SelectionMode};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -8,7 +10,7 @@ use deepwork_core::protocol::{DayStats, Stats};
 
 use crate::a11y;
 use crate::apps;
-use crate::util::{focus_total, plural, rebuild_listbox, set_row_key};
+use crate::util::{focus_total, hbox, plural, rebuild_listbox, set_row_key, vbox, wrap_label};
 use crate::widgets::chart::BarChart;
 use crate::window::Ctx;
 
@@ -62,8 +64,8 @@ pub(super) struct SummaryTilesSection {
 
 impl SummaryTilesSection {
     pub(super) fn new(ctx: &Rc<Ctx>) -> Self {
-        let container = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        let focus_tiles = gtk::Box::builder().spacing(12).homogeneous(true).build();
+        let container = vbox(12).build();
+        let focus_tiles = hbox(12).homogeneous(true).build();
         let (t1, today) = tile("FOCUSED TODAY");
         let (range_tile, range_focus) = tile("LAST 14 DAYS");
         let (streak_tile, streak_value, streak_subtitle) =
@@ -78,34 +80,26 @@ impl SummaryTilesSection {
             focus_tiles.append(&t);
         }
 
-        let blocked_tiles = gtk::Box::builder().spacing(12).homogeneous(true).build();
+        let blocked_tiles = hbox(12).homogeneous(true).build();
         let (blocked_apps_tile, blocked_apps) = tile("APPS STOPPED (14D)");
         let (blocked_websites_tile, blocked_websites_value, blocked_websites_subtitle) =
             a11y::stat_tile_with_dynamic_subtitle("WEBSITES BLOCKED (14D)");
         let open_settings_btn = gtk::Button::builder()
             .label("Open Settings")
-            .halign(gtk::Align::Start)
+            .halign(Align::Start)
             .margin_top(6)
             .visible(false)
             .build();
         open_settings_btn.connect_clicked(with!([ctx], move |_| ctx.go_settings_tab("protection")));
         blocked_websites_tile.append(&open_settings_btn);
-        blocked_tiles.append(&blocked_apps_tile);
-        blocked_tiles.append(&blocked_websites_tile);
-        container.append(&focus_tiles);
-        container.append(&blocked_tiles);
+        append!(blocked_tiles; blocked_apps_tile, blocked_websites_tile);
+        append!(container; focus_tiles, blocked_tiles);
 
         for row in [&focus_tiles, &blocked_tiles] {
-            ctx.narrow.add_setter(
-                row,
-                "orientation",
-                Some(&gtk::Orientation::Vertical.to_value()),
-            );
-            ctx.compact.add_setter(
-                row,
-                "orientation",
-                Some(&gtk::Orientation::Vertical.to_value()),
-            );
+            ctx.narrow
+                .add_setter(row, "orientation", Some(&Orientation::Vertical.to_value()));
+            ctx.compact
+                .add_setter(row, "orientation", Some(&Orientation::Vertical.to_value()));
         }
 
         Self {
@@ -207,32 +201,23 @@ pub(super) struct FocusChartSection {
 impl FocusChartSection {
     pub(super) fn new() -> Self {
         let chart = BarChart::new();
-        let card = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(12)
-            .build();
+        let card = vbox(12).build();
         card.add_css_class("chart-card");
         let heading = a11y::heading_label("Focus time, last 14 days", 2, "heading");
         heading.set_xalign(0.0);
         heading.set_wrap(true);
-        heading.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        a11y::label_container(&card, gtk::AccessibleRole::Group, &heading);
+        heading.set_wrap_mode(WrapMode::WordChar);
+        a11y::label_container(&card, AccessibleRole::Group, &heading);
         a11y::set_labelled_by(&chart.area, &[heading.upcast_ref()]);
-        card.append(&heading);
-        card.append(&chart.area);
+        append!(card; heading, chart.area);
 
         let table_list = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
+            .selection_mode(SelectionMode::None)
             .margin_top(8)
             .build();
         table_list.add_css_class("boxed-list");
         a11y::set_label(&table_list, "Daily focus time");
-        let table_expander_label = gtk::Label::builder()
-            .label("Daily focus data (14 days)")
-            .xalign(0.0)
-            .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
-            .build();
+        let table_expander_label = wrap_label("Daily focus data (14 days)").build();
         let table_expander = gtk::Expander::builder()
             .label_widget(&table_expander_label)
             .expanded(false)
@@ -292,7 +277,7 @@ impl FocusChartSection {
                     set_row_key(&row, &row_data.date_key);
                     let value = gtk::Label::builder()
                         .label(format_table_row_value(&row_data, filtering_active))
-                        .valign(gtk::Align::Center)
+                        .valign(Align::Center)
                         .css_classes(["numeric", "muted-text"])
                         .build();
                     row.add_suffix(&value);
@@ -317,7 +302,7 @@ impl TopBlockedSection {
             .description("Times a blocked website was stopped in the selected range")
             .build();
         let websites_list = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
+            .selection_mode(SelectionMode::None)
             .build();
         websites_list.add_css_class("boxed-list");
         a11y::set_label(&websites_list, "Most blocked websites");
@@ -328,7 +313,7 @@ impl TopBlockedSection {
             .description("Times an app was closed in the selected range")
             .build();
         let apps_list = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
+            .selection_mode(SelectionMode::None)
             .build();
         apps_list.add_css_class("boxed-list");
         a11y::set_label(&apps_list, "Most blocked apps");
@@ -403,7 +388,7 @@ impl TopBlockedSection {
                     None => gtk::Image::from_icon_name("application-x-executable-symbolic"),
                 };
                 img.set_pixel_size(24);
-                img.set_accessible_role(gtk::AccessibleRole::Presentation);
+                img.set_accessible_role(AccessibleRole::Presentation);
                 row.add_prefix(&img);
                 row.add_suffix(&a11y::labeled_pill(
                     &n.to_string(),

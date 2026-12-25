@@ -10,7 +10,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gtk::gio;
-use gtk::glib::{Variant, variant::ObjectPath};
+use gtk::glib::Variant;
+use gtk::glib::variant::ObjectPath;
 use gtk::prelude::*;
 
 use crate::platform::hotkey_model::{HotkeyBackendKind, HotkeyStatus, parse_accelerator};

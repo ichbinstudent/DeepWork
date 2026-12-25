@@ -186,23 +186,19 @@ pub(in crate::editor) fn render_apps(ed: &Rc<Editor>) {
     let installed = ed.installed.borrow();
     let installed_index = ed.installed_index.borrow();
     let draft = ed.draft.borrow();
-    rebuild_listbox(
-        &ed.apps,
-        &[ed.add_app.upcast_ref(), ed.choose_app.upcast_ref()],
-        |apps_box| {
-            apps_box.set_visible(!list.is_empty());
-            for rule in list.iter().rev() {
-                let row = build_app_row(
-                    ed,
-                    rule,
-                    draft.removable_app(rule),
-                    &installed,
-                    &installed_index,
-                );
-                apps_box.append(&row);
-            }
-        },
-    );
+    rebuild_listbox(&ed.apps, &widgets![ed.add_app, ed.choose_app], |apps_box| {
+        apps_box.set_visible(!list.is_empty());
+        for rule in list.iter().rev() {
+            let row = build_app_row(
+                ed,
+                rule,
+                draft.removable_app(rule),
+                &installed,
+                &installed_index,
+            );
+            apps_box.append(&row);
+        }
+    });
     drop(draft);
     ed.refresh_usage_limit();
 }

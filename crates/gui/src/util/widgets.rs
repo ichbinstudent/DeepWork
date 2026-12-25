@@ -2,7 +2,9 @@
 
 use adw::prelude::*;
 use deepwork_core::model::LockKind;
-use gtk::{gdk, glib};
+use gtk::builders::{BoxBuilder, LabelBuilder};
+use gtk::pango::WrapMode;
+use gtk::{AccessibleRole, Align, Orientation, PropagationPhase, gdk, glib};
 
 /// Remove GTK's CSD shadow margin from a libadwaita window.
 ///
@@ -24,10 +26,49 @@ pub fn color_rgba(name: &str) -> gdk::RGBA {
     color_rgba_for_theme(name, adw::StyleManager::default().is_dark())
 }
 
+/// Starts a box for widgets below each other.
+pub fn vbox(spacing: i32) -> BoxBuilder {
+    hbox(spacing).orientation(Orientation::Vertical)
+}
+
+/// Starts a box for widgets next to each other.
+pub fn hbox(spacing: i32) -> BoxBuilder {
+    gtk::Box::builder().spacing(spacing)
+}
+
+/// Starts a label with its text at the start of the line, not in the middle.
+pub fn start_label(text: impl Into<glib::GString>) -> LabelBuilder {
+    gtk::Label::builder().label(text).xalign(0.0)
+}
+
+/// Like [`start_label`], and long text and words wrap.
+pub fn wrap_label(text: impl Into<glib::GString>) -> LabelBuilder {
+    start_label(text).wrap(true).wrap_mode(WrapMode::WordChar)
+}
+
+/// The space around a widget, for its builder.
+pub trait Margins {
+    fn margins(self, vertical: i32, horizontal: i32) -> Self;
+}
+
+macro_rules! margins {
+    ($($builder:ty),+) => {$(
+        impl Margins for $builder {
+            fn margins(self, vertical: i32, horizontal: i32) -> Self {
+                self.margin_top(vertical)
+                    .margin_bottom(vertical)
+                    .margin_start(horizontal)
+                    .margin_end(horizontal)
+            }
+        }
+    )+};
+}
+margins!(BoxBuilder, LabelBuilder, adw::builders::WrapBoxBuilder);
+
 pub fn dot(color: &str) -> gtk::Box {
     let d = gtk::Box::builder()
-        .valign(gtk::Align::Center)
-        .halign(gtk::Align::Center)
+        .valign(Align::Center)
+        .halign(Align::Center)
         .build();
     d.add_css_class("dot");
     d.add_css_class(color);
@@ -37,7 +78,7 @@ pub fn dot(color: &str) -> gtk::Box {
 pub fn pill(text: &str, class: &str) -> gtk::Label {
     let l = gtk::Label::builder()
         .label(text)
-        .valign(gtk::Align::Center)
+        .valign(Align::Center)
         .build();
     l.add_css_class("pill-label");
     if !class.is_empty() {
@@ -50,7 +91,7 @@ pub fn pill(text: &str, class: &str) -> gtk::Label {
 pub fn decorative_lock_icon(lock: LockKind) -> gtk::Image {
     let img = gtk::Image::builder()
         .icon_name("changes-prevent-symbolic")
-        .accessible_role(gtk::AccessibleRole::Presentation)
+        .accessible_role(AccessibleRole::Presentation)
         .tooltip_text(format!("Lock: {}", lock.label()))
         .build();
     img.add_css_class("dimmed");
@@ -60,13 +101,13 @@ pub fn decorative_lock_icon(lock: LockKind) -> gtk::Image {
 pub fn decorative_icon(icon_name: &str) -> gtk::Image {
     gtk::Image::builder()
         .icon_name(icon_name)
-        .accessible_role(gtk::AccessibleRole::Presentation)
+        .accessible_role(AccessibleRole::Presentation)
         .build()
 }
 
 pub fn decorative_image() -> gtk::Image {
     gtk::Image::builder()
-        .accessible_role(gtk::AccessibleRole::Presentation)
+        .accessible_role(AccessibleRole::Presentation)
         .build()
 }
 
@@ -80,7 +121,7 @@ pub fn decorative_gicon(
         None => gtk::Image::from_icon_name(fallback_icon_name),
     };
     img.set_pixel_size(pixel_size);
-    img.set_accessible_role(gtk::AccessibleRole::Presentation);
+    img.set_accessible_role(AccessibleRole::Presentation);
     img
 }
 
@@ -92,7 +133,7 @@ pub fn icon_button_labeled(icon: &str, tooltip: &str, accessible_name: &str) -> 
     let b = gtk::Button::builder()
         .icon_name(icon)
         .tooltip_text(tooltip)
-        .valign(gtk::Align::Center)
+        .valign(Align::Center)
         .build();
     b.add_css_class("flat");
     crate::a11y::set_label(&b, accessible_name);
@@ -102,7 +143,7 @@ pub fn icon_button_labeled(icon: &str, tooltip: &str, accessible_name: &str) -> 
 pub fn text_button(label: &str, classes: &[&str]) -> gtk::Button {
     let b = gtk::Button::builder()
         .label(label)
-        .valign(gtk::Align::Center)
+        .valign(Align::Center)
         .build();
     for c in classes {
         b.add_css_class(c);
@@ -160,7 +201,7 @@ impl WrappingActionRow {
             .label(title_text)
             .xalign(0.0)
             .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .wrap_mode(WrapMode::WordChar)
             .css_classes(["title"])
             .build();
         let initial_sub = subtitle_text.unwrap_or("");
@@ -168,14 +209,14 @@ impl WrappingActionRow {
             .label(initial_sub)
             .xalign(0.0)
             .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .wrap_mode(WrapMode::WordChar)
             .visible(!initial_sub.is_empty())
             .css_classes(["subtitle", "muted-text", "caption"])
             .build();
         let text_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
+            .orientation(Orientation::Vertical)
             .spacing(2)
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .hexpand(true)
             .build();
         text_box.append(&title);
@@ -183,7 +224,7 @@ impl WrappingActionRow {
 
         let header_box = gtk::Box::builder()
             .spacing(12)
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .hexpand(true)
             .build();
         header_box.append(&text_box);
@@ -193,7 +234,7 @@ impl WrappingActionRow {
             .line_spacing(6)
             .align(1.0)
             .hexpand(true)
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .build();
 
         let outer = adw::WrapBox::builder()
@@ -259,7 +300,7 @@ impl WrapToggleGroup {
             .child_spacing(6)
             .line_spacing(6)
             .align(0.5)
-            .accessible_role(gtk::AccessibleRole::Group)
+            .accessible_role(AccessibleRole::Group)
             .build();
         let mut buttons = Vec::with_capacity(choices.len());
         let mut first: Option<gtk::ToggleButton> = None;
@@ -351,7 +392,7 @@ fn scroll_controllers(widget: &gtk::Widget) -> Vec<gtk::EventControllerScroll> {
 /// slider), instead of changing its value on the way past.
 pub fn ignore_wheel(input: &impl IsA<gtk::Widget>) {
     for scroll in scroll_controllers(input.upcast_ref()) {
-        scroll.set_propagation_phase(gtk::PropagationPhase::None);
+        scroll.set_propagation_phase(PropagationPhase::None);
     }
 }
 
@@ -361,7 +402,7 @@ pub fn pass_on_vertical_scroll(scrolled: &gtk::ScrolledWindow) {
     let both = gtk::EventControllerScrollFlags::BOTH_AXES;
     let own = scroll_controllers(scrolled.upcast_ref());
     let watcher = gtk::EventControllerLegacy::new();
-    watcher.set_propagation_phase(gtk::PropagationPhase::Capture);
+    watcher.set_propagation_phase(PropagationPhase::Capture);
     watcher.connect_event(move |_, event| {
         if let Some(event) = event.downcast_ref::<gdk::ScrollEvent>() {
             let vertical = scrolls_vertically(event);
@@ -380,7 +421,7 @@ pub fn pass_on_vertical_scroll(scrolled: &gtk::ScrolledWindow) {
 /// in it; the role can only be set while it's created.
 pub fn number_row(min: f64, max: f64, step: f64) -> adw::SpinRow {
     adw::SpinRow::builder()
-        .accessible_role(gtk::AccessibleRole::ListItem)
+        .accessible_role(AccessibleRole::ListItem)
         .adjustment(&gtk::Adjustment::new(min, min, max, step, step * 10.0, 0.0))
         .climb_rate(step)
         .digits(0)
@@ -400,7 +441,7 @@ impl ModeSwitch {
     /// The first of `choices` starts out active.
     pub fn new(accessible_name: &str, choices: &[(u32, &str)]) -> Self {
         let widget = adw::ToggleGroup::builder()
-            .halign(gtk::Align::Center)
+            .halign(Align::Center)
             .css_classes(["round"])
             .build();
         crate::a11y::set_label(widget.upcast_ref::<gtk::Widget>(), accessible_name);

@@ -1,5 +1,6 @@
 //! Block and date-range filter controls for the Statistics page.
 
+use gtk::Orientation;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -8,7 +9,7 @@ use adw::prelude::*;
 use deepwork_core::protocol::{SessionRecord, Stats, Status};
 
 use crate::a11y;
-use crate::util::{FormError, set_visible_with_fallback};
+use crate::util::{FormError, hbox, set_visible_with_fallback, start_label, vbox, wrap_label};
 use crate::window::Ctx;
 
 use super::export::ExportFilterContext;
@@ -42,11 +43,8 @@ pub(super) struct FilterBarSection {
 
 impl FilterBarSection {
     pub(super) fn new(ctx: &Rc<Ctx>, now_init: f64) -> Self {
-        let container = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        let filter_row = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(12)
-            .build();
+        let container = vbox(8).build();
+        let filter_row = hbox(12).build();
 
         let block_model = gtk::StringList::new(&["All blocks"]);
         let block_dropdown = gtk::DropDown::builder()
@@ -70,37 +68,27 @@ impl FilterBarSection {
             .build();
         a11y::set_label(&range_dropdown, "Date range");
 
-        filter_row.append(&block_dropdown);
-        filter_row.append(&range_dropdown);
+        append!(filter_row; block_dropdown, range_dropdown);
         ctx.narrow.add_setter(
             &filter_row,
             "orientation",
-            Some(&gtk::Orientation::Vertical.to_value()),
+            Some(&Orientation::Vertical.to_value()),
         );
         ctx.compact.add_setter(
             &filter_row,
             "orientation",
-            Some(&gtk::Orientation::Vertical.to_value()),
+            Some(&Orientation::Vertical.to_value()),
         );
         container.append(&filter_row);
 
-        let custom_row = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(6)
-            .visible(false)
-            .build();
+        let custom_row = vbox(6).visible(false).build();
         let custom_fields = adw::WrapBox::builder()
             .child_spacing(8)
             .line_spacing(8)
             .build();
 
-        let start_field = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(4)
-            .build();
-        let start_label = gtk::Label::builder()
-            .label("Start date")
-            .xalign(0.0)
+        let start_field = vbox(4).build();
+        let from_label = start_label("Start date")
             .css_classes(["caption", "muted-text"])
             .build();
         let start_entry = gtk::Entry::builder()
@@ -108,18 +96,12 @@ impl FilterBarSection {
             .placeholder_text("YYYY-MM-DD")
             .width_chars(12)
             .build();
-        start_label.set_mnemonic_widget(Some(&start_entry));
-        a11y::set_labelled_by(&start_entry, &[start_label.upcast_ref()]);
-        start_field.append(&start_label);
-        start_field.append(&start_entry);
+        from_label.set_mnemonic_widget(Some(&start_entry));
+        a11y::set_labelled_by(&start_entry, &[from_label.upcast_ref()]);
+        append!(start_field; from_label, start_entry);
 
-        let end_field = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(4)
-            .build();
-        let end_label = gtk::Label::builder()
-            .label("End date")
-            .xalign(0.0)
+        let end_field = vbox(4).build();
+        let to_label = start_label("End date")
             .css_classes(["caption", "muted-text"])
             .build();
         let end_entry = gtk::Entry::builder()
@@ -127,32 +109,24 @@ impl FilterBarSection {
             .placeholder_text("YYYY-MM-DD")
             .width_chars(12)
             .build();
-        end_label.set_mnemonic_widget(Some(&end_entry));
-        a11y::set_labelled_by(&end_entry, &[end_label.upcast_ref()]);
-        end_field.append(&end_label);
-        end_field.append(&end_entry);
+        to_label.set_mnemonic_widget(Some(&end_entry));
+        a11y::set_labelled_by(&end_entry, &[to_label.upcast_ref()]);
+        append!(end_field; to_label, end_entry);
 
         let apply_custom_btn = gtk::Button::builder()
             .label("Apply")
             .valign(gtk::Align::End)
             .css_classes(["suggested-action"])
             .build();
-        custom_fields.append(&start_field);
-        custom_fields.append(&end_field);
-        custom_fields.append(&apply_custom_btn);
+        append!(custom_fields; start_field, end_field, apply_custom_btn);
 
-        let format_hint = gtk::Label::builder()
-            .label("Format: YYYY-MM-DD")
-            .xalign(0.0)
-            .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
+        let format_hint = wrap_label("Format: YYYY-MM-DD")
             .css_classes(["caption", "muted-text"])
             .build();
         a11y::set_described_by(&start_entry, &[format_hint.upcast_ref()]);
         a11y::set_described_by(&end_entry, &[format_hint.upcast_ref()]);
 
-        custom_row.append(&custom_fields);
-        custom_row.append(&format_hint);
+        append!(custom_row; custom_fields, format_hint);
         container.append(&custom_row);
 
         let range_error = FormError::unbound();
@@ -294,7 +268,7 @@ impl FilterBarSection {
                 set_visible_with_fallback(
                     &custom_row,
                     preset == DateRangePreset::Custom,
-                    &[dd.upcast_ref()],
+                    &widgets![dd],
                 );
                 if preset != DateRangePreset::Custom {
                     range_error.clear();

@@ -12,7 +12,7 @@ use gtk::glib;
 
 use super::confirm::{CooldownDialogSpec, CooldownOp, confirm_action_with_cooldown};
 use super::unlock::unlock_then;
-use super::{big_button, dialog_shell, vbox};
+use super::{big_button, dialog_box, dialog_shell};
 use crate::a11y;
 use crate::util::{
     AsyncFocusGuard, FormError, log_and_format_client_error, present_alert_dialog_with_focus,
@@ -318,7 +318,7 @@ pub fn pause_schedule(ctx: &Rc<Ctx>, block: &BlockStatus) {
 
 fn open_pause_dialog(ctx: &Rc<Ctx>, block: &BlockStatus) {
     let now = deepwork_core::now();
-    let content = vbox(14);
+    let content = dialog_box(14);
     content.append(
         &gtk::Label::builder()
             .label(format!(
@@ -338,9 +338,7 @@ fn open_pause_dialog(ctx: &Rc<Ctx>, block: &BlockStatus) {
     let preset_tomorrow = text_button("Until tomorrow", &["flat"]);
     let preset_3d = text_button("For 3 days", &["flat"]);
     let preset_1w = text_button("For 1 week", &["flat"]);
-    presets_box.append(&preset_tomorrow);
-    presets_box.append(&preset_3d);
-    presets_box.append(&preset_1w);
+    append!(presets_box; preset_tomorrow, preset_3d, preset_1w);
     content.append(&presets_box);
 
     let cal = gtk::Calendar::new();
@@ -376,9 +374,7 @@ fn open_pause_dialog(ctx: &Rc<Ctx>, block: &BlockStatus) {
         .build();
     let error = FormError::new(&cal);
     let rpc_error = FormError::unbound();
-    content.append(&preview);
-    content.append(error.widget());
-    content.append(rpc_error.widget());
+    append!(content; preview, error.widget(), rpc_error.widget());
 
     let go = big_button("Pause Schedule", "suggested-action");
     content.append(&go);

@@ -9,6 +9,7 @@ use super::notifications::build_dnd_status_view;
 use crate::platform::dnd_model::{DndBackendKind, DndStatus, UNSUPPORTED_DND_DETAIL};
 use crate::prefs::DndPrefs;
 use crate::util::tests::{Find, pump_events, run_on_gtk_thread};
+use crate::util::vbox;
 use adw::prelude::*;
 use deepwork_core::client::ClientError;
 use deepwork_core::diagnostics::format_diagnostics;
@@ -17,6 +18,7 @@ use deepwork_core::protocol::{
     BlockStatus, BrowserEnforcementState, BrowserEntry, BrowserPolicyStatus, Capabilities,
     ExtensionStatus, NetStatus, Status,
 };
+use gtk::Orientation;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -509,11 +511,10 @@ fn quotes_controller_render_preserves_focus_and_falls_back_to_add_row() {
 fn diagnostic_report_export_restores_focus_without_stealing() {
     run_on_gtk_thread(|| {
         let ctx = crate::window::tests::test_ctx([]);
-        let box_ = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let box_ = vbox(8).build();
         let trigger = gtk::Button::with_label("Save report…");
         let other = gtk::Button::with_label("Other control");
-        box_.append(&trigger);
-        box_.append(&other);
+        append!(box_; trigger, other);
         ctx.window.set_content(Some(&box_));
         ctx.window.present();
         pump_events();
@@ -677,7 +678,7 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
         for tab in ["general", "protection", "backup_help", "advanced"] {
             ctx.go_settings_tab(tab);
             pump_events();
-            let (min_w, _, _, _) = ctx.window.measure(gtk::Orientation::Horizontal, -1);
+            let (min_w, _, _, _) = ctx.window.measure(Orientation::Horizontal, -1);
             assert!(min_w <= 320, "{tab} {min_w}");
         }
 

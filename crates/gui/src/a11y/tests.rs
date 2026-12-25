@@ -7,46 +7,49 @@ use crate::dialogs::{
     format_grace_remaining,
 };
 use crate::util::tests::{assert_accessible_label, run_on_gtk_thread};
+use crate::util::{hbox, vbox};
 use deepwork_core::model::{BlockConfig, COOLDOWN_CLAIM_WINDOW, EXIT_COOLDOWN_GRACE, LockKind};
 use deepwork_core::protocol::{BlockStatus, UnlockScope};
+use gtk::pango::WrapMode;
+use gtk::{AccessibleAnnouncementPriority, AccessibleRole, Align, Orientation};
 
 #[test]
 fn semantic_widget_helpers_expose_expected_roles() {
     run_on_gtk_thread(|| {
         // heading_label
         let heading = heading_label("Focus time, last 14 days", 2, "heading");
-        assert_eq!(heading.accessible_role(), gtk::AccessibleRole::Heading);
+        assert_eq!(heading.accessible_role(), AccessibleRole::Heading);
         assert_eq!(heading.label().as_str(), "Focus time, last 14 days");
         assert!(heading.has_css_class("heading"));
 
         // stat_tile
         let (tile, value) = stat_tile("FOCUSED TODAY");
-        assert_eq!(tile.accessible_role(), gtk::AccessibleRole::Group);
+        assert_eq!(tile.accessible_role(), AccessibleRole::Group);
         assert!(tile.has_css_class("stat-tile"));
         assert!(value.has_css_class("stat-value"));
         assert!(value.wraps());
-        assert_eq!(value.wrap_mode(), gtk::pango::WrapMode::WordChar);
+        assert_eq!(value.wrap_mode(), WrapMode::WordChar);
         let first = tile.first_child().and_downcast::<gtk::Label>().unwrap();
         assert_eq!(first.label().as_str(), "FOCUSED TODAY");
         assert!(first.has_css_class("stat-label"));
         assert!(first.wraps());
-        assert_eq!(first.wrap_mode(), gtk::pango::WrapMode::WordChar);
+        assert_eq!(first.wrap_mode(), WrapMode::WordChar);
 
         // stat_tile_with_subtitle
         let (sub_tile, sub_value) = stat_tile_with_subtitle("DAY STREAK", "10m+ daily focus");
-        assert_eq!(sub_tile.accessible_role(), gtk::AccessibleRole::Group);
+        assert_eq!(sub_tile.accessible_role(), AccessibleRole::Group);
         assert!(sub_tile.has_css_class("stat-tile"));
         assert!(sub_value.has_css_class("stat-value"));
         let last = sub_tile.last_child().and_downcast::<gtk::Label>().unwrap();
         assert_eq!(last.label().as_str(), "10m+ daily focus");
         assert!(last.has_css_class("caption"));
         assert!(last.has_css_class("muted-text"));
-        assert_eq!(last.wrap_mode(), gtk::pango::WrapMode::WordChar);
+        assert_eq!(last.wrap_mode(), WrapMode::WordChar);
 
         // stat_tile_with_dynamic_subtitle
         let (dyn_tile, dyn_value, dyn_sub) =
             stat_tile_with_dynamic_subtitle("WEBSITES BLOCKED (7D)");
-        assert_eq!(dyn_tile.accessible_role(), gtk::AccessibleRole::Group);
+        assert_eq!(dyn_tile.accessible_role(), AccessibleRole::Group);
         assert!(dyn_tile.has_css_class("stat-tile"));
         assert!(dyn_value.has_css_class("stat-value"));
         assert!(dyn_sub.has_css_class("caption"));
@@ -68,9 +71,9 @@ fn semantic_widget_helpers_expose_expected_roles() {
         assert_eq!(dyn_sub.label().as_str(), "");
 
         // label_container
-        let card = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        label_container(&card, gtk::AccessibleRole::Group, &heading);
-        assert_eq!(card.accessible_role(), gtk::AccessibleRole::Group);
+        let card = vbox(12).build();
+        label_container(&card, AccessibleRole::Group, &heading);
+        assert_eq!(card.accessible_role(), AccessibleRole::Group);
 
         // labeled_pill
         let count_pill = labeled_pill("5", "", "Blocked 5 times");
@@ -80,12 +83,12 @@ fn semantic_widget_helpers_expose_expected_roles() {
         // navigation_landmark preserves inner ListBox role
         let list = gtk::ListBox::new();
         let nav = navigation_landmark(&list, "Primary navigation");
-        assert_eq!(nav.accessible_role(), gtk::AccessibleRole::Navigation);
-        assert_eq!(list.accessible_role(), gtk::AccessibleRole::List);
+        assert_eq!(nav.accessible_role(), AccessibleRole::Navigation);
+        assert_eq!(list.accessible_role(), AccessibleRole::List);
 
         // status_region
         let status = status_region(10, "Service status");
-        assert_eq!(status.accessible_role(), gtk::AccessibleRole::Status);
+        assert_eq!(status.accessible_role(), AccessibleRole::Status);
         assert_eq!(status.spacing(), 10);
 
         // radio_group (with adw::ActionRow) and radio_toggle
@@ -96,37 +99,37 @@ fn semantic_widget_helpers_expose_expected_roles() {
                 .upcast_ref::<gtk::Widget>()
                 .upcast_ref::<gtk::Accessible>()
                 .accessible_role(),
-            gtk::AccessibleRole::RadioGroup
+            AccessibleRole::RadioGroup
         );
         assert_eq!(group.child_spacing(), 4);
         assert_eq!(group.line_spacing(), 4);
 
-        let swatch = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let swatch = hbox(0).build();
         let radio = radio_toggle(&swatch, "blue");
-        assert_eq!(radio.accessible_role(), gtk::AccessibleRole::Radio);
+        assert_eq!(radio.accessible_role(), AccessibleRole::Radio);
         assert_eq!(radio.tooltip_text().as_deref(), Some("blue"));
         assert_accessible_label(&radio, "blue");
         crate::util::tests::assert_checked_state(&radio, gtk::AccessibleTristate::False);
 
         // exit cooldown status region
         let cooldown_box = crate::dialogs::exit_cooldown_status_box();
-        assert_eq!(cooldown_box.accessible_role(), gtk::AccessibleRole::Status);
-        assert_eq!(cooldown_box.orientation(), gtk::Orientation::Vertical);
-        assert_eq!(cooldown_box.halign(), gtk::Align::Center);
+        assert_eq!(cooldown_box.accessible_role(), AccessibleRole::Status);
+        assert_eq!(cooldown_box.orientation(), Orientation::Vertical);
+        assert_eq!(cooldown_box.halign(), Align::Center);
 
         // unlock cooldown status region
         let unlock_box = crate::dialogs::unlock_cooldown_status_box();
-        assert_eq!(unlock_box.accessible_role(), gtk::AccessibleRole::Status);
-        assert_eq!(unlock_box.orientation(), gtk::Orientation::Vertical);
-        assert_eq!(unlock_box.halign(), gtk::Align::Center);
+        assert_eq!(unlock_box.accessible_role(), AccessibleRole::Status);
+        assert_eq!(unlock_box.orientation(), Orientation::Vertical);
+        assert_eq!(unlock_box.halign(), Align::Center);
     });
 }
 
 #[test]
 fn consolidated_a11y_wrappers_apply_roles_properties_relations_and_states() {
     run_on_gtk_thread(|| {
-        let chart = drawing_area(gtk::AccessibleRole::Img);
-        assert_eq!(chart.accessible_role(), gtk::AccessibleRole::Img);
+        let chart = drawing_area(AccessibleRole::Img);
+        assert_eq!(chart.accessible_role(), AccessibleRole::Img);
         assert!(chart.is_focusable());
 
         let heading = gtk::Label::new(Some("Focus chart"));
@@ -139,8 +142,8 @@ fn consolidated_a11y_wrappers_apply_roles_properties_relations_and_states() {
         set_described_by(&chart, &[desc.upcast_ref()]);
         set_details(&chart, &[details.upcast_ref()]);
 
-        let ring = drawing_area(gtk::AccessibleRole::ProgressBar);
-        assert_eq!(ring.accessible_role(), gtk::AccessibleRole::ProgressBar);
+        let ring = drawing_area(AccessibleRole::ProgressBar);
+        assert_eq!(ring.accessible_role(), AccessibleRole::ProgressBar);
         set_progress_range(&ring, 0.0, 100.0);
         set_progress_value(&ring, "Focus progress", 50.0, "25m remaining");
         crate::util::tests::assert_accessible_value_text(&ring, "25m remaining");
@@ -156,8 +159,8 @@ fn consolidated_a11y_wrappers_apply_roles_properties_relations_and_states() {
 #[test]
 fn radio_toggle_syncs_checked_state_with_active() {
     run_on_gtk_thread(|| {
-        let swatch1 = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        let swatch2 = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let swatch1 = hbox(0).build();
+        let swatch2 = hbox(0).build();
         let radio1 = radio_toggle(&swatch1, "Color: blue");
         let radio2 = radio_toggle(&swatch2, "Color: green");
         radio2.set_group(Some(&radio1));
@@ -204,10 +207,7 @@ fn exit_cooldown_phase_transitions_announce_once_per_state() {
     let until = 130.0;
     let v_count1 = describe_exit_cooldown(until, 100.25, true);
     assert_eq!(v_count1.phase, ExitCooldownPhase::Counting);
-    assert_eq!(
-        v_count1.priority,
-        gtk::AccessibleAnnouncementPriority::Medium
-    );
+    assert_eq!(v_count1.priority, AccessibleAnnouncementPriority::Medium);
     assert!(!v_count1.can_stop);
     assert!(!v_count1.show_extend);
     assert!(!v_count1.show_restart);
@@ -230,10 +230,7 @@ fn exit_cooldown_phase_transitions_announce_once_per_state() {
     // Ready state: announces once at Medium priority with grace countdown and Extend button.
     let v_ready1 = describe_exit_cooldown(until, until + 15.0, true);
     assert_eq!(v_ready1.phase, ExitCooldownPhase::Ready);
-    assert_eq!(
-        v_ready1.priority,
-        gtk::AccessibleAnnouncementPriority::Medium
-    );
+    assert_eq!(v_ready1.priority, AccessibleAnnouncementPriority::Medium);
     assert!(v_ready1.can_stop);
     assert!(v_ready1.show_extend);
     assert!(!v_ready1.show_restart);
@@ -264,7 +261,7 @@ fn exit_cooldown_phase_transitions_announce_once_per_state() {
     // Warning state (<= 20s remaining): announces once at High priority.
     let v_warn = describe_exit_cooldown(until, until + EXIT_COOLDOWN_GRACE - 20.0, true);
     assert_eq!(v_warn.phase, ExitCooldownPhase::Warning);
-    assert_eq!(v_warn.priority, gtk::AccessibleAnnouncementPriority::High);
+    assert_eq!(v_warn.priority, AccessibleAnnouncementPriority::High);
     assert!(v_warn.can_stop);
     assert!(v_warn.show_extend);
     assert!(!v_warn.show_restart);
@@ -276,10 +273,7 @@ fn exit_cooldown_phase_transitions_announce_once_per_state() {
     // hides Extend, disables Stop, shows Restart Cooldown, and announces recovery once.
     let v_exp_grace = describe_exit_cooldown(until, until + EXIT_COOLDOWN_GRACE + 1.0, true);
     assert_eq!(v_exp_grace.phase, ExitCooldownPhase::Expired);
-    assert_eq!(
-        v_exp_grace.priority,
-        gtk::AccessibleAnnouncementPriority::High
-    );
+    assert_eq!(v_exp_grace.priority, AccessibleAnnouncementPriority::High);
     assert!(!v_exp_grace.can_stop);
     assert!(!v_exp_grace.show_extend);
     assert!(v_exp_grace.show_restart);
@@ -300,10 +294,7 @@ fn exit_cooldown_phase_transitions_announce_once_per_state() {
     // Expired state (cleared to 0.0 after cooldown started): same view, stays silent on repeat ticks.
     let v_exp_cleared = describe_exit_cooldown(0.0, until + EXIT_COOLDOWN_GRACE + 2.0, true);
     assert_eq!(v_exp_cleared.phase, ExitCooldownPhase::Expired);
-    assert_eq!(
-        v_exp_cleared.priority,
-        gtk::AccessibleAnnouncementPriority::High
-    );
+    assert_eq!(v_exp_cleared.priority, AccessibleAnnouncementPriority::High);
     assert!(!v_exp_cleared.can_stop);
     assert!(!v_exp_cleared.show_extend);
     assert!(v_exp_cleared.show_restart);
@@ -349,10 +340,7 @@ fn undo_grace_phase_transitions_announce_once_per_state() {
     // Active (> 20s remaining): initial observation records state without a startup burst.
     let v_active1 = describe_undo_grace(until, until - 45.0, LockKind::Strict);
     assert_eq!(v_active1.phase, UndoGracePhase::Active);
-    assert_eq!(
-        v_active1.priority,
-        gtk::AccessibleAnnouncementPriority::Medium
-    );
+    assert_eq!(v_active1.priority, AccessibleAnnouncementPriority::Medium);
     assert!(v_active1.can_undo);
     assert!(!announcer.check_change(UNDO_GRACE_ANNOUNCE_KEY, v_active1.phase.state_key(), false));
 
@@ -364,7 +352,7 @@ fn undo_grace_phase_transitions_announce_once_per_state() {
     // Warning at exactly 20.0s remaining: announces once at High priority.
     let v_warn1 = describe_undo_grace(until, until - 20.0, LockKind::Strict);
     assert_eq!(v_warn1.phase, UndoGracePhase::Warning);
-    assert_eq!(v_warn1.priority, gtk::AccessibleAnnouncementPriority::High);
+    assert_eq!(v_warn1.priority, AccessibleAnnouncementPriority::High);
     assert!(v_warn1.can_undo);
     assert!(announcer.check_change(UNDO_GRACE_ANNOUNCE_KEY, v_warn1.phase.state_key(), false));
 
@@ -375,7 +363,7 @@ fn undo_grace_phase_transitions_announce_once_per_state() {
     // Expired: announces once at High priority and disables Undo.
     let v_exp = describe_undo_grace(until, until, LockKind::Strict);
     assert_eq!(v_exp.phase, UndoGracePhase::Expired);
-    assert_eq!(v_exp.priority, gtk::AccessibleAnnouncementPriority::High);
+    assert_eq!(v_exp.priority, AccessibleAnnouncementPriority::High);
     assert!(!v_exp.can_undo);
     assert!(announcer.check_change(UNDO_GRACE_ANNOUNCE_KEY, v_exp.phase.state_key(), false));
     assert!(!announcer.check_change(UNDO_GRACE_ANNOUNCE_KEY, v_exp.phase.state_key(), false));
@@ -413,10 +401,7 @@ fn unlock_cooldown_phase_transitions_announce_once_and_clear_on_close() {
     block.cooldown_unlock_at = t0 + 300.0;
     let v_count1 = describe_unlock_cooldown(&block, UnlockScope::Session, t0 + 1.0, false);
     assert_eq!(v_count1.phase, UnlockCooldownPhase::Counting);
-    assert_eq!(
-        v_count1.priority,
-        gtk::AccessibleAnnouncementPriority::Medium
-    );
+    assert_eq!(v_count1.priority, AccessibleAnnouncementPriority::Medium);
     assert!(v_count1.primary_label.is_none());
     assert!(!v_count1.show_extend);
     assert!(v_count1.show_cancel);
@@ -451,10 +436,7 @@ fn unlock_cooldown_phase_transitions_announce_once_and_clear_on_close() {
     block.cooldown_can_extend = true;
     let v_ready1 = describe_unlock_cooldown(&block, UnlockScope::Session, unlock_at + 1.0, true);
     assert_eq!(v_ready1.phase, UnlockCooldownPhase::ClaimReady);
-    assert_eq!(
-        v_ready1.priority,
-        gtk::AccessibleAnnouncementPriority::Medium
-    );
+    assert_eq!(v_ready1.priority, AccessibleAnnouncementPriority::Medium);
     assert!(v_ready1.primary_label.is_some());
     assert!(v_ready1.show_extend);
     assert!(v_ready1.show_cancel);
@@ -490,7 +472,7 @@ fn unlock_cooldown_phase_transitions_announce_once_and_clear_on_close() {
         true,
     );
     assert_eq!(v_warn1.phase, UnlockCooldownPhase::ClaimWarning);
-    assert_eq!(v_warn1.priority, gtk::AccessibleAnnouncementPriority::High);
+    assert_eq!(v_warn1.priority, AccessibleAnnouncementPriority::High);
     assert!(v_warn1.show_extend);
     assert!(
         v_warn1
@@ -556,7 +538,7 @@ fn unlock_cooldown_phase_transitions_announce_once_and_clear_on_close() {
     block.cooldown_can_extend = false;
     let v_exp = describe_unlock_cooldown(&block, UnlockScope::Session, after_exp, true);
     assert_eq!(v_exp.phase, UnlockCooldownPhase::Expired);
-    assert_eq!(v_exp.priority, gtk::AccessibleAnnouncementPriority::High);
+    assert_eq!(v_exp.priority, AccessibleAnnouncementPriority::High);
     assert_eq!(v_exp.primary_label, Some("Start Cooldown"));
     assert!(!v_exp.show_extend);
     assert!(!v_exp.show_cancel);

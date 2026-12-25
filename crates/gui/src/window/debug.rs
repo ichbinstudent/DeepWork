@@ -2,6 +2,7 @@
 //!
 //! Kept compiled and active in release builds so CI can take screenshots of the real program.
 
+use glib::ControlFlow;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -231,7 +232,7 @@ fn schedule_debug_shot_step(
 ) {
     let started = Instant::now();
     glib::timeout_add_local_once(delay, move || {
-        if try_debug_shot(&ctx, &plan, index, started) == glib::ControlFlow::Continue {
+        if try_debug_shot(&ctx, &plan, index, started) == ControlFlow::Continue {
             start_debug_shot_poll(ctx, plan, index, started);
         }
     });
@@ -288,7 +289,7 @@ fn try_debug_shot(
     plan: &Rc<Vec<DebugShotTarget>>,
     index: usize,
     started: Instant,
-) -> glib::ControlFlow {
+) -> ControlFlow {
     let win = &ctx.window;
     let shot_win: gtk::Window =
         if std::env::var("DEEPWORK_DEBUG_OPEN").as_deref() == Ok("shortcuts") {
@@ -335,9 +336,9 @@ fn try_debug_shot(
             } else if let Some(app) = win.application() {
                 app.quit();
             }
-            glib::ControlFlow::Break
+            ControlFlow::Break
         }
-        DebugShotAction::Retry => glib::ControlFlow::Continue,
+        DebugShotAction::Retry => ControlFlow::Continue,
         DebugShotAction::Timeout => {
             eprintln!(
                 "debug shot: timed out after {:.2}s ({} {}x{}, node={}, renderer={})",
@@ -390,7 +391,7 @@ fn measure_frames(window: &adw::ApplicationWindow) {
             // Skip the first second: start-up isn't what we measure.
             first.set(Some(t + 1_000_000));
             last.set(t);
-            return glib::ControlFlow::Continue;
+            return ControlFlow::Continue;
         };
         if t >= start {
             frames.set(frames.get() + 1);
@@ -400,9 +401,9 @@ fn measure_frames(window: &adw::ApplicationWindow) {
         let elapsed = t - start;
         if elapsed >= 3_000_000 {
             report_fps(w, clock, t, elapsed, frames.get().max(1), longest.get());
-            return glib::ControlFlow::Break;
+            return ControlFlow::Break;
         }
-        glib::ControlFlow::Continue
+        ControlFlow::Continue
     });
 }
 

@@ -54,11 +54,7 @@ pub(in crate::editor) fn render_window_titles(ed: &Rc<Editor>) {
     ed.add_window_title.set_sensitive(caps.window_titles);
     rebuild_listbox(
         &ed.window_titles,
-        &[
-            ed.add_window_title.upcast_ref(),
-            ed.add_app.upcast_ref(),
-            ed.add_site.upcast_ref(),
-        ],
+        &widgets![ed.add_window_title, ed.add_app, ed.add_site],
         |titles_box| {
             titles_box.set_visible(!list.is_empty());
             ed.window_titles_group.set_visible(visible);

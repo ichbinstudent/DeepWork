@@ -1,5 +1,6 @@
 //! Shared dialog-scoped GLib timer helpers that cancel automatically on close.
 
+use gtk::glib::ControlFlow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -20,14 +21,14 @@ pub(super) fn attach_periodic_timer(
         gtk::glib::timeout_add_local(interval, move || {
             if closed.get() {
                 timer_id.borrow_mut().take();
-                return gtk::glib::ControlFlow::Break;
+                return ControlFlow::Break;
             }
             tick();
             if closed.get() {
                 timer_id.borrow_mut().take();
-                gtk::glib::ControlFlow::Break
+                ControlFlow::Break
             } else {
-                gtk::glib::ControlFlow::Continue
+                ControlFlow::Continue
             }
         })
     };

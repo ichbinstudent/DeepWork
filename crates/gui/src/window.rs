@@ -7,6 +7,9 @@ mod navigation;
 mod offline;
 pub mod size;
 
+use crate::util::vbox;
+use gtk::AccessibleAnnouncementPriority;
+use gtk::glib::Propagation;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -94,11 +97,10 @@ pub fn build_with_controllers(
     let top = build_top_stack(&nav.split, &offline_view.root);
     let shell_banners = banners::ShellBanners::new(&ctx);
 
-    let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    column.append(&shell_banners.mismatch);
-    column.append(&shell_banners.recovery);
-    column.append(&shell_banners.browser_policy);
-    column.append(&top);
+    let column = vbox(0).build();
+    append!(
+        column; shell_banners.mismatch, shell_banners.recovery, shell_banners.browser_policy, top
+    );
     top.set_vexpand(true);
     toasts.set_child(Some(&column));
     #[cfg(all(windows, target_arch = "aarch64"))]
@@ -219,7 +221,7 @@ impl ShellUpdater {
             "service",
             "online",
             Some("The DeepWork service is running."),
-            gtk::AccessibleAnnouncementPriority::Medium,
+            AccessibleAnnouncementPriority::Medium,
         );
         let caps = self.ctx.store.capabilities();
         let status = self.ctx.store.status().unwrap();
@@ -232,7 +234,7 @@ impl ShellUpdater {
 
     fn update_offline(&self) {
         self.banners
-            .hide_online_banners(&[self.offline.retry_btn.upcast_ref()]);
+            .hide_online_banners(&widgets![self.offline.retry_btn]);
         let err = self.ctx.store.error();
         log_offline_error(err.as_ref(), &self.last_offline_error);
         let presentation = offline::offline_presentation(err.as_ref());
@@ -242,7 +244,7 @@ impl ShellUpdater {
             "service",
             presentation.alert_state,
             Some(presentation.alert_message),
-            gtk::AccessibleAnnouncementPriority::High,
+            AccessibleAnnouncementPriority::High,
         );
     }
 }
@@ -265,17 +267,17 @@ fn connect_close_request(ctx: &Rc<Ctx>, keep_running: Rc<Cell<bool>>) {
     ctx.window.connect_close_request(with!([ctx], move |w| {
         if keep_running.get() || ctx.store.mini_timer_visible() {
             w.set_visible(false);
-            gtk::glib::Propagation::Stop
+            Propagation::Stop
         } else if allow_close.get() {
-            gtk::glib::Propagation::Proceed
+            Propagation::Proceed
         } else if ctx.has_unsaved_editor_changes() {
             ctx.confirm_discard_editor(Rc::new(with!([w, allow_close], move || {
                 allow_close.set(true);
                 w.close();
             })));
-            gtk::glib::Propagation::Stop
+            Propagation::Stop
         } else {
-            gtk::glib::Propagation::Proceed
+            Propagation::Proceed
         }
     }));
 }

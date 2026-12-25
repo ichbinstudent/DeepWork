@@ -4,7 +4,7 @@ use super::lists::*;
 use super::start::*;
 use super::undo_grace::{UndoGracePhase, describe_undo_grace};
 use super::unlock::*;
-use super::{choose_app_with_lists, dialog_shell, dialog_shell_with_footer, vbox};
+use super::{choose_app_with_lists, dialog_box, dialog_shell, dialog_shell_with_footer};
 use crate::announce::capture_announcements;
 use crate::apps::{AppEntry, LazyIcon};
 use crate::util::tests::{Find, assert_accessible_level, pump_events, run_on_gtk_thread, wait_for};
@@ -17,6 +17,7 @@ use deepwork_core::model::{
 };
 use deepwork_core::protocol::{BlockStatus, ExitCooldownAction, UnlockScope};
 use deepwork_core::{format_duration, format_time};
+use gtk::AccessibleRole;
 use gtk::{AccessibleAnnouncementPriority as Priority, AccessibleRelation, AccessibleState};
 use std::rc::Rc;
 
@@ -249,7 +250,7 @@ fn custom_list_website_editor_disables_tab_capture_and_links_heading() {
         assert!(!view.accepts_tab());
         assert!(view.relates(AccessibleRelation::LabelledBy));
         assert_eq!(scroller.child().as_ref(), Some(view.upcast_ref()));
-        assert_eq!(heading.accessible_role(), gtk::AccessibleRole::Heading);
+        assert_eq!(heading.accessible_role(), AccessibleRole::Heading);
         assert_eq!(
             heading.label(),
             "Websites (one per line, or paste hosts / adblock rules)"
@@ -755,7 +756,7 @@ fn choose_lists_headings_expose_heading_role_and_level_two() {
         let (custom, builtin) = build_choose_lists_headings();
         for (heading, text) in [(&custom, "Custom lists"), (&builtin, "Built-in lists")] {
             assert_eq!(heading.label(), text);
-            assert_eq!(heading.accessible_role(), gtk::AccessibleRole::Heading);
+            assert_eq!(heading.accessible_role(), AccessibleRole::Heading);
             assert_accessible_level(heading, 2);
             assert!(heading.has_css_class("heading"));
             assert_eq!(heading.xalign(), 0.0);
@@ -809,7 +810,7 @@ fn custom_list_form_error_lifecycle_on_entries_and_text_view() {
 
 /// A window with these widgets below each other.
 fn open_window(widgets: &[&gtk::Widget]) -> adw::Window {
-    let content = vbox(12);
+    let content = dialog_box(12);
     widgets.iter().for_each(|w| content.append(*w));
     let window = adw::Window::builder()
         .default_width(520)
@@ -835,7 +836,7 @@ fn custom_list_async_focus_guard_restores_focus_when_reenabled() {
         let group = adw::PreferencesGroup::new();
         group.add(&entry);
         let save = gtk::Button::with_label("Save List");
-        let window = open_window(&[group.upcast_ref(), save.upcast_ref()]);
+        let window = open_window(&widgets![group, save]);
 
         focus(&fetch);
         let guard = AsyncFocusGuard::capture(&fetch);
@@ -887,9 +888,9 @@ fn custom_list_rebuild_listbox_preserves_row_key_control_and_fallbacks() {
                 .build()
         });
         builtin.append(&adw::ActionRow::builder().title("Social").build());
-        let window = open_window(&[new.upcast_ref(), custom.upcast_ref(), builtin.upcast_ref()]);
+        let window = open_window(&widgets![new, custom, builtin]);
         let show = |rows: &[adw::ActionRow]| {
-            rebuild_listbox(&custom, &[new.upcast_ref(), builtin.upcast_ref()], |list| {
+            rebuild_listbox(&custom, &widgets![new, builtin], |list| {
                 rows.iter().for_each(|r| list.append(r));
             });
             pump_events();
@@ -926,7 +927,7 @@ fn dialog_shell_wraps_plain_content_once_and_preserves_existing_scroller() {
                 .and_downcast::<gtk::ScrolledWindow>()
                 .unwrap()
         };
-        let dialog = dialog_shell("Plain", 420, &vbox(12));
+        let dialog = dialog_shell("Plain", 420, &dialog_box(12));
         assert_eq!(
             scroller(&dialog).hscrollbar_policy(),
             gtk::PolicyType::Never
@@ -936,7 +937,7 @@ fn dialog_shell_wraps_plain_content_once_and_preserves_existing_scroller() {
 
         // A footer sits below the scroller, so it's always in view.
         let button = gtk::Button::with_label("Start");
-        let dialog = dialog_shell_with_footer("Footer", 420, &vbox(12), &[button.upcast_ref()]);
+        let dialog = dialog_shell_with_footer("Footer", 420, &dialog_box(12), &widgets![button]);
         assert!(button.is_ancestor(&dialog.child().unwrap()));
         assert!(
             button
@@ -944,7 +945,9 @@ fn dialog_shell_wraps_plain_content_once_and_preserves_existing_scroller() {
                 .is_none()
         );
 
-        let existing = gtk::ScrolledWindow::builder().child(&vbox(12)).build();
+        let existing = gtk::ScrolledWindow::builder()
+            .child(&dialog_box(12))
+            .build();
         assert_eq!(
             scroller(&dialog_shell("Scrolled", 480, &existing)),
             existing
@@ -1021,7 +1024,10 @@ fn dialogs_grow_with_the_text_size() {
         let before = settings.gtk_xft_dpi();
         for (scale, width) in [(1, 420), (2, 840)] {
             settings.set_gtk_xft_dpi(96 * 1024 * scale);
-            assert_eq!(dialog_shell("Text", 420, &vbox(12)).content_width(), width);
+            assert_eq!(
+                dialog_shell("Text", 420, &dialog_box(12)).content_width(),
+                width
+            );
         }
         settings.set_gtk_xft_dpi(before);
     });

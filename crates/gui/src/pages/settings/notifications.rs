@@ -1,6 +1,7 @@
 //! "Notifications" preference section: advance warning lead times and native OS
 //! Do Not Disturb synchronization.
 
+use gtk::AccessibleAnnouncementPriority;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -37,7 +38,7 @@ struct DndStatusAnnouncement {
     state_key: String,
     message: Option<String>,
     alert: bool,
-    priority: gtk::AccessibleAnnouncementPriority,
+    priority: AccessibleAnnouncementPriority,
 }
 
 fn dnd_status_announcement(status_row: Option<&DndStatusRowView>) -> DndStatusAnnouncement {
@@ -46,19 +47,19 @@ fn dnd_status_announcement(status_row: Option<&DndStatusRowView>) -> DndStatusAn
             state_key: format!("error:{}:{}", row.title, row.subtitle),
             message: Some(format!("{}: {}", row.title, row.subtitle)),
             alert: true,
-            priority: gtk::AccessibleAnnouncementPriority::High,
+            priority: AccessibleAnnouncementPriority::High,
         },
         Some(row) => DndStatusAnnouncement {
             state_key: format!("info:{}:{}", row.title, row.subtitle),
             message: Some(format!("{}: {}", row.title, row.subtitle)),
             alert: false,
-            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            priority: AccessibleAnnouncementPriority::Medium,
         },
         None => DndStatusAnnouncement {
             state_key: "ok".to_string(),
             message: None,
             alert: false,
-            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            priority: AccessibleAnnouncementPriority::Medium,
         },
     }
 }

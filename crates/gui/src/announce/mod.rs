@@ -1,5 +1,6 @@
 //! Deduplicated screen reader announcement tracking and plain-text formatting.
 
+use gtk::AccessibleAnnouncementPriority;
 use std::collections::HashMap;
 
 /// Tracks the last observed state per semantic key so 1-second daemon polls
@@ -93,7 +94,7 @@ pub(crate) fn at_context_supports_announce(type_name: &str) -> bool {
 pub(crate) struct RecordedAnnouncement {
     pub(crate) widget: gtk::Widget,
     pub(crate) message: String,
-    pub(crate) priority: gtk::AccessibleAnnouncementPriority,
+    pub(crate) priority: AccessibleAnnouncementPriority,
 }
 
 #[cfg(test)]
@@ -124,7 +125,7 @@ pub(crate) fn capture_announcements<F: FnOnce()>(f: F) -> Vec<RecordedAnnounceme
 pub fn announce_widget(
     widget: &impl gtk::prelude::IsA<gtk::Widget>,
     message: &str,
-    priority: gtk::AccessibleAnnouncementPriority,
+    priority: AccessibleAnnouncementPriority,
 ) {
     use gtk::prelude::{AccessibleExt, Cast, ObjectExt, WidgetExt};
 

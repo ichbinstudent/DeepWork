@@ -1,5 +1,7 @@
 //! Recurring weekly freeze schedule UI, draft sync, and save/skip handlers.
 
+use gtk::glib::ControlFlow;
+use gtk::{AccessibleAnnouncementPriority, AccessibleRole, Align};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -13,8 +15,8 @@ use deepwork_core::protocol::{ErrorCode, Status};
 
 use crate::announce::{Announcer, announce_widget};
 use crate::util::{
-    AsyncFocusGuard, FormError, log_and_format_client_error, present_alert_dialog_with_focus,
-    set_sensitive_with_fallback, set_visible_with_fallback,
+    AsyncFocusGuard, FormError, hbox, log_and_format_client_error, present_alert_dialog_with_focus,
+    set_sensitive_with_fallback, set_visible_with_fallback, vbox,
 };
 use crate::widgets::schedule::ScheduleGrid;
 use crate::window::Ctx;
@@ -79,11 +81,11 @@ impl ScheduleSection {
             .build();
         let skip_btn = gtk::Button::builder()
             .label("Skip next freeze")
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .build();
         let restore_btn = gtk::Button::builder()
             .label("Restore scheduled freeze")
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .visible(false)
             .build();
         next_row.add_suffix(&skip_btn);
@@ -92,9 +94,9 @@ impl ScheduleSection {
 
         let guard_icon = gtk::Image::builder()
             .icon_name("dialog-warning-symbolic")
-            .valign(gtk::Align::Start)
+            .valign(Align::Start)
             .margin_top(2)
-            .accessible_role(gtk::AccessibleRole::Presentation)
+            .accessible_role(AccessibleRole::Presentation)
             .build();
         let guard_label = gtk::Label::builder()
             .wrap(true)
@@ -103,24 +105,17 @@ impl ScheduleSection {
             .max_width_chars(48)
             .css_classes(["caption"])
             .build();
-        let guard_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(8)
+        let guard_box = hbox(8)
             .margin_top(8)
             .visible(false)
-            .accessible_role(gtk::AccessibleRole::Status)
+            .accessible_role(AccessibleRole::Status)
             .css_classes(["form-status"])
             .build();
-        guard_box.append(&guard_icon);
-        guard_box.append(&guard_label);
+        append!(guard_box; guard_icon, guard_label);
         root.add(&guard_box);
 
         let grid = ScheduleGrid::new();
-        let grid_card = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(12)
-            .margin_top(12)
-            .build();
+        let grid_card = vbox(12).margin_top(12).build();
         grid_card.add_css_class("schedule-card");
         grid_card.append(&grid.widget);
 
@@ -132,9 +127,9 @@ impl ScheduleSection {
 
         let cooldown_icon = gtk::Image::builder()
             .icon_name("alarm-symbolic")
-            .valign(gtk::Align::Start)
+            .valign(Align::Start)
             .margin_top(2)
-            .accessible_role(gtk::AccessibleRole::Presentation)
+            .accessible_role(AccessibleRole::Presentation)
             .build();
         let cooldown_label = gtk::Label::builder()
             .wrap(true)
@@ -143,16 +138,13 @@ impl ScheduleSection {
             .max_width_chars(48)
             .css_classes(["caption"])
             .build();
-        let cooldown_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(8)
+        let cooldown_box = hbox(8)
             .margin_top(8)
             .visible(false)
-            .accessible_role(gtk::AccessibleRole::Status)
+            .accessible_role(AccessibleRole::Status)
             .css_classes(["form-status"])
             .build();
-        cooldown_box.append(&cooldown_icon);
-        cooldown_box.append(&cooldown_label);
+        append!(cooldown_box; cooldown_icon, cooldown_label);
 
         let sched_error = FormError::unbound();
 
@@ -172,8 +164,7 @@ impl ScheduleSection {
             .align(1.0)
             .margin_top(8)
             .build();
-        action_bar.append(&reset_btn);
-        action_bar.append(&save_btn);
+        append!(action_bar; reset_btn, save_btn);
 
         let section = Self {
             root: root.clone(),
@@ -259,19 +250,15 @@ impl ScheduleSection {
             set_visible_with_fallback(
                 &self.skip_btn,
                 display.can_skip,
-                &[self.sched_switch.upcast_ref()],
+                &widgets![self.sched_switch],
             );
             set_visible_with_fallback(
                 &self.restore_btn,
                 display.can_restore,
-                &[self.sched_switch.upcast_ref()],
+                &widgets![self.sched_switch],
             );
             if let Some(guard) = status.freeze_guard.skip_blocked_by.as_ref() {
-                set_sensitive_with_fallback(
-                    &self.skip_btn,
-                    false,
-                    &[self.sched_switch.upcast_ref()],
-                );
+                set_sensitive_with_fallback(&self.skip_btn, false, &widgets![self.sched_switch]);
                 self.skip_btn
                     .set_tooltip_text(Some(&skip_blocked_message(guard)));
                 self.skip_btn.remove_css_class("suggested-action");
@@ -279,7 +266,7 @@ impl ScheduleSection {
                 set_sensitive_with_fallback(
                     &self.skip_btn,
                     !self.skip_in_flight.get(),
-                    &[self.sched_switch.upcast_ref()],
+                    &widgets![self.sched_switch],
                 );
                 self.skip_btn.set_tooltip_text(None);
                 if display.imminent {
@@ -291,10 +278,10 @@ impl ScheduleSection {
             set_sensitive_with_fallback(
                 &self.restore_btn,
                 !self.restore_in_flight.get(),
-                &[self.sched_switch.upcast_ref()],
+                &widgets![self.sched_switch],
             );
         } else {
-            set_visible_with_fallback(&self.next_row, false, &[self.sched_switch.upcast_ref()]);
+            set_visible_with_fallback(&self.next_row, false, &widgets![self.sched_switch]);
         }
 
         self.set_cooldown_until(status.freeze_exit_cooldown_until, now);
@@ -331,7 +318,7 @@ impl ScheduleSection {
                 announce_widget(
                     &self.cooldown_box,
                     &display.message,
-                    gtk::AccessibleAnnouncementPriority::Medium,
+                    AccessibleAnnouncementPriority::Medium,
                 );
             }
             self.ensure_cooldown_timer();
@@ -345,7 +332,7 @@ impl ScheduleSection {
                 announce_widget(
                     &self.cooldown_box,
                     COOLDOWN_ENDED_ANNOUNCEMENT,
-                    gtk::AccessibleAnnouncementPriority::Medium,
+                    AccessibleAnnouncementPriority::Medium,
                 );
             }
             self.cooldown_box.set_visible(false);
@@ -373,13 +360,13 @@ impl ScheduleSection {
                     let (Some(cbox), Some(label)) = (weak_box.upgrade(), weak_label.upgrade())
                     else {
                         cooldown_timer.borrow_mut().take();
-                        return gtk::glib::ControlFlow::Break;
+                        return ControlFlow::Break;
                     };
                     let until = cooldown_until.get();
                     if let Some(display) = freeze_cooldown_display(until, deepwork_core::now()) {
                         label.set_label(&display.message);
                         cbox.set_visible(true);
-                        gtk::glib::ControlFlow::Continue
+                        ControlFlow::Continue
                     } else {
                         cooldown_until.set(0.0);
                         if cooldown_announcer.borrow_mut().check_change(
@@ -390,12 +377,12 @@ impl ScheduleSection {
                             announce_widget(
                                 &cbox,
                                 COOLDOWN_ENDED_ANNOUNCEMENT,
-                                gtk::AccessibleAnnouncementPriority::Medium,
+                                AccessibleAnnouncementPriority::Medium,
                             );
                         }
                         cbox.set_visible(false);
                         cooldown_timer.borrow_mut().take();
-                        gtk::glib::ControlFlow::Break
+                        ControlFlow::Break
                     }
                 }
             ),
@@ -433,7 +420,7 @@ impl ScheduleSection {
                     announce_widget(
                         &self.cooldown_box,
                         message,
-                        gtk::AccessibleAnnouncementPriority::Medium,
+                        AccessibleAnnouncementPriority::Medium,
                     );
                 }
                 return;
@@ -453,7 +440,7 @@ impl ScheduleSection {
             )
         };
         self.sched_switch.set_subtitle(&subtitle);
-        let switch: [&gtk::Widget; 1] = [self.sched_switch.upcast_ref()];
+        let switch = widgets![self.sched_switch];
         set_visible_with_fallback(&self.grid_card, enabled, &switch);
         // While the schedule is off, there is only something to save after a change.
         set_visible_with_fallback(&self.action_bar, enabled || can_act || saving, &switch);
@@ -461,7 +448,7 @@ impl ScheduleSection {
             self.save_btn.set_sensitive(false);
             self.reset_btn.set_sensitive(false);
         } else {
-            let fallbacks: [&gtk::Widget; 1] = [self.sched_switch.upcast_ref()];
+            let fallbacks = widgets![self.sched_switch];
             set_sensitive_with_fallback(&self.save_btn, can_act, &fallbacks);
             set_sensitive_with_fallback(&self.reset_btn, can_act, &fallbacks);
         }
@@ -498,7 +485,7 @@ impl ScheduleSection {
             let subtitle = self.state.borrow().subtitle();
             format!("Applied {label} preset. {subtitle}")
         };
-        ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
+        ctx.announce(&msg, AccessibleAnnouncementPriority::Medium);
     }
 
     fn on_grid_changed(&self, ranges: &[[u32; 2]]) {
@@ -522,7 +509,7 @@ impl ScheduleSection {
         self.refresh_draft_ui();
         ctx.announce(
             "Restored previous schedule",
-            gtk::AccessibleAnnouncementPriority::Medium,
+            AccessibleAnnouncementPriority::Medium,
         );
     }
 
@@ -541,7 +528,7 @@ impl ScheduleSection {
         self.refresh_draft_ui();
         ctx.announce(
             "Freeze schedule changes reset.",
-            gtk::AccessibleAnnouncementPriority::Medium,
+            AccessibleAnnouncementPriority::Medium,
         );
     }
 
@@ -629,12 +616,12 @@ impl ScheduleSection {
         present_alert_dialog_with_focus(
             &d,
             &ctx.window,
-            &[self.sched_switch.upcast_ref()],
+            &widgets![self.sched_switch],
             move |resp| {
                 if resp == "confirm" {
                     section.commit_save(&ctx2, settings.clone(), focus_guard.clone());
                 } else {
-                    focus_guard.restore_or_fallback(&[section.sched_switch.upcast_ref()]);
+                    focus_guard.restore_or_fallback(&widgets![section.sched_switch]);
                 }
             },
         );
@@ -681,7 +668,7 @@ impl ScheduleSection {
                 self.state.borrow_mut().finish_save(synced_ref);
                 ctx.announce(
                     "Freeze schedule saved.",
-                    gtk::AccessibleAnnouncementPriority::Medium,
+                    AccessibleAnnouncementPriority::Medium,
                 );
             }
             Err(e) => {
@@ -690,7 +677,7 @@ impl ScheduleSection {
             }
         }
         self.refresh_draft_ui();
-        focus_guard.restore_or_fallback(&[self.sched_switch.upcast_ref()]);
+        focus_guard.restore_or_fallback(&widgets![self.sched_switch]);
     }
 
     pub(super) fn prompt_skip_next_freeze(&self, ctx: &Rc<Ctx>) {
@@ -757,10 +744,10 @@ impl ScheduleSection {
         present_alert_dialog_with_focus(
             &d,
             &ctx.window,
-            &[self.sched_switch.upcast_ref()],
+            &widgets![self.sched_switch],
             move |resp| {
                 if resp != "skip" {
-                    focus_guard.restore_or_fallback(&[section.sched_switch.upcast_ref()]);
+                    focus_guard.restore_or_fallback(&widgets![section.sched_switch]);
                     return;
                 }
                 section.skip_in_flight.set(true);
@@ -784,14 +771,14 @@ impl ScheduleSection {
                             Ok(()) => {
                                 ctx3.announce(
                                     "Next scheduled freeze skipped.",
-                                    gtk::AccessibleAnnouncementPriority::Medium,
+                                    AccessibleAnnouncementPriority::Medium,
                                 );
                             }
                             Err(e) => {
                                 section2.show_cooldown_or_error(&ctx3, &e);
                             }
                         }
-                        focus_guard.restore_or_fallback(&[section2.sched_switch.upcast_ref()]);
+                        focus_guard.restore_or_fallback(&widgets![section2.sched_switch]);
                     },
                 );
             },
@@ -830,12 +817,12 @@ impl ScheduleSection {
             present_alert_dialog_with_focus(
                 &d,
                 &ctx.window,
-                &[self.sched_switch.upcast_ref()],
+                &widgets![self.sched_switch],
                 move |resp| {
                     if resp == "restore" {
                         section.commit_restore(&ctx2, &btn, focus_guard.clone());
                     } else {
-                        focus_guard.restore_or_fallback(&[section.sched_switch.upcast_ref()]);
+                        focus_guard.restore_or_fallback(&widgets![section.sched_switch]);
                     }
                 },
             );
@@ -857,14 +844,14 @@ impl ScheduleSection {
                     Ok(()) => {
                         ctx2.announce(
                             "Scheduled freeze restored.",
-                            gtk::AccessibleAnnouncementPriority::Medium,
+                            AccessibleAnnouncementPriority::Medium,
                         );
                     }
                     Err(e) => {
                         section2.show_cooldown_or_error(&ctx2, &e);
                     }
                 }
-                focus_guard.restore_or_fallback(&[section2.sched_switch.upcast_ref()]);
+                focus_guard.restore_or_fallback(&widgets![section2.sched_switch]);
             },
         );
     }

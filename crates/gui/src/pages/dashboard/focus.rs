@@ -66,18 +66,10 @@ pub(super) fn attach_return_focus_handler(ctx: &Rc<Ctx>, targets: ReturnFocusTar
             let (block_id, row_index, trigger) = target
                 .map(|t| (t.block_id, t.row_index, t.trigger))
                 .unwrap_or((None, 0, None));
-            let fallbacks_from_running: [&gtk::Widget; 4] = [
-                others_list.upcast_ref(),
-                quick_start_btn.upcast_ref(),
-                create_btn.upcast_ref(),
-                new_btn.upcast_ref(),
-            ];
-            let fallbacks_from_others: [&gtk::Widget; 4] = [
-                running_list.upcast_ref(),
-                quick_start_btn.upcast_ref(),
-                create_btn.upcast_ref(),
-                new_btn.upcast_ref(),
-            ];
+            let fallbacks_from_running =
+                widgets![others_list, quick_start_btn, create_btn, new_btn];
+            let fallbacks_from_others =
+                widgets![running_list, quick_start_btn, create_btn, new_btn];
             if let Some(id) = block_id.as_deref() {
                 if listbox_has_key(&running_list, id) {
                     focus_listbox(&running_list, Some(id), row_index, &fallbacks_from_running);

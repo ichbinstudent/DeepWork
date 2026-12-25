@@ -11,8 +11,8 @@ use super::blocking_rules::update_exceptions_visibility;
 use crate::apps::{self, AppEntry};
 use crate::dialogs;
 use crate::util::{
-    decorative_icon, icon_button_labeled, list_summary, plural, rebuild_listbox, set_control_name,
-    set_row_key,
+    Margins, decorative_icon, icon_button_labeled, list_summary, plural, rebuild_listbox,
+    set_control_name, set_row_key,
 };
 
 fn list_app_names_for(
@@ -35,7 +35,7 @@ pub(super) fn render_lists(ed: &Rc<Editor>) {
     } else {
         format!("Filter lists ({})", ids.len())
     });
-    rebuild_listbox(&ed.lists, &[ed.add_lists.upcast_ref()], |lists_box| {
+    rebuild_listbox(&ed.lists, &widgets![ed.add_lists], |lists_box| {
         for id in &ids {
             if let Some(l) = lists::get(id) {
                 let row = adw::ExpanderRow::builder()
@@ -187,10 +187,7 @@ pub(super) fn build_lists_group(ed: &Rc<Editor>) {
         &gtk::Label::builder()
             .label("Add ready-made lists (social media, chat apps, games) or reusable custom website lists.")
             .wrap(true)
-            .margin_top(18)
-            .margin_bottom(18)
-            .margin_start(12)
-            .margin_end(12)
+            .margins(18, 12)
             .css_classes(["muted-text"])
             .build(),
     ));

@@ -4,6 +4,7 @@ use crate::util::tests::{assert_accessible_label, pump_events, run_on_gtk_thread
 use crate::window::tests::test_app;
 use deepwork_core::model::{BlockConfig, LockKind, PomodoroDetail, PomodoroPhase};
 use deepwork_core::protocol::{BlockStatus, Capabilities, HardcoreStatus, NetStatus, Status};
+use gtk::{AccessibleAnnouncementPriority, AccessibleRole};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -485,10 +486,7 @@ fn mini_timer_is_resizable_reflowable_and_exposes_status_semantics() {
 
         // Countdown is grouped inside an AccessibleRole::Status container inside a WrapBox body.
         let status_container = mini.countdown_label.parent().unwrap();
-        assert_eq!(
-            status_container.accessible_role(),
-            gtk::AccessibleRole::Status
-        );
+        assert_eq!(status_container.accessible_role(), AccessibleRole::Status);
         let body_parent = status_container.parent().unwrap();
         assert!(body_parent.is::<adw::WrapBox>());
 
@@ -499,10 +497,7 @@ fn mini_timer_is_resizable_reflowable_and_exposes_status_semantics() {
         ));
 
         // Decorative status dot has Presentation role and Hidden state.
-        assert_eq!(
-            mini.dot.accessible_role(),
-            gtk::AccessibleRole::Presentation
-        );
+        assert_eq!(mini.dot.accessible_role(), AccessibleRole::Presentation);
         assert!(gtk::test_accessible_has_state(
             &mini.dot,
             gtk::AccessibleState::Hidden
@@ -555,7 +550,7 @@ fn mini_timer_announces_only_phase_changes_when_visible_and_main_ui_hidden() {
         assert_eq!(focus_ann[0].message, "Focus: Deep Work.");
         assert_eq!(
             focus_ann[0].priority,
-            gtk::AccessibleAnnouncementPriority::Medium
+            AccessibleAnnouncementPriority::Medium
         );
 
         // 1-second tick within Focus produces no announcement.
@@ -573,10 +568,7 @@ fn mini_timer_announces_only_phase_changes_when_visible_and_main_ui_hidden() {
         });
         assert_eq!(frozen_ann.len(), 1);
         assert_eq!(frozen_ann[0].message, "Screen frozen.");
-        assert_eq!(
-            frozen_ann[0].priority,
-            gtk::AccessibleAnnouncementPriority::High
-        );
+        assert_eq!(frozen_ann[0].priority, AccessibleAnnouncementPriority::High);
 
         // While main window is visible, phase changes are recorded silently without announcing.
         store.set_ui_visible(true);
@@ -607,7 +599,7 @@ fn mini_timer_announces_only_phase_changes_when_visible_and_main_ui_hidden() {
         assert_eq!(offline_ann[0].message, "DeepWork service offline.");
         assert_eq!(
             offline_ann[0].priority,
-            gtk::AccessibleAnnouncementPriority::High
+            AccessibleAnnouncementPriority::High
         );
 
         mini.hide(false);
@@ -629,10 +621,7 @@ fn mini_timer_announces_initial_offline_on_startup_when_main_ui_hidden() {
         });
         assert_eq!(startup.len(), 1);
         assert_eq!(startup[0].message, "DeepWork service offline.");
-        assert_eq!(
-            startup[0].priority,
-            gtk::AccessibleAnnouncementPriority::High
-        );
+        assert_eq!(startup[0].priority, AccessibleAnnouncementPriority::High);
 
         mini.hide(false);
         pump_events();

@@ -1,4 +1,5 @@
 use deepwork_core::model::EXIT_COOLDOWN_GRACE;
+use gtk::AccessibleAnnouncementPriority;
 
 use super::timed::{MIN_EXPIRY_WARNING_SECONDS, timed_status_region};
 
@@ -34,7 +35,7 @@ pub(crate) struct ExitCooldownView {
     pub(crate) show_extend: bool,
     pub(crate) show_restart: bool,
     pub(crate) announcement: Option<String>,
-    pub(crate) priority: gtk::AccessibleAnnouncementPriority,
+    pub(crate) priority: AccessibleAnnouncementPriority,
 }
 
 fn expired_exit_cooldown_view() -> ExitCooldownView {
@@ -47,7 +48,7 @@ fn expired_exit_cooldown_view() -> ExitCooldownView {
         show_extend: false,
         show_restart: true,
         announcement: Some(EXPIRED_MSG.to_string()),
-        priority: gtk::AccessibleAnnouncementPriority::High,
+        priority: AccessibleAnnouncementPriority::High,
     }
 }
 
@@ -106,7 +107,7 @@ pub(super) fn describe_exit_cooldown_for(
             announcement: Some(format!(
                 "Exit cooldown started. Wait {wait_text} before confirming."
             )),
-            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            priority: AccessibleAnnouncementPriority::Medium,
         }
     } else if exit_cooldown_until > 0.0 {
         let grace_left = exit_cooldown_until + EXIT_COOLDOWN_GRACE - now;
@@ -126,7 +127,7 @@ pub(super) fn describe_exit_cooldown_for(
                     announcement: Some(format!(
                         "Ready window expires in {remaining}. Select {confirm_label} or Extend 1 min."
                     )),
-                    priority: gtk::AccessibleAnnouncementPriority::High,
+                    priority: AccessibleAnnouncementPriority::High,
                 }
             } else {
                 ExitCooldownView {
@@ -139,7 +140,7 @@ pub(super) fn describe_exit_cooldown_for(
                     announcement: Some(format!(
                         "{ready_detail} Window expires in {remaining}. You can select {confirm_label} or extend by 1 minute."
                     )),
-                    priority: gtk::AccessibleAnnouncementPriority::Medium,
+                    priority: AccessibleAnnouncementPriority::Medium,
                 }
             }
         }
@@ -154,7 +155,7 @@ pub(super) fn describe_exit_cooldown_for(
             show_extend: false,
             show_restart: false,
             announcement: None,
-            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            priority: AccessibleAnnouncementPriority::Medium,
         }
     }
 }

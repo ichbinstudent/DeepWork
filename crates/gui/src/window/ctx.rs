@@ -1,5 +1,6 @@
 //! Shared window context, navigation callback state, and block-editor lifecycle tracking.
 
+use gtk::AccessibleAnnouncementPriority;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -180,7 +181,7 @@ impl Ctx {
         *self.nav.current_page.borrow_mut() = page.to_string();
     }
 
-    fn show_toast(&self, msg: &str, priority: gtk::AccessibleAnnouncementPriority) {
+    fn show_toast(&self, msg: &str, priority: AccessibleAnnouncementPriority) {
         let t = plain_toast(msg);
         t.set_timeout(4);
         self.toasts.add_toast(t);
@@ -188,7 +189,7 @@ impl Ctx {
     }
 
     pub fn toast(&self, msg: &str) {
-        self.show_toast(msg, gtk::AccessibleAnnouncementPriority::Medium);
+        self.show_toast(msg, AccessibleAnnouncementPriority::Medium);
     }
 
     /// Show a non-blocking toast with an action button (such as "Undo") and
@@ -209,19 +210,19 @@ impl Ctx {
             }
         });
         self.toasts.add_toast(t.clone());
-        self.announce(msg, gtk::AccessibleAnnouncementPriority::Medium);
+        self.announce(msg, AccessibleAnnouncementPriority::Medium);
         t
     }
 
     /// Show an error toast and announce it at high priority to assistive
     /// technologies without moving keyboard focus.
     pub fn toast_error(&self, msg: &str) {
-        self.show_toast(msg, gtk::AccessibleAnnouncementPriority::High);
+        self.show_toast(msg, AccessibleAnnouncementPriority::High);
     }
 
     /// Announce a status message immediately to assistive technologies without
     /// moving keyboard focus.
-    pub fn announce(&self, message: &str, priority: gtk::AccessibleAnnouncementPriority) {
+    pub fn announce(&self, message: &str, priority: AccessibleAnnouncementPriority) {
         crate::announce::announce_widget(&self.window, message, priority);
     }
 
@@ -234,7 +235,7 @@ impl Ctx {
         key: &'static str,
         state: &str,
         message: Option<&str>,
-        priority: gtk::AccessibleAnnouncementPriority,
+        priority: AccessibleAnnouncementPriority,
     ) -> bool {
         if self.announcer.borrow_mut().check_change(key, state, false)
             && let Some(msg) = message
@@ -254,7 +255,7 @@ impl Ctx {
         key: &'static str,
         state: &str,
         message: Option<&str>,
-        priority: gtk::AccessibleAnnouncementPriority,
+        priority: AccessibleAnnouncementPriority,
     ) -> bool {
         if self.announcer.borrow_mut().check_change(key, state, true)
             && let Some(msg) = message

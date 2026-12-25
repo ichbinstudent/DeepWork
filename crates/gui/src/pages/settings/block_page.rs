@@ -350,7 +350,7 @@ impl QuotesController {
     }
 
     pub(super) fn render(&self, quotes: &[String]) {
-        let fallbacks: [&gtk::Widget; 1] = [self.add_row.upcast_ref()];
+        let fallbacks = widgets![self.add_row];
         rebuild_listbox(&self.list, &fallbacks, |list| {
             list.set_visible(!quotes.is_empty());
             for quote in quotes {

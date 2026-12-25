@@ -8,7 +8,7 @@ use gtk::gio;
 
 use super::ctx::Ctx;
 use crate::a11y;
-use crate::util::decorative_icon;
+use crate::util::{decorative_icon, hbox, start_label, vbox};
 
 pub(super) struct NavItem {
     pub(super) name: &'static str,
@@ -45,13 +45,8 @@ pub(super) const NAV: &[NavItem] = &[
 ];
 
 fn sidebar_row(item: &NavItem) -> gtk::ListBoxRow {
-    let b = gtk::Box::builder()
-        .spacing(12)
-        .margin_top(2)
-        .margin_bottom(2)
-        .build();
-    b.append(&decorative_icon(item.icon));
-    b.append(&gtk::Label::builder().label(item.title).xalign(0.0).build());
+    let b = hbox(12).margin_top(2).margin_bottom(2).build();
+    append!(b; decorative_icon(item.icon), start_label(item.title).build());
     let row = gtk::ListBoxRow::builder().child(&b).name(item.name).build();
     a11y::set_label(&row, item.title);
     row
@@ -260,8 +255,7 @@ fn build_service_status() -> (gtk::Box, gtk::Box, gtk::Label) {
     let service_label = gtk::Label::builder().xalign(0.0).wrap(true).build();
     let service = a11y::status_region(10, "Service status");
     service.add_css_class("service-status");
-    service.append(&service_dot);
-    service.append(&service_label);
+    append!(service; service_dot, service_label);
     (service, service_dot, service_label)
 }
 
@@ -282,14 +276,13 @@ fn build_sidebar_page(list: &gtk::ListBox, service: &gtk::Box) -> adw::Navigatio
     let side_header = adw::HeaderBar::new();
     side_header.pack_end(&menu_btn);
 
-    let side_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let side_box = vbox(0).build();
     let scroller = gtk::ScrolledWindow::builder()
         .vexpand(true)
         .child(list)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .build();
-    side_box.append(&a11y::navigation_landmark(&scroller, "Primary navigation"));
-    side_box.append(service);
+    append!(side_box; a11y::navigation_landmark(&scroller, "Primary navigation"), service);
 
     let side_tv = adw::ToolbarView::new();
     side_tv.add_top_bar(&side_header);

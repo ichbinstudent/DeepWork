@@ -2,10 +2,12 @@ use super::confirm::describe_session_lock;
 use super::session::summarize_checklist_selection;
 use super::single_block::{LaterEndSpec, LaterWindowErrorTarget, resolve_later_window};
 use crate::util::tests::{pump_events, run_on_gtk_thread};
+use crate::util::vbox;
 use adw::prelude::*;
 use deepwork_core::model::{BlockConfig, LockKind, MAX_SESSION_MINUTES};
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::until::{LocalDateTimeTarget, default_until_target};
+use gtk::AccessibleAnnouncementPriority;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
@@ -229,7 +231,7 @@ fn session_checklist_preserves_focus_and_announces_selection_updates() {
             gtk::AccessibleRole::Status
         );
 
-        let container = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let container = vbox(8).build();
         checklist.append_to(&container);
         let win = adw::Window::builder()
             .default_width(480)
@@ -258,7 +260,7 @@ fn session_checklist_preserves_focus_and_announces_selection_updates() {
             recorded.iter().any(|r| {
                 r.widget == checklist.selection_label.clone().upcast::<gtk::Widget>()
                     && r.message == "2 of 2 selected"
-                    && r.priority == gtk::AccessibleAnnouncementPriority::Medium
+                    && r.priority == AccessibleAnnouncementPriority::Medium
             }),
             "{recorded:?}"
         );
@@ -276,7 +278,7 @@ fn session_checklist_preserves_focus_and_announces_selection_updates() {
             recorded.iter().any(|r| {
                 r.widget == checklist.selection_label.clone().upcast::<gtk::Widget>()
                     && r.message == "0 of 2 selected"
-                    && r.priority == gtk::AccessibleAnnouncementPriority::Medium
+                    && r.priority == AccessibleAnnouncementPriority::Medium
             }),
             "{recorded:?}"
         );

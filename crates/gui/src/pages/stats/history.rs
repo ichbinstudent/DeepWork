@@ -1,5 +1,7 @@
 //! Searchable, paginated Session History section with inline note editing.
 
+use gtk::pango::WrapMode;
+use gtk::{AccessibleAnnouncementPriority, Align};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -11,8 +13,8 @@ use deepwork_core::protocol::{MAX_SESSION_NOTE_CHARS, SessionRecord, SessionTrig
 
 use crate::a11y;
 use crate::util::{
-    AsyncFocusGuard, focus_total, plural, rebuild_listbox, set_control_name, set_row_key,
-    set_visible_with_fallback, wire_search_escape,
+    AsyncFocusGuard, Margins, focus_total, plural, rebuild_listbox, set_control_name, set_row_key,
+    set_visible_with_fallback, start_label, vbox, wire_search_escape, wrap_label,
 };
 use crate::window::Ctx;
 
@@ -137,12 +139,10 @@ impl SessionHistorySection {
         a11y::set_label(&list, "Session history");
         group.add(&list);
 
-        let empty_label = gtk::Label::builder()
-            .label("No sessions match the current filter.")
-            .xalign(0.0)
+        let empty_label = start_label("No sessions match the current filter.")
             .margin_top(6)
             .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .wrap_mode(WrapMode::WordChar)
             .css_classes(["muted-text"])
             .visible(false)
             .build();
@@ -150,7 +150,7 @@ impl SessionHistorySection {
 
         let load_more = gtk::Button::builder()
             .label("Load more")
-            .halign(gtk::Align::Center)
+            .halign(Align::Center)
             .margin_top(10)
             .visible(false)
             .build();
@@ -433,7 +433,7 @@ impl SessionHistorySection {
         if announce_status {
             let msg = format_history_status_announcement(shown, total);
             self.ctx
-                .announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
+                .announce(&msg, AccessibleAnnouncementPriority::Medium);
         }
     }
 
@@ -443,14 +443,7 @@ impl SessionHistorySection {
             .selectable(false)
             .build();
         set_row_key(&row, &rec.id);
-        let outer = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(6)
-            .margin_top(10)
-            .margin_bottom(10)
-            .margin_start(14)
-            .margin_end(14)
-            .build();
+        let outer = vbox(6).margins(10, 14).build();
 
         let display_name = if rec.block_name.trim().is_empty() {
             rec.block_id.as_str()
@@ -462,11 +455,7 @@ impl SessionHistorySection {
         let (top, edit_btn) = build_row_header(rec, display_name);
         outer.append(&top);
 
-        let note_label = gtk::Label::builder()
-            .label(&rec.note)
-            .xalign(0.0)
-            .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
+        let note_label = wrap_label(&rec.note)
             .css_classes(["muted-text"])
             .visible(!rec.note.is_empty())
             .build();
@@ -546,18 +535,9 @@ fn build_row_header(rec: &SessionRecord, display_name: &str) -> (adw::WrapBox, g
         .child_spacing(8)
         .line_spacing(6)
         .build();
-    let info = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(2)
-        .hexpand(true)
-        .build();
+    let info = vbox(2).hexpand(true).build();
 
-    let title = gtk::Label::builder()
-        .label(display_name)
-        .xalign(0.0)
-        .wrap(true)
-        .wrap_mode(gtk::pango::WrapMode::WordChar)
-        .build();
+    let title = wrap_label(display_name).build();
     let time_str = format_session_time(rec.start_ts, rec.end_ts);
     let dur_str = format_session_focus(rec.focus_seconds);
     let meta_text = if rec.blocked_count > 0 {
@@ -568,15 +548,10 @@ fn build_row_header(rec: &SessionRecord, display_name: &str) -> (adw::WrapBox, g
     } else {
         format!("{time_str} · {dur_str}")
     };
-    let meta = gtk::Label::builder()
-        .label(&meta_text)
-        .xalign(0.0)
-        .wrap(true)
-        .wrap_mode(gtk::pango::WrapMode::WordChar)
+    let meta = wrap_label(&meta_text)
         .css_classes(["caption", "muted-text"])
         .build();
-    info.append(&title);
-    info.append(&meta);
+    append!(info; title, meta);
     top.append(&info);
 
     let trigger_label = format_trigger_label(rec.trigger);
@@ -590,7 +565,7 @@ fn build_row_header(rec: &SessionRecord, display_name: &str) -> (adw::WrapBox, g
     let edit_btn = gtk::Button::builder()
         .icon_name("document-edit-symbolic")
         .tooltip_text(action_label)
-        .valign(gtk::Align::Center)
+        .valign(Align::Center)
         .css_classes(["flat"])
         .build();
     set_control_name(&edit_btn, "edit-note");
@@ -604,10 +579,9 @@ fn build_row_header(rec: &SessionRecord, display_name: &str) -> (adw::WrapBox, g
         .line_spacing(6)
         .align(1.0)
         .hexpand(true)
-        .valign(gtk::Align::Center)
+        .valign(Align::Center)
         .build();
-    actions.append(&pill);
-    actions.append(&edit_btn);
+    append!(actions; pill, edit_btn);
     top.append(&actions);
 
     (top, edit_btn)
@@ -639,9 +613,7 @@ fn build_note_editor(
         .css_classes(["suggested-action"])
         .build();
     let cancel_btn = gtk::Button::builder().label("Cancel").build();
-    editor_box.append(&entry);
-    editor_box.append(&save_btn);
-    editor_box.append(&cancel_btn);
+    append!(editor_box; entry, save_btn, cancel_btn);
 
     (editor_box, entry, save_btn, cancel_btn)
 }
@@ -687,11 +659,7 @@ impl NoteEditorController {
                         .borrow_mut()
                         .open_note_drafts
                         .remove(&ctrl.session_id);
-                    set_visible_with_fallback(
-                        &ctrl.editor_box,
-                        false,
-                        &[ctrl.edit_btn.upcast_ref()],
-                    );
+                    set_visible_with_fallback(&ctrl.editor_box, false, &widgets![ctrl.edit_btn]);
                 }
             }));
         self.entry
@@ -709,7 +677,7 @@ impl NoteEditorController {
                     .borrow_mut()
                     .open_note_drafts
                     .remove(&ctrl.session_id);
-                set_visible_with_fallback(&ctrl.editor_box, false, &[ctrl.edit_btn.upcast_ref()]);
+                set_visible_with_fallback(&ctrl.editor_box, false, &widgets![ctrl.edit_btn]);
                 ctrl.entry.set_text(&ctrl.current_note.borrow());
             }));
         self.save_btn
@@ -724,11 +692,7 @@ impl NoteEditorController {
         }
         let new_note = self.entry.text().trim().to_string();
         let focus_guard = AsyncFocusGuard::capture_any(
-            &[
-                self.entry.upcast_ref(),
-                self.save_btn.upcast_ref(),
-                self.cancel_btn.upcast_ref(),
-            ],
+            &widgets![self.entry, self.save_btn, self.cancel_btn],
             &self.entry,
         );
         self.saving.set(true);
@@ -773,11 +737,11 @@ impl NoteEditorController {
                     &self.edit_btn,
                     &format_note_button_a11y_label(&new_note, &self.display_name),
                 );
-                set_visible_with_fallback(&self.editor_box, false, &[self.edit_btn.upcast_ref()]);
+                set_visible_with_fallback(&self.editor_box, false, &widgets![self.edit_btn]);
                 focus_guard.restore_to(&self.edit_btn);
                 self.ctx.announce(
                     "Session note saved.",
-                    gtk::AccessibleAnnouncementPriority::Medium,
+                    AccessibleAnnouncementPriority::Medium,
                 );
             }
             Err(e) => {

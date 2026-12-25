@@ -3,6 +3,8 @@ pub mod hooks;
 pub mod ring;
 pub mod schedule;
 
+use gdk::{Key, ModifierType};
+use glib::Propagation;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -365,12 +367,12 @@ impl<T: Copy + PartialEq> CalloutState<T> {
 }
 
 /// Returns `true` for an unmodified Escape press (ignoring lock modifiers).
-pub fn is_unmodified_escape(key: gdk::Key, mods: gdk::ModifierType) -> bool {
-    let disallowed = gdk::ModifierType::SHIFT_MASK
-        | gdk::ModifierType::CONTROL_MASK
-        | gdk::ModifierType::ALT_MASK
-        | gdk::ModifierType::SUPER_MASK;
-    key == gdk::Key::Escape && !mods.intersects(disallowed)
+pub fn is_unmodified_escape(key: Key, mods: ModifierType) -> bool {
+    let disallowed = ModifierType::SHIFT_MASK
+        | ModifierType::CONTROL_MASK
+        | ModifierType::ALT_MASK
+        | ModifierType::SUPER_MASK;
+    key == Key::Escape && !mods.intersects(disallowed)
 }
 
 /// Attach a Capture-phase Escape handler on `widget`'s root window so hovered
@@ -402,37 +404,37 @@ pub fn connect_escape_dismiss<T: Copy + PartialEq + 'static>(
         let w_weak = w.downgrade();
         ctrl.connect_key_pressed(with!([callout], move |_, key, _, mods| {
             if !is_unmodified_escape(key, mods) {
-                return glib::Propagation::Proceed;
+                return Propagation::Proceed;
             }
             let Some(w) = w_weak.upgrade() else {
-                return glib::Propagation::Proceed;
+                return Propagation::Proceed;
             };
             if !w.is_mapped() || !w.is_visible() {
-                return glib::Propagation::Proceed;
+                return Propagation::Proceed;
             }
             if let Some(root) = w.root() {
                 if let Some(win) = root.downcast_ref::<adw::ApplicationWindow>()
                     && win.visible_dialog().is_some()
                 {
-                    return glib::Propagation::Proceed;
+                    return Propagation::Proceed;
                 }
                 if let Some(win) = root.downcast_ref::<adw::Window>()
                     && win.visible_dialog().is_some()
                 {
-                    return glib::Propagation::Proceed;
+                    return Propagation::Proceed;
                 }
                 if let Some(win) = root.downcast_ref::<gtk::Window>()
                     && let Some(focus) = gtk::prelude::GtkWindowExt::focus(win)
                     && focus.ancestor(gtk::Popover::static_type()).is_some()
                 {
-                    return glib::Propagation::Proceed;
+                    return Propagation::Proceed;
                 }
             }
             if callout.borrow_mut().dismiss() {
                 w.queue_draw();
-                glib::Propagation::Stop
+                Propagation::Stop
             } else {
-                glib::Propagation::Proceed
+                Propagation::Proceed
             }
         }));
         root_widget.add_controller(ctrl.clone());

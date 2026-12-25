@@ -13,7 +13,9 @@ use deepwork_core::{format_duration, format_time};
 use crate::a11y;
 use crate::announce::format_duration_announcement;
 use crate::dialogs::timers::DebounceTimer;
-use crate::dialogs::{DEBOUNCE, big_button, bind_spin_activate, dialog_shell_with_footer, vbox};
+use crate::dialogs::{
+    DEBOUNCE, big_button, bind_spin_activate, dialog_box, dialog_shell_with_footer,
+};
 use crate::util::{
     AsyncFocusGuard, FormError, MODE_DURATION, MODE_UNTIL, ModeSwitch, UntilPicker,
     UntilPickerConfig, present_dialog_with_focus,
@@ -503,7 +505,7 @@ fn connect_signals(ctrl: &Rc<SingleBlockDialog>, later_end_switch: &ModeSwitch) 
 pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     let extending = block.active;
     let title = if extending { "Add time" } else { "Start block" };
-    let content = vbox(18);
+    let content = dialog_box(18);
 
     let initial = initial_minutes.unwrap_or_else(|| {
         if extending {
@@ -533,8 +535,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     timer.append_to(&content, Some(later_picker.widget().upcast_ref()));
 
     let pomo = PomodoroSection::new(block, extending);
-    content.append(pomo.group());
-    content.append(&build_single_block_lock_group(block, extending));
+    append!(content; pomo.group(), build_single_block_lock_group(block, extending));
 
     let submit_error = FormError::unbound();
     let go = big_button(
@@ -546,12 +547,8 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
         "suggested-action",
     );
 
-    let dialog = dialog_shell_with_footer(
-        title,
-        460,
-        &content,
-        &[submit_error.widget().upcast_ref(), go.upcast_ref()],
-    );
+    let dialog =
+        dialog_shell_with_footer(title, 460, &content, &widgets![submit_error.widget(), go]);
     let debounce = DebounceTimer::new(&dialog, DEBOUNCE);
 
     let ctrl = Rc::new(SingleBlockDialog {

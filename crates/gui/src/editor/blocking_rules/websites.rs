@@ -6,7 +6,7 @@ use std::time::Duration;
 use adw::prelude::*;
 use deepwork_core::model::{WebsiteMode, is_path_or_wildcard_rule};
 use deepwork_core::protocol::{Capabilities, WebsiteAllowlistCoverage};
-use gtk::glib;
+use gtk::{AccessibleAnnouncementPriority, glib};
 
 use super::import::import_sites;
 use super::platform_label;
@@ -256,7 +256,7 @@ fn announce_domain_search_results(ed: &Editor, kind: DomainListKind) {
     }
     let msg = format_domain_search_announcement(matched, total, singular, plural_noun, filtering);
     ed.ctx
-        .announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
+        .announce(&msg, AccessibleAnnouncementPriority::Medium);
 }
 
 fn schedule_domain_announce(ed: &Rc<Editor>, kind: DomainListKind) {
@@ -509,10 +509,7 @@ fn restore_show_more_focus(ed: &Editor, kind: DomainListKind, first_new_index: i
         kind.listbox(ed),
         None,
         first_new_index,
-        &[
-            kind.add_entry(ed).upcast_ref(),
-            kind.search(ed).upcast_ref(),
-        ],
+        &widgets![kind.add_entry(ed), kind.search(ed)],
     );
 }
 
@@ -541,7 +538,7 @@ fn build_show_more_row(
         let shown = next_limit.min(matched);
         ed2.ctx.announce(
             &format_show_more_announcement(shown, matched, singular, plural_noun),
-            gtk::AccessibleAnnouncementPriority::Medium,
+            AccessibleAnnouncementPriority::Medium,
         );
         if had_focus {
             restore_show_more_focus(&ed2, kind, first_new_index);
@@ -566,7 +563,7 @@ fn confirm_remove_all_websites(ed: &Rc<Editor>) {
     d.set_default_response(Some("cancel"));
     d.set_close_response("cancel");
     let ed2 = ed.clone();
-    let fallbacks: [&gtk::Widget; 2] = [ed.add_site.upcast_ref(), ed.sites_search.upcast_ref()];
+    let fallbacks = widgets![ed.add_site, ed.sites_search];
     present_alert_dialog_with_focus(&d, &ed.ctx.window, &fallbacks, move |r| {
         if r == "remove" {
             ed2.draft.borrow_mut().clear_sites();
@@ -611,31 +608,27 @@ fn render_domain_list(ed: &Rc<Editor>, spec: DomainListRenderSpec) {
     let trimmed_query = query.trim().to_string();
     let add_entry = kind.add_entry(ed);
     let show_clear = matches!(kind, DomainListKind::Sites) && snapshot.total > 10 && spec.can_clear;
-    rebuild_listbox(
-        kind.listbox(ed),
-        &[search.upcast_ref(), add_entry.upcast_ref()],
-        |list_box| {
-            list_box.set_visible(snapshot.total > 0);
-            if snapshot.total > 0 && snapshot.filtering && snapshot.visible.is_empty() {
-                list_box.append(&build_empty_search_row(spec.empty_title, &trimmed_query));
-            }
-            for entry in snapshot.visible {
-                list_box.append(&build_domain_row(ed, kind, spec.remove_label_prefix, entry));
-            }
-            if snapshot.remaining > 0 {
-                list_box.append(&build_show_more_row(
-                    ed,
-                    kind,
-                    snapshot.remaining,
-                    snapshot.matched,
-                    spec.show_more_nouns,
-                ));
-            }
-            if show_clear {
-                list_box.append(&build_remove_all_row(ed));
-            }
-        },
-    );
+    rebuild_listbox(kind.listbox(ed), &widgets![search, add_entry], |list_box| {
+        list_box.set_visible(snapshot.total > 0);
+        if snapshot.total > 0 && snapshot.filtering && snapshot.visible.is_empty() {
+            list_box.append(&build_empty_search_row(spec.empty_title, &trimmed_query));
+        }
+        for entry in snapshot.visible {
+            list_box.append(&build_domain_row(ed, kind, spec.remove_label_prefix, entry));
+        }
+        if snapshot.remaining > 0 {
+            list_box.append(&build_show_more_row(
+                ed,
+                kind,
+                snapshot.remaining,
+                snapshot.matched,
+                spec.show_more_nouns,
+            ));
+        }
+        if show_clear {
+            list_box.append(&build_remove_all_row(ed));
+        }
+    });
     ed.refresh_usage_limit();
 }
 

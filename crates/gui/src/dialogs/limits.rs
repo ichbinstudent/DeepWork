@@ -1,11 +1,11 @@
 use adw::prelude::*;
 
-use super::{dialog_shell, vbox};
+use super::{dialog_box, dialog_shell};
 use crate::a11y;
 use crate::util::present_dialog_with_focus;
 
 fn build_blocking_limits_dialog() -> (adw::Dialog, gtk::ScrolledWindow) {
-    let content = vbox(12);
+    let content = dialog_box(12);
     content.append(&crate::pages::settings::limits_group(Some(
         "What can still get through",
     )));

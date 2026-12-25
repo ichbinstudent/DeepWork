@@ -1,5 +1,6 @@
 //! Curated one-click starter block templates for empty Focus and Blocks pages.
 
+use gtk::Align;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -10,7 +11,7 @@ use deepwork_core::protocol::Capabilities;
 
 use crate::a11y;
 use crate::editor;
-use crate::util::{AsyncFocusGuard, dot, plural, text_button};
+use crate::util::{AsyncFocusGuard, dot, hbox, plural, start_label, text_button, vbox};
 use crate::window::Ctx;
 
 /// A curated starter block backed by built-in filter list IDs.
@@ -117,23 +118,13 @@ fn starter_card(
     caps: &Capabilities,
     fallbacks: &Rc<RefCell<Vec<gtk::Widget>>>,
 ) -> gtk::Box {
-    let card = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(8)
-        .hexpand(true)
-        .build();
+    let card = vbox(8).hexpand(true).build();
     card.add_css_class("starter-card");
 
-    let header = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(10)
-        .valign(gtk::Align::Center)
-        .build();
+    let header = hbox(10).valign(Align::Center).build();
     header.append(&dot(template.color));
 
-    let title = gtk::Label::builder()
-        .label(template.name)
-        .xalign(0.0)
+    let title = start_label(template.name)
         .wrap(true)
         .hexpand(true)
         .css_classes(["heading"])
@@ -143,22 +134,18 @@ fn starter_card(
 
     a11y::label_container(&card, gtk::AccessibleRole::Group, &title);
 
-    let desc = gtk::Label::builder()
-        .label(template.description)
-        .xalign(0.0)
+    let desc = start_label(template.description)
         .wrap(true)
         .max_width_chars(36)
         .css_classes(["muted-text"])
         .build();
     card.append(&desc);
 
-    let summary = gtk::Label::builder()
-        .label(template.summary(caps))
-        .xalign(0.0)
+    let summary = start_label(template.summary(caps))
         .wrap(true)
         .max_width_chars(36)
         .vexpand(true)
-        .valign(gtk::Align::Start)
+        .valign(Align::Start)
         .css_classes(["caption", "muted-text"])
         .build();
     card.append(&summary);
@@ -201,8 +188,7 @@ fn starter_card(
         editor::open_draft(&ctx, template.to_block_config());
     }));
 
-    actions.append(&add_btn);
-    actions.append(&customize_btn);
+    append!(actions; add_btn, customize_btn);
     card.append(&actions);
 
     card

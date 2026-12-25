@@ -1,3 +1,4 @@
+use gdk::{Key, ModifierType};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -196,11 +197,7 @@ fn until_picker_calendar_navigation_stays_open_and_confirms_via_done_enter_or_es
         // 2. Modified Ctrl+Return must NOT dismiss the popover.
         let handled = picker.calendar_key_ctrl.emit_by_name::<bool>(
             "key-pressed",
-            &[
-                &gdk::Key::Return.into_glib(),
-                &0u32,
-                &gdk::ModifierType::CONTROL_MASK,
-            ],
+            &[&Key::Return.into_glib(), &0u32, &ModifierType::CONTROL_MASK],
         );
         pump_events();
         assert!(!handled, "Ctrl+Return should not be handled as confirm");
@@ -209,11 +206,7 @@ fn until_picker_calendar_navigation_stays_open_and_confirms_via_done_enter_or_es
         // 3. Unmodified Return confirms, closes popover, and restores focus to date_button.
         let handled = picker.calendar_key_ctrl.emit_by_name::<bool>(
             "key-pressed",
-            &[
-                &gdk::Key::Return.into_glib(),
-                &0u32,
-                &gdk::ModifierType::empty(),
-            ],
+            &[&Key::Return.into_glib(), &0u32, &ModifierType::empty()],
         );
         pump_events();
         assert!(handled, "unmodified Return should be handled");
@@ -226,11 +219,7 @@ fn until_picker_calendar_navigation_stays_open_and_confirms_via_done_enter_or_es
         assert!(picker.popover.is_visible());
         let handled = picker.calendar_key_ctrl.emit_by_name::<bool>(
             "key-pressed",
-            &[
-                &gdk::Key::KP_Enter.into_glib(),
-                &0u32,
-                &gdk::ModifierType::empty(),
-            ],
+            &[&Key::KP_Enter.into_glib(), &0u32, &ModifierType::empty()],
         );
         pump_events();
         assert!(handled, "unmodified KP_Enter should be handled");

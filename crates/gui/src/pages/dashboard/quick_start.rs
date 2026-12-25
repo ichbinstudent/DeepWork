@@ -136,12 +136,7 @@ impl QuickStartController {
                                 .unwrap_or_default();
                             ctx2.toast(&format!("“{name}” is on until {until}"));
                         }
-                        let fallbacks: [&gtk::Widget; 4] = [
-                            running_list.upcast_ref(),
-                            others_list.upcast_ref(),
-                            create_btn.upcast_ref(),
-                            new_btn.upcast_ref(),
-                        ];
+                        let fallbacks = widgets![running_list, others_list, create_btn, new_btn];
                         focus_guard.restore_or_fallback(&fallbacks);
                     },
                 );

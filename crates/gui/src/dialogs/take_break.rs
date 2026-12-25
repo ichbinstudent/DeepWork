@@ -8,7 +8,7 @@ use deepwork_core::model::LockKind;
 use deepwork_core::protocol::{BlockStatus, ErrorCode, ExitCooldownAction};
 
 use super::confirm::{CooldownDialogSpec, confirm_action_with_cooldown};
-use super::{big_button, bind_spin_activate, dialog_shell, explain, vbox};
+use super::{big_button, bind_spin_activate, dialog_box, dialog_shell, explain};
 use crate::util::{AsyncFocusGuard, FormError, present_dialog_with_focus};
 use crate::window::Ctx;
 
@@ -33,7 +33,7 @@ pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
             "You've used today's break allowance for this block. It resets tomorrow.",
         );
     }
-    let content = vbox(14);
+    let content = dialog_box(14);
     let availability = if block.config.lock == LockKind::Hardcore {
         "Websites and apps it blocks are available during the break, while Hardcore VPN tunnel blocking stays active."
     } else {

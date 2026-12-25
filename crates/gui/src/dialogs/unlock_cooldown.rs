@@ -1,3 +1,4 @@
+use gtk::{AccessibleAnnouncementPriority, Align, Justification};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -10,7 +11,7 @@ use super::exit_cooldown::format_grace_remaining;
 use super::timed::{MIN_EXPIRY_WARNING_SECONDS, timed_status_region};
 use super::timers::attach_periodic_timer;
 use super::unlock::UnlockSubmit;
-use super::{big_button, dialog_shell, vbox};
+use super::{big_button, dialog_box, dialog_shell};
 use crate::util::{
     AsyncFocusGuard, FormError, log_and_format_client_error, present_dialog_with_focus,
     set_visible_with_fallback,
@@ -51,7 +52,7 @@ pub(crate) struct UnlockCooldownView {
     pub(crate) show_extend: bool,
     pub(crate) show_cancel: bool,
     pub(crate) announcement: Option<String>,
-    pub(crate) priority: gtk::AccessibleAnnouncementPriority,
+    pub(crate) priority: AccessibleAnnouncementPriority,
 }
 
 pub(crate) fn unlock_cooldown_status_box() -> gtk::Box {
@@ -101,7 +102,7 @@ pub(crate) fn describe_unlock_cooldown(
                     show_extend,
                     show_cancel: true,
                     announcement: Some(announcement),
-                    priority: gtk::AccessibleAnnouncementPriority::High,
+                    priority: AccessibleAnnouncementPriority::High,
                 }
             } else {
                 let announcement = if show_extend {
@@ -124,7 +125,7 @@ pub(crate) fn describe_unlock_cooldown(
                     show_extend,
                     show_cancel: true,
                     announcement: Some(announcement),
-                    priority: gtk::AccessibleAnnouncementPriority::Medium,
+                    priority: AccessibleAnnouncementPriority::Medium,
                 }
             }
         }
@@ -150,7 +151,7 @@ pub(crate) fn describe_unlock_cooldown(
                 announcement: Some(format!(
                     "Cooldown started for “{name}”. Ready to unlock at {ready_at}."
                 )),
-                priority: gtk::AccessibleAnnouncementPriority::Medium,
+                priority: AccessibleAnnouncementPriority::Medium,
             }
         }
         CooldownPhase::Idle if saw_claim_window => UnlockCooldownView {
@@ -172,7 +173,7 @@ pub(crate) fn describe_unlock_cooldown(
             announcement: Some(format!(
                 "Unlock claim window expired for “{name}”. Start a new cooldown to unlock."
             )),
-            priority: gtk::AccessibleAnnouncementPriority::High,
+            priority: AccessibleAnnouncementPriority::High,
         },
         CooldownPhase::Idle => {
             let wait_note = if block.active {
@@ -197,7 +198,7 @@ pub(crate) fn describe_unlock_cooldown(
                 show_extend: false,
                 show_cancel: false,
                 announcement: None,
-                priority: gtk::AccessibleAnnouncementPriority::Medium,
+                priority: AccessibleAnnouncementPriority::Medium,
             }
         }
     }
@@ -279,21 +280,21 @@ impl CooldownDialogController {
             set_visible_with_fallback(
                 &self.primary_btn,
                 false,
-                &[self.cancel_btn.upcast_ref(), self.extend_btn.upcast_ref()],
+                &widgets![self.cancel_btn, self.extend_btn],
             );
         }
         if !view.show_extend {
             set_visible_with_fallback(
                 &self.extend_btn,
                 false,
-                &[self.primary_btn.upcast_ref(), self.cancel_btn.upcast_ref()],
+                &widgets![self.primary_btn, self.cancel_btn],
             );
         }
         if !view.show_cancel {
             set_visible_with_fallback(
                 &self.cancel_btn,
                 false,
-                &[self.primary_btn.upcast_ref(), self.extend_btn.upcast_ref()],
+                &widgets![self.primary_btn, self.extend_btn],
             );
         }
 
@@ -404,7 +405,7 @@ impl CooldownDialogController {
                         );
                         ctrl.ctx.announce(
                             "Unlock claim window extended by 5 minutes",
-                            gtk::AccessibleAnnouncementPriority::Medium,
+                            AccessibleAnnouncementPriority::Medium,
                         );
                         ctrl.refresh();
                     }
@@ -498,27 +499,25 @@ pub(super) fn unlock_cooldown(
     scope: UnlockScope,
     then: Rc<dyn Fn()>,
 ) {
-    let content = vbox(14);
+    let content = dialog_box(14);
     let status_label = gtk::Label::builder()
         .wrap(true)
-        .justify(gtk::Justification::Center)
+        .justify(Justification::Center)
         .build();
     let timer_label = gtk::Label::builder()
         .css_classes(["duration-big", "numeric"])
         .wrap(true)
-        .justify(gtk::Justification::Center)
-        .halign(gtk::Align::Center)
+        .justify(Justification::Center)
+        .halign(Align::Center)
         .build();
     let detail_label = gtk::Label::builder()
         .css_classes(["muted-text"])
         .wrap(true)
-        .justify(gtk::Justification::Center)
-        .halign(gtk::Align::Center)
+        .justify(Justification::Center)
+        .halign(Align::Center)
         .build();
     let status_box = unlock_cooldown_status_box();
-    status_box.append(&status_label);
-    status_box.append(&timer_label);
-    status_box.append(&detail_label);
+    append!(status_box; status_label, timer_label, detail_label);
 
     let primary_btn = big_button("Start Cooldown", "destructive-action");
     let extend_btn = big_button("Extend 5 min", "flat");
@@ -526,11 +525,7 @@ pub(super) fn unlock_cooldown(
     let cancel_btn = big_button("Cancel Cooldown", "flat");
     let error = FormError::new(&primary_btn);
 
-    content.append(&status_box);
-    content.append(error.widget());
-    content.append(&primary_btn);
-    content.append(&extend_btn);
-    content.append(&cancel_btn);
+    append!(content; status_box, error.widget(), primary_btn, extend_btn, cancel_btn);
 
     let dialog = dialog_shell(scope.cooldown_dialog_title(), 460, &content);
 

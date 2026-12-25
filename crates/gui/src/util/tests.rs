@@ -1,7 +1,7 @@
 use super::row_key;
 use adw::prelude::*;
-use gtk::gdk;
 use gtk::glib::translate::{FromGlibPtrFull, IntoGlib, ToGlibPtr};
+use gtk::{AccessibleRole, gdk};
 use std::sync::{LazyLock, mpsc};
 
 /// Finds widgets below a widget, or the widget itself. What has to be there is
@@ -243,7 +243,7 @@ pub(crate) fn assert_controls_exposed(root: &gtk::Widget) {
             || (!part_of_field
                 && matches!(
                     accessible.accessible_role(),
-                    gtk::AccessibleRole::Presentation | gtk::AccessibleRole::None
+                    AccessibleRole::Presentation | AccessibleRole::None
                 ));
         assert!(
             !(hidden && widget.is_focusable()),

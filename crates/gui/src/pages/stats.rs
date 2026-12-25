@@ -12,7 +12,7 @@ use deepwork_core::model::{
 use deepwork_core::protocol::{DayStats, FREEZE_SESSION_BLOCK_ID, SessionRecord, Stats, Status};
 
 use crate::apps;
-use crate::util::{AsyncFocusGuard, focus_total, icon_button_labeled, plural};
+use crate::util::{AsyncFocusGuard, focus_total, icon_button_labeled, plural, vbox};
 use crate::widgets::chart::Bar;
 use crate::window::Ctx;
 
@@ -592,7 +592,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     header.pack_end(&refresh);
     header.pack_end(&export);
 
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 24);
+    let content = vbox(24).build();
 
     let filter_bar = FilterBarSection::new(ctx, deepwork_core::now());
     let summary_tiles = SummaryTilesSection::new(ctx);
@@ -600,12 +600,10 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let top_blocked = TopBlockedSection::new();
     let history_section = SessionHistorySection::new(ctx);
 
-    content.append(filter_bar.widget());
-    content.append(summary_tiles.widget());
-    content.append(focus_chart.widget());
-    content.append(top_blocked.websites_widget());
-    content.append(top_blocked.apps_widget());
-    content.append(history_section.widget());
+    append!(
+        content; filter_bar.widget(), summary_tiles.widget(), focus_chart.widget(),
+            top_blocked.websites_widget(), top_blocked.apps_widget(), history_section.widget()
+    );
 
     let installed: Rc<RefCell<Vec<apps::AppEntry>>> = Rc::default();
     let last_render_key: Rc<RefCell<Option<StatsRenderKey>>> = Rc::default();

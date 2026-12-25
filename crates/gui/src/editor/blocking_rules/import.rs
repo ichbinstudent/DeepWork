@@ -48,7 +48,7 @@ fn finish_import_guard(ed: &Editor, cancellable: &gio::Cancellable, focus_guard:
     ed.importing.set(false);
     ed.import_sites
         .set_sensitive(ed.draft.borrow().can_add_sites());
-    focus_guard.restore_or_fallback(&[ed.add_site.upcast_ref(), ed.sites_search.upcast_ref()]);
+    focus_guard.restore_or_fallback(&widgets![ed.add_site, ed.sites_search]);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

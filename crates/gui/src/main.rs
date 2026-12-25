@@ -8,7 +8,7 @@
 extern crate deepwork_core;
 
 #[macro_use]
-mod with;
+mod macros;
 
 mod a11y;
 mod announce;

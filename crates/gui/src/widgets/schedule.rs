@@ -4,13 +4,15 @@
 //! rectangle; starting on a filled cell erases instead. Arrow keys move the
 //! cell cursor, Space or Enter toggles a slot, and Shift+Arrow extends a range.
 
+use gdk::{Key, ModifierType};
+use glib::Propagation;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use deepwork_core::model::{minute_of_week, normalize_schedule};
 use deepwork_core::{DAY_NAMES, describe_schedule};
 use gtk::prelude::*;
-use gtk::{gdk, glib};
+use gtk::{PolicyType, gdk, glib};
 
 use crate::a11y;
 use crate::theme::{
@@ -1293,9 +1295,9 @@ impl KeyboardContext {
         }
     }
 
-    fn handle_home_end(&self, keyval: gdk::Key) {
+    fn handle_home_end(&self, keyval: Key) {
         let prev = self.cursor.get();
-        let col = if keyval == gdk::Key::Home {
+        let col = if keyval == Key::Home {
             0
         } else {
             SLOTS_PER_DAY - 1
@@ -1322,36 +1324,36 @@ impl KeyboardContext {
         }
     }
 
-    fn handle_key_pressed(&self, keyval: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
+    fn handle_key_pressed(&self, keyval: Key, state: ModifierType) -> Propagation {
         if is_unmodified_escape(keyval, state) {
             if self.callout.borrow_mut().dismiss() {
                 self.area.queue_draw();
-                return glib::Propagation::Stop;
+                return Propagation::Stop;
             }
-            return glib::Propagation::Proceed;
+            return Propagation::Proceed;
         }
-        let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+        let shift = state.contains(ModifierType::SHIFT_MASK);
         let arrow = match keyval {
-            gdk::Key::Up => Some((-1isize, 0isize)),
-            gdk::Key::Down => Some((1, 0)),
-            gdk::Key::Left => Some((0, -1)),
-            gdk::Key::Right => Some((0, 1)),
+            Key::Up => Some((-1isize, 0isize)),
+            Key::Down => Some((1, 0)),
+            Key::Left => Some((0, -1)),
+            Key::Right => Some((0, 1)),
             _ => None,
         };
         if let Some((dr, dc)) = arrow {
             self.handle_arrow(dr, dc, shift);
-            return glib::Propagation::Stop;
+            return Propagation::Stop;
         }
         match keyval {
-            gdk::Key::Home | gdk::Key::End => {
+            Key::Home | Key::End => {
                 self.handle_home_end(keyval);
-                glib::Propagation::Stop
+                Propagation::Stop
             }
-            gdk::Key::space | gdk::Key::Return | gdk::Key::KP_Enter => {
+            Key::space | Key::Return | Key::KP_Enter => {
                 self.toggle_current_slot();
-                glib::Propagation::Stop
+                Propagation::Stop
             }
-            _ => glib::Propagation::Proceed,
+            _ => Propagation::Proceed,
         }
     }
 }
@@ -1369,8 +1371,8 @@ impl ScheduleGrid {
             .build();
         let widget = gtk::ScrolledWindow::builder()
             .child(&area)
-            .hscrollbar_policy(gtk::PolicyType::Automatic)
-            .vscrollbar_policy(gtk::PolicyType::Never)
+            .hscrollbar_policy(PolicyType::Automatic)
+            .vscrollbar_policy(PolicyType::Never)
             .propagate_natural_height(true)
             .hexpand(true)
             .build();

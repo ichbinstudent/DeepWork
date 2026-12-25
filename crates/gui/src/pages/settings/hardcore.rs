@@ -1,5 +1,6 @@
 //! "Hardcore mode" status and open-session warnings section.
 
+use gtk::AccessibleAnnouncementPriority;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -69,14 +70,14 @@ impl HardcoreSection {
                 "hardcore_state",
                 &format!("active:{hc_until}:{}", status.net.tunnels_blocked),
                 Some(&format!("Hardcore mode active. {hc_subtitle}")),
-                gtk::AccessibleAnnouncementPriority::Medium,
+                AccessibleAnnouncementPriority::Medium,
             );
         } else {
             ctx.announce_change(
                 "hardcore_state",
                 "inactive",
                 Some("Hardcore mode ended."),
-                gtk::AccessibleAnnouncementPriority::Medium,
+                AccessibleAnnouncementPriority::Medium,
             );
         }
         if self.prev_warnings.borrow().as_deref() != Some(hc.warnings.as_slice()) {
@@ -104,7 +105,7 @@ impl HardcoreSection {
                 "hardcore_warnings",
                 &state,
                 Some(&msg),
-                gtk::AccessibleAnnouncementPriority::High,
+                AccessibleAnnouncementPriority::High,
             );
         } else {
             ctx.record_announcement_state("hardcore_warnings", "");

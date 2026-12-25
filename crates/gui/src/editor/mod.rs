@@ -6,11 +6,11 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::model::{BlockConfig, least_used_color};
 use deepwork_core::protocol::BlockStatus;
-use gtk::{gio, glib};
+use gtk::{Align, gio, glib};
 
 use crate::apps::{self, AppEntry};
 use crate::prefs::{self, HookSet};
-use crate::util::{FormError, FormStatus, has_focus_within, wire_search_escape};
+use crate::util::{FormError, FormStatus, has_focus_within, vbox, wire_search_escape};
 use crate::window::{Ctx, EditorReturnTarget, EditorTarget};
 
 mod banner;
@@ -152,7 +152,7 @@ impl Editor {
             password.set_text(&p.password);
         }
         let import_sites = gtk::Button::builder()
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .child(
                 &adw::ButtonContent::builder()
                     .label("Import…")
@@ -242,7 +242,7 @@ impl Editor {
             app_error,
             window_title_error,
             choose_app: gtk::Button::builder()
-                .valign(gtk::Align::Center)
+                .valign(Align::Center)
                 .child(
                     &adw::ButtonContent::builder()
                         .label("Choose apps")
@@ -251,7 +251,7 @@ impl Editor {
                 )
                 .build(),
             add_lists: gtk::Button::builder()
-                .valign(gtk::Align::Center)
+                .valign(Align::Center)
                 .child(
                     &adw::ButtonContent::builder()
                         .label("Add lists")
@@ -570,7 +570,7 @@ fn open_inner(ctx: &Rc<Ctx>, req: OpenRequest<'_>) {
         }
     }
 
-    let page_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let page_box = vbox(0).build();
     page_box.append(&build_locked_banner(&ed, existing, &cfg, locked));
     let prefs = adw::PreferencesPage::new();
     prefs.set_vexpand(true);

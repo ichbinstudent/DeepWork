@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::client::ClientError;
-use gtk::glib;
+use gtk::{AccessibleAnnouncementPriority, Align, glib};
 
 use crate::a11y;
 use crate::announce::{Announcer, announce_widget};
@@ -22,7 +22,9 @@ use crate::dialogs;
 use crate::platform::tray_menu::needs_confirmation;
 use crate::prefs;
 use crate::store::Store;
-use crate::util::{icon_button_labeled, set_control_name, text_button_labeled};
+use crate::util::{
+    hbox, icon_button_labeled, set_control_name, start_label, text_button_labeled, vbox,
+};
 
 pub use state::{
     MiniTimerBreakControl, MiniTimerPhase, MiniTimerState, MiniTimerStopControl,
@@ -89,17 +91,15 @@ impl MiniTimer {
         // Compact draggable titlebar with dot + title + phase pill on the left,
         // and Restore + Close buttons on the right.
         let dot = gtk::Box::builder()
-            .valign(gtk::Align::Center)
-            .halign(gtk::Align::Center)
+            .valign(Align::Center)
+            .halign(Align::Center)
             .accessible_role(gtk::AccessibleRole::Presentation)
             .visible(false)
             .build();
         dot.add_css_class("dot");
         a11y::hide_from_screen_reader(&dot);
 
-        let title_label = gtk::Label::builder()
-            .label("DeepWork")
-            .xalign(0.0)
+        let title_label = start_label("DeepWork")
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .tooltip_text("DeepWork")
             .build();
@@ -107,7 +107,7 @@ impl MiniTimer {
         a11y::set_label(&title_label, "DeepWork");
 
         let overflow_badge = gtk::Label::builder()
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .visible(false)
             .build();
         overflow_badge.add_css_class("pill-label");
@@ -116,28 +116,21 @@ impl MiniTimer {
 
         let phase_pill = gtk::Label::builder()
             .label("Idle")
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .build();
         phase_pill.add_css_class("pill-label");
         phase_pill.add_css_class("mini-timer-pill");
 
-        let title_group = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(6)
-            .valign(gtk::Align::Center)
-            .build();
-        title_group.append(&dot);
-        title_group.append(&title_label);
-        title_group.append(&overflow_badge);
+        let title_group = hbox(6).valign(Align::Center).build();
+        append!(title_group; dot, title_label, overflow_badge);
 
         let title_box = adw::WrapBox::builder()
             .child_spacing(6)
             .line_spacing(4)
             .hexpand(true)
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .build();
-        title_box.append(&title_group);
-        title_box.append(&phase_pill);
+        append!(title_box; title_group, phase_pill);
 
         let restore_btn = icon_button_labeled(
             "view-fullscreen-symbolic",
@@ -145,7 +138,7 @@ impl MiniTimer {
             "Restore main window",
         );
         restore_btn.add_css_class("mini-timer-icon-btn");
-        restore_btn.set_valign(gtk::Align::Center);
+        restore_btn.set_valign(Align::Center);
         set_control_name(&restore_btn, "mini-timer-restore");
 
         let close_btn = icon_button_labeled(
@@ -154,31 +147,25 @@ impl MiniTimer {
             "Hide mini-timer",
         );
         close_btn.add_css_class("mini-timer-icon-btn");
-        close_btn.set_valign(gtk::Align::Center);
+        close_btn.set_valign(Align::Center);
         set_control_name(&close_btn, "mini-timer-close");
 
-        let header_row = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(4)
+        let header_row = hbox(4)
             .margin_top(6)
             .margin_bottom(2)
             .margin_start(12)
             .margin_end(6)
             .build();
         header_row.add_css_class("mini-timer-header");
-        header_row.append(&title_box);
-        header_row.append(&restore_btn);
-        header_row.append(&close_btn);
+        append!(header_row; title_box, restore_btn, close_btn);
 
         let header = gtk::WindowHandle::new();
         header.set_child(Some(&header_row));
 
         // Compact body: live countdown on the left, quick session controls on the right.
-        let countdown_label = gtk::Label::builder()
-            .label("Ready")
-            .xalign(0.0)
+        let countdown_label = start_label("Ready")
             .hexpand(true)
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .build();
         countdown_label.add_css_class("mini-timer-clock");
         countdown_label.add_css_class("numeric");
@@ -188,7 +175,7 @@ impl MiniTimer {
         );
 
         let countdown_status = a11y::status_region(0, "Timer status");
-        countdown_status.set_valign(gtk::Align::Center);
+        countdown_status.set_valign(Align::Center);
         countdown_status.append(&countdown_label);
 
         let break_btn = icon_button_labeled("dw-coffee-symbolic", "Take a break", "Take a break");
@@ -213,11 +200,9 @@ impl MiniTimer {
             .line_spacing(4)
             .align(1.0)
             .hexpand(true)
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .build();
-        controls.append(&break_btn);
-        controls.append(&add_time_btn);
-        controls.append(&stop_btn);
+        append!(controls; break_btn, add_time_btn, stop_btn);
 
         let body = adw::WrapBox::builder()
             .child_spacing(8)
@@ -227,15 +212,10 @@ impl MiniTimer {
             .margin_start(12)
             .margin_end(8)
             .build();
-        body.append(&countdown_status);
-        body.append(&controls);
+        append!(body; countdown_status, controls);
 
-        let root = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(0)
-            .build();
-        root.append(&header);
-        root.append(&body);
+        let root = vbox(0).build();
+        append!(root; header, body);
         window.set_content(Some(&root));
 
         let initial_state =
@@ -509,9 +489,9 @@ impl MiniTimer {
             announce_initial,
         ) {
             let priority = if announcement.urgent {
-                gtk::AccessibleAnnouncementPriority::High
+                AccessibleAnnouncementPriority::High
             } else {
-                gtk::AccessibleAnnouncementPriority::Medium
+                AccessibleAnnouncementPriority::Medium
             };
             announce_widget(&self.window, &announcement.message, priority);
         }

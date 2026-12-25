@@ -1,5 +1,6 @@
 //! Search bar, empty-search state, and `win.focus-search` wiring for the Focus page.
 
+use gtk::{AccessibleRole, Align};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -9,7 +10,8 @@ use deepwork_core::protocol::BlockStatus;
 use crate::a11y;
 use crate::announce::{Announcer, announce_widget};
 use crate::util::{
-    focus_listbox, has_focus_within, set_control_name, set_visible_with_fallback, text_button,
+    Margins, focus_listbox, has_focus_within, set_control_name, set_visible_with_fallback,
+    text_button,
 };
 use crate::window::Ctx;
 
@@ -65,7 +67,7 @@ impl SearchController {
         let search_btn = gtk::ToggleButton::builder()
             .icon_name("system-search-symbolic")
             .tooltip_text("Search blocks (Ctrl+F)")
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .visible(false)
             .build();
         search_btn.add_css_class("flat");
@@ -98,17 +100,14 @@ impl SearchController {
         let search_empty = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(8)
-            .halign(gtk::Align::Center)
-            .margin_top(24)
-            .margin_bottom(24)
-            .margin_start(16)
-            .margin_end(16)
+            .halign(Align::Center)
+            .margins(24, 16)
             .visible(false)
-            .accessible_role(gtk::AccessibleRole::Status)
+            .accessible_role(AccessibleRole::Status)
             .build();
         let empty_icon = gtk::Image::builder()
             .icon_name("edit-find-symbolic")
-            .accessible_role(gtk::AccessibleRole::Presentation)
+            .accessible_role(AccessibleRole::Presentation)
             .pixel_size(32)
             .build();
         empty_icon.add_css_class("dimmed");
@@ -123,13 +122,10 @@ impl SearchController {
             .css_classes(["muted-text"])
             .build();
         let clear_search_btn = text_button("Clear search", &["pill"]);
-        clear_search_btn.set_halign(gtk::Align::Center);
+        clear_search_btn.set_halign(Align::Center);
         clear_search_btn.set_margin_top(6);
         set_control_name(&clear_search_btn, "clear-search");
-        search_empty.append(&empty_icon);
-        search_empty.append(&empty_title);
-        search_empty.append(&search_empty_desc);
-        search_empty.append(&clear_search_btn);
+        append!(search_empty; empty_icon, empty_title, search_empty_desc, clear_search_btn);
 
         Self {
             search_btn,
@@ -239,12 +235,8 @@ impl SearchController {
                         search.search_entry.set_text("");
                     }
                     if focus_in_search {
-                        let fallbacks: [&gtk::Widget; 4] = [
-                            running_list.upcast_ref(),
-                            search.search_btn.upcast_ref(),
-                            create_btn.upcast_ref(),
-                            new_btn.upcast_ref(),
-                        ];
+                        let fallbacks =
+                            widgets![running_list, search.search_btn, create_btn, new_btn];
                         focus_listbox(&others_list, None, 0, &fallbacks);
                     }
                 }
@@ -270,12 +262,7 @@ impl SearchController {
             move |_| {
                 search.search_entry.set_text("");
                 search.search_bar.set_search_mode(false);
-                let fallbacks: [&gtk::Widget; 4] = [
-                    running_list.upcast_ref(),
-                    search.search_btn.upcast_ref(),
-                    create_btn.upcast_ref(),
-                    new_btn.upcast_ref(),
-                ];
+                let fallbacks = widgets![running_list, search.search_btn, create_btn, new_btn];
                 focus_listbox(&others_list, None, 0, &fallbacks);
             }
         ));

@@ -13,6 +13,7 @@ use deepwork_core::model::{
 use deepwork_core::protocol::{
     ErrorCode, FreezeBlockGuard, FreezeBlockGuardReason, FreezeGuardStatus, Status,
 };
+use gtk::{AccessibleAnnouncementPriority, AccessibleRole, Align};
 
 #[test]
 fn freeze_presets_pass_validation() {
@@ -336,8 +337,8 @@ fn hero_section_marks_icon_decorative_and_exposes_level_one_heading() {
             .expect("hero icon child");
         assert_eq!(icon.icon_name().as_deref(), Some("dw-snowflake-symbolic"));
         assert_eq!(icon.pixel_size(), 64);
-        assert_eq!(icon.halign(), gtk::Align::Center);
-        assert_eq!(icon.accessible_role(), gtk::AccessibleRole::Presentation);
+        assert_eq!(icon.halign(), Align::Center);
+        assert_eq!(icon.accessible_role(), AccessibleRole::Presentation);
 
         let title = icon
             .next_sibling()
@@ -345,8 +346,8 @@ fn hero_section_marks_icon_decorative_and_exposes_level_one_heading() {
             .expect("hero title child");
         assert_eq!(title.label().as_str(), "Freeze");
         assert!(title.has_css_class("title-1"));
-        assert_eq!(title.halign(), gtk::Align::Center);
-        assert_eq!(title.accessible_role(), gtk::AccessibleRole::Heading);
+        assert_eq!(title.halign(), Align::Center);
+        assert_eq!(title.accessible_role(), AccessibleRole::Heading);
         crate::util::tests::assert_accessible_level(&title, 1);
     });
 }
@@ -358,7 +359,7 @@ fn schedule_cooldown_banner_exposes_status_role_and_deduplicates_announcements()
         let section = super::schedule::ScheduleSection::new(&ctx);
         assert_eq!(
             section.cooldown_box.accessible_role(),
-            gtk::AccessibleRole::Status
+            AccessibleRole::Status
         );
 
         let page = adw::PreferencesPage::new();
@@ -385,10 +386,7 @@ fn schedule_cooldown_banner_exposes_status_role_and_deduplicates_announcements()
             shown[0].widget,
             section.cooldown_box.clone().upcast::<gtk::Widget>()
         );
-        assert_eq!(
-            shown[0].priority,
-            gtk::AccessibleAnnouncementPriority::Medium
-        );
+        assert_eq!(shown[0].priority, AccessibleAnnouncementPriority::Medium);
 
         // Subsequent 1-second tick does not re-announce while still active.
         let tick = crate::announce::capture_announcements(|| {
@@ -402,10 +400,7 @@ fn schedule_cooldown_banner_exposes_status_role_and_deduplicates_announcements()
         });
         assert!(!section.cooldown_box.is_visible());
         assert_eq!(expired.len(), 1);
-        assert_eq!(
-            expired[0].priority,
-            gtk::AccessibleAnnouncementPriority::Medium
-        );
+        assert_eq!(expired[0].priority, AccessibleAnnouncementPriority::Medium);
         assert!(expired[0].message.contains("cooldown ended"));
 
         // Direct cooldown refusal message via show_cooldown_or_error also announces once.
@@ -422,10 +417,7 @@ fn schedule_cooldown_banner_exposes_status_role_and_deduplicates_announcements()
             via_err[0].message,
             "Wait 30 seconds before changing the freeze schedule."
         );
-        assert_eq!(
-            via_err[0].priority,
-            gtk::AccessibleAnnouncementPriority::Medium
-        );
+        assert_eq!(via_err[0].priority, AccessibleAnnouncementPriority::Medium);
 
         ctx.window.close();
         pump_events();
@@ -437,10 +429,7 @@ fn schedule_section_surfaces_guard_notice_disables_skip_and_shows_restore() {
     run_on_gtk_thread(|| {
         let ctx = crate::window::tests::test_ctx([]);
         let section = super::schedule::ScheduleSection::new(&ctx);
-        assert_eq!(
-            section.guard_box.accessible_role(),
-            gtk::AccessibleRole::Status
-        );
+        assert_eq!(section.guard_box.accessible_role(), AccessibleRole::Status);
 
         let now = (deepwork_core::now() / 60.0).floor() * 60.0;
         let m = minute_of_week_in(now, &system_zone()).floor() as u32;

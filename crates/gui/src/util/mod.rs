@@ -27,10 +27,11 @@ pub use lists::{
 };
 pub use until::{MODE_CHOICES, MODE_DURATION, MODE_UNTIL, UntilPicker, UntilPickerConfig};
 pub use widgets::{
-    ModeSwitch, WrapToggleGroup, WrappingActionRow, action_button_row, color_rgba,
-    decorative_gicon, decorative_icon, decorative_image, decorative_lock_icon, dot, icon_button,
-    icon_button_labeled, ignore_wheel, number_row, pass_on_vertical_scroll, pill,
-    remove_window_shadow, text_button, text_button_labeled, text_px, wire_search_escape,
+    Margins, ModeSwitch, WrapToggleGroup, WrappingActionRow, action_button_row, color_rgba,
+    decorative_gicon, decorative_icon, decorative_image, decorative_lock_icon, dot, hbox,
+    icon_button, icon_button_labeled, ignore_wheel, number_row, pass_on_vertical_scroll, pill,
+    remove_window_shadow, start_label, text_button, text_button_labeled, text_px, vbox,
+    wire_search_escape, wrap_label,
 };
 
 /// Groups of the current user that give root-equivalent access (e.g.

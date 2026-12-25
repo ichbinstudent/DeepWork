@@ -1,3 +1,4 @@
+use gtk::{AccessibleAnnouncementPriority, Justification};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -8,7 +9,7 @@ use deepwork_core::protocol::BlockStatus;
 
 use super::timed::{MIN_EXPIRY_WARNING_SECONDS, timed_status_region};
 use super::timers::attach_periodic_timer;
-use super::{dialog_shell, vbox};
+use super::{dialog_box, dialog_shell};
 use crate::a11y;
 use crate::util::{
     AsyncFocusGuard, FormError, present_dialog_with_focus, set_sensitive_with_fallback,
@@ -41,7 +42,7 @@ pub(crate) struct UndoGraceView {
     pub(crate) detail: String,
     pub(crate) can_undo: bool,
     pub(crate) announcement: Option<String>,
-    pub(crate) priority: gtk::AccessibleAnnouncementPriority,
+    pub(crate) priority: AccessibleAnnouncementPriority,
 }
 
 pub(crate) fn describe_undo_grace(
@@ -67,7 +68,7 @@ pub(crate) fn describe_undo_grace(
                 detail,
                 can_undo: true,
                 announcement: Some(format!("Undo grace period expires in {secs_text}.")),
-                priority: gtk::AccessibleAnnouncementPriority::High,
+                priority: AccessibleAnnouncementPriority::High,
             }
         } else {
             UndoGraceView {
@@ -78,7 +79,7 @@ pub(crate) fn describe_undo_grace(
                 announcement: Some(format!(
                     "Undo grace period active. {secs_text} remaining to undo."
                 )),
-                priority: gtk::AccessibleAnnouncementPriority::Medium,
+                priority: AccessibleAnnouncementPriority::Medium,
             }
         }
     } else {
@@ -89,7 +90,7 @@ pub(crate) fn describe_undo_grace(
                 .to_string(),
             can_undo: false,
             announcement: Some("Undo grace period ended. This block is now locked.".to_string()),
-            priority: gtk::AccessibleAnnouncementPriority::High,
+            priority: AccessibleAnnouncementPriority::High,
         }
     }
 }
@@ -99,7 +100,7 @@ pub(crate) fn describe_undo_grace(
 pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
     let id = block.id.clone();
     let name = block.config.name.clone();
-    let content = vbox(18);
+    let content = dialog_box(18);
 
     let heading = a11y::heading_label(&format!("Undo “{name}”?"), 2, "title-4");
     heading.set_wrap(true);
@@ -115,23 +116,22 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
     let desc = gtk::Label::builder()
         .label(description)
         .wrap(true)
-        .justify(gtk::Justification::Center)
+        .justify(Justification::Center)
         .build();
     content.append(&desc);
 
     let countdown = gtk::Label::builder()
         .wrap(true)
-        .justify(gtk::Justification::Center)
+        .justify(Justification::Center)
         .css_classes(["duration-big", "numeric"])
         .build();
     let detail = gtk::Label::builder()
         .wrap(true)
-        .justify(gtk::Justification::Center)
+        .justify(Justification::Center)
         .css_classes(["muted-text"])
         .build();
     let timer_box = timed_status_region(4, "Undo grace status");
-    timer_box.append(&countdown);
-    timer_box.append(&detail);
+    append!(timer_box; countdown, detail);
     content.append(&timer_box);
 
     let error = FormError::unbound();
@@ -150,8 +150,7 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
     let undo = gtk::Button::builder().label("Undo Start").build();
     undo.add_css_class("pill");
     undo.add_css_class("destructive-action");
-    buttons.append(&keep);
-    buttons.append(&undo);
+    append!(buttons; keep, undo);
     content.append(&buttons);
 
     let dialog = dialog_shell("Undo block start", 420, &content);
@@ -181,11 +180,7 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
             let view = describe_undo_grace(b.undo_grace_until, now, b.config.lock);
             countdown.set_label(&view.countdown);
             detail.set_label(&view.detail);
-            set_sensitive_with_fallback(
-                &undo,
-                view.can_undo && !in_flight.get(),
-                &[keep.upcast_ref()],
-            );
+            set_sensitive_with_fallback(&undo, view.can_undo && !in_flight.get(), &widgets![keep]);
             ctx.announce_change(
                 UNDO_GRACE_ANNOUNCE_KEY,
                 view.phase.state_key(),
@@ -258,7 +253,7 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
                         Err(e) => {
                             error2.set(&crate::util::log_and_format_client_error(&e));
                             refresh2();
-                            focus_guard.restore_or_fallback(&[keep2.upcast_ref()]);
+                            focus_guard.restore_or_fallback(&widgets![keep2]);
                         }
                     }
                 },

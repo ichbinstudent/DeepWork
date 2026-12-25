@@ -1,4 +1,5 @@
 use crate::util::tests::{Find, pump_events, run_on_gtk_thread};
+use crate::util::{hbox, vbox};
 use deepwork_core::model::{BlockConfig, LockKind};
 use deepwork_core::protocol::BlockStatus;
 
@@ -32,12 +33,10 @@ fn editor_save_alert_dialogs_restore_focus_on_cancel() {
 
         let save_btn = gtk::Button::with_label("Save");
         let back_btn = gtk::Button::with_label("Back");
-        let header_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        header_box.append(&back_btn);
-        header_box.append(&save_btn);
-        let root_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        root_box.append(&header_box);
-        root_box.append(&page);
+        let header_box = hbox(8).build();
+        append!(header_box; back_btn, save_btn);
+        let root_box = vbox(8).build();
+        append!(root_box; header_box, page);
 
         let nav_page = adw::NavigationPage::builder()
             .title("Focus")

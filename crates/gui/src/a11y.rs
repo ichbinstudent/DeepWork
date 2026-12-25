@@ -4,10 +4,11 @@ use std::f64::consts::PI;
 
 use adw::prelude::*;
 use gtk::accessible::{Property, Relation, State};
-use gtk::{cairo, gdk};
+use gtk::pango::WrapMode;
+use gtk::{AccessibleRole, Orientation, cairo, gdk};
 
 use crate::theme::{FOCUS_RING_ALPHA, FOCUS_RING_WIDTH};
-use crate::util::pill;
+use crate::util::{hbox, pill, vbox, wrap_label};
 use crate::widgets::{rounded_rect, set_source_alpha};
 
 /// Create a keyboard-focusable `gtk::DrawingArea` with the given accessible
@@ -16,7 +17,7 @@ use crate::widgets::{rounded_rect, set_source_alpha};
 ///
 /// In GTK4, `accessible-role` is construct-only, so custom Cairo widgets must
 /// assign their role at construction time.
-pub fn drawing_area(role: gtk::AccessibleRole) -> gtk::DrawingArea {
+pub fn drawing_area(role: AccessibleRole) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::builder()
         .accessible_role(role)
         .focusable(true)
@@ -133,12 +134,12 @@ pub fn hide_from_screen_reader(widget: &impl IsA<gtk::Accessible>) {
 pub fn heading_label(text: &str, level: i32, css_class: &str) -> gtk::Label {
     let label = gtk::Label::builder()
         .label(text)
-        .accessible_role(gtk::AccessibleRole::Heading)
+        .accessible_role(AccessibleRole::Heading)
         .build();
     if !css_class.is_empty() {
         label.add_css_class(css_class);
     }
-    label.update_property(&[gtk::accessible::Property::Level(level)]);
+    label.update_property(&[Property::Level(level)]);
     label
 }
 
@@ -194,51 +195,28 @@ pub fn set_stat_tile_subtitle(
 }
 
 fn stat_tile_impl(label: &str, subtitle: Option<&str>) -> (gtk::Box, gtk::Label) {
-    let container = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(4)
-        .accessible_role(gtk::AccessibleRole::Group)
-        .build();
+    let container = vbox(4).accessible_role(AccessibleRole::Group).build();
     container.add_css_class("stat-tile");
 
-    let label_widget = gtk::Label::builder()
-        .label(label)
-        .xalign(0.0)
-        .wrap(true)
-        .wrap_mode(gtk::pango::WrapMode::WordChar)
-        .css_classes(["stat-label"])
-        .build();
+    let label_widget = wrap_label(label).css_classes(["stat-label"]).build();
     let value = gtk::Label::builder()
         .xalign(0.0)
         .wrap(true)
-        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .wrap_mode(WrapMode::WordChar)
         .css_classes(["stat-value"])
         .build();
 
-    container.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
-        label_widget.upcast_ref()
-    ])]);
-    value.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
-        label_widget.upcast_ref()
-    ])]);
+    container.update_relation(&[Relation::LabelledBy(&[label_widget.upcast_ref()])]);
+    value.update_relation(&[Relation::LabelledBy(&[label_widget.upcast_ref()])]);
 
-    container.append(&label_widget);
-    container.append(&value);
+    append!(container; label_widget, value);
 
     if let Some(sub) = subtitle {
-        let sub_widget = gtk::Label::builder()
-            .label(sub)
-            .xalign(0.0)
-            .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
+        let sub_widget = wrap_label(sub)
             .css_classes(["caption", "muted-text"])
             .build();
-        container.update_relation(&[gtk::accessible::Relation::DescribedBy(&[
-            sub_widget.upcast_ref()
-        ])]);
-        value.update_relation(&[gtk::accessible::Relation::DescribedBy(&[
-            sub_widget.upcast_ref()
-        ])]);
+        container.update_relation(&[Relation::DescribedBy(&[sub_widget.upcast_ref()])]);
+        value.update_relation(&[Relation::DescribedBy(&[sub_widget.upcast_ref()])]);
         container.append(&sub_widget);
     }
 
@@ -249,19 +227,17 @@ fn stat_tile_impl(label: &str, subtitle: Option<&str>) -> (gtk::Box, gtk::Label)
 /// `AccessibleRelation::LabelledBy`.
 pub fn label_container(
     container: &impl IsA<gtk::Accessible>,
-    role: gtk::AccessibleRole,
+    role: AccessibleRole,
     heading: &impl IsA<gtk::Accessible>,
 ) {
     container.set_property("accessible-role", role);
-    container.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
-        heading.upcast_ref()
-    ])]);
+    container.update_relation(&[Relation::LabelledBy(&[heading.upcast_ref()])]);
 }
 
 /// Build a status pill with a descriptive accessible label (e.g. including units).
 pub fn labeled_pill(text: &str, class: &str, a11y_label: &str) -> gtk::Label {
     let label = pill(text, class);
-    label.update_property(&[gtk::accessible::Property::Label(a11y_label)]);
+    label.update_property(&[Property::Label(a11y_label)]);
     label
 }
 
@@ -269,21 +245,20 @@ pub fn labeled_pill(text: &str, class: &str, a11y_label: &str) -> gtk::Label {
 /// preserves its native `List` and `ListItem` semantics.
 pub fn navigation_landmark(child: &impl IsA<gtk::Widget>, label: &str) -> gtk::Box {
     let landmark = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .accessible_role(gtk::AccessibleRole::Navigation)
+        .orientation(Orientation::Vertical)
+        .accessible_role(AccessibleRole::Navigation)
         .build();
-    landmark.update_property(&[gtk::accessible::Property::Label(label)]);
+    landmark.update_property(&[Property::Label(label)]);
     landmark.append(child);
     landmark
 }
 
 /// Build a `Status` region container with the given `spacing` and accessible `label`.
 pub fn status_region(spacing: i32, label: &str) -> gtk::Box {
-    let region = gtk::Box::builder()
-        .spacing(spacing)
-        .accessible_role(gtk::AccessibleRole::Status)
+    let region = hbox(spacing)
+        .accessible_role(AccessibleRole::Status)
         .build();
-    region.update_property(&[gtk::accessible::Property::Label(label)]);
+    region.update_property(&[Property::Label(label)]);
     region
 }
 
@@ -292,7 +267,7 @@ pub fn radio_group(spacing: i32, labelled_by: &impl IsA<gtk::Widget>) -> adw::Wr
     let group = adw::WrapBox::builder()
         .child_spacing(spacing)
         .line_spacing(spacing)
-        .accessible_role(gtk::AccessibleRole::RadioGroup)
+        .accessible_role(AccessibleRole::RadioGroup)
         .build();
     set_labelled_by(
         group.upcast_ref::<gtk::Widget>(),
@@ -308,19 +283,17 @@ pub fn radio_toggle(child: &impl IsA<gtk::Widget>, label: &str) -> gtk::ToggleBu
     let button = gtk::ToggleButton::builder()
         .child(child)
         .tooltip_text(label)
-        .accessible_role(gtk::AccessibleRole::Radio)
+        .accessible_role(AccessibleRole::Radio)
         .build();
-    button.update_property(&[gtk::accessible::Property::Label(label)]);
-    button.update_state(&[gtk::accessible::State::Checked(
-        gtk::AccessibleTristate::False,
-    )]);
+    button.update_property(&[Property::Label(label)]);
+    button.update_state(&[State::Checked(gtk::AccessibleTristate::False)]);
     button.connect_toggled(|b| {
         let state = if b.is_active() {
             gtk::AccessibleTristate::True
         } else {
             gtk::AccessibleTristate::False
         };
-        b.update_state(&[gtk::accessible::State::Checked(state)]);
+        b.update_state(&[State::Checked(state)]);
     });
     button
 }

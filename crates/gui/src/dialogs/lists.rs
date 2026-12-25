@@ -10,15 +10,15 @@ use deepwork_core::lists::{
 };
 use deepwork_core::model::{CustomList, MAX_WEBSITES};
 use deepwork_core::protocol::{BlockStatus, ErrorCode, ExitCooldownAction};
-use gtk::glib;
+use gtk::{Align, SelectionMode, glib};
 
 use super::confirm::{CooldownDialogSpec, confirm_blocks_action_with_cooldown};
 use super::{dialog_shell, explain};
 use crate::a11y;
 use crate::util::{
-    AsyncFocusGuard, FormError, FormStatus, decorative_icon, glib_escape, icon_button_labeled,
-    plural, present_alert_dialog_with_focus, present_dialog_with_focus, rebuild_listbox,
-    set_control_name, set_row_key,
+    AsyncFocusGuard, FormError, FormStatus, decorative_icon, glib_escape, hbox,
+    icon_button_labeled, plural, present_alert_dialog_with_focus, present_dialog_with_focus,
+    rebuild_listbox, set_control_name, set_row_key, vbox,
 };
 use crate::window::Ctx;
 
@@ -242,14 +242,14 @@ pub fn custom_list_refresh_button(list_name: &str, refreshing: bool) -> gtk::But
         let spinner = adw::Spinner::builder()
             .width_request(16)
             .height_request(16)
-            .halign(gtk::Align::Center)
-            .valign(gtk::Align::Center)
+            .halign(Align::Center)
+            .valign(Align::Center)
             .build();
         let btn = gtk::Button::builder()
             .child(&spinner)
             .tooltip_text("Refreshing from URL…")
             .sensitive(false)
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .build();
         btn.add_css_class("flat");
         crate::a11y::set_label(&btn, &format!("Refreshing custom list {list_name}"));
@@ -770,7 +770,7 @@ pub fn edit_custom_list(
 
     let fetch_btn = gtk::Button::builder()
         .label("Fetch")
-        .valign(gtk::Align::Center)
+        .valign(Align::Center)
         .css_classes(["flat"])
         .build();
     url_entry.add_suffix(&fetch_btn);
@@ -792,25 +792,20 @@ pub fn edit_custom_list(
 
     let save_btn = gtk::Button::builder()
         .label(if is_new { "Create List" } else { "Save List" })
-        .halign(gtk::Align::End)
+        .halign(Align::End)
         .css_classes(["suggested-action", "pill"])
         .build();
 
-    let content = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(12)
+    let content = vbox(12)
         .margin_top(12)
         .margin_bottom(24)
         .margin_start(16)
         .margin_end(16)
         .build();
-    content.append(&meta_group);
-    content.append(feedback.fetch_status.widget());
-    content.append(&sites_heading);
-    content.append(&text_scroller);
-    content.append(feedback.websites_error.widget());
-    content.append(feedback.save_error.widget());
-    content.append(&save_btn);
+    append!(
+        content; meta_group, feedback.fetch_status.widget(), sites_heading, text_scroller,
+            feedback.websites_error.widget(), feedback.save_error.widget(), save_btn
+    );
 
     let dialog = dialog_shell(
         if is_new {
@@ -1034,7 +1029,7 @@ impl ListPickerState {
 
         let check = gtk::CheckButton::builder()
             .active(self.is_selected(&cl.id))
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .build();
         set_control_name(&check, "toggle");
         if is_fixed {
@@ -1147,7 +1142,7 @@ impl ListPickerState {
         row.add_prefix(&decorative_icon(list.icon));
         let check = gtk::CheckButton::builder()
             .active(self.is_selected(list.id))
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .build();
         if self.is_fixed(list.id) {
             check.set_sensitive(false);
@@ -1174,8 +1169,8 @@ pub fn choose_lists(
     on_change: impl Fn(Vec<String>) + 'static,
 ) {
     let custom_box = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .valign(gtk::Align::Start)
+        .selection_mode(SelectionMode::None)
+        .valign(Align::Start)
         .build();
     custom_box.add_css_class("boxed-list");
     a11y::set_label(&custom_box, "Custom lists");
@@ -1191,8 +1186,8 @@ pub fn choose_lists(
         .build();
 
     let builtin_list = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .valign(gtk::Align::Start)
+        .selection_mode(SelectionMode::None)
+        .valign(Align::Start)
         .build();
     builtin_list.add_css_class("boxed-list");
     a11y::set_label(&builtin_list, "Built-in lists");
@@ -1221,37 +1216,27 @@ pub fn choose_lists(
 
     let (custom_heading, builtin_heading) = build_choose_lists_headings();
 
-    let custom_header = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .build();
-    custom_header.append(&custom_heading);
-    custom_header.append(&new_custom_btn);
+    let custom_header = hbox(8).build();
+    append!(custom_header; custom_heading, new_custom_btn);
 
     for list in LISTS {
         builtin_list.append(&state.build_builtin_row(list));
     }
 
-    let content = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(12)
+    let content = vbox(12)
         .margin_top(6)
         .margin_bottom(24)
         .margin_start(12)
         .margin_end(12)
         .build();
-    content.append(
-        &gtk::Label::builder()
+    append!(
+        content; gtk::Label::builder()
             .label("Everything in a list is blocked along with the block's own websites and apps. Custom lists are shared across blocks and can be refreshed from an HTTPS URL.")
             .wrap(true)
             .xalign(0.0)
             .css_classes(["muted-text"])
-            .build(),
+            .build(), custom_header, custom_box, builtin_heading, builtin_list
     );
-    content.append(&custom_header);
-    content.append(&custom_box);
-    content.append(&builtin_heading);
-    content.append(&builtin_list);
 
     let clamp = adw::Clamp::builder().child(&content).build();
     let scroller = gtk::ScrolledWindow::builder()

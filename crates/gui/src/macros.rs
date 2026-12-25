@@ -8,3 +8,15 @@ macro_rules! with {
     (@clone $name:ident) => { $name.clone() };
     (@clone $name:ident $from:expr) => { $from.clone() };
 }
+
+/// `append!(parent; a, b)`: puts the widgets into `parent`, one after the other.
+macro_rules! append {
+    ($parent:expr; $($child:expr),+ $(,)?) => {
+        $($parent.append($child.upcast_ref::<gtk::Widget>());)+
+    };
+}
+
+/// `widgets![a, b]`: an array of references to widgets of any type.
+macro_rules! widgets {
+    ($($widget:expr),+ $(,)?) => { [$($widget.upcast_ref::<gtk::Widget>()),+] };
+}

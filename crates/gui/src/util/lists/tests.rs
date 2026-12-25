@@ -1,3 +1,4 @@
+use crate::util::vbox;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -24,7 +25,7 @@ fn focus_preservation_and_transitions_gtk() {
             .default_width(500)
             .default_height(400)
             .build();
-        let root_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        let root_box = vbox(12).build();
         let outside_btn = gtk::Button::with_label("Outside");
         let add_site = adw::EntryRow::builder().title("Add website").build();
         let entry_list = gtk::ListBox::new();
@@ -32,9 +33,7 @@ fn focus_preservation_and_transitions_gtk() {
         let list = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .build();
-        root_box.append(&outside_btn);
-        root_box.append(&entry_list);
-        root_box.append(&list);
+        append!(root_box; outside_btn, entry_list, list);
         win.set_content(Some(&root_box));
         win.present();
         pump_events();
@@ -43,9 +42,7 @@ fn focus_preservation_and_transitions_gtk() {
         let (r1, _rm1) = make_site_row("a.com");
         let (r2, rm2) = make_site_row("b.com");
         let (r3, _rm3) = make_site_row("c.com");
-        list.append(&r1);
-        list.append(&r2);
-        list.append(&r3);
+        append!(list; r1, r2, r3);
         pump_events();
 
         assert!(rm2.grab_focus());
@@ -53,7 +50,7 @@ fn focus_preservation_and_transitions_gtk() {
         assert!(has_focus_within(&list));
         assert!(!has_focus_within(&outside_btn));
 
-        rebuild_listbox(&list, &[add_site.upcast_ref()], |l| {
+        rebuild_listbox(&list, &widgets![add_site], |l| {
             for site in ["c.com", "a.com", "b.com"] {
                 let (row, _) = make_site_row(site);
                 l.append(&row);
@@ -71,7 +68,7 @@ fn focus_preservation_and_transitions_gtk() {
         assert!(focus_control(&r_mid, "remove")); // "a.com" at index 1
         pump_events();
 
-        rebuild_listbox(&list, &[add_site.upcast_ref()], |l| {
+        rebuild_listbox(&list, &widgets![add_site], |l| {
             for site in ["c.com", "b.com"] {
                 let (row, _) = make_site_row(site);
                 l.append(&row);
@@ -85,7 +82,7 @@ fn focus_preservation_and_transitions_gtk() {
         assert_eq!(row_key(&focused_row).as_deref(), Some("b.com"));
 
         // 3. Deleting the last row moves focus to the previous row's remove button.
-        rebuild_listbox(&list, &[add_site.upcast_ref()], |l| {
+        rebuild_listbox(&list, &widgets![add_site], |l| {
             let (row, _) = make_site_row("c.com");
             l.append(&row);
         });
@@ -97,7 +94,7 @@ fn focus_preservation_and_transitions_gtk() {
         assert_eq!(row_key(&focused_row).as_deref(), Some("c.com"));
 
         // 4. Deleting the final remaining row falls back to add_site EntryRow.
-        rebuild_listbox(&list, &[add_site.upcast_ref()], |l| {
+        rebuild_listbox(&list, &widgets![add_site], |l| {
             l.set_visible(false);
         });
         pump_events();
@@ -106,7 +103,7 @@ fn focus_preservation_and_transitions_gtk() {
         // 5. Rebuilding while focus is outside the list does NOT steal focus.
         assert!(outside_btn.grab_focus());
         pump_events();
-        rebuild_listbox(&list, &[add_site.upcast_ref()], |l| {
+        rebuild_listbox(&list, &widgets![add_site], |l| {
             l.set_visible(true);
             let (row, _) = make_site_row("x.com");
             l.append(&row);
@@ -115,7 +112,7 @@ fn focus_preservation_and_transitions_gtk() {
         assert!(has_focus_within(&outside_btn));
 
         // 6. Nested ExpanderRow focus is tracked by outer ExpanderRow key.
-        rebuild_listbox(&list, &[outside_btn.upcast_ref()], |l| {
+        rebuild_listbox(&list, &widgets![outside_btn], |l| {
             for id in ["social", "news"] {
                 let exp = adw::ExpanderRow::builder().title(id).build();
                 set_row_key(&exp, id);
@@ -131,7 +128,7 @@ fn focus_preservation_and_transitions_gtk() {
         let social_row = list.row_at_index(0).unwrap();
         assert!(focus_control(&social_row, "remove"));
         pump_events();
-        rebuild_listbox(&list, &[outside_btn.upcast_ref()], |l| {
+        rebuild_listbox(&list, &widgets![outside_btn], |l| {
             let exp = adw::ExpanderRow::builder().title("news").build();
             set_row_key(&exp, "news");
             let rm = icon_button("user-trash-symbolic", "Remove list");
@@ -167,11 +164,10 @@ fn focus_preservation_and_transitions_gtk() {
             }
         }
         bind_spin_activate(spin.upcast_ref(), &go);
-        let dbox = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        let dbox = vbox(12).build();
         let dgroup = adw::PreferencesGroup::new();
         dgroup.add(&spin);
-        dbox.append(&dgroup);
-        dbox.append(&go);
+        append!(dbox; dgroup, go);
         let tv = adw::ToolbarView::new();
         tv.add_top_bar(&adw::HeaderBar::new());
         tv.set_content(Some(&dbox));

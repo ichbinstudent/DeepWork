@@ -1,5 +1,6 @@
 //! Version mismatch, state recovery, and browser policy banners displayed above the main window content.
 
+use gtk::AccessibleAnnouncementPriority;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -96,7 +97,7 @@ fn default_recovery_reason(outcome: StateRecoveryOutcome) -> &'static str {
 pub(super) struct BrowserPolicyBanner {
     pub(super) title: String,
     pub(super) alert_state: String,
-    pub(super) priority: gtk::AccessibleAnnouncementPriority,
+    pub(super) priority: AccessibleAnnouncementPriority,
 }
 
 pub(super) fn browser_policy_banner(bp: &BrowserPolicyStatus) -> Option<BrowserPolicyBanner> {
@@ -111,7 +112,7 @@ pub(super) fn browser_policy_banner(bp: &BrowserPolicyStatus) -> Option<BrowserP
                     diagnostics."
                 .to_string(),
             alert_state: format!("browser_policy:error:{}", err.trim()),
-            priority: gtk::AccessibleAnnouncementPriority::High,
+            priority: AccessibleAnnouncementPriority::High,
         })
     } else if bp.firefox_skipped_non_admin {
         Some(BrowserPolicyBanner {
@@ -119,19 +120,19 @@ pub(super) fn browser_policy_banner(bp: &BrowserPolicyStatus) -> Option<BrowserP
                     non-administrators."
                 .to_string(),
             alert_state: "browser_policy:firefox_skipped_non_admin".to_string(),
-            priority: gtk::AccessibleAnnouncementPriority::High,
+            priority: AccessibleAnnouncementPriority::High,
         })
     } else if bp.firefox_restart_required {
         Some(BrowserPolicyBanner {
             title: "Restart Firefox to apply the updated website block.".to_string(),
             alert_state: "browser_policy:firefox_restart_required".to_string(),
-            priority: gtk::AccessibleAnnouncementPriority::High,
+            priority: AccessibleAnnouncementPriority::High,
         })
     } else if bp.firefox_restart_to_unblock {
         Some(BrowserPolicyBanner {
             title: "Restart Firefox to open the websites that were blocked.".to_string(),
             alert_state: "browser_policy:firefox_restart_to_unblock".to_string(),
-            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            priority: AccessibleAnnouncementPriority::Medium,
         })
     } else if has_truncation {
         Some(BrowserPolicyBanner {
@@ -143,7 +144,7 @@ pub(super) fn browser_policy_banner(bp: &BrowserPolicyStatus) -> Option<BrowserP
                 bp.firefox_blocked_truncated,
                 bp.firefox_allowed_truncated,
             ),
-            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            priority: AccessibleAnnouncementPriority::Medium,
         })
     } else if bp.firefox_exceptions_suppressed > 0 {
         Some(BrowserPolicyBanner {
@@ -152,7 +153,7 @@ pub(super) fn browser_policy_banner(bp: &BrowserPolicyStatus) -> Option<BrowserP
                 "browser_policy:firefox_exceptions_suppressed:{}",
                 bp.firefox_exceptions_suppressed,
             ),
-            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            priority: AccessibleAnnouncementPriority::Medium,
         })
     } else {
         None
@@ -228,7 +229,7 @@ impl ShellBanners {
                 "mismatch",
                 &format!("mismatch:{service_version}"),
                 Some(&banner.title),
-                gtk::AccessibleAnnouncementPriority::High,
+                AccessibleAnnouncementPriority::High,
             );
         } else {
             ctx.record_announcement_state("mismatch", "ok");
@@ -249,7 +250,7 @@ impl ShellBanners {
                 "state_recovery",
                 &banner.alert_state,
                 Some(&banner.title),
-                gtk::AccessibleAnnouncementPriority::High,
+                AccessibleAnnouncementPriority::High,
             );
         } else {
             ctx.record_announcement_state("state_recovery", "ok");

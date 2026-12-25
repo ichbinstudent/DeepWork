@@ -1,5 +1,7 @@
 //! Dismissible first-run protection readiness card on the Focus page.
 
+use gtk::Align;
+use gtk::pango::WrapMode;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -10,7 +12,7 @@ use crate::a11y;
 use crate::prefs;
 use crate::util::{
     decorative_icon, decorative_image, glib_escape, rebuild_listbox, set_row_key,
-    set_visible_with_fallback, text_button_labeled,
+    set_visible_with_fallback, text_button_labeled, vbox, wrap_label,
 };
 use crate::window::Ctx;
 
@@ -34,39 +36,25 @@ impl SetupReadinessCard {
         let dismissed = Rc::new(Cell::new(prefs::load_setup_checklist_dismissed()));
         let fallbacks: Rc<RefCell<Vec<gtk::Widget>>> = Rc::new(RefCell::new(Vec::new()));
 
-        let root = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(12)
-            .visible(false)
-            .build();
+        let root = vbox(12).visible(false).build();
 
         let title = a11y::heading_label("Protection readiness", 2, "heading");
         title.set_xalign(0.0);
         title.set_wrap(true);
-        title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        title.set_wrap_mode(WrapMode::WordChar);
 
-        let description = gtk::Label::builder()
-            .label("What DeepWork can protect on this computer.")
-            .xalign(0.0)
-            .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
+        let description = wrap_label("What DeepWork can protect on this computer.")
             .max_width_chars(46)
             .css_classes(["muted-text", "caption"])
             .build();
 
-        let text_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(4)
-            .valign(gtk::Align::Center)
-            .hexpand(true)
-            .build();
-        text_box.append(&title);
-        text_box.append(&description);
+        let text_box = vbox(4).valign(Align::Center).hexpand(true).build();
+        append!(text_box; title, description);
 
         let actions = adw::WrapBox::builder()
             .child_spacing(6)
             .line_spacing(6)
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .build();
 
         let open_settings_btn = text_button_labeled("Open Settings", &["flat"], "Open Settings");
@@ -87,15 +75,13 @@ impl SetupReadinessCard {
                 }
             });
         }
-        actions.append(&open_settings_btn);
-        actions.append(&dismiss_btn);
+        append!(actions; open_settings_btn, dismiss_btn);
 
         let header = adw::WrapBox::builder()
             .child_spacing(12)
             .line_spacing(6)
             .build();
-        header.append(&text_box);
-        header.append(&actions);
+        append!(header; text_box, actions);
         root.append(&header);
 
         a11y::label_container(&root, gtk::AccessibleRole::Group, &title);
@@ -190,26 +176,22 @@ impl SetupReadinessCard {
         set_visible_with_fallback(
             &self.https_row,
             state.show_https_filter_hint,
-            &[self.browser_row.upcast_ref()],
+            &widgets![self.browser_row],
         );
 
         if warnings_changed {
-            rebuild_listbox(
-                &self.warnings_list,
-                &[self.browser_row.upcast_ref()],
-                |list| {
-                    list.set_visible(!state.browser_warnings.is_empty());
-                    for (title, detail) in &state.browser_warnings {
-                        let row = adw::ActionRow::builder()
-                            .title(glib_escape(title))
-                            .subtitle(glib_escape(detail))
-                            .build();
-                        set_row_key(&row, title);
-                        row.add_prefix(&decorative_icon("dialog-warning-symbolic"));
-                        list.append(&row);
-                    }
-                },
-            );
+            rebuild_listbox(&self.warnings_list, &widgets![self.browser_row], |list| {
+                list.set_visible(!state.browser_warnings.is_empty());
+                for (title, detail) in &state.browser_warnings {
+                    let row = adw::ActionRow::builder()
+                        .title(glib_escape(title))
+                        .subtitle(glib_escape(detail))
+                        .build();
+                    set_row_key(&row, title);
+                    row.add_prefix(&decorative_icon("dialog-warning-symbolic"));
+                    list.append(&row);
+                }
+            });
         }
     }
 }

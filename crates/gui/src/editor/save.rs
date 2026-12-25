@@ -1,5 +1,7 @@
 //! Save, delete, and unsaved-changes discard flows for the block editor.
 
+use gdk::{Key, ModifierType};
+use glib::Propagation;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -64,7 +66,7 @@ pub(super) fn build_actions_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
         d.set_default_response(Some("cancel"));
         d.set_close_response("cancel");
         let (ed2, del_btn_cb) = (ed.clone(), del_btn.clone());
-        present_alert_dialog_with_focus(&d, &ed.ctx.window, &[del_btn.upcast_ref()], move |r| {
+        present_alert_dialog_with_focus(&d, &ed.ctx.window, &widgets![del_btn], move |r| {
             if r == "delete"
                 && let Some(id) = ed2.id.clone()
             {
@@ -218,7 +220,7 @@ fn wire_discard_guard(
             d.set_default_response(Some("keep"));
             d.set_close_response("keep");
             let (ed2, prefs, name_cb) = (ed.clone(), prefs.clone(), name.clone());
-            present_alert_dialog_with_focus(&d, &ed.ctx.window, &[name.upcast_ref()], move |r| {
+            present_alert_dialog_with_focus(&d, &ed.ctx.window, &widgets![name], move |r| {
                 ed2.discard_dialog_open.set(false);
                 if r == "discard" {
                     on_discard();
@@ -251,19 +253,17 @@ fn wire_discard_guard(
     {
         let key_ctrl = gtk::EventControllerKey::new();
         key_ctrl.connect_key_pressed(with!([request_pop], move |_, key, _, mods| {
-            let nav_mods = gdk::ModifierType::CONTROL_MASK
-                | gdk::ModifierType::ALT_MASK
-                | gdk::ModifierType::SUPER_MASK;
-            let is_escape = key == gdk::Key::Escape && !mods.intersects(nav_mods);
-            let is_alt_left = key == gdk::Key::Left
-                && mods.contains(gdk::ModifierType::ALT_MASK)
-                && !mods
-                    .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SUPER_MASK);
+            let nav_mods =
+                ModifierType::CONTROL_MASK | ModifierType::ALT_MASK | ModifierType::SUPER_MASK;
+            let is_escape = key == Key::Escape && !mods.intersects(nav_mods);
+            let is_alt_left = key == Key::Left
+                && mods.contains(ModifierType::ALT_MASK)
+                && !mods.intersects(ModifierType::CONTROL_MASK | ModifierType::SUPER_MASK);
             if is_escape || is_alt_left {
                 request_pop();
-                glib::Propagation::Stop
+                Propagation::Stop
             } else {
-                glib::Propagation::Proceed
+                Propagation::Proceed
             }
         }));
         page.add_controller(key_ctrl);
@@ -292,9 +292,9 @@ fn wire_save_shortcut(page: &adw::NavigationPage, save: &gtk::Button) {
     let action = gtk::CallbackAction::new(with!([save], move |_, _| {
         if save.is_sensitive() && save.is_mapped() {
             save.emit_clicked();
-            glib::Propagation::Stop
+            Propagation::Stop
         } else {
-            glib::Propagation::Proceed
+            Propagation::Proceed
         }
     }));
     shortcuts.add_shortcut(gtk::Shortcut::new(
@@ -476,7 +476,7 @@ fn confirm_protect_if_needed(req: SaveRequest) {
     let window = req.ed.ctx.window.clone();
     let fallback_btn = req.btn.clone();
     let pending = Cell::new(Some(req));
-    present_alert_dialog_with_focus(&d, &window, &[fallback_btn.upcast_ref()], move |resp| {
+    present_alert_dialog_with_focus(&d, &window, &widgets![fallback_btn], move |resp| {
         if resp == "confirm"
             && let Some(req) = pending.take()
         {

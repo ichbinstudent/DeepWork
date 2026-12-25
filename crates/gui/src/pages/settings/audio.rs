@@ -1,5 +1,7 @@
 //! "Sound & Ambience" preference section stored in per-user `settings.json`.
 
+use crate::util::hbox;
+use gtk::{Align, Orientation};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -42,7 +44,7 @@ impl AudioSection {
 
         let preview_btn = gtk::Button::builder()
             .label("Preview")
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .tooltip_text("Play the selected transition chime")
             .build();
         preview_btn.add_css_class("flat");
@@ -210,16 +212,12 @@ fn build_volume_row(
         .subtitle(subtitle)
         .build();
 
-    let controls = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .valign(gtk::Align::Center)
-        .build();
+    let controls = hbox(8).valign(Align::Center).build();
 
-    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 5.0);
+    let scale = gtk::Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 5.0);
     scale.set_draw_value(false);
     scale.set_width_request(150);
-    scale.set_valign(gtk::Align::Center);
+    scale.set_valign(Align::Center);
     scale.set_value(f64::from(initial_volume));
     crate::util::ignore_wheel(&scale);
     a11y::set_label(&scale, title);
@@ -235,8 +233,7 @@ fn build_volume_row(
         .build();
     a11y::hide_from_screen_reader(&pct_label);
 
-    controls.append(&scale);
-    controls.append(&pct_label);
+    append!(controls; scale, pct_label);
     row.add_suffix(&controls);
     row.set_activatable_widget(Some(&scale));
 

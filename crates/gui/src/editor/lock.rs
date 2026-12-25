@@ -1,5 +1,7 @@
 //! Lock type and protection-date controls for the block editor.
 
+use gdk::{Key, ModifierType};
+use glib::Propagation;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -10,11 +12,13 @@ use deepwork_core::model::{
     MIN_RANDOM_LENGTH,
 };
 use deepwork_core::protocol::Capabilities;
-use gtk::{gdk, glib};
+use gtk::{Align, gdk, glib};
 
 use super::{Editor, group};
 use crate::a11y;
-use crate::util::{FormError, decorative_icon, present_alert_dialog_with_focus, text_button};
+use crate::util::{
+    FormError, decorative_icon, hbox, present_alert_dialog_with_focus, text_button, vbox,
+};
 
 /// Returns true when saving should prompt for Hardcore confirmation.
 pub(crate) fn needs_hardcore_confirm(lock: LockKind, original_lock: LockKind) -> bool {
@@ -114,30 +118,20 @@ impl ProtectUntilPopover {
         let clear = text_button("Turn Off", &["flat"]);
         clear.set_sensitive(!locked);
         clear.set_hexpand(true);
-        clear.set_halign(gtk::Align::Start);
+        clear.set_halign(Align::Start);
         let apply = text_button("Apply", &["suggested-action"]);
-        apply.set_halign(gtk::Align::End);
-        let actions = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(6)
-            .build();
-        actions.append(&clear);
-        actions.append(&apply);
-        let pop_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(6)
-            .build();
-        pop_box.append(&cal);
-        pop_box.append(&cal_status);
-        pop_box.append(protect_error.widget());
-        pop_box.append(&actions);
+        apply.set_halign(Align::End);
+        let actions = hbox(6).build();
+        append!(actions; clear, apply);
+        let pop_box = vbox(6).build();
+        append!(pop_box; cal, cal_status, protect_error.widget(), actions);
         let pop = gtk::Popover::builder().child(&pop_box).build();
         pop.set_default_widget(Some(&apply));
         let date_btn = gtk::MenuButton::builder()
             .icon_name("dw-calendar-symbolic")
             .tooltip_text("Choose protect-until date")
             .popover(&pop)
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .build();
         a11y::set_label(&date_btn, "Choose protect-until date");
         date_btn.add_css_class("flat");
@@ -242,16 +236,13 @@ impl ProtectUntilPopover {
         {
             let key_ctrl = gtk::EventControllerKey::new();
             key_ctrl.connect_key_pressed(with!([h = self], move |_, key, _, mods| {
-                let blocked_mods = gdk::ModifierType::CONTROL_MASK
-                    | gdk::ModifierType::ALT_MASK
-                    | gdk::ModifierType::SUPER_MASK;
-                if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
-                    && !mods.intersects(blocked_mods)
-                {
+                let blocked_mods =
+                    ModifierType::CONTROL_MASK | ModifierType::ALT_MASK | ModifierType::SUPER_MASK;
+                if matches!(key, Key::Return | Key::KP_Enter) && !mods.intersects(blocked_mods) {
                     h.commit();
-                    glib::Propagation::Stop
+                    Propagation::Stop
                 } else {
-                    glib::Propagation::Proceed
+                    Propagation::Proceed
                 }
             }));
             self.cal.add_controller(key_ctrl);

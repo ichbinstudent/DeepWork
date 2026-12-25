@@ -30,10 +30,10 @@ pub(in crate::editor) fn render_url_patterns(ed: &Rc<Editor>) {
 
     rebuild_listbox(
         &ed.url_patterns,
-        &[
-            ed.add_url_pattern.upcast_ref(),
-            ed.add_url_pattern_exception.upcast_ref(),
-            ed.add_site.upcast_ref(),
+        &widgets![
+            ed.add_url_pattern,
+            ed.add_url_pattern_exception,
+            ed.add_site
         ],
         |patterns_box| {
             patterns_box.set_visible(!patterns.is_empty());
@@ -64,10 +64,10 @@ pub(in crate::editor) fn render_url_patterns(ed: &Rc<Editor>) {
 
     rebuild_listbox(
         &ed.url_pattern_exceptions,
-        &[
-            ed.add_url_pattern_exception.upcast_ref(),
-            ed.add_url_pattern.upcast_ref(),
-            ed.add_site.upcast_ref(),
+        &widgets![
+            ed.add_url_pattern_exception,
+            ed.add_url_pattern,
+            ed.add_site
         ],
         |exc_box| {
             exc_box.set_visible(!exceptions.is_empty());

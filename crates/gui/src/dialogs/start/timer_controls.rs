@@ -1,19 +1,21 @@
 //! Shared duration and target-time ("Until") controls for start dialogs.
 
+use gtk::{AccessibleAnnouncementPriority, Justification, Orientation};
 use std::cell::Cell;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use deepwork_core::format_duration;
-use deepwork_core::format_time;
 use deepwork_core::model::MAX_SESSION_MINUTES;
 use deepwork_core::until::{default_until_target, target_to_minutes};
+use deepwork_core::{format_duration, format_time};
 
 use crate::a11y;
 use crate::announce::format_duration_announcement;
 use crate::dialogs::bind_spin_activate;
 use crate::dialogs::timers::DebounceTimer;
-use crate::util::{FormError, MODE_DURATION, MODE_UNTIL, ModeSwitch, UntilPicker, WrapToggleGroup};
+use crate::util::{
+    FormError, MODE_DURATION, MODE_UNTIL, ModeSwitch, UntilPicker, WrapToggleGroup, vbox,
+};
 use crate::window::Ctx;
 
 pub(super) const PRESETS: &[(u32, &str)] = &[
@@ -64,18 +66,17 @@ impl TimerControls {
         let big = gtk::Label::builder()
             .css_classes(["duration-big"])
             .wrap(true)
-            .justify(gtk::Justification::Center)
+            .justify(Justification::Center)
             .build();
         let ends = gtk::Label::builder()
             .css_classes(["muted-text"])
             .wrap(true)
-            .justify(gtk::Justification::Center)
+            .justify(Justification::Center)
             .build();
         let big_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
+            .orientation(Orientation::Vertical)
             .build();
-        big_box.append(&big);
-        big_box.append(&ends);
+        append!(big_box; big, ends);
 
         let toggles = WrapToggleGroup::new(PRESETS);
         a11y::set_label(
@@ -91,12 +92,8 @@ impl TimerControls {
         group.add(&hours);
         group.add(&minutes);
         let duration_error = FormError::new(&group);
-        let duration_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(8)
-            .build();
-        duration_box.append(&group);
-        duration_box.append(duration_error.widget());
+        let duration_box = vbox(8).build();
+        append!(duration_box; group, duration_error.widget());
 
         let init_target = default_until_target(init_now, initial, min_end);
         let until = UntilPicker::new("Target date", None, init_now, init_target);
@@ -119,14 +116,11 @@ impl TimerControls {
     }
 
     pub(super) fn append_to(&self, content: &gtk::Box, after_preview: Option<&gtk::Widget>) {
-        content.append(&self.mode_switch.widget);
-        content.append(&self.big_box);
+        append!(content; self.mode_switch.widget, self.big_box);
         if let Some(extra) = after_preview {
             content.append(extra);
         }
-        content.append(&self.toggles.widget);
-        content.append(&self.duration_box);
-        content.append(self.until.widget());
+        append!(content; self.toggles.widget, self.duration_box, self.until.widget());
     }
 
     pub(super) fn bind_activate(&self, go: &gtk::Button) {
@@ -283,7 +277,7 @@ impl TimerControls {
                 if opts.announce {
                     let msg = format_duration_announcement(&duration, &ends_text);
                     debounce.schedule(with!([ctx], move || {
-                        ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
+                        ctx.announce(&msg, AccessibleAnnouncementPriority::Medium);
                     }));
                 }
                 true
@@ -306,7 +300,7 @@ impl TimerControls {
                         let msg =
                             format_duration_announcement(&dur_text, &format!("until {until_text}"));
                         debounce.schedule(with!([ctx], move || {
-                            ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
+                            ctx.announce(&msg, AccessibleAnnouncementPriority::Medium);
                         }));
                     }
                     true
