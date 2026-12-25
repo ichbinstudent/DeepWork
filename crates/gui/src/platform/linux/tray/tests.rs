@@ -54,7 +54,7 @@ fn a_countdown_only_changes_labels() {
     };
     let before = Menu::build(items(0.0));
     let after = before.rebuilt(items(120.0));
-    let changes = after.changes_since(&before).expect("same items");
+    let changes = after.changes_since(&before).unwrap();
     assert!(!changes.is_empty());
     for (id, props) in &changes {
         assert_eq!(
@@ -108,10 +108,8 @@ fn timer_is_offered_where_the_desktop_can_show_it() {
 
 #[test]
 fn xml_declares_icon_accessible_desc() {
-    let node = gio::DBusNodeInfo::for_xml(XML).expect("valid D-Bus XML");
-    let iface = node
-        .lookup_interface(ITEM_IFACE)
-        .expect("StatusNotifierItem interface");
+    let node = gio::DBusNodeInfo::for_xml(XML).unwrap();
+    let iface = node.lookup_interface(ITEM_IFACE).unwrap();
     assert!(iface.lookup_property("IconAccessibleDesc").is_some());
     assert!(XML.contains(r#"<property name="IconAccessibleDesc" type="s" access="read"/>"#));
 }
@@ -206,7 +204,7 @@ fn menu_props_includes_lock_label_and_icon() {
         .iter()
         .find(|(_, item, _)| item.label.contains("(Locked)"))
         .map(|(id, _, _)| *id)
-        .expect("locked active submenu");
+        .unwrap();
     let active_props = m.props(locked_active_id);
     assert_eq!(
         active_props
@@ -226,7 +224,7 @@ fn menu_props_includes_lock_label_and_icon() {
         .iter()
         .find(|(_, item, _)| item.label.contains("(Lock: Random text)"))
         .map(|(id, _, _)| *id)
-        .expect("locked idle submenu");
+        .unwrap();
     let idle_props = m.props(locked_idle_id);
     assert_eq!(
         idle_props.get("icon-name").and_then(|v| v.get::<String>()),

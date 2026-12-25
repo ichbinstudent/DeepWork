@@ -4,56 +4,17 @@ use crate::protocol::{BlockStatus, BrowserEntry, BrowserPolicyStatus, NetStatus}
 
 #[test]
 fn format_diagnostics_includes_system_and_browser_status_and_excludes_blocks() {
-    let caps = Capabilities {
-        os: "Windows".into(),
-        websites: true,
-        browser_policies: true,
-        chromium_policies: true,
-        firefox_policies: true,
-        ..Default::default()
-    };
-    let status = Status {
-        version: "0.3.1".into(),
-        blocks: vec![BlockStatus {
-            id: "blk-secret".into(),
-            config: BlockConfig {
-                name: "My Private Therapy Block".into(),
-                websites: vec!["secret-diary.example".into()],
-                ..Default::default()
-            },
-            has_password: true,
-            active: true,
-            enforcing: true,
-            ..Default::default()
-        }],
-        net: NetStatus {
-            firewall_available: false,
-            ..Default::default()
-        },
-        browser_policies: BrowserPolicyStatus {
-            browsers: vec![
-                BrowserEntry {
-                    name: "Chrome".into(),
-                    state: BrowserEnforcementState::Enforcing,
-                },
-                BrowserEntry {
-                    name: "Firefox".into(),
-                    state: BrowserEnforcementState::RestartRequired,
-                },
-            ],
-            firefox_skipped_non_admin: false,
-            firefox_restart_required: true,
-            firefox_restart_to_unblock: false,
-            chromium_blocked_truncated: 42,
-            chromium_allowed_truncated: 0,
-            firefox_blocked_truncated: 42,
-            firefox_allowed_truncated: 0,
-            firefox_exceptions_suppressed: 1,
-            error: Some("registry write failed".into()),
-        },
+    let caps = make!(
+        Capabilities, os: "Windows", websites: true, browser_policies: true,
+        chromium_policies: true, firefox_policies: true,
+    );
+    let status = make!(
+        Status, version: "0.3.1",
+        blocks: [make!( BlockStatus, id: "blk-secret", config: make!( BlockConfig, name: "My Private Therapy Block", websites: ["secret-diary.example"], ), has_password: true, active: true, enforcing: true, )],
+        net: NetStatus {firewall_available: false, ..Default::default() },
+        browser_policies: BrowserPolicyStatus { browsers: vec![ BrowserEntry { name: "Chrome".into(), state: BrowserEnforcementState::Enforcing, }, BrowserEntry { name: "Firefox".into(), state: BrowserEnforcementState::RestartRequired, }, ], firefox_skipped_non_admin: false, firefox_restart_required: true, firefox_restart_to_unblock: false, chromium_blocked_truncated: 42, chromium_allowed_truncated: 0, firefox_blocked_truncated: 42, firefox_allowed_truncated: 0, firefox_exceptions_suppressed: 1, error: Some("registry write failed".into()), },
         capabilities: caps.clone(),
-        ..Default::default()
-    };
+    );
 
     let report = format_diagnostics(Some(&status), &caps, None, "0.3.1");
     assert!(report.contains("OS: Windows"));

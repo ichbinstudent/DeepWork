@@ -16,6 +16,7 @@ mod website_blocking;
 #[cfg(test)]
 mod tests;
 
+use crate::util::vbox;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -69,23 +70,21 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
 
     let hooks = HooksSection::new(ctx);
 
-    let general_box = gtk::Box::new(gtk::Orientation::Vertical, 24);
-    general_box.append(notifications.widget());
-    general_box.append(audio.widget());
-    general_box.append(activity.widget());
-    general_box.append(shortcuts.widget());
+    let general_box = vbox(24).build();
+    append!(
+        general_box; notifications.widget(), audio.widget(), activity.widget(), shortcuts.widget()
+    );
 
-    let protection_box = gtk::Box::new(gtk::Orientation::Vertical, 24);
-    protection_box.append(hardcore.widget());
-    protection_box.append(website_blocking.widget());
-    protection_box.append(browser_protection.widget());
-    protection_box.append(block_page.widget());
+    let protection_box = vbox(24).build();
+    append!(
+        protection_box; hardcore.widget(), website_blocking.widget(), browser_protection.widget(),
+            block_page.widget()
+    );
 
-    let backup_help_box = gtk::Box::new(gtk::Orientation::Vertical, 24);
-    backup_help_box.append(&sections::backup_group(ctx));
-    backup_help_box.append(&sections::help_group(ctx));
+    let backup_help_box = vbox(24).build();
+    append!(backup_help_box; sections::backup_group(ctx), sections::help_group(ctx));
 
-    let advanced_box = gtk::Box::new(gtk::Orientation::Vertical, 24);
+    let advanced_box = vbox(24).build();
     advanced_box.append(hooks.widget());
 
     let stack = adw::ViewStack::builder()
@@ -127,38 +126,28 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .reveal(false)
         .build();
 
-    for bp in [&ctx.narrow, &ctx.compact] {
-        bp.add_setter(
-            &header,
-            "title-widget",
-            Some(&None::<gtk::Widget>.to_value()),
-        );
-        bp.add_setter(&switcher_bar, "reveal", Some(&true.to_value()));
-    }
+    ctx.when_narrow(&header, "title-widget", None::<gtk::Widget>);
+    ctx.when_narrow(&switcher_bar, "reveal", true);
 
-    let stack_nav = stack.clone();
-    ctx.set_settings_tab(Rc::new(move |tab| {
-        if stack_nav.child_by_name(tab).is_some() {
-            stack_nav.set_visible_child_name(tab);
+    ctx.settings_tab.set(with!([stack], move |tab| {
+        if stack.child_by_name(tab).is_some() {
+            stack.set_visible_child_name(tab);
         }
     }));
 
-    let update = {
-        let ctx = ctx.clone();
-        move || {
-            let Some(status) = ctx.store.status() else {
-                return;
-            };
-            let caps = ctx.store.capabilities();
-            website_blocking.update(&ctx, &status, &caps);
-            browser_protection.update(&ctx, &status, &caps);
-            block_page.update(&ctx, &status);
-            notifications.update(&status);
-            shortcuts.update(Some(&status));
-            activity.update(&status, &caps);
-            hardcore.update(&ctx, &status);
-        }
-    };
+    let update = with!([ctx], move || {
+        let Some(status) = ctx.store.status() else {
+            return;
+        };
+        let caps = ctx.store.capabilities();
+        website_blocking.update(&ctx, &status, &caps);
+        browser_protection.update(&ctx, &status, &caps);
+        block_page.update(&ctx, &status);
+        notifications.update(&status);
+        shortcuts.update(Some(&status));
+        activity.update(&status, &caps);
+        hardcore.update(&ctx, &status);
+    });
     update();
     ctx.store.subscribe_ui(update);
 

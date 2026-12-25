@@ -7,6 +7,9 @@ mod navigation;
 mod offline;
 pub mod size;
 
+use crate::util::{spawn, vbox};
+use gtk::AccessibleAnnouncementPriority;
+use gtk::glib::Propagation;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -23,10 +26,8 @@ use crate::hotkeys::HotkeyController;
 use crate::pages;
 use crate::store::Store;
 
-#[cfg(test)]
-pub(crate) use ctx::CustomListRefreshGuard;
-pub use ctx::{ConfirmDiscardFn, Ctx, DiscardAction, EditorReturnTarget, EditorTarget};
-pub use debug::debug_run;
+pub use ctx::{Ctx, EditorReturnTarget, EditorTarget};
+pub use debug::{debug_run, save_shot};
 
 #[cfg(test)]
 use banners::{browser_policy_banner, state_recovery_banner, version_mismatch_banner};
@@ -94,11 +95,10 @@ pub fn build_with_controllers(
     let top = build_top_stack(&nav.split, &offline_view.root);
     let shell_banners = banners::ShellBanners::new(&ctx);
 
-    let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    column.append(&shell_banners.mismatch);
-    column.append(&shell_banners.recovery);
-    column.append(&shell_banners.browser_policy);
-    column.append(&top);
+    let column = vbox(0).build();
+    append!(
+        column; shell_banners.mismatch, shell_banners.recovery, shell_banners.browser_policy, top
+    );
     top.set_vexpand(true);
     toasts.set_child(Some(&column));
     #[cfg(all(windows, target_arch = "aarch64"))]
@@ -118,10 +118,9 @@ pub fn build_with_controllers(
     updater.update();
     store.subscribe_ui(move || updater.update());
 
-    let store_vis = store.clone();
-    window.connect_visible_notify(move |w| {
-        store_vis.set_ui_visible(w.is_visible());
-    });
+    window.connect_visible_notify(with!([store], move |w| {
+        store.set_ui_visible(w.is_visible());
+    }));
 
     debug::debug_hooks(&ctx);
     connect_close_request(&ctx, keep_running);
@@ -135,10 +134,10 @@ fn build_breakpoints(window: &adw::ApplicationWindow) -> (adw::Breakpoint, adw::
     let compact = adw::Breakpoint::new(
         adw::BreakpointCondition::parse("max-width: 480sp").expect("condition"),
     );
-    let win_apply = window.clone();
-    compact.connect_apply(move |_| win_apply.add_css_class("compact"));
-    let win_unapply = window.clone();
-    compact.connect_unapply(move |_| win_unapply.remove_css_class("compact"));
+    compact.connect_apply(with!([win_apply = window], move |_| win_apply
+        .add_css_class("compact")));
+    compact.connect_unapply(with!([win_unapply = window], move |_| win_unapply
+        .remove_css_class("compact")));
     window.add_breakpoint(narrow.clone());
     window.add_breakpoint(compact.clone());
     (narrow, compact)
@@ -220,7 +219,7 @@ impl ShellUpdater {
             "service",
             "online",
             Some("The DeepWork service is running."),
-            gtk::AccessibleAnnouncementPriority::Medium,
+            AccessibleAnnouncementPriority::Medium,
         );
         let caps = self.ctx.store.capabilities();
         let status = self.ctx.store.status().unwrap();
@@ -233,7 +232,7 @@ impl ShellUpdater {
 
     fn update_offline(&self) {
         self.banners
-            .hide_online_banners(&[self.offline.retry_btn.upcast_ref()]);
+            .hide_online_banners(&widgets![self.offline.retry_btn]);
         let err = self.ctx.store.error();
         log_offline_error(err.as_ref(), &self.last_offline_error);
         let presentation = offline::offline_presentation(err.as_ref());
@@ -243,7 +242,7 @@ impl ShellUpdater {
             "service",
             presentation.alert_state,
             Some(presentation.alert_message),
-            gtk::AccessibleAnnouncementPriority::High,
+            AccessibleAnnouncementPriority::High,
         );
     }
 }
@@ -263,25 +262,24 @@ fn log_offline_error(error: Option<&ClientError>, last_offline_error: &RefCell<O
 
 fn connect_close_request(ctx: &Rc<Ctx>, keep_running: Rc<Cell<bool>>) {
     let allow_close = Rc::new(Cell::new(false));
-    let ctx_close = ctx.clone();
-    ctx.window.connect_close_request(move |w| {
-        if keep_running.get() || ctx_close.store.mini_timer_visible() {
+    ctx.window.connect_close_request(with!([ctx], move |w| {
+        if keep_running.get() || ctx.store.mini_timer_visible() {
             w.set_visible(false);
-            gtk::glib::Propagation::Stop
+            Propagation::Stop
         } else if allow_close.get() {
-            gtk::glib::Propagation::Proceed
-        } else if ctx_close.has_unsaved_editor_changes() {
-            let w = w.clone();
-            let allow_close = allow_close.clone();
-            ctx_close.confirm_discard_editor(Rc::new(move || {
-                allow_close.set(true);
-                w.close();
+            Propagation::Proceed
+        } else if ctx.has_unsaved_editor_changes() {
+            spawn(with!([ctx, w, allow_close], async move {
+                if ctx.may_discard_edits().await {
+                    allow_close.set(true);
+                    w.close();
+                }
             }));
-            gtk::glib::Propagation::Stop
+            Propagation::Stop
         } else {
-            gtk::glib::Propagation::Proceed
+            Propagation::Proceed
         }
-    });
+    }));
 }
 
 #[cfg(test)]

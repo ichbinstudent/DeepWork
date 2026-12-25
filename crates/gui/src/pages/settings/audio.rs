@@ -1,5 +1,7 @@
 //! "Sound & Ambience" preference section stored in per-user `settings.json`.
 
+use crate::util::hbox;
+use gtk::{Align, Orientation};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -42,7 +44,7 @@ impl AudioSection {
 
         let preview_btn = gtk::Button::builder()
             .label("Preview")
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .tooltip_text("Play the selected transition chime")
             .build();
         preview_btn.add_css_class("flat");
@@ -90,35 +92,22 @@ impl AudioSection {
 
         let syncing = Rc::new(Cell::new(false));
 
-        {
-            let audio = ctx.audio.clone();
-            let syncing = syncing.clone();
-            chimes_row.connect_active_notify(move |r| {
-                if !syncing.get() {
-                    audio.set_chimes_enabled(r.is_active());
-                }
-            });
-        }
-        {
-            let audio = ctx.audio.clone();
-            let syncing = syncing.clone();
-            tone_row.connect_selected_notify(move |r| {
-                if !syncing.get() {
-                    audio.set_chime_tone(ChimeTone::from_index(r.selected()));
-                }
-            });
-        }
-        {
-            let audio = ctx.audio.clone();
-            preview_btn.connect_clicked(move |_| {
-                audio.preview_chime();
-            });
-        }
-        {
-            let audio = ctx.audio.clone();
-            let syncing = syncing.clone();
-            let pct_label = chime_vol_label.clone();
-            chime_vol_scale.connect_value_changed(move |scale| {
+        chimes_row.connect_active_notify(with!([audio = ctx.audio, syncing], move |r| {
+            if !syncing.get() {
+                audio.set_chimes_enabled(r.is_active());
+            }
+        }));
+        tone_row.connect_selected_notify(with!([audio = ctx.audio, syncing], move |r| {
+            if !syncing.get() {
+                audio.set_chime_tone(ChimeTone::from_index(r.selected()));
+            }
+        }));
+        preview_btn.connect_clicked(with!([audio = ctx.audio], move |_| {
+            audio.preview_chime();
+        }));
+        chime_vol_scale.connect_value_changed(with!(
+            [audio = ctx.audio, syncing, pct_label = chime_vol_label],
+            move |scale| {
                 let vol = scale.value().round() as u8;
                 let text = format!("{vol}%");
                 pct_label.set_label(&text);
@@ -126,22 +115,16 @@ impl AudioSection {
                 if !syncing.get() {
                     audio.set_chime_volume(vol);
                 }
-            });
-        }
-        {
-            let audio = ctx.audio.clone();
-            let syncing = syncing.clone();
-            ambient_row.connect_selected_notify(move |r| {
-                if !syncing.get() {
-                    audio.set_ambient_sound(AmbientSound::from_index(r.selected()));
-                }
-            });
-        }
-        {
-            let audio = ctx.audio.clone();
-            let syncing = syncing.clone();
-            let pct_label = ambient_vol_label.clone();
-            ambient_vol_scale.connect_value_changed(move |scale| {
+            }
+        ));
+        ambient_row.connect_selected_notify(with!([audio = ctx.audio, syncing], move |r| {
+            if !syncing.get() {
+                audio.set_ambient_sound(AmbientSound::from_index(r.selected()));
+            }
+        }));
+        ambient_vol_scale.connect_value_changed(with!(
+            [audio = ctx.audio, syncing, pct_label = ambient_vol_label],
+            move |scale| {
                 let vol = scale.value().round() as u8;
                 let text = format!("{vol}%");
                 pct_label.set_label(&text);
@@ -149,41 +132,35 @@ impl AudioSection {
                 if !syncing.get() {
                     audio.set_ambient_volume(vol);
                 }
-            });
-        }
-        {
-            let audio = ctx.audio.clone();
-            let syncing = syncing.clone();
-            auto_play_row.connect_active_notify(move |r| {
-                if !syncing.get() {
-                    audio.set_ambient_auto_play(r.is_active());
-                }
-            });
-        }
-        {
-            let audio = ctx.audio.clone();
-            let syncing = syncing.clone();
-            mute_row.connect_active_notify(move |r| {
-                if !syncing.get() {
-                    audio.set_muted(r.is_active());
-                }
-            });
-        }
+            }
+        ));
+        auto_play_row.connect_active_notify(with!([audio = ctx.audio, syncing], move |r| {
+            if !syncing.get() {
+                audio.set_ambient_auto_play(r.is_active());
+            }
+        }));
+        mute_row.connect_active_notify(with!([audio = ctx.audio, syncing], move |r| {
+            if !syncing.get() {
+                audio.set_muted(r.is_active());
+            }
+        }));
 
         // Keep Settings rows in sync with Focus header popover and Tray mute toggles.
-        {
-            let audio = ctx.audio.clone();
-            let syncing = syncing.clone();
-            let chimes_row = chimes_row.clone();
-            let tone_row = tone_row.clone();
-            let chime_vol_scale = chime_vol_scale.clone();
-            let chime_vol_label = chime_vol_label.clone();
-            let ambient_row = ambient_row.clone();
-            let ambient_vol_scale = ambient_vol_scale.clone();
-            let ambient_vol_label = ambient_vol_label.clone();
-            let auto_play_row = auto_play_row.clone();
-            let mute_row = mute_row.clone();
-            ctx.audio.subscribe(move || {
+        ctx.audio.subscribe(with!(
+            [
+                audio = ctx.audio,
+                syncing,
+                chimes_row,
+                tone_row,
+                chime_vol_scale,
+                chime_vol_label,
+                ambient_row,
+                ambient_vol_scale,
+                ambient_vol_label,
+                auto_play_row,
+                mute_row
+            ],
+            move || {
                 let p = audio.prefs();
                 syncing.set(true);
                 if chimes_row.is_active() != p.chimes_enabled {
@@ -214,8 +191,8 @@ impl AudioSection {
                     mute_row.set_active(p.muted);
                 }
                 syncing.set(false);
-            });
-        }
+            }
+        ));
 
         Self { group }
     }
@@ -235,16 +212,12 @@ fn build_volume_row(
         .subtitle(subtitle)
         .build();
 
-    let controls = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .valign(gtk::Align::Center)
-        .build();
+    let controls = hbox(8).valign(Align::Center).build();
 
-    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 5.0);
+    let scale = gtk::Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 5.0);
     scale.set_draw_value(false);
     scale.set_width_request(150);
-    scale.set_valign(gtk::Align::Center);
+    scale.set_valign(Align::Center);
     scale.set_value(f64::from(initial_volume));
     crate::util::ignore_wheel(&scale);
     a11y::set_label(&scale, title);
@@ -260,8 +233,7 @@ fn build_volume_row(
         .build();
     a11y::hide_from_screen_reader(&pct_label);
 
-    controls.append(&scale);
-    controls.append(&pct_label);
+    append!(controls; scale, pct_label);
     row.add_suffix(&controls);
     row.set_activatable_widget(Some(&scale));
 

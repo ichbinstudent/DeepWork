@@ -114,10 +114,7 @@ impl WebsiteBlockingSection {
                 );
             }
         };
-        {
-            let send = send.clone();
-            doh.connect_active_notify(move |row| send(row));
-        }
+        doh.connect_active_notify(with!([send], move |row| send(row)));
         filter.connect_active_notify(move |row| send(row));
 
         Self {

@@ -1,120 +1,104 @@
 //! "Focus" page: what's running now and a quick way to start something.
 
+mod audio;
 mod focus;
 mod quick_start;
 mod readiness;
 mod search;
 mod state;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use deepwork_core::format_duration;
 use deepwork_core::model::{LockKind, today_key};
 use deepwork_core::protocol::{BlockStatus, Status};
-use gtk::gio;
+use deepwork_core::{format_duration, format_time};
+use gtk::AccessibleAnnouncementPriority::Medium;
+use gtk::pango::WrapMode;
+use gtk::{Align, Orientation, gio};
 
-use crate::a11y;
-use crate::backup;
 use crate::block_actions::{BreakAction, StopAction, UnlockActionState, break_action, stop_action};
-use crate::dialogs;
-use crate::editor;
-use crate::prefs;
-use crate::queued_sessions::{
-    QueuedSessionCancelMode, QueuedSessionsViewState, derive_queued_sessions_state,
-};
+use crate::queued_sessions::Cancelling;
 use crate::starters::StarterSection;
 use crate::util::{
-    AsyncFocusGuard, WrappingActionRow, badge, decorative_icon, decorative_lock_icon, dot,
-    icon_button, icon_button_labeled, idle_block_summary, live_line, pill, rebuild_listbox,
-    row_key, set_control_name, set_row_key, set_visible_with_fallback, text_button,
-    text_button_labeled, usage_quota_label,
+    AsyncFocusGuard, Margins, WrappingActionRow, badge, boxed_list, decorative_icon,
+    decorative_lock_icon, dot, hbox, icon_button, icon_button_labeled, idle_block_summary,
+    live_line, on_click, pill, plural, rebuild_listbox, row_key, set_control_name, set_row_key,
+    set_visible_with_fallback, short_duration, spawn, start_label, text_button_labeled,
+    usage_quota_label, vbox, wrap_label, wrapping_button,
 };
-use crate::widgets::ring::{COMPACT_MAX_DIAMETER, Ring};
+use crate::widgets::ring::{COMPACT_MAX_DIAMETER, Ring, RingMode};
 use crate::window::Ctx;
+use crate::{a11y, backup, dialogs, editor, prefs};
 
-use focus::{ReturnFocusTargets, attach_return_focus_handler};
-use quick_start::{QuickStartController, build_start_session_button};
-use readiness::SetupReadinessCard;
-use search::{SearchController, filter_blocks, should_show_search_empty};
-#[cfg(test)]
-pub(crate) use state::format_focus_subtitle;
-pub(crate) use state::{BreakRingTracker, block_matches_search};
+use focus::Landmarks;
+use quick_start::{QuickStart, build_start_session_button};
+use readiness::ReadinessCard;
+use search::{SearchController, filter_blocks};
+pub(crate) use state::block_matches_search;
 use state::{
-    DashboardSig, EnforcingCountsCache, HeroAnnouncement, HeroState, ScheduleControlsState,
-    ScheduleMenuAction, derive_hero_state, derive_schedule_controls,
+    DashboardSig, HeroMemory, HeroState, ScheduleControls, ScheduleMenuAction,
+    derive_schedule_controls,
 };
 
-fn break_action_button(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> Option<gtk::Button> {
-    let take_break_button = |tooltip: &str, accessible: &str| {
-        let btn = icon_button_labeled("dw-coffee-symbolic", tooltip, accessible);
-        set_control_name(&btn, "break");
-        let (ctx, id) = (ctx.clone(), b.id.clone());
-        btn.connect_clicked(move |_| {
-            if let Some(b) = ctx.store.block(&id) {
-                dialogs::take_break(&ctx, &b);
-            }
-        });
-        btn
+/// `button` under a name to find it by after its row is rebuilt, with an action
+/// for the block.
+fn block_button(
+    ctx: &Rc<Ctx>,
+    b: &BlockStatus,
+    button: gtk::Button,
+    name: &str,
+    action: impl Fn(&Rc<Ctx>, &BlockStatus) + 'static,
+) -> gtk::Button {
+    set_control_name(&button, name);
+    button.connect_clicked(ctx.on_block(&b.id, action));
+    button
+}
+
+fn break_button(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> Option<gtk::Button> {
+    let name = &b.config.name;
+    let take = |tooltip: String, label: String| {
+        let button = icon_button_labeled("dw-coffee-symbolic", &tooltip, &label);
+        Some(block_button(ctx, b, button, "break", dialogs::take_break))
     };
     match break_action(b, now) {
         BreakAction::EndBreak => {
-            let btn = text_button_labeled(
-                "End Break",
-                &["flat"],
-                &format!("End break for {}", b.config.name),
-            );
-            set_control_name(&btn, "break");
-            let (ctx, id) = (ctx.clone(), b.id.clone());
-            btn.connect_clicked(move |b| {
-                let focus_guard = AsyncFocusGuard::capture(b);
-                b.set_sensitive(false);
-                let (b, id) = (b.clone(), id.clone());
-                ctx.act(
-                    move |c| c.end_break(&id),
-                    move |_| {
-                        b.set_sensitive(true);
-                        focus_guard.restore();
-                    },
-                );
-            });
-            Some(btn)
+            let label = format!("End break for {name}");
+            let button = text_button_labeled("End Break", &["flat"], &label);
+            set_control_name(&button, "break");
+            button.connect_clicked(with!([ctx, id = b.id], move |button| {
+                let focus = AsyncFocusGuard::capture(button);
+                button.set_sensitive(false);
+                spawn(with!([ctx, id, button], async move {
+                    ctx.act(move |c| c.end_break(&id)).await;
+                    button.set_sensitive(true);
+                    focus.restore();
+                }));
+            }));
+            Some(button)
         }
-        BreakAction::Cooldown { remaining_secs } => Some(take_break_button(
-            &format!("Break cooldown ({} left)", format_duration(remaining_secs)),
-            &format!("Break cooldown for {}", b.config.name),
-        )),
+        BreakAction::Cooldown { remaining_secs } => {
+            let left = format_duration(remaining_secs);
+            take(
+                format!("Break cooldown ({left} left)"),
+                format!("Break cooldown for {name}"),
+            )
+        }
         BreakAction::Available {
             allowance_left_secs,
-        } => Some(take_break_button(
-            &format!(
-                "Take a break ({} left today)",
-                format_duration(allowance_left_secs)
-            ),
-            &format!("Take a break from {}", b.config.name),
-        )),
+        } => {
+            let left = format_duration(allowance_left_secs);
+            take(
+                format!("Take a break ({left} left today)"),
+                format!("Take a break from {name}"),
+            )
+        }
         BreakAction::None => None,
     }
 }
 
-fn add_time_button(ctx: &Rc<Ctx>, b: &BlockStatus) -> gtk::Button {
-    let more = icon_button_labeled(
-        "list-add-symbolic",
-        "Add time",
-        &format!("Add time to {}", b.config.name),
-    );
-    set_control_name(&more, "add-time");
-    let (ctx, id) = (ctx.clone(), b.id.clone());
-    more.connect_clicked(move |_| {
-        if let Some(b) = ctx.store.block(&id) {
-            dialogs::start(&ctx, &b, None);
-        }
-    });
-    more
-}
-
-pub(crate) fn unlock_accessible_label(state: UnlockActionState, block_name: &str) -> String {
+fn unlock_accessible_label(state: UnlockActionState, block_name: &str) -> String {
     match state {
         UnlockActionState::CooldownClaim => format!("Confirm unlock for {block_name}"),
         UnlockActionState::CooldownPending => format!("Unlock {block_name} (cooldown pending)"),
@@ -123,375 +107,250 @@ pub(crate) fn unlock_accessible_label(state: UnlockActionState, block_name: &str
 }
 
 fn stop_or_unlock_button(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> gtk::Button {
-    let unlock_icon_button = |tooltip: &str, label: &str| {
-        let btn = icon_button_labeled("changes-prevent-symbolic", tooltip, label);
-        set_control_name(&btn, "unlock");
-        let (ctx, id) = (ctx.clone(), b.id.clone());
-        btn.connect_clicked(move |_| {
-            if let Some(b) = ctx.store.block(&id) {
-                dialogs::unlock(&ctx, &b);
-            }
-        });
-        btn
+    let name = &b.config.name;
+    let red = |text: &str, label: &str| text_button_labeled(text, &["flat", "error"], label);
+    let stop = |text: &str| {
+        let button = red(text, &format!("{text} {name}"));
+        block_button(ctx, b, button, "stop", dialogs::confirm_stop)
     };
-    let stop_button = |label: &str, accessible: &str| {
-        let stop = text_button_labeled(label, &["flat", "error"], accessible);
-        set_control_name(&stop, "stop");
-        let (ctx, id) = (ctx.clone(), b.id.clone());
-        stop.connect_clicked(move |_| {
-            if let Some(b) = ctx.store.block(&id) {
-                dialogs::confirm_stop(&ctx, &b);
-            }
-        });
-        stop
+    let lock = |tooltip: &str, label: &str| {
+        icon_button_labeled("changes-prevent-symbolic", tooltip, label)
     };
-    match stop_action(b, now) {
-        StopAction::Unlock(state @ UnlockActionState::CooldownClaim) => {
-            let btn = text_button_labeled(
-                "Confirm Unlock",
-                &["flat", "error"],
-                &unlock_accessible_label(state, &b.config.name),
-            );
-            set_control_name(&btn, "unlock");
-            let (ctx, id) = (ctx.clone(), b.id.clone());
-            btn.connect_clicked(move |_| {
-                if let Some(b) = ctx.store.block(&id) {
-                    dialogs::unlock(&ctx, &b);
-                }
-            });
-            btn
+    let button = match stop_action(b, now) {
+        StopAction::Unlock(state) => {
+            let label = unlock_accessible_label(state, name);
+            match state {
+                UnlockActionState::CooldownClaim => red("Confirm Unlock", &label),
+                UnlockActionState::CooldownPending => lock("Cooldown pending", &label),
+                UnlockActionState::Ready => lock("Unlock", &label),
+            }
         }
-        StopAction::Unlock(state @ UnlockActionState::CooldownPending) => unlock_icon_button(
-            "Cooldown pending",
-            &unlock_accessible_label(state, &b.config.name),
-        ),
-        StopAction::Unlock(state @ UnlockActionState::Ready) => {
-            unlock_icon_button("Unlock", &unlock_accessible_label(state, &b.config.name))
-        }
-        StopAction::LockedUntilEnd { .. } => {
-            unlock_icon_button("Locked", &format!("{} is locked", b.config.name))
-        }
-        StopAction::UndoGrace => stop_button("Undo", &format!("Undo {}", b.config.name)),
-        StopAction::Stop => stop_button("Stop", &format!("Stop {}", b.config.name)),
-    }
+        StopAction::LockedUntilEnd { .. } => lock("Locked", &format!("{name} is locked")),
+        StopAction::UndoGrace => return stop("Undo"),
+        StopAction::Stop => return stop("Stop"),
+    };
+    block_button(ctx, b, button, "unlock", dialogs::unlock)
 }
 
-pub(super) fn build_schedule_menu_button(
-    state: &ScheduleControlsState,
+/// Close the menu of `button`, whose keyboard focus goes back to the button.
+fn close_menu(button: &gtk::MenuButton) {
+    button.popdown();
+    button.grab_focus();
+}
+
+fn build_schedule_menu_button(
+    state: &ScheduleControls,
     on_action: impl Fn(ScheduleMenuAction) + 'static,
 ) -> gtk::MenuButton {
     let menu = gio::Menu::new();
     let actions = gio::SimpleActionGroup::new();
-
-    let menu_btn = gtk::MenuButton::builder()
-        .label(state.button_label)
-        .tooltip_text(state.tooltip)
-        .valign(gtk::Align::Center)
-        .build();
-    menu_btn.add_css_class("flat");
-    a11y::set_label(&menu_btn, &state.accessible_label);
-    set_control_name(&menu_btn, "schedule-menu");
-
+    let button = gtk::MenuButton::builder()
+        .label("Schedule")
+        .tooltip_text(state.tooltip);
+    let button = button.valign(Align::Center).build();
+    button.add_css_class("flat");
+    a11y::set_label(&button, &state.label);
+    set_control_name(&button, "schedule-menu");
     let on_action = Rc::new(on_action);
-    for item in &state.items {
-        let action_name = item.action.action_name();
-        menu.append(Some(item.label), Some(&format!("schedule.{action_name}")));
-
-        let action = gio::SimpleAction::new(action_name, None);
-        let (on_action, kind, btn_weak) = (on_action.clone(), item.action, menu_btn.downgrade());
-        action.connect_activate(move |_, _| {
-            if let Some(btn) = btn_weak.upgrade() {
-                btn.popdown();
-                let _ = btn.grab_focus();
+    for (item, name) in state.items.into_iter().zip(["first", "second"]) {
+        menu.append(Some(item.label()), Some(&format!("schedule.{name}")));
+        let action = gio::SimpleAction::new(name, None);
+        let button = button.downgrade();
+        action.connect_activate(with!([on_action], move |_, _| {
+            if let Some(button) = button.upgrade() {
+                close_menu(&button);
             }
-            on_action(kind);
-        });
+            on_action(item);
+        }));
         actions.add_action(&action);
     }
-
-    menu_btn.insert_action_group("schedule", Some(&actions));
-    menu_btn.set_menu_model(Some(&menu));
-    menu_btn
+    button.insert_action_group("schedule", Some(&actions));
+    button.set_menu_model(Some(&menu));
+    button
 }
 
-fn append_schedule_controls(
-    wrap_row: &WrappingActionRow,
-    ctx: &Rc<Ctx>,
-    b: &BlockStatus,
-    now: f64,
-) {
+fn append_schedule_controls(row: &WrappingActionRow, ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) {
     let Some(state) = derive_schedule_controls(b, now) else {
         return;
     };
-    if let Some(paused_text) = &state.paused_pill {
-        wrap_row.add_action(&pill(paused_text, "break"));
+    if let Some(paused) = &state.paused_pill {
+        row.add_action(&pill(paused, "break"));
     }
-    let (ctx, id) = (ctx.clone(), b.id.clone());
-    let menu_btn = build_schedule_menu_button(&state, move |action| {
+    let run = with!([ctx, id = b.id], move |action| {
         let Some(block) = ctx.store.block(&id) else {
             return;
         };
         match action {
             ScheduleMenuAction::SkipNext => dialogs::skip_next_schedule(&ctx, &block),
-            ScheduleMenuAction::PauseSchedule | ScheduleMenuAction::ChangePause => {
-                dialogs::pause_schedule(&ctx, &block);
-            }
             ScheduleMenuAction::ResumeSchedule => dialogs::resume_schedule(&ctx, &block),
+            _ => dialogs::pause_schedule(&ctx, &block),
         }
     });
-    wrap_row.add_action(&menu_btn);
+    row.add_action(&build_schedule_menu_button(&state, run));
 }
 
 const QUEUED_SESSIONS_POPOVER_MAX_HEIGHT: i32 = 260;
 
-pub(super) fn build_queued_sessions_menu_button(
-    state: &QueuedSessionsViewState,
-    on_cancel: impl Fn(f64, &gtk::MenuButton) + 'static,
-) -> gtk::MenuButton {
-    let pill_box = gtk::Box::builder()
-        .spacing(4)
-        .valign(gtk::Align::Center)
-        .build();
-    pill_box.append(&pill(&state.pill_label, "break"));
-    if let Some(ref extra) = state.extra_badge {
-        pill_box.append(&pill(extra, "break"));
+/// A button for the planned sessions, if there are any. It calls `cancel` with
+/// itself and the start of one.
+fn queued_sessions_button(
+    b: &BlockStatus,
+    cancel: impl Fn(f64, &gtk::MenuButton) + 'static,
+) -> Option<gtk::MenuButton> {
+    let (count, name) = (b.upcoming_sessions.len(), &b.config.name);
+    let start = format_time(b.upcoming_sessions.first()?[0]);
+    let cancelling = Cancelling::of(b);
+    let sessions = plural(count, "scheduled session", "scheduled sessions");
+    let then = match cancelling {
+        Cancelling::Free => "click to view or cancel",
+        Cancelling::Unlock(_) => "unlock required to cancel",
+        Cancelling::Locked(_, why) => why,
+    };
+    let (next, heading) = match count {
+        1 => ("", "Scheduled session".to_string()),
+        _ => ("next ", format!("Scheduled sessions ({count})")),
+    };
+    let pills = hbox(4).valign(Align::Center).build();
+    pills.append(&pill(&format!("Starts {start}"), "break"));
+    if count > 1 {
+        pills.append(&pill(&format!("+{}", count - 1), "break"));
     }
-
-    let menu_btn = gtk::MenuButton::builder()
-        .child(&pill_box)
-        .tooltip_text(&state.button_tooltip)
-        .valign(gtk::Align::Center)
+    let button = gtk::MenuButton::builder()
+        .child(&pills)
+        .tooltip_text(format!("{sessions} — {then}"))
+        .valign(Align::Center)
         .build();
-    menu_btn.add_css_class("flat");
-    a11y::set_label(&menu_btn, &state.button_accessible_label);
-    set_control_name(&menu_btn, "queued-sessions");
+    button.add_css_class("flat");
+    a11y::set_label(
+        &button,
+        &format!("{sessions} for {name}, {next}starting at {start}"),
+    );
+    set_control_name(&button, "queued-sessions");
 
-    let content = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(8)
-        .margin_top(10)
-        .margin_bottom(10)
-        .margin_start(12)
-        .margin_end(12)
-        .build();
-
-    let heading = gtk::Label::builder()
-        .label(&state.popover_heading)
-        .xalign(0.0)
-        .css_classes(["heading"])
-        .build();
-    content.append(&heading);
-
-    if let Some(explanation) = state.cancel_mode.explanation() {
-        let notice = gtk::Label::builder()
-            .label(explanation)
-            .xalign(0.0)
-            .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
+    let content = vbox(8).margins(10, 12).build();
+    content.append(&start_label(heading).css_classes(["heading"]).build());
+    let muted = ["caption", "muted-text"];
+    if let Some(explanation) = cancelling.explanation() {
+        let notice = wrap_label(explanation)
             .max_width_chars(34)
-            .css_classes(["caption", "muted-text"])
-            .build();
-        content.append(&notice);
+            .css_classes(muted);
+        content.append(&notice.build());
     }
-
-    let list_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(6)
-        .build();
-
-    let on_cancel = Rc::new(on_cancel);
-    for item in &state.items {
-        let row = gtk::Box::builder()
-            .spacing(12)
-            .valign(gtk::Align::Center)
-            .build();
-
-        let text = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(1)
-            .hexpand(true)
-            .valign(gtk::Align::Center)
-            .build();
-        let start_lbl = gtk::Label::builder()
-            .label(&item.start_label)
-            .xalign(0.0)
-            .build();
-        let dur_lbl = gtk::Label::builder()
-            .label(&item.duration_label)
-            .xalign(0.0)
-            .css_classes(["caption", "muted-text"])
-            .build();
-        text.append(&start_lbl);
-        text.append(&dur_lbl);
-        row.append(&text);
-
-        match &state.cancel_mode {
-            QueuedSessionCancelMode::StrictLocked {
-                indicator,
-                explanation,
-            } => {
-                let lock_pill = pill(indicator, "locked");
-                lock_pill.set_tooltip_text(Some(explanation));
-                a11y::set_label(&lock_pill, &item.locked_accessible_label);
-                row.append(&lock_pill);
-            }
-            QueuedSessionCancelMode::Direct | QueuedSessionCancelMode::UnlockRequired { .. } => {
-                let cancel_btn =
-                    text_button_labeled("Cancel", &["flat"], &item.cancel_accessible_label);
-                let (on_cancel, start_ts, btn_weak) =
-                    (on_cancel.clone(), item.start_ts, menu_btn.downgrade());
-                cancel_btn.connect_clicked(move |_| {
-                    if let Some(btn) = btn_weak.upgrade() {
-                        btn.popdown();
-                        let _ = btn.grab_focus();
-                        on_cancel(start_ts, &btn);
-                    }
-                });
-                row.append(&cancel_btn);
-            }
-        }
-
-        list_box.append(&row);
+    let list = vbox(6).build();
+    let cancel = Rc::new(cancel);
+    for &[start, end] in &b.upcoming_sessions {
+        let text = vbox(1).hexpand(true).valign(Align::Center).build();
+        let duration = short_duration((end - start).max(0.0));
+        text.append(&start_label(format_time(start)).build());
+        text.append(&start_label(duration).css_classes(muted).build());
+        let menu = button.downgrade();
+        let cancel = with!([cancel], move |_: &_| if let Some(menu) = menu.upgrade() {
+            close_menu(&menu);
+            cancel(start, &menu);
+        });
+        let row = hbox(12).valign(Align::Center).build();
+        append!(row; text, cancelling.control(name, start, cancel));
+        list.append(&row);
     }
-
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
-        .vscrollbar_policy(gtk::PolicyType::Automatic)
         .propagate_natural_height(true)
         .propagate_natural_width(true)
         .max_content_height(QUEUED_SESSIONS_POPOVER_MAX_HEIGHT)
-        .child(&list_box)
+        .child(&list)
         .build();
     content.append(&scroller);
-
-    let popover = gtk::Popover::builder().child(&content).build();
-    menu_btn.set_popover(Some(&popover));
-    menu_btn
+    button.set_popover(Some(&gtk::Popover::builder().child(&content).build()));
+    Some(button)
 }
 
-fn append_queued_sessions_control(wrap_row: &WrappingActionRow, ctx: &Rc<Ctx>, b: &BlockStatus) {
-    let Some(state) = derive_queued_sessions_state(b) else {
-        return;
-    };
-    let (ctx, id) = (ctx.clone(), b.id.clone());
-    let menu_btn = build_queued_sessions_menu_button(&state, move |start_ts, trigger| {
+fn append_queued_sessions_control(row: &WrappingActionRow, ctx: &Rc<Ctx>, b: &BlockStatus) {
+    let cancel = with!([ctx, id = b.id], move |start, menu: &gtk::MenuButton| {
         if let Some(block) = ctx.store.block(&id) {
-            dialogs::cancel_scheduled_session(&ctx, &block, start_ts, trigger);
+            dialogs::cancel_scheduled_session(&ctx, &block, start, menu);
         }
     });
-    wrap_row.add_action(&menu_btn);
+    if let Some(button) = queued_sessions_button(b, cancel) {
+        row.add_action(&button);
+    }
 }
 
-fn active_row(
-    ctx: &Rc<Ctx>,
-    b: &BlockStatus,
-    now: f64,
-) -> (gtk::ListBoxRow, gtk::Label, BlockStatus) {
-    let wrap_row = WrappingActionRow::new(&b.config.name, Some(&live_line(b, now)), true);
-    wrap_row.add_prefix(&dot(&b.config.color));
-
+fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> WrappingActionRow {
+    let row = WrappingActionRow::new(&b.config.name, Some(&live_line(b, now)), true);
+    set_row_key(&row.row, &b.id);
+    row.add_prefix(&dot(&b.config.color));
     let (text, class) = badge(b);
-    wrap_row.add_action(&pill(text, class));
-    append_queued_sessions_control(&wrap_row, ctx, b);
-    append_schedule_controls(&wrap_row, ctx, b, now);
-    if let Some(btn) = break_action_button(ctx, b, now) {
-        wrap_row.add_action(&btn);
+    row.add_action(&pill(text, class));
+    append_queued_sessions_control(&row, ctx, b);
+    append_schedule_controls(&row, ctx, b, now);
+    if let Some(button) = break_button(ctx, b, now) {
+        row.add_action(&button);
     }
-    wrap_row.add_action(&add_time_button(ctx, b));
-    wrap_row.add_action(&stop_or_unlock_button(ctx, b, now));
-    wrap_row.add_action(&decorative_icon("go-next-symbolic"));
-
-    set_row_key(&wrap_row.row, &b.id);
-    (wrap_row.row, wrap_row.subtitle, b.clone())
+    let label = format!("Add time to {}", b.config.name);
+    let more = icon_button_labeled("list-add-symbolic", "Add time", &label);
+    let start = |ctx: &_, b: &_| dialogs::start(ctx, b, None);
+    row.add_action(&block_button(ctx, b, more, "add-time", start));
+    row.add_action(&stop_or_unlock_button(ctx, b, now));
+    row.add_action(&decorative_icon("go-next-symbolic"));
+    row
 }
 
 fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> gtk::ListBoxRow {
     let mut summary = idle_block_summary(b, now);
     if let Some(quota) = usage_quota_label(b) {
-        summary.push_str(&format!(" · {quota}"));
+        summary += &format!(" · {quota}");
     }
-    let wrap_row = WrappingActionRow::new(&b.config.name, Some(&summary), true);
-    set_row_key(&wrap_row.row, &b.id);
-    wrap_row.add_prefix(&dot(&b.config.color));
+    let row = WrappingActionRow::new(&b.config.name, Some(&summary), true);
+    set_row_key(&row.row, &b.id);
+    row.add_prefix(&dot(&b.config.color));
     if b.usage_metering {
         let (text, class) = badge(b);
-        wrap_row.add_action(&pill(text, class));
+        row.add_action(&pill(text, class));
     }
     if b.commitment_locked {
-        wrap_row.add_action(&pill("Committed", "locked"));
+        row.add_action(&pill("Committed", "locked"));
     }
     if b.config.lock != LockKind::None {
-        wrap_row.add_action(&decorative_lock_icon(b.config.lock));
+        row.add_action(&decorative_lock_icon(b.config.lock));
     }
-    append_queued_sessions_control(&wrap_row, ctx, b);
-    append_schedule_controls(&wrap_row, ctx, b, now);
+    append_queued_sessions_control(&row, ctx, b);
+    append_schedule_controls(&row, ctx, b, now);
     let start = text_button_labeled("Start", &[], &format!("Start {}", b.config.name));
     set_control_name(&start, "start");
-    {
-        let (ctx, b) = (ctx.clone(), b.clone());
-        start.connect_clicked(move |_| dialogs::start(&ctx, &b, None));
-    }
-    wrap_row.add_action(&start);
-    wrap_row.add_action(&decorative_icon("go-next-symbolic"));
-    wrap_row.row
+    start.connect_clicked(with!([ctx, b], move |_| dialogs::start(&ctx, &b, None)));
+    row.add_action(&start);
+    row.add_action(&decorative_icon("go-next-symbolic"));
+    row.row
 }
 
-struct HeroWidgets {
-    hero: gtk::Box,
+struct Hero {
+    root: gtk::Box,
     title: gtk::Label,
     subtitle: gtk::Label,
-    ring: Ring,
+    ring: Rc<Ring>,
 }
 
-impl HeroWidgets {
-    fn new(ctx: &Rc<Ctx>, create_actions: &adw::WrapBox, quick_start_btn: &gtk::Button) -> Self {
-        let hero = gtk::Box::builder().spacing(32).build();
-        hero.add_css_class("hero");
+impl Hero {
+    fn new(ctx: &Rc<Ctx>, create_actions: &adw::WrapBox, page: &Landmarks) -> Self {
+        let root = hbox(32).build();
+        root.add_css_class("hero");
         let ring = Ring::new(176);
-        hero.append(&ring.widget);
-        let info = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(6)
-            .valign(gtk::Align::Center)
-            .hexpand(true)
-            .build();
         let title = a11y::heading_label("", 1, "hero-title");
         title.set_xalign(0.0);
         title.set_wrap(true);
-        title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        let subtitle = gtk::Label::builder()
-            .xalign(0.0)
-            .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
-            .css_classes(["hero-subtitle"])
-            .build();
-        info.append(&title);
-        info.append(&subtitle);
-        info.append(create_actions);
-        info.append(quick_start_btn);
-        hero.append(&info);
-
-        ctx.narrow.add_setter(
-            &hero,
-            "orientation",
-            Some(&gtk::Orientation::Vertical.to_value()),
-        );
-        ctx.compact.add_setter(
-            &hero,
-            "orientation",
-            Some(&gtk::Orientation::Vertical.to_value()),
-        );
-        let ring_apply = ring.clone();
-        ctx.compact.connect_apply(move |_| {
-            ring_apply.set_max_diameter(Some(COMPACT_MAX_DIAMETER));
-        });
-        let ring_unapply = ring.clone();
-        ctx.compact.connect_unapply(move |_| {
-            ring_unapply.set_max_diameter(None);
-        });
-
+        title.set_wrap_mode(WrapMode::WordChar);
+        let subtitle = wrap_label("").css_classes(["hero-subtitle"]).build();
+        let info = vbox(6).valign(Align::Center).hexpand(true).build();
+        append!(info; title, subtitle, create_actions, page.quick_start);
+        append!(root; ring.widget, info);
+        ctx.when_narrow(&root, "orientation", Orientation::Vertical);
+        ctx.compact.connect_apply(with!([ring], move |_| {
+            ring.set_max_diameter(Some(COMPACT_MAX_DIAMETER));
+        }));
+        ctx.compact
+            .connect_unapply(with!([ring], move |_| ring.set_max_diameter(None)));
         Self {
-            hero,
+            root,
             title,
             subtitle,
             ring,
@@ -501,743 +360,263 @@ impl HeroWidgets {
     fn apply(&self, ctx: &Ctx, state: &HeroState) {
         // Only touch the classes when they change: every change restyles
         // the whole hero.
+        let active = matches!(state.mode, RingMode::Focus | RingMode::Break);
         for (class, on) in [
-            ("frozen", state.classes.frozen),
-            ("active", state.classes.active),
+            ("frozen", state.mode == RingMode::Frozen),
+            ("active", active),
         ] {
-            if self.hero.has_css_class(class) != on {
-                if on {
-                    self.hero.add_css_class(class);
-                } else {
-                    self.hero.remove_css_class(class);
-                }
+            match self.root.has_css_class(class) {
+                false if on => self.root.add_css_class(class),
+                true if !on => self.root.remove_css_class(class),
+                _ => {}
             }
         }
         self.title.set_label(state.title);
         self.subtitle.set_label(&state.subtitle);
-        self.ring.set(
-            state.ring.fraction,
-            state.ring.color.clone(),
-            &state.ring.value,
-            state.ring.caption,
-            state.ring.mode,
-        );
-        apply_hero_announcement(ctx, &state.announcement);
-    }
-}
+        let HeroState {
+            fraction,
+            value,
+            caption,
+            mode,
+            ..
+        } = state;
+        self.ring
+            .set(*fraction, state.color.clone(), value, caption, *mode);
 
-fn apply_hero_announcement(ctx: &Ctx, announcement: &HeroAnnouncement) {
-    let priority = gtk::AccessibleAnnouncementPriority::Medium;
-    match announcement {
-        HeroAnnouncement::Frozen {
-            freeze_state,
-            freeze_message,
-        } => {
-            ctx.announce_change("freeze_state", freeze_state, Some(freeze_message), priority);
-            ctx.record_announcement_state("hero_state", "frozen");
-        }
-        HeroAnnouncement::Active {
-            hero_state,
-            hero_message,
-        } => {
-            ctx.record_announcement_state("freeze_state", "not_frozen");
-            ctx.announce_change("hero_state", hero_state, Some(hero_message), priority);
-        }
-        HeroAnnouncement::Idle { hero_message } => {
-            let freeze_ended = ctx.announce_change(
-                "freeze_state",
-                "not_frozen",
-                Some("Freeze ended."),
-                priority,
-            );
-            if freeze_ended {
+        let announce =
+            |key, now: &str, message: &str| ctx.announce_change(key, now, Some(message), Medium);
+        match mode {
+            RingMode::Frozen => {
+                announce("freeze_state", &state.state, &state.message);
+                ctx.record_announcement_state("hero_state", "frozen");
+            }
+            RingMode::Idle if announce("freeze_state", "not_frozen", "Freeze ended.") => {
                 ctx.record_announcement_state("hero_state", "idle");
-            } else {
-                ctx.announce_change("hero_state", "idle", Some(hero_message), priority);
+            }
+            _ => {
+                ctx.record_announcement_state("freeze_state", "not_frozen");
+                announce("hero_state", &state.state, &state.message);
             }
         }
     }
 }
 
-struct ListWidgets {
-    running: adw::PreferencesGroup,
-    running_list: gtk::ListBox,
-    others: adw::PreferencesGroup,
-    others_list: gtk::ListBox,
+struct Dashboard {
+    ctx: Rc<Ctx>,
+    page: Landmarks,
+    hero: Hero,
+    readiness: ReadinessCard,
+    running_group: adw::PreferencesGroup,
+    others_group: adw::PreferencesGroup,
     search: SearchController,
-    start_session_btn: gtk::Button,
+    quick_start: QuickStart,
+    start_session: gtk::Button,
     create_actions: adw::WrapBox,
-    create_btn: gtk::Button,
-    import_btn: gtk::Button,
-    new_btn: gtk::Button,
     starters: StarterSection,
+    /// The subtitles in the running blocks' rows, with the blocks' ids.
     live_rows: RefCell<Vec<(gtk::Label, String)>>,
+    sig: RefCell<DashboardSig>,
+    last_start: RefCell<(Option<String>, u32)>,
+    memory: RefCell<HeroMemory>,
 }
 
-impl ListWidgets {
-    fn rebuild_filtered(
-        &self,
-        ctx: &Rc<Ctx>,
-        active: &[&BlockStatus],
-        idle: &[&BlockStatus],
-        now: f64,
-    ) {
-        let running_fallbacks: [&gtk::Widget; 4] = [
-            self.search.search_entry.upcast_ref(),
-            self.others_list.upcast_ref(),
-            self.create_btn.upcast_ref(),
-            self.new_btn.upcast_ref(),
+impl Dashboard {
+    fn rebuild_lists(&self, status: &Status, now: f64) {
+        let page = &self.page;
+        let fallbacks = widgets![
+            self.search.entry,
+            page.running,
+            page.others,
+            page.create,
+            page.new
         ];
-        let idle_fallbacks: [&gtk::Widget; 4] = [
-            self.search.search_entry.upcast_ref(),
-            self.running_list.upcast_ref(),
-            self.create_btn.upcast_ref(),
-            self.new_btn.upcast_ref(),
-        ];
-        let empty_fallbacks: [&gtk::Widget; 5] = [
-            self.search.search_entry.upcast_ref(),
-            self.running_list.upcast_ref(),
-            self.others_list.upcast_ref(),
-            self.create_btn.upcast_ref(),
-            self.new_btn.upcast_ref(),
-        ];
+        let query = self.search.entry.text();
+        let (active, idle): (Vec<_>, Vec<_>) = status.blocks.iter().partition(|b| b.active);
+        let (active, idle) = (filter_blocks(&active, &query), filter_blocks(&idle, &query));
 
-        let query = self.search.query();
-        let trimmed = query.trim();
-        let filtered_active = filter_blocks(active, &query);
-        let filtered_idle = filter_blocks(idle, &query);
-
-        let has_blocks = !active.is_empty() || !idle.is_empty();
-        let show_empty = should_show_search_empty(
-            has_blocks,
-            &query,
-            filtered_active.len() + filtered_idle.len(),
-        );
-
-        let mut live_rows = self.live_rows.borrow_mut();
-        live_rows.clear();
-        rebuild_listbox(&self.running_list, &running_fallbacks, |list| {
-            for b in &filtered_active {
-                let (row, subtitle, b) = active_row(ctx, b, now);
-                list.append(&row);
-                live_rows.push((subtitle, b.id));
-            }
-            self.running.set_visible(!filtered_active.is_empty());
+        rebuild_listbox(&page.running, &fallbacks, |list| {
+            let rows = active.iter().map(|b| {
+                let row = active_row(&self.ctx, b, now);
+                list.append(&row.row);
+                (row.subtitle, b.id.clone())
+            });
+            *self.live_rows.borrow_mut() = rows.collect();
+            self.running_group.set_visible(!active.is_empty());
         });
-        drop(live_rows);
-
-        let others_visible = !filtered_idle.is_empty();
-        rebuild_listbox(&self.others_list, &idle_fallbacks, |list| {
-            for b in &filtered_idle {
-                list.append(&idle_row(ctx, b, now));
+        rebuild_listbox(&page.others, &fallbacks, |list| {
+            for b in &idle {
+                list.append(&idle_row(&self.ctx, b, now));
             }
-            self.others_list.set_visible(others_visible);
-            if others_visible {
-                self.others.set_visible(true);
+            list.set_visible(!idle.is_empty());
+            if !idle.is_empty() {
+                self.others_group.set_visible(true);
             }
         });
-        if !others_visible {
-            set_visible_with_fallback(&self.others, false, &idle_fallbacks);
-        }
-
+        set_visible_with_fallback(&self.others_group, !idle.is_empty(), &fallbacks);
+        let matches = active.len() + idle.len();
         self.search
-            .sync_empty_state(show_empty, trimmed, &empty_fallbacks);
+            .sync_empty_state(!status.blocks.is_empty(), matches, &fallbacks);
     }
 
-    fn update_live_subtitles(&self, status: &Status, now: f64) {
+    fn rebuild(&self, status: &Status, now: f64) {
+        let page = &self.page;
+        let has_blocks = !status.blocks.is_empty();
+        let show_first_steps = |shown| {
+            for widget in widgets![page.create, self.create_actions] {
+                set_visible_with_fallback(widget, shown, &page.all());
+            }
+            self.starters.sync(shown, &self.ctx.store.capabilities());
+        };
+        // Always show before hiding, so that keyboard focus has somewhere to go.
+        if !has_blocks {
+            show_first_steps(true);
+        }
+        let fallbacks = widgets![page.others, page.running, page.create, page.new];
+        self.search.sync_availability(has_blocks, &fallbacks);
+        let idle = status.blocks.iter().filter(|b| !b.active).count();
+        set_visible_with_fallback(&self.start_session, idle >= 2, &fallbacks);
+        self.rebuild_lists(status, now);
+        if has_blocks {
+            show_first_steps(false);
+        }
+    }
+
+    fn update(&self) {
+        let Some(status) = self.ctx.store.status() else {
+            return;
+        };
+        let now = deepwork_core::now();
+        if self.sig.borrow_mut().changed(&status, now) {
+            *self.last_start.borrow_mut() = prefs::last_start();
+            self.rebuild(&status, now);
+        }
+        self.readiness
+            .update(&status, &self.ctx.store.capabilities());
         for (subtitle, id) in self.live_rows.borrow().iter() {
             if let Some(b) = status.blocks.iter().find(|b| b.id == *id) {
                 subtitle.set_label(&live_line(b, now));
             }
         }
+        self.quick_start
+            .sync(&self.page, &status, now, &self.last_start.borrow());
+        let active: Vec<_> = status.blocks.iter().filter(|b| b.active).collect();
+        let stats = self.ctx.store.stats();
+        let today = stats.get(&today_key(now)).map_or(0.0, |d| d.focus_seconds);
+        let hero = self.memory.borrow_mut().hero(&status, &active, now, today);
+        self.hero.apply(&self.ctx, &hero);
     }
+}
 
-    fn rebuild(
-        &self,
-        ctx: &Rc<Ctx>,
-        status: &Status,
-        active: &[&BlockStatus],
-        idle: &[&BlockStatus],
-        now: f64,
-    ) {
-        if status.blocks.is_empty() {
-            self.create_actions.set_visible(true);
-            self.create_btn.set_visible(true);
-            self.import_btn.set_visible(true);
-            self.starters.sync(true, &ctx.store.capabilities());
+fn build_mini_timer_button(ctx: &Rc<Ctx>) -> gtk::ToggleButton {
+    let button = gtk::ToggleButton::builder()
+        .icon_name("dw-clock-symbolic")
+        .tooltip_text("Floating mini-timer")
+        .valign(Align::Center)
+        .active(ctx.store.mini_timer_visible())
+        .build();
+    button.add_css_class("flat");
+    a11y::set_label(&button, "Toggle floating mini-timer");
+    set_control_name(&button, "mini-timer-toggle");
+    let syncing = Rc::new(Cell::new(false));
+    button.connect_toggled(with!([ctx, syncing], move |_| {
+        if !syncing.get() {
+            let _ = WidgetExt::activate_action(&ctx.window, "app.toggle-mini-timer", None);
         }
-
-        let has_blocks = !status.blocks.is_empty();
-        let header_fallbacks: [&gtk::Widget; 4] = [
-            self.others_list.upcast_ref(),
-            self.running_list.upcast_ref(),
-            self.create_btn.upcast_ref(),
-            self.new_btn.upcast_ref(),
-        ];
-        self.search.sync_availability(has_blocks, &header_fallbacks);
-        set_visible_with_fallback(&self.start_session_btn, idle.len() >= 2, &header_fallbacks);
-
-        self.rebuild_filtered(ctx, active, idle, now);
-
-        if has_blocks {
-            let empty_hide_fallbacks: [&gtk::Widget; 3] = [
-                self.running_list.upcast_ref(),
-                self.others_list.upcast_ref(),
-                self.new_btn.upcast_ref(),
-            ];
-            set_visible_with_fallback(&self.create_btn, false, &empty_hide_fallbacks);
-            set_visible_with_fallback(&self.import_btn, false, &empty_hide_fallbacks);
-            set_visible_with_fallback(&self.create_actions, false, &empty_hide_fallbacks);
-            set_visible_with_fallback(self.starters.widget(), false, &empty_hide_fallbacks);
-            self.starters.sync(false, &ctx.store.capabilities());
-        }
-    }
-}
-
-struct DashboardUpdater {
-    ctx: Rc<Ctx>,
-    hero: HeroWidgets,
-    readiness: SetupReadinessCard,
-    lists: Rc<ListWidgets>,
-    quick_start: QuickStartController,
-    sig: RefCell<DashboardSig>,
-    last_start_cache: RefCell<(Option<String>, u32)>,
-    counts_cache: RefCell<EnforcingCountsCache>,
-    break_tracker: RefCell<BreakRingTracker>,
-}
-
-impl DashboardUpdater {
-    fn new(
-        ctx: Rc<Ctx>,
-        hero: HeroWidgets,
-        readiness: SetupReadinessCard,
-        lists: Rc<ListWidgets>,
-        quick_start: QuickStartController,
-    ) -> Self {
-        Self {
-            ctx,
-            hero,
-            readiness,
-            lists,
-            quick_start,
-            sig: RefCell::new(DashboardSig::default()),
-            last_start_cache: RefCell::new(prefs::last_start()),
-            counts_cache: RefCell::new(EnforcingCountsCache::default()),
-            break_tracker: RefCell::new(BreakRingTracker::default()),
-        }
-    }
-
-    fn update(&self) {
-        let Some(s) = self.ctx.store.status() else {
-            return;
-        };
-        let caps = self.ctx.store.capabilities();
-        let now = deepwork_core::now();
-        let active: Vec<&BlockStatus> = s.blocks.iter().filter(|b| b.active).collect();
-        let idle: Vec<&BlockStatus> = s.blocks.iter().filter(|b| !b.active).collect();
-
-        if self.sig.borrow_mut().changed(&s, now) {
-            *self.last_start_cache.borrow_mut() = prefs::last_start();
-            self.lists.rebuild(&self.ctx, &s, &active, &idle, now);
-        }
-        self.readiness.update(&s, &caps);
-        self.lists.update_live_subtitles(&s, now);
-
-        let frozen = s.frozen_until > now;
-        let (last_id, last_minutes) = self.last_start_cache.borrow().clone();
-        let hide_fallbacks: [&gtk::Widget; 4] = [
-            self.lists.running_list.upcast_ref(),
-            self.lists.others_list.upcast_ref(),
-            self.lists.create_btn.upcast_ref(),
-            self.lists.new_btn.upcast_ref(),
-        ];
-        self.quick_start.sync(
-            frozen,
-            &active,
-            &idle,
-            last_id.as_deref(),
-            last_minutes,
-            &hide_fallbacks,
-        );
-
-        let today_focus = if !frozen && active.is_empty() {
-            self.ctx
-                .store
-                .stats()
-                .get(&today_key(now))
-                .map(|d| d.focus_seconds)
-                .unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        let hero_state = derive_hero_state(
-            &s,
-            &active,
-            now,
-            today_focus,
-            &mut self.break_tracker.borrow_mut(),
-            &mut self.counts_cache.borrow_mut(),
-        );
-        self.hero.apply(&self.ctx, &hero_state);
-    }
-}
-
-fn build_create_button(ctx: &Rc<Ctx>) -> gtk::Button {
-    let create_btn = text_button("Create Your First Block", &["pill", "suggested-action"]);
-    if let Some(lbl) = create_btn.child().and_downcast::<gtk::Label>() {
-        lbl.set_wrap(true);
-        lbl.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        lbl.set_justify(gtk::Justification::Center);
-    }
-    create_btn.set_halign(gtk::Align::Start);
-    let ctx = ctx.clone();
-    create_btn.connect_clicked(move |_| editor::open(&ctx, None));
-    create_btn
-}
-
-fn build_import_button(ctx: &Rc<Ctx>) -> gtk::Button {
-    let import_btn = text_button("Import from Cold Turkey, LeechBlock, or backup", &["pill"]);
-    if let Some(lbl) = import_btn.child().and_downcast::<gtk::Label>() {
-        lbl.set_wrap(true);
-        lbl.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        lbl.set_justify(gtk::Justification::Center);
-    }
-    import_btn.set_halign(gtk::Align::Start);
-    let ctx = ctx.clone();
-    import_btn.connect_clicked(move |_| backup::import_dialog(&ctx));
-    import_btn
-}
-
-fn build_empty_actions(create_btn: &gtk::Button, import_btn: &gtk::Button) -> adw::WrapBox {
-    let actions = adw::WrapBox::builder()
-        .child_spacing(10)
-        .line_spacing(8)
-        .margin_top(14)
-        .build();
-    actions.append(create_btn);
-    actions.append(import_btn);
-    actions
-}
-
-fn audio_header_icon(muted: bool, playing: bool) -> &'static str {
-    if muted {
-        "audio-volume-muted-symbolic"
-    } else if playing {
-        "audio-volume-high-symbolic"
-    } else {
-        "audio-volume-low-symbolic"
-    }
-}
-
-fn audio_header_tooltip(muted: bool, playing: bool, sound: crate::prefs::AmbientSound) -> String {
-    if muted {
-        "Focus sounds (muted)".to_string()
-    } else if playing {
-        format!("Focus sounds — playing {}", sound.label())
-    } else {
-        "Focus sounds".to_string()
-    }
-}
-
-fn build_audio_header_button(ctx: &Rc<Ctx>) -> gtk::MenuButton {
-    let initial = ctx.audio.prefs();
-    let initial_playing = ctx.audio.is_ambient_playing();
-
-    let popover_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(12)
-        .margin_top(12)
-        .margin_bottom(12)
-        .margin_start(12)
-        .margin_end(12)
-        .width_request(264)
-        .build();
-    popover_box.add_css_class("audio-popover");
-
-    // Top row: heading + play/pause switch.
-    let top_row = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .build();
-    let heading = gtk::Label::builder()
-        .label("Focus sounds")
-        .xalign(0.0)
-        .hexpand(true)
-        .css_classes(["heading"])
-        .build();
-    let play_switch = gtk::Switch::builder()
-        .active(initial_playing)
-        .valign(gtk::Align::Center)
-        .tooltip_text("Play or pause ambient sound")
-        .build();
-    a11y::set_label(&play_switch, "Play ambient focus sound");
-    top_row.append(&heading);
-    top_row.append(&play_switch);
-    popover_box.append(&top_row);
-
-    // Soundscape radio choices.
-    let sound_label = gtk::Label::builder()
-        .label("Soundscape")
-        .xalign(0.0)
-        .css_classes(["caption", "muted-text"])
-        .build();
-    popover_box.append(&sound_label);
-
-    let sound_group = a11y::radio_group(6, &sound_label);
-    let mut sound_buttons: Vec<(crate::prefs::AmbientSound, gtk::ToggleButton)> = Vec::new();
-    let syncing = Rc::new(std::cell::Cell::new(false));
-    for sound in crate::prefs::AmbientSound::ALL {
-        let lbl = gtk::Label::new(Some(sound.label()));
-        let btn = a11y::radio_toggle(&lbl, sound.label());
-        btn.add_css_class("audio-sound-choice");
-        if let Some((_, first)) = sound_buttons.first() {
-            btn.set_group(Some(first));
-        }
-        btn.set_active(sound == initial.ambient_sound);
-        {
-            let audio = ctx.audio.clone();
-            let syncing = syncing.clone();
-            btn.connect_toggled(move |b| {
-                if !syncing.get() && b.is_active() {
-                    audio.set_ambient_sound(sound);
-                }
-            });
-        }
-        sound_group.append(&btn);
-        sound_buttons.push((sound, btn));
-    }
-    popover_box.append(&sound_group);
-
-    // Volume slider.
-    let vol_header = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .build();
-    let vol_title = gtk::Label::builder()
-        .label("Volume")
-        .xalign(0.0)
-        .hexpand(true)
-        .css_classes(["caption", "muted-text"])
-        .build();
-    let initial_pct = format!("{}%", initial.ambient_volume);
-    let vol_pct = gtk::Label::builder()
-        .label(&initial_pct)
-        .xalign(1.0)
-        .css_classes(["caption", "numeric", "muted-text"])
-        .build();
-    a11y::hide_from_screen_reader(&vol_pct);
-    vol_header.append(&vol_title);
-    vol_header.append(&vol_pct);
-
-    let vol_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 5.0);
-    vol_scale.set_draw_value(false);
-    vol_scale.set_hexpand(true);
-    vol_scale.set_value(f64::from(initial.ambient_volume));
-    a11y::set_label(&vol_scale, "Ambient sound volume");
-    a11y::set_progress_range(&vol_scale, 0.0, 100.0);
-    a11y::set_value_text(&vol_scale, &initial_pct);
-
-    let vol_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(4)
-        .build();
-    vol_box.append(&vol_header);
-    vol_box.append(&vol_scale);
-    popover_box.append(&vol_box);
-
-    // Mute all audio row.
-    let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
-    popover_box.append(&sep);
-
-    let mute_row = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .build();
-    let mute_label = gtk::Label::builder()
-        .label("Mute all audio")
-        .xalign(0.0)
-        .hexpand(true)
-        .build();
-    let mute_switch = gtk::Switch::builder()
-        .active(initial.muted)
-        .valign(gtk::Align::Center)
-        .tooltip_text("Mute chimes and ambient sounds")
-        .build();
-    a11y::set_label(&mute_switch, "Mute all audio");
-    mute_row.append(&mute_label);
-    mute_row.append(&mute_switch);
-    popover_box.append(&mute_row);
-
-    let popover = gtk::Popover::builder().child(&popover_box).build();
-
-    let initial_tip = audio_header_tooltip(initial.muted, initial_playing, initial.ambient_sound);
-    let menu_btn = gtk::MenuButton::builder()
-        .icon_name(audio_header_icon(initial.muted, initial_playing))
-        .tooltip_text(&initial_tip)
-        .valign(gtk::Align::Center)
-        .popover(&popover)
-        .build();
-    menu_btn.add_css_class("flat");
-    if initial_playing && !initial.muted {
-        menu_btn.add_css_class("accent");
-    }
-    a11y::set_label(&menu_btn, &initial_tip);
-    set_control_name(&menu_btn, "ambient-sound-toggle");
-
-    {
-        let audio = ctx.audio.clone();
-        let syncing = syncing.clone();
-        play_switch.connect_active_notify(move |s| {
-            if !syncing.get() {
-                audio.set_ambient_playing(s.is_active());
-            }
-        });
-    }
-    {
-        let audio = ctx.audio.clone();
-        let syncing = syncing.clone();
-        let vol_pct = vol_pct.clone();
-        vol_scale.connect_value_changed(move |scale| {
-            let vol = scale.value().round() as u8;
-            let text = format!("{vol}%");
-            vol_pct.set_label(&text);
-            a11y::set_value_text(scale, &text);
-            if !syncing.get() {
-                audio.set_ambient_volume(vol);
-            }
-        });
-    }
-    {
-        let audio = ctx.audio.clone();
-        let syncing = syncing.clone();
-        mute_switch.connect_active_notify(move |s| {
-            if !syncing.get() {
-                audio.set_muted(s.is_active());
-            }
-        });
-    }
-    {
-        let audio = ctx.audio.clone();
-        let syncing = syncing.clone();
-        let menu_btn = menu_btn.clone();
-        let play_switch = play_switch.clone();
-        let vol_scale = vol_scale.clone();
-        let vol_pct = vol_pct.clone();
-        let mute_switch = mute_switch.clone();
-        ctx.audio.subscribe(move || {
-            let p = audio.prefs();
-            let playing = audio.is_ambient_playing();
+    }));
+    ctx.store
+        .subscribe_ui(with!([button, store = ctx.store], move || {
             syncing.set(true);
-            menu_btn.set_icon_name(audio_header_icon(p.muted, playing));
-            let tip = audio_header_tooltip(p.muted, playing, p.ambient_sound);
-            menu_btn.set_tooltip_text(Some(&tip));
-            a11y::set_label(&menu_btn, &tip);
-            if playing && !p.muted {
-                menu_btn.add_css_class("accent");
-            } else {
-                menu_btn.remove_css_class("accent");
-            }
-            if play_switch.is_active() != playing {
-                play_switch.set_active(playing);
-            }
-            for (sound, btn) in &sound_buttons {
-                let want = *sound == p.ambient_sound;
-                if btn.is_active() != want {
-                    btn.set_active(want);
-                }
-            }
-            if vol_scale.value().round() as u8 != p.ambient_volume {
-                vol_scale.set_value(f64::from(p.ambient_volume));
-                let text = format!("{}%", p.ambient_volume);
-                vol_pct.set_label(&text);
-                a11y::set_value_text(&vol_scale, &text);
-            }
-            if mute_switch.is_active() != p.muted {
-                mute_switch.set_active(p.muted);
-            }
+            button.set_active(store.mini_timer_visible());
             syncing.set(false);
-        });
-    }
-
-    menu_btn
+        }));
+    button
 }
 
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let header = adw::HeaderBar::new();
-    let new_btn = icon_button("list-add-symbolic", "New block");
-    {
-        let ctx = ctx.clone();
-        new_btn.connect_clicked(move |_| editor::open(&ctx, None));
-    }
-    header.pack_start(&new_btn);
-
+    let new = icon_button("list-add-symbolic", "New block");
+    new.connect_clicked(with!([ctx], move |_| editor::open(&ctx, None)));
+    header.pack_start(&new);
     let search = SearchController::new();
-    let mini_timer_btn = gtk::ToggleButton::builder()
-        .icon_name("dw-clock-symbolic")
-        .tooltip_text("Floating mini-timer")
-        .valign(gtk::Align::Center)
-        .active(ctx.store.mini_timer_visible())
-        .build();
-    mini_timer_btn.add_css_class("flat");
-    a11y::set_label(&mini_timer_btn, "Toggle floating mini-timer");
-    set_control_name(&mini_timer_btn, "mini-timer-toggle");
-    let syncing_mini_timer = Rc::new(std::cell::Cell::new(false));
-    {
-        let ctx = ctx.clone();
-        let syncing = syncing_mini_timer.clone();
-        mini_timer_btn.connect_toggled(move |_| {
-            if !syncing.get() {
-                ctx.toggle_mini_timer();
-            }
-        });
-    }
-    {
-        let btn = mini_timer_btn.clone();
-        let store = ctx.store.clone();
-        let syncing = syncing_mini_timer.clone();
-        ctx.store.subscribe_ui(move || {
-            let visible = store.mini_timer_visible();
-            if btn.is_active() != visible {
-                syncing.set(true);
-                btn.set_active(visible);
-                syncing.set(false);
-            }
-        });
-    }
-    let audio_btn = build_audio_header_button(ctx);
-    header.pack_end(&mini_timer_btn);
-    header.pack_end(&audio_btn);
-    header.pack_end(&search.search_btn);
+    header.pack_end(&build_mini_timer_button(ctx));
+    header.pack_end(&audio::build_audio_header_button(ctx));
+    header.pack_end(&search.button);
     // On a phone-sized window, the buttons alone fill the bar.
     ctx.compact
         .add_setter(&header, "show-title", Some(&false.to_value()));
 
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 28);
+    let create = wrapping_button("Create Your First Block", &["pill", "suggested-action"]);
+    create.connect_clicked(with!([ctx], move |_| editor::open(&ctx, None)));
+    let import = wrapping_button("Import from Cold Turkey, LeechBlock, or backup", &["pill"]);
+    on_click(&import, with!([ctx], move || backup::import(ctx.clone())));
+    let create_actions = crate::util::wrap_box(10, 8);
+    let create_actions = create_actions.margin_top(14).build();
+    append!(create_actions; create, import);
 
-    // ---------------------------------------------------------------- hero
-    let create_btn = build_create_button(ctx);
-    let import_btn = build_import_button(ctx);
-    let create_actions = build_empty_actions(&create_btn, &import_btn);
-    let quick_start = QuickStartController::new();
-    let hero_widgets = HeroWidgets::new(ctx, &create_actions, &quick_start.button);
-    content.append(&hero_widgets.hero);
+    let quick_start = wrapping_button("", &["pill", "suggested-action"]);
+    quick_start.set_margin_top(14);
+    quick_start.set_visible(false);
+    set_control_name(&quick_start, "quick-start");
 
-    let readiness = SetupReadinessCard::new(ctx);
-    content.append(readiness.widget());
-
-    let starters = StarterSection::new(ctx);
-    content.append(starters.widget());
-
-    // ---------------------------------------------------------------- lists
-    content.append(&search.search_bar);
-
-    let running = adw::PreferencesGroup::builder()
-        .title("Running now")
-        .build();
-    let running_list = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .build();
-    running_list.add_css_class("boxed-list");
-    a11y::set_label(&running_list, "Running now");
-    {
-        let ctx = ctx.clone();
-        running_list.connect_row_activated(move |_, row| {
-            if let Some(id) = row_key(row)
-                && let Some(b) = ctx.store.block(&id)
-            {
+    let group = |title: &str| {
+        let list = boxed_list(title);
+        list.connect_row_activated(with!([ctx], move |_, row| {
+            if let Some(b) = row_key(row).and_then(|id| ctx.store.block(&id)) {
                 editor::open(&ctx, Some(&b));
             }
-        });
-    }
-    running.add(&running_list);
-    content.append(&running);
-
-    let others = adw::PreferencesGroup::builder()
-        .title("Your blocks")
-        .build();
-    let start_session_btn = build_start_session_button(ctx);
-    others.set_header_suffix(Some(&start_session_btn));
-
-    let others_list = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .build();
-    others_list.add_css_class("boxed-list");
-    a11y::set_label(&others_list, "Your blocks");
-    {
-        let ctx = ctx.clone();
-        others_list.connect_row_activated(move |_, row| {
-            if let Some(id) = row_key(row)
-                && let Some(b) = ctx.store.block(&id)
-            {
-                editor::open(&ctx, Some(&b));
-            }
-        });
-    }
-
-    others.add(&others_list);
-    content.append(&others);
-    content.append(&search.search_empty);
-
-    readiness.set_focus_fallbacks(vec![
-        create_btn.clone().upcast(),
-        running_list.clone().upcast(),
-        others_list.clone().upcast(),
-        new_btn.clone().upcast(),
-    ]);
-
-    starters.set_focus_fallbacks(vec![
-        running_list.clone().upcast(),
-        others_list.clone().upcast(),
-        create_btn.clone().upcast(),
-        new_btn.clone().upcast(),
-    ]);
-
-    // ---------------------------------------------------------------- updates
-    quick_start.connect_clicked(ctx, &running_list, &others_list, &create_btn, &new_btn);
-
-    let return_targets = ReturnFocusTargets {
-        running_list: running_list.clone(),
-        others_list: others_list.clone(),
-        quick_start_btn: quick_start.button.clone(),
-        create_btn: create_btn.clone(),
-        new_btn: new_btn.clone(),
+        }));
+        let group = adw::PreferencesGroup::builder().title(title).build();
+        group.add(&list);
+        (group, list)
     };
-    let list_widgets = Rc::new(ListWidgets {
+    let (running_group, running) = group("Running now");
+    let (others_group, others) = group("Your blocks");
+    let start_session = build_start_session_button(ctx);
+    others_group.set_header_suffix(Some(&start_session));
+
+    let page = Landmarks {
         running,
-        running_list,
         others,
-        others_list,
+        quick_start,
+        create,
+        new,
+    };
+    let hero = Hero::new(ctx, &create_actions, &page);
+    let readiness = ReadinessCard::new(ctx, &page);
+    let starters = StarterSection::new(ctx, &page.all());
+    let content = vbox(28).build();
+    append!(
+        content; hero.root, readiness.root, starters.widget(), search.bar, running_group,
+        others_group, search.empty
+    );
+    let quick_start = QuickStart::default();
+    quick_start.connect(ctx, &page);
+
+    let dashboard = Rc::new(Dashboard {
+        ctx: ctx.clone(),
+        page: page.clone(),
+        hero,
+        readiness,
+        running_group,
+        others_group,
         search: search.clone(),
-        start_session_btn,
+        quick_start,
+        start_session,
         create_actions,
-        create_btn,
-        import_btn,
-        new_btn,
         starters,
         live_rows: RefCell::default(),
+        sig: RefCell::default(),
+        last_start: RefCell::new(prefs::last_start()),
+        memory: RefCell::default(),
     });
-
-    {
-        let lw_search = list_widgets.clone();
-        search.connect_signals(
-            ctx,
-            &list_widgets.others_list,
-            &list_widgets.running_list,
-            &list_widgets.create_btn,
-            &list_widgets.new_btn,
-            move |ctx, active, idle, now| lw_search.rebuild_filtered(ctx, active, idle, now),
-        );
-    }
-
-    let updater = DashboardUpdater::new(
-        ctx.clone(),
-        hero_widgets,
-        readiness,
-        list_widgets,
-        quick_start,
-    );
-    updater.update();
-    ctx.store.subscribe_ui(move || updater.update());
+    let on_search = with!([dashboard], move || {
+        if let Some(status) = dashboard.ctx.store.status() {
+            dashboard.rebuild_lists(&status, deepwork_core::now());
+        }
+    });
+    search.connect(ctx, &page, on_search);
+    dashboard.update();
+    ctx.store.subscribe_ui(move || dashboard.update());
 
     let shell = crate::pages::page_shell(&content, &header);
     let root = adw::NavigationPage::builder()
@@ -1246,7 +625,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .child(&shell)
         .build();
     ctx.blocks_nav.add(&root);
-    attach_return_focus_handler(ctx, return_targets);
+    page.restore_after_editor(ctx);
     ctx.blocks_nav.clone().upcast()
 }
 

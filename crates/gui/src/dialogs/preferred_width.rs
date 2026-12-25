@@ -6,9 +6,9 @@
 //! `follows-content-size` it keeps up, but then ignores `content-width`; this
 //! layout carries the width instead.
 
-use gtk::glib;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
+use gtk::{Orientation, glib};
 
 mod imp {
     use std::cell::Cell;
@@ -37,14 +37,14 @@ mod imp {
         fn measure(
             &self,
             widget: &gtk::Widget,
-            orientation: gtk::Orientation,
+            orientation: Orientation,
             for_size: i32,
         ) -> (i32, i32, i32, i32) {
             let Some(child) = widget.first_child() else {
                 return (0, 0, -1, -1);
             };
             let (min, natural, _, _) = child.measure(orientation, for_size);
-            if orientation == gtk::Orientation::Horizontal {
+            if orientation == Orientation::Horizontal {
                 (min, min.max(self.width.get()), -1, -1)
             } else {
                 (min, natural, -1, -1)

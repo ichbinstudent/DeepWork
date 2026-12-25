@@ -1,87 +1,56 @@
-use std::collections::HashSet;
-
 use super::super::*;
-use super::{LOCAL, drain, http_relay, pair, shared};
-use crate::webfilter::AllowlistRule;
+use super::{allowlist, drain, filter, get, http_relay, receive, relay, rules, send, shared};
+use super::{pair, relayed};
+use std::io::Write;
 
 #[test]
 fn later_requests_on_a_connection_are_checked() {
-    let ok = "GET / HTTP/1.1\r\nHost: example.org\r\n\r\n";
-    let (browser, server, shared) = http_relay(ok);
-    (&browser)
-        .write_all(b"GET / HTTP/1.1\r\nHost: old.reddit.com\r\n\r\n")
-        .unwrap();
-    assert_eq!(drain(&server), ok.as_bytes(), "only the allowed request");
+    let shared = shared();
+    let (browser, server) = http_relay(&get("example.org"), &shared);
+    (&browser).write_all(&get("old.reddit.com")).unwrap();
+    assert_eq!(drain(&server), get("example.org"));
     assert_eq!(shared.refused.load(Ordering::Relaxed), 1);
 }
 
 #[test]
 fn websocket_follows_the_servers_answer() {
-    let ws = "GET /chat HTTP/1.1\r\nHost: example.org\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+    let ws = b"GET /chat HTTP/1.1\r\nHost: example.org\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
     // Accepted: frames pass both ways.
-    let (browser, server, _) = http_relay(ws);
+    let (browser, server) = http_relay(ws, &shared());
     (&server)
         .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
         .unwrap();
-    (&browser).write_all(b"\x01frame").unwrap();
-    let mut buf = [0u8; 64];
-    server
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let mut got = vec![];
-    while got.len() < ws.len() + 6 {
-        let n = (&server).read(&mut buf).unwrap();
-        assert!(n > 0);
-        got.extend_from_slice(&buf[..n]);
-    }
-    assert_eq!(got, format!("{ws}\x01frame").as_bytes());
+    receive(&server, ws);
+    send(&browser, &server, b"\x01frame");
 
     // Refused: what follows must be checked requests again.
-    let (browser, server, _) = http_relay(ws);
-    (&browser)
-        .write_all(b"GET / HTTP/1.1\r\nHost: reddit.com\r\n\r\n")
-        .unwrap();
+    let (browser, server) = http_relay(ws, &shared());
+    (&browser).write_all(&get("reddit.com")).unwrap();
     (&server).write_all(b"HTTP/1.1 400 Nope\r\n\r\n").unwrap();
-    assert_eq!(drain(&server), ws.as_bytes());
+    assert_eq!(drain(&server), ws);
 }
 
-/// A connection is closed when its site gets blocked, wherever it goes.
+/// A connection is closed when its site gets blocked, wherever it goes, or
+/// when a new allowlist doesn't have it.
 #[test]
 fn relays_end_when_their_site_is_blocked() {
-    let shared = shared();
-    let (browser, client) = pair();
-    let (upstream, server) = pair();
-    let s = shared.clone();
-    let done = std::thread::spawn(move || {
-        relay(
-            client,
-            upstream,
-            None,
-            LOCAL,
-            vec!["news.example".into()],
-            &s,
-        )
-    });
-    (&browser).write_all(b"hello").unwrap();
-    let mut buf = [0u8; 5];
-    (&server).read_exact(&mut buf).unwrap();
-    let proxy = Proxy {
-        shared: shared.clone(),
-        ports: FilterPorts {
-            v4: (0, 0),
-            v6: None,
-        },
+    let docs = allowlist("allow-1", &["docs.rs"], &BlockMeta::default());
+    let only_docs = WebRules {
+        allowlists: vec![docs],
+        ..rules(&[])
     };
-    proxy.set_blocked(
-        WebRules {
-            blocked: ["reddit.com".into(), "example".into()].into(),
-            allowlists: vec![],
-        },
-        HashMap::new(),
-    );
-    done.join().unwrap();
-    assert!(drain(&browser).is_empty());
-    assert_eq!(shared.active_relays(), 0);
+    for blocked in [rules(&["reddit.com", "example"]), only_docs] {
+        let shared = filter(4, rules(&[]), &[]);
+        let (browser, server, done) = relayed("news.example", &shared);
+        send(&browser, &server, b"hello");
+        send(&server, &browser, b"world");
+        assert_eq!(shared.active_relays(), 1);
+        Proxy::update(&shared, blocked);
+        done.join().unwrap();
+        assert!(drain(&browser).is_empty());
+        assert!(drain(&server).is_empty());
+        assert_eq!(shared.active_relays(), 0);
+    }
 }
 
 #[test]
@@ -103,100 +72,18 @@ fn listens_on_free_ports() {
 
 #[test]
 fn relay_shares_sockets_without_duplicating_descriptors() {
+    use std::os::fd::AsRawFd;
     let shared = shared();
-    let (browser, client) = pair();
-    let (upstream, server) = pair();
-    let client_fd = client.as_raw_fd();
-    let upstream_fd = upstream.as_raw_fd();
-    let s = shared.clone();
-    let done = std::thread::spawn(move || {
-        relay(
-            client,
-            upstream,
-            None,
-            LOCAL,
-            vec!["news.example".into()],
-            &s,
-        )
-    });
-
-    // Wait until both directions are active by passing data both ways.
-    (&browser).write_all(b"ping").unwrap();
-    let mut buf = [0u8; 4];
-    (&server).read_exact(&mut buf).unwrap();
-    assert_eq!(&buf, b"ping");
-    (&server).write_all(b"pong").unwrap();
-    (&browser).read_exact(&mut buf).unwrap();
-    assert_eq!(&buf, b"pong");
-
-    // The epoll reactor owns client_fd and upstream_fd directly without duplicating descriptors.
-    assert_eq!(shared.active_relays(), 1);
-    assert!(std::fs::metadata(format!("/proc/self/fd/{client_fd}")).is_ok());
-    assert!(std::fs::metadata(format!("/proc/self/fd/{upstream_fd}")).is_ok());
-
-    let proxy = Proxy {
-        shared: shared.clone(),
-        ports: FilterPorts {
-            v4: (0, 0),
-            v6: None,
-        },
-    };
-    proxy.set_blocked(
-        WebRules {
-            blocked: ["news.example".into()].into(),
-            allowlists: vec![],
-        },
-        HashMap::new(),
-    );
+    let ((browser, client), (upstream, server)) = (pair(), pair());
+    let fds = [client.as_raw_fd(), upstream.as_raw_fd()];
+    let sockets = fds.map(|fd| std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap());
+    let done = relay(client, upstream, None, vec!["news.example".into()], &shared);
+    send(&browser, &server, b"ping");
+    for socket in sockets {
+        let fds = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+        let same = fds.filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|to| to == socket));
+        assert_eq!(same.count(), 1);
+    }
+    drop((browser, server));
     done.join().unwrap();
-    assert!(drain(&browser).is_empty());
-    assert!(drain(&server).is_empty());
-    assert_eq!(shared.active_relays(), 0);
-}
-
-#[test]
-fn relays_end_when_allowlist_excludes_their_site() {
-    let shared = Arc::new(Shared::new(vec![], 4));
-    let (browser, client) = pair();
-    let (upstream, server) = pair();
-    let s = shared.clone();
-    let done = std::thread::spawn(move || {
-        relay(
-            client,
-            upstream,
-            None,
-            LOCAL,
-            vec!["news.example".into()],
-            &s,
-        )
-    });
-    (&browser).write_all(b"hello").unwrap();
-    let mut buf = [0u8; 5];
-    (&server).read_exact(&mut buf).unwrap();
-    let proxy = Proxy {
-        shared: shared.clone(),
-        ports: FilterPorts {
-            v4: (0, 0),
-            v6: None,
-        },
-    };
-    proxy.set_blocked(
-        WebRules {
-            blocked: HashSet::new(),
-            allowlists: vec![AllowlistRule {
-                id: "allow-1".into(),
-                domains: ["docs.rs".into()].into(),
-                meta: BlockMeta {
-                    block_name: "Docs Only".into(),
-                    unblock_at: None,
-                    break_available: false,
-                    ..BlockMeta::default()
-                },
-            }],
-        },
-        HashMap::new(),
-    );
-    done.join().unwrap();
-    assert!(drain(&browser).is_empty());
-    assert_eq!(shared.active_relays(), 0);
 }

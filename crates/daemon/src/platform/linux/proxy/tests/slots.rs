@@ -88,17 +88,11 @@ fn max_connections_respects_rlimit_nofile() {
     // Small limits never exceed RLIMIT_NOFILE.
     for files in [0, 1, 2, 10, 32, 63, 64, 128, 256, 319] {
         let max = max_connections_for(files);
-        assert!(
-            max * 2 <= files,
-            "max_connections_for({files}) = {max} exceeds {files} descriptors"
-        );
+        assert!(max * 2 <= files, "{files} {max}");
     }
     for files in [320, 512, 1024, 4096, 65536] {
         let max = max_connections_for(files);
-        assert!(
-            max * 2 + 256 <= files,
-            "max_connections_for({files}) = {max} leaves less than 256 headroom"
-        );
+        assert!(max * 2 + 256 <= files, "{files} {max}");
     }
 
     let mut limit = libc::rlimit {

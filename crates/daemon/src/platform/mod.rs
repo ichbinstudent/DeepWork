@@ -162,32 +162,18 @@ impl NetWant {
     }
 }
 
-/// Per-tick blocked website counts drained from a [`NetGuard`], with distinct
-/// domains capped and excess refusals aggregated into `overflow`.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct BlockedWebsiteCounts {
-    pub domains: BTreeMap<String, u32>,
-    pub overflow: u32,
-}
-
-impl BlockedWebsiteCounts {
-    pub fn is_empty(&self) -> bool {
-        self.domains.is_empty() && self.overflow == 0
-    }
-}
-
 /// Per-tick blocked website counts attributed by optional block id, with
 /// distinct `(domain, block_id)` entries capped and excess refusals aggregated
 /// into `overflow` (and `overflow_by_block` for per-block / session totals).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct AttributedBlockedWebsiteCounts {
+pub struct BlockedWebsiteCounts {
     pub domains: BTreeMap<(String, Option<String>), u32>,
     pub overflow: u32,
     /// Excess refusals attributed to a specific block id (subset of `overflow`).
     pub overflow_by_block: BTreeMap<String, u32>,
 }
 
-impl AttributedBlockedWebsiteCounts {
+impl BlockedWebsiteCounts {
     pub fn is_empty(&self) -> bool {
         self.domains.is_empty() && self.overflow == 0 && self.overflow_by_block.is_empty()
     }
@@ -221,25 +207,9 @@ pub trait NetGuard: Send {
     /// says (it only checks that file when it starts).
     fn hide_names(&mut self, _names: Vec<String>) {}
     fn status(&self) -> NetStatus;
-    /// Return and reset per-domain website block counts since the last drain.
+    /// Return and reset per-`(domain, block_id)` website block counts since the last drain.
     fn drain_blocked_websites(&mut self) -> BlockedWebsiteCounts {
         BlockedWebsiteCounts::default()
-    }
-    /// Return and reset per-`(domain, block_id)` website block counts since the last drain.
-    fn drain_blocked_websites_attributed(&mut self) -> AttributedBlockedWebsiteCounts {
-        let counts = self.drain_blocked_websites();
-        if counts.is_empty() {
-            return AttributedBlockedWebsiteCounts::default();
-        }
-        AttributedBlockedWebsiteCounts {
-            domains: counts
-                .domains
-                .into_iter()
-                .map(|(domain, count)| ((domain, None), count))
-                .collect(),
-            overflow: counts.overflow,
-            overflow_by_block: BTreeMap::new(),
-        }
     }
     /// Remove every rule (service stopping or uninstalling).
     fn cleanup(&mut self);
@@ -314,7 +284,7 @@ impl Platform {
     pub fn capabilities(&self) -> Capabilities {
         let net = self.net.as_ref().map(|n| n.supported()).unwrap_or_default();
         let chromium_policies = self.browsers.as_ref().is_some_and(Layout::has_chromium);
-        let firefox_policies = self.browsers.as_ref().is_some_and(Layout::has_firefox);
+        let firefox_policies = self.browsers.as_ref().is_some_and(|b| b.firefox.is_some());
         let browser_policies = chromium_policies || firefox_policies;
         let mut caps = Capabilities {
             os: self.os.into(),
@@ -391,24 +361,19 @@ pub fn default_paths() -> Paths {
 /// Lowest uid of a person's account, unless told otherwise.
 pub const DEFAULT_UID_MIN: u32 = if cfg!(target_os = "macos") { 500 } else { 1000 };
 
-/// Listen for clients at `path` and serve them until the process ends.
+/// Listens for clients at `path` until the process ends.
 pub fn serve(
     path: &std::path::Path,
-    daemon: std::sync::Arc<std::sync::RwLock<crate::state::Daemon>>,
-    saver: std::sync::Arc<crate::persist::Saver>,
-    allowed: Option<Vec<crate::server::UserId>>,
+    server: &std::sync::Arc<crate::server::Server>,
 ) -> std::io::Result<()> {
     #[cfg(unix)]
-    return unix_ipc::serve(path, daemon, saver, allowed);
+    return unix_ipc::serve(path, server);
     #[cfg(windows)]
-    return windows::serve(path, daemon, saver, allowed);
+    return windows::serve(path, server);
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (path, daemon, saver, allowed);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "no IPC transport for this OS",
-        ))
+        let _ = (path, server);
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 

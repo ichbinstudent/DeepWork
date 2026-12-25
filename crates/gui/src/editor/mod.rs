@@ -6,11 +6,11 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::model::{BlockConfig, least_used_color};
 use deepwork_core::protocol::BlockStatus;
-use gtk::{gio, glib};
+use gtk::{Align, gio, glib};
 
 use crate::apps::{self, AppEntry};
 use crate::prefs::{self, HookSet};
-use crate::util::{FormError, FormStatus, has_focus_within, wire_search_escape};
+use crate::util::{FormStatus, has_focus_within, spawn, vbox};
 use crate::window::{Ctx, EditorReturnTarget, EditorTarget};
 
 mod banner;
@@ -26,20 +26,14 @@ mod schedule;
 mod usage_limit;
 
 use banner::build_locked_banner;
-#[cfg(test)]
-pub(crate) use blocking_rules::format_import_summary;
-use blocking_rules::{
-    PAGE_SIZE, build_app_group, build_url_pattern_group, build_website_group,
-    build_window_title_group, render_apps,
-};
+use blocking_rules::RuleList;
 use breaks::build_breaks_group;
-use draft::BlockDraft;
+use draft::{BlockDraft, Rules};
 use filter_lists::{build_lists_group, render_lists};
 use general::{build_block_page_group, build_general_group};
 use hooks::build_hooks_group;
 use lock::build_lock_group;
-pub(crate) use lock::needs_hardcore_confirm;
-use save::{build_actions_group, build_editor_page};
+use save::{Checked, build_actions_group, build_editor_page};
 use schedule::build_schedule_group;
 use usage_limit::{UsageLimitControls, build_usage_limit_group, refresh_usage_limit};
 
@@ -49,47 +43,18 @@ struct Editor {
     draft: RefCell<BlockDraft>,
     original_hooks: HookSet,
     hooks: RefCell<HookSet>,
-    sites: gtk::ListBox,
-    exceptions: gtk::ListBox,
-    url_patterns: gtk::ListBox,
-    url_pattern_exceptions: gtk::ListBox,
-    apps: gtk::ListBox,
-    window_titles: gtk::ListBox,
-    sites_group: adw::PreferencesGroup,
-    exceptions_group: adw::PreferencesGroup,
-    url_patterns_group: adw::PreferencesGroup,
-    apps_group: adw::PreferencesGroup,
-    window_titles_group: adw::PreferencesGroup,
-    sites_search: gtk::SearchEntry,
-    exceptions_search: gtk::SearchEntry,
-    sites_limit: Cell<usize>,
-    exceptions_limit: Cell<usize>,
-    sites_announce_debounce: RefCell<Option<glib::SourceId>>,
-    exceptions_announce_debounce: RefCell<Option<glib::SourceId>>,
-    add_site: adw::EntryRow,
+    rules: [RuleList; 6],
     import_sites: gtk::Button,
-    add_exception: adw::EntryRow,
-    add_url_pattern: adw::EntryRow,
-    add_url_pattern_exception: adw::EntryRow,
-    add_app: adw::EntryRow,
-    add_window_title: adw::EntryRow,
-    password: adw::PasswordEntryRow,
-    site_error: FormError,
     site_status: FormStatus,
-    exception_error: FormError,
-    url_pattern_error: FormError,
-    url_pattern_exception_error: FormError,
-    app_error: FormError,
-    window_title_error: FormError,
+    password: adw::PasswordEntryRow,
     choose_app: gtk::Button,
     lists: gtk::ListBox,
     lists_group: adw::PreferencesGroup,
     add_lists: gtk::Button,
     installed: RefCell<Vec<AppEntry>>,
-    installed_index: RefCell<apps::AppRuleIndex>,
     discard_dialog_open: Cell<bool>,
-    importing: Cell<bool>,
-    import_cancellable: RefCell<Option<gio::Cancellable>>,
+    /// Cancels the import of a website list that is running.
+    import: RefCell<Option<gio::Cancellable>>,
     usage_limit: UsageLimitControls,
 }
 
@@ -104,39 +69,7 @@ impl Editor {
     ) -> (Rc<Self>, bool) {
         let locked = existing.is_some_and(|b| b.settings_locked);
         let has_password = existing.is_some_and(|b| b.has_password);
-        let add_site = adw::EntryRow::builder()
-            .title("Add website or URL path, e.g. reddit.com or youtube.com/shorts")
-            .show_apply_button(true)
-            .build();
-        let sites_search = gtk::SearchEntry::builder()
-            .placeholder_text("Search websites")
-            .hexpand(true)
-            .margin_top(12)
-            .build();
-        let exceptions_search = gtk::SearchEntry::builder()
-            .placeholder_text("Search website exceptions")
-            .hexpand(true)
-            .margin_top(12)
-            .build();
-        wire_search_escape(&sites_search, || {});
-        wire_search_escape(&exceptions_search, || {});
-        let add_exception = adw::EntryRow::builder()
-            .title("Add exception or path, e.g. youtube.com/@mitocw")
-            .show_apply_button(true)
-            .build();
-        let add_url_pattern = adw::EntryRow::builder()
-            .title("Add pattern, e.g. /reddit\\.com\\/r\\/news/ or *gambling*")
-            .show_apply_button(true)
-            .build();
-        let add_url_pattern_exception = adw::EntryRow::builder()
-            .title("Add URL pattern exception, e.g. /youtube\\.com\\/watch\\?v=edu/")
-            .show_apply_button(true)
-            .build();
-        let add_app = adw::EntryRow::builder().show_apply_button(true).build();
-        let add_window_title = adw::EntryRow::builder()
-            .title("Add keyword or wildcard pattern, e.g. YouTube or sports*")
-            .show_apply_button(true)
-            .build();
+        let rules = RuleList::all();
         let password = adw::PasswordEntryRow::builder()
             .title(if has_password {
                 "New password (leave empty to keep)"
@@ -145,14 +78,13 @@ impl Editor {
             })
             .build();
         if let Some(p) = preserved {
-            add_site.set_text(&p.add_site);
-            add_exception.set_text(&p.add_exception);
-            add_app.set_text(&p.add_app);
-            add_window_title.set_text(&p.add_window_title);
+            for (rules, typed) in rules.iter().zip(&p.typed) {
+                rules.entry.set_text(typed);
+            }
             password.set_text(&p.password);
         }
         let import_sites = gtk::Button::builder()
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .child(
                 &adw::ButtonContent::builder()
                     .label("Import…")
@@ -163,14 +95,8 @@ impl Editor {
                 "Import websites from a text, hosts, adblock, Cold Turkey (.ctb), or LeechBlock file",
             )
             .build();
-        let site_error = FormError::new(&add_site);
         let site_status = FormStatus::new();
         site_status.set_dismiss_focus_fallback(&import_sites);
-        let exception_error = FormError::new(&add_exception);
-        let url_pattern_error = FormError::new(&add_url_pattern);
-        let url_pattern_exception_error = FormError::new(&add_url_pattern_exception);
-        let app_error = FormError::new(&add_app);
-        let window_title_error = FormError::new(&add_window_title);
         let (initial_installed, needs_app_scan) = if has_pending_apps {
             (Vec::new(), false)
         } else {
@@ -193,56 +119,17 @@ impl Editor {
             draft: RefCell::new(BlockDraft::from_baseline(original, cfg.clone(), locked)),
             original_hooks,
             hooks: RefCell::new(initial_hooks),
-            sites: boxed_list("Blocked websites"),
-            exceptions: boxed_list("Website exceptions"),
-            url_patterns: boxed_list("URL patterns"),
-            url_pattern_exceptions: boxed_list("URL pattern exceptions"),
-            apps: boxed_list("Applications"),
-            window_titles: boxed_list("Window titles"),
+            rules,
             lists: boxed_list("Filter lists"),
             lists_group: group(
                 "Filter lists",
                 "Ready-made collections of websites and apps, kept up to date with DeepWork.",
             ),
-            sites_group: group(
-                "Websites",
-                "Blocked in every browser. Subdomains are included.",
-            ),
-            exceptions_group: group(
-                "Website exceptions",
-                "Left open even if a list or website above would block them. Subdomains are \
-                 included.",
-            ),
-            url_patterns_group: group(
-                "URL patterns (extension)",
-                "Block addresses that match a regular expression (/pattern/), and websites with a \
-                 keyword in their name (*keyword*). Needs the DeepWork browser extension.",
-            ),
-            apps_group: group("Applications", ""),
-            window_titles_group: group("Window titles", ""),
-            sites_search,
-            exceptions_search,
-            sites_limit: Cell::new(PAGE_SIZE),
-            exceptions_limit: Cell::new(PAGE_SIZE),
-            sites_announce_debounce: RefCell::new(None),
-            exceptions_announce_debounce: RefCell::new(None),
-            add_site,
             import_sites,
-            add_exception,
-            add_url_pattern,
-            add_url_pattern_exception,
-            add_app,
-            add_window_title,
             password,
-            site_error,
             site_status,
-            exception_error,
-            url_pattern_error,
-            url_pattern_exception_error,
-            app_error,
-            window_title_error,
             choose_app: gtk::Button::builder()
-                .valign(gtk::Align::Center)
+                .valign(Align::Center)
                 .child(
                     &adw::ButtonContent::builder()
                         .label("Choose apps")
@@ -251,7 +138,7 @@ impl Editor {
                 )
                 .build(),
             add_lists: gtk::Button::builder()
-                .valign(gtk::Align::Center)
+                .valign(Align::Center)
                 .child(
                     &adw::ButtonContent::builder()
                         .label("Add lists")
@@ -259,59 +146,35 @@ impl Editor {
                         .build(),
                 )
                 .build(),
-            installed_index: RefCell::new(apps::AppRuleIndex::build(&initial_installed)),
             installed: RefCell::new(initial_installed),
             discard_dialog_open: Cell::new(false),
-            importing: Cell::new(false),
-            import_cancellable: RefCell::new(None),
+            import: RefCell::default(),
             usage_limit: UsageLimitControls::new(cfg, &ctx.store.capabilities()),
         });
         (ed, needs_app_scan)
     }
 
+    fn rules(&self, kind: Rules) -> &RuleList {
+        &self.rules[kind as usize]
+    }
+
     fn is_dirty(&self) -> bool {
-        let draft = self.draft.borrow();
-        let pending_exception = if draft.should_show_exceptions() {
-            self.add_exception.text()
-        } else {
-            glib::GString::from("")
-        };
-        let pending_window_title = if self.add_window_title.is_sensitive() {
-            self.add_window_title.text()
-        } else {
-            glib::GString::from("")
-        };
-        draft.is_dirty(
-            self.add_site.text().as_str(),
-            pending_exception.as_str(),
-            self.add_app.text().as_str(),
-            pending_window_title.as_str(),
-            self.password.text().as_str(),
-        ) || !self.add_url_pattern.text().trim().is_empty()
-            || !self.add_url_pattern_exception.text().trim().is_empty()
+        let has_typed =
+            |rules: &RuleList| rules.entry.get_sensitive() && !rules.entry.text().trim().is_empty();
+        self.draft.borrow().is_dirty()
+            || self.rules.iter().any(has_typed)
+            || !self.password.text().is_empty()
             || self.hooks.borrow().normalized() != self.original_hooks.normalized()
     }
 
-    pub(super) fn set_installed(&self, installed: Vec<AppEntry>) {
-        let index = apps::AppRuleIndex::build(&installed);
-        *self.installed.borrow_mut() = installed;
-        *self.installed_index.borrow_mut() = index;
-    }
-
     pub(super) fn cancel_import(&self) {
-        if let Some(cancellable) = self.import_cancellable.borrow_mut().take() {
+        if let Some(cancellable) = self.import.take() {
             cancellable.cancel();
         }
-        self.importing.set(false);
     }
 
     pub(super) fn cancel_search_announcements(&self) {
-        if let Some(id) = self.sites_announce_debounce.borrow_mut().take() {
-            id.remove();
-        }
-        if let Some(id) = self.exceptions_announce_debounce.borrow_mut().take() {
-            id.remove();
-        }
+        self.rules.iter().for_each(RuleList::cancel_announcement);
     }
 
     pub(super) fn refresh_usage_limit(&self) {
@@ -322,10 +185,8 @@ impl Editor {
 struct PreservedDraft {
     config: BlockConfig,
     hooks: HookSet,
-    add_site: String,
-    add_exception: String,
-    add_app: String,
-    add_window_title: String,
+    /// What was typed for new rules.
+    typed: [String; 6],
     password: String,
 }
 
@@ -379,14 +240,12 @@ fn attach_async_app_refresh(
     let page_weak = page.downgrade();
     let ed_weak = Rc::downgrade(ed);
     glib::spawn_future_local(async move {
-        let Ok(scanned) = rx.recv().await else {
-            return;
-        };
+        let Ok(scanned) = rx.recv().await else { return };
         let (Some(_page), Some(ed)) = (page_weak.upgrade(), ed_weak.upgrade()) else {
             return;
         };
-        ed.set_installed(apps::resolve_installed(scanned));
-        render_apps(&ed);
+        ed.installed.replace(apps::resolve_installed(scanned));
+        blocking_rules::render(&ed, Rules::Apps);
         render_lists(&ed);
     });
 }
@@ -402,18 +261,20 @@ fn replace_or_open(
         open_fn(ctx, Some(invoked_target));
         return;
     }
-    let ctx_replace = ctx.clone();
-    ctx.confirm_discard_editor(Rc::new(move || {
+    spawn(with!([ctx], async move {
+        if !ctx.may_discard_edits().await {
+            return;
+        }
         // Clear return target before popping so `blocks_nav.connect_popped`
         // does not consume it mid-replacement.
-        let prev_return_target = ctx_replace.take_editor_return_target();
-        ctx_replace.blocks_nav.pop_to_tag("list");
+        let prev_return_target = ctx.take_editor_return_target();
+        ctx.blocks_nav.pop_to_tag("list");
         let return_target = if existing_is_some {
-            Some(invoked_target.clone())
+            Some(invoked_target)
         } else {
-            prev_return_target.or_else(|| Some(invoked_target.clone()))
+            prev_return_target.or(Some(invoked_target))
         };
-        open_fn(&ctx_replace, return_target);
+        open_fn(&ctx, return_target);
     }));
 }
 
@@ -515,7 +376,7 @@ fn open_with_draft_and_return(
             ),
             ..BlockConfig::default()
         },
-        |b| b.config.clone(),
+        |b| BlockConfig::clone(&b.config),
     );
     let target = existing
         .map(|b| EditorTarget::Block(b.id.clone()))
@@ -558,22 +419,20 @@ fn open_inner(ctx: &Rc<Ctx>, req: OpenRequest<'_>) {
     );
     // Features the service can't provide on this OS.
     let caps = ctx.store.capabilities();
-    for (group, ok, what) in [
-        (
-            &ed.sites_group,
-            caps.websites || caps.website_allowlist,
-            "Blocking websites",
-        ),
-        (&ed.exceptions_group, caps.websites, "Website exceptions"),
-        (&ed.apps_group, caps.apps, "Blocking applications"),
+    let has_websites = caps.websites || caps.website_allowlist;
+    for (kind, ok, what) in [
+        (Rules::Sites, has_websites, "Blocking websites"),
+        (Rules::Exceptions, caps.websites, "Website exceptions"),
+        (Rules::Apps, caps.apps, "Blocking applications"),
     ] {
         if !ok {
+            let group = &ed.rules(kind).group;
             group.set_description(Some(&format!("{what} isn't available on {} yet.", caps.os)));
             group.set_sensitive(false);
         }
     }
 
-    let page_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let page_box = vbox(0).build();
     page_box.append(&build_locked_banner(&ed, existing, &cfg, locked));
     let prefs = adw::PreferencesPage::new();
     prefs.set_vexpand(true);
@@ -585,15 +444,16 @@ fn open_inner(ctx: &Rc<Ctx>, req: OpenRequest<'_>) {
     build_lists_group(&ed);
     prefs.add(&ed.lists_group);
 
-    build_website_group(&ed, &caps);
-    prefs.add(&ed.sites_group);
-    prefs.add(&ed.exceptions_group);
-    build_app_group(&ed, &caps);
-    prefs.add(&ed.apps_group);
-    build_url_pattern_group(&ed);
-    prefs.add(&ed.url_patterns_group);
-    build_window_title_group(&ed, &caps);
-    prefs.add(&ed.window_titles_group);
+    blocking_rules::build(&ed, &caps);
+    for kind in [
+        Rules::Sites,
+        Rules::Exceptions,
+        Rules::Apps,
+        Rules::UrlPatterns,
+        Rules::WindowTitles,
+    ] {
+        prefs.add(&ed.rules(kind).group);
+    }
 
     let (sched_group, sched_hint) = build_schedule_group(&ed);
     prefs.add(&sched_group);
@@ -620,28 +480,27 @@ fn open_inner(ctx: &Rc<Ctx>, req: OpenRequest<'_>) {
         &page_box,
         &prefs,
         &name,
-        password_error,
-        has_password,
-        block_page,
+        Checked {
+            password_error,
+            has_password,
+            block_page,
+        },
     );
 
-    let focus_editor: Rc<dyn Fn()> = {
-        let name = name.clone();
-        Rc::new(move || {
-            let _ = name.grab_focus();
-            let name_weak = name.downgrade();
-            glib::idle_add_local_once(move || {
-                if let Some(name) = name_weak.upgrade()
-                    && name.is_visible()
-                    && name.is_sensitive()
-                    && name.is_mapped()
-                    && !has_focus_within(&name)
-                {
-                    let _ = name.grab_focus();
-                }
-            });
-        })
-    };
+    let focus_editor: Rc<dyn Fn()> = Rc::new(with!([name], move || {
+        let _ = name.grab_focus();
+        let name_weak = name.downgrade();
+        glib::idle_add_local_once(move || {
+            if let Some(name) = name_weak.upgrade()
+                && name.is_visible()
+                && name.is_sensitive()
+                && name.is_mapped()
+                && !has_focus_within(&name)
+            {
+                let _ = name.grab_focus();
+            }
+        });
+    }));
 
     ctx.set_editor_return_target(return_target);
     ctx.set_active_editor(&page, target, focus_editor.clone());

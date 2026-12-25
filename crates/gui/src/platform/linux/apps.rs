@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 use adw::prelude::*;
 use deepwork_core::model::{
     FLATPAK_PREFIX, SNAP_PREFIX, is_protected_process, is_valid_flatpak_app_id, parse_snap_app_id,
-    verify_linux_allow_path, verify_linux_allow_rule,
+    verify_linux_allow_rule,
 };
 use deepwork_core::procinfo::{app_id_from_cgroup, app_unit_from_cgroup};
 use gtk::{gio, glib};
@@ -284,7 +284,7 @@ fn rules_for(info: &gio::AppInfo) -> (Vec<String>, Option<String>) {
         &exe,
         commandline.as_deref(),
         |rule| verify_linux_allow_rule(rule).is_ok(),
-        |path| verify_linux_allow_path(path).is_ok(),
+        |path| verify_linux_allow_rule(path).is_ok(),
     )
 }
 
@@ -330,7 +330,7 @@ pub fn scan_running() -> RunningSnapshot {
             fs::read_link(format!("{base}/exe"))
                 .ok()
                 .and_then(|p| p.to_str().map(str::to_string))
-                .filter(|p| verify_linux_allow_path(p).is_ok())
+                .filter(|p| verify_linux_allow_rule(p).is_ok())
         };
         seen.entry(app_id.clone())
             .and_modify(|p: &mut RunningProcess| {

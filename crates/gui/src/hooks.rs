@@ -118,8 +118,7 @@ impl HookRunner {
     fn with_capacity(workers: usize, queue_capacity: usize) -> Self {
         let (tx, rx) = async_channel::bounded::<HookJob>(queue_capacity.max(1));
         for _ in 0..workers.max(1) {
-            let rx = rx.clone();
-            std::thread::spawn(move || {
+            std::thread::spawn(with!([rx], move || {
                 while let Ok(job) = rx.recv_blocking() {
                     let result = run_hook_command(&job.command, &job.env, job.timeout);
                     if let Some(on_done) = job.on_done {
@@ -132,7 +131,7 @@ impl HookRunner {
                         );
                     }
                 }
-            });
+            }));
         }
         Self { tx }
     }

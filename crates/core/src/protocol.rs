@@ -6,9 +6,11 @@
 //! Refusals may also carry an `error_code` for clients.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::is_default;
 use crate::model::{
     BlockConfig, COOLDOWN_CLAIM_WINDOW, CustomList, LockKind, PomodoroDetail, PomodoroOverride,
     Settings,
@@ -39,10 +41,10 @@ pub fn socket_path() -> String {
 /// Omits daemon runtime state (`BlockRuntime`) and password hashes (`password_hash`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExportBlock {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub id: Option<String>,
     pub config: BlockConfig,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub had_password: bool,
 }
 
@@ -50,19 +52,19 @@ pub struct ExportBlock {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExportBundle {
     pub format_version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub exported_at: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub deepwork_version: Option<String>,
     #[serde(default)]
     pub blocks: Vec<ExportBlock>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub custom_lists: Vec<CustomList>,
     #[serde(default)]
     pub settings: Settings,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub stats: Option<Stats>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub sessions: Option<Vec<SessionRecord>>,
 }
 
@@ -84,22 +86,15 @@ pub struct ImportReport {
     pub blocks_added: usize,
     pub blocks_updated: usize,
     pub blocks_skipped: usize,
-    #[serde(default)]
     pub custom_lists_added: usize,
-    #[serde(default)]
     pub custom_lists_updated: usize,
-    #[serde(default)]
     pub custom_lists_skipped: usize,
     pub settings_applied: bool,
     pub stats_days_merged: usize,
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    #[serde(skip_serializing_if = "is_default")]
     pub sessions_merged: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub warnings: Vec<String>,
-}
-
-fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
 }
 
 fn default_session_limit() -> usize {
@@ -111,7 +106,7 @@ fn default_session_limit() -> usize {
 pub enum Request {
     Ping,
     Status {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "is_default")]
         known_config_version: Option<u64>,
     },
     Events {
@@ -120,21 +115,21 @@ pub enum Request {
     Stats {
         #[serde(default)]
         days: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "is_default")]
         start_date: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "is_default")]
         end_date: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "is_default")]
         block_id: Option<String>,
     },
     SessionHistory {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "is_default")]
         start_date: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "is_default")]
         end_date: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "is_default")]
         block_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "is_default")]
         query: Option<String>,
         #[serde(default)]
         offset: usize,
@@ -172,7 +167,7 @@ pub enum Request {
     StartBlock {
         id: String,
         minutes: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "is_default")]
         pomodoro: Option<PomodoroOverride>,
     },
     StartBlocks {
@@ -256,9 +251,9 @@ pub enum Request {
     DismissStateRecovery,
     /// Read-only active website block snapshot for the companion browser extension.
     ExtensionState {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "is_default")]
         browser: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "is_default")]
         version: Option<String>,
     },
     /// Read-only notification that the companion browser extension rendered an
@@ -266,9 +261,9 @@ pub enum Request {
     /// desktop notifications).
     ExtensionBlockRendered {
         host: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "is_default")]
         browser: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "is_default")]
         version: Option<String>,
     },
 }
@@ -286,12 +281,55 @@ pub enum ErrorCode {
     Unknown,
 }
 
+/// Short ways to make the requests that are sent most.
+macro_rules! requests {
+    ($($(#[$doc:meta])* $name:ident($($arg:ident: $ty:ty),*) => $variant:ident { $($field:ident: $value:expr),* };)*) => {
+        impl Request {
+            $($(#[$doc])* pub fn $name($($arg: $ty),*) -> Self {
+                Self::$variant { $($field: $value),* }
+            })*
+        }
+    };
+}
+
+requests! {
+    status() => Status { known_config_version: None };
+    note(id: impl Into<String>, note: impl Into<String>) => UpdateSessionNote { id: id.into(), note: note.into() };
+    /// Without a password.
+    create(config: BlockConfig) => CreateBlock { config: config, password: None };
+    /// Keeps the password.
+    update(id: impl Into<String>, config: BlockConfig) => UpdateBlock { id: id.into(), config: config, password: None };
+    delete(id: impl Into<String>) => DeleteBlock { id: id.into() };
+    create_list(list: CustomList) => CreateCustomList { list: list };
+    update_list(id: impl Into<String>, list: CustomList) => UpdateCustomList { id: id.into(), list: list, merge_only: false };
+    delete_list(id: impl Into<String>) => DeleteCustomList { id: id.into() };
+    /// With the block's own Pomodoro rhythm.
+    start(id: impl Into<String>, minutes: u32) => StartBlock { id: id.into(), minutes: minutes, pomodoro: None };
+    schedule(id: impl Into<String>, start_ts: f64, end_ts: f64) => ScheduleSession { id: id.into(), start_ts: start_ts, end_ts: end_ts };
+    cancel_scheduled(id: impl Into<String>, start_ts: f64) => CancelScheduledSession { id: id.into(), start_ts: start_ts };
+    stop(id: impl Into<String>) => StopBlock { id: id.into() };
+    cancel_exit(id: impl Into<String>) => CancelExit { id: id.into() };
+    extend_exit(id: impl Into<String>) => ExtendExit { id: id.into() };
+    challenge(id: impl Into<String>, scope: UnlockScope) => UnlockChallenge { id: id.into(), scope: scope };
+    unlock(id: impl Into<String>, response: impl Into<String>, scope: UnlockScope) => Unlock { id: id.into(), response: response.into(), scope: scope };
+    cooldown(id: impl Into<String>) => RequestCooldownUnlock { id: id.into() };
+    cancel_cooldown(id: impl Into<String>) => CancelCooldownUnlock { id: id.into() };
+    extend_cooldown(id: impl Into<String>) => ExtendCooldownUnlock { id: id.into() };
+    take_break(id: impl Into<String>, minutes: u32) => TakeBreak { id: id.into(), minutes: minutes };
+    end_break(id: impl Into<String>) => EndBreak { id: id.into() };
+    pause(id: impl Into<String>, until: f64) => PauseSchedule { id: id.into(), until: until };
+    skip_next(id: impl Into<String>) => SkipNextSchedule { id: id.into() };
+    resume(id: impl Into<String>) => ResumeSchedule { id: id.into() };
+    set_settings(settings: Settings) => SetSettings { settings: settings };
+    import(bundle: ExportBundle, mode: ImportMode, import_stats: bool) => ImportConfig { bundle: bundle, mode: mode, import_stats: import_stats };
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response<T = serde_json::Value> {
     pub ok: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub error_code: Option<ErrorCode>,
     #[serde(default)]
     pub data: T,
@@ -311,13 +349,9 @@ impl<T> Response<T> {
 
 impl Response {
     pub fn ok(data: impl Serialize) -> Self {
-        Self {
-            ok: true,
-            error: None,
-            error_code: None,
-            data: serde_json::to_value(data).unwrap_or_default(),
-        }
+        Self::typed_ok(serde_json::to_value(data).unwrap_or_default())
     }
+
     pub fn err(msg: impl Into<String>) -> Self {
         Self::refusal(None, msg)
     }
@@ -332,17 +366,15 @@ impl Response {
     }
 }
 
-fn is_zero_f64(v: &f64) -> bool {
-    *v == 0.0
-}
-
 /// What a client gets to see about a block (never the password hash).
 /// Fields missing from an older service's answer take their defaults.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BlockStatus {
     pub id: String,
-    pub config: BlockConfig,
+    /// Left out in answers to clients that know this version of the settings.
+    #[serde(skip_serializing_if = "is_default")]
+    pub config: Arc<BlockConfig>,
     pub has_password: bool,
     /// In a manual session or scheduled window (even during a break).
     pub active: bool,
@@ -353,7 +385,7 @@ pub struct BlockStatus {
     pub settings_locked: bool,
     /// Upcoming scheduled window is within the pre-window commitment horizon
     /// and currently locking schedule/settings changes.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "is_default")]
     pub commitment_locked: bool,
     pub on_break: bool,
     pub paused: bool,
@@ -361,27 +393,26 @@ pub struct BlockStatus {
     pub window_start: Option<f64>,
     pub window_end: Option<f64>,
     /// Effective schedule pause or skip deadline (`0.0` when inactive).
-    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    #[serde(skip_serializing_if = "is_default")]
     pub schedule_paused_until: f64,
     /// Timestamp of the next upcoming scheduled window start after `now`,
     /// respecting any active schedule pause or skip.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub next_sched_start: Option<f64>,
     /// Like `next_sched_start`, but only for the weekly schedule: the start that
     /// skipping or pausing the schedule is about.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub next_weekly_start: Option<f64>,
     /// Upcoming one-off scheduled sessions `[start_ts, end_ts]` (`start_ts > now`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub upcoming_sessions: Vec<[f64; 2]>,
     pub pause_until: f64,
     /// Cooldown deadline before another break may start (0 = none).
-    #[serde(default)]
     pub break_cooldown_until: f64,
     /// `(on_break, seconds_until_switch)` for pomodoro blocks.
     pub pomodoro: Option<(bool, f64)>,
     /// Detailed pomodoro phase, break duration, and cycle progress.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub pomodoro_detail: Option<PomodoroDetail>,
     pub allowance_left: f64,
     /// Remaining daily usage seconds before automatic enforcement activates.
@@ -402,7 +433,7 @@ pub struct BlockStatus {
     /// End of the active cooldown unlock claim window (`0.0` = not ready).
     pub cooldown_claim_until: f64,
     /// Whether the active cooldown unlock claim window may still be extended.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "is_default")]
     pub cooldown_can_extend: bool,
     /// End of the short undo grace window for a newly started Strict/Hardcore
     /// session (`0.0` = not in grace window).
@@ -410,8 +441,14 @@ pub struct BlockStatus {
     /// Pending exit cooldown deadline for an active unlocked block (0 = none).
     pub exit_cooldown_until: f64,
     /// Action kind for the pending exit cooldown (`None` = no active exit cooldown).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub exit_cooldown_action: Option<ExitCooldownAction>,
+}
+
+impl BlockStatus {
+    pub fn config_mut(&mut self) -> &mut BlockConfig {
+        Arc::make_mut(&mut self.config)
+    }
 }
 
 /// Derived cooldown unlock phase for a [`BlockStatus`] at a given timestamp.
@@ -426,29 +463,21 @@ pub enum CooldownPhase {
 }
 
 impl BlockStatus {
-    /// Resolve the current cooldown unlock phase at timestamp `now`.
-    ///
-    /// When a prior status poll reported a pending `cooldown_unlock_at` with
-    /// `cooldown_claim_until == 0.0` and local time crosses `cooldown_unlock_at`
-    /// before the next daemon poll arrives, this derives the claim window as
-    /// `cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW` so clients transition
-    /// smoothly from [`CooldownPhase::Pending`] to [`CooldownPhase::Claimable`]
-    /// without flashing [`CooldownPhase::Idle`].
+    /// Where a cooldown unlock is at `now`, which may be after the answer came:
+    /// if the wait is over since then, the time to confirm has started.
     pub fn cooldown_phase(&self, now: f64) -> CooldownPhase {
-        if self.cooldown_claim_until > now {
+        let unlock_at = self.cooldown_unlock_at;
+        let reported = self.cooldown_claim_until;
+        let expected = unlock_at + COOLDOWN_CLAIM_WINDOW;
+        if reported > now {
             CooldownPhase::Claimable {
-                claim_until: self.cooldown_claim_until,
+                claim_until: reported,
             }
-        } else if self.cooldown_unlock_at > now {
-            CooldownPhase::Pending {
-                unlock_at: self.cooldown_unlock_at,
-            }
-        } else if self.cooldown_unlock_at > 0.0 && self.cooldown_claim_until <= 0.0 {
-            let claim_until = self.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW;
-            if now < claim_until {
-                CooldownPhase::Claimable { claim_until }
-            } else {
-                CooldownPhase::Idle
+        } else if unlock_at > now {
+            CooldownPhase::Pending { unlock_at }
+        } else if unlock_at > 0.0 && reported <= 0.0 && now < expected {
+            CooldownPhase::Claimable {
+                claim_until: expected,
             }
         } else {
             CooldownPhase::Idle
@@ -457,36 +486,30 @@ impl BlockStatus {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Status {
     pub version: String,
     pub now: f64,
     pub frozen_until: f64,
-    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    #[serde(skip_serializing_if = "is_default")]
     pub freeze_skip_until: f64,
-    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    #[serde(skip_serializing_if = "is_default")]
     pub freeze_exit_cooldown_until: f64,
-    #[serde(default, skip_serializing_if = "FreezeGuardStatus::is_default")]
+    #[serde(skip_serializing_if = "is_default")]
     pub freeze_guard: FreezeGuardStatus,
     pub blocks: Vec<BlockStatus>,
-    #[serde(default)]
     pub custom_lists: Vec<CustomList>,
-    #[serde(default)]
     pub settings: Settings,
-    #[serde(default)]
     pub net: NetStatus,
-    #[serde(default)]
     pub browser_policies: BrowserPolicyStatus,
-    #[serde(default, skip_serializing_if = "ExtensionStatus::is_default")]
+    #[serde(skip_serializing_if = "is_default")]
     pub extension: ExtensionStatus,
-    #[serde(default)]
     pub hardcore: HardcoreStatus,
-    #[serde(default)]
     pub capabilities: Capabilities,
-    #[serde(default)]
     pub config_version: u64,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "is_default")]
     pub configs_omitted: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub state_recovery: Option<StateRecoveryStatus>,
 }
 
@@ -518,24 +541,16 @@ pub struct FreezeBlockGuard {
 pub struct FreezeGuardStatus {
     /// Block preventing weakening edits to the freeze schedule (`check_settings_change`,
     /// which excludes session-only locks).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub weaken_blocked_by: Option<FreezeBlockGuard>,
     /// Block preventing skipping the next scheduled freeze (`skip_next_freeze`,
     /// which also includes `session_locked` blocks).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub skip_blocked_by: Option<FreezeBlockGuard>,
     /// True when the next scheduled freeze starts within the daemon's imminent guard window
     /// and weakening or skipping requires the pre-freeze exit cooldown.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "is_default")]
     pub imminent_cooldown_required: bool,
-}
-
-impl FreezeGuardStatus {
-    pub fn is_default(&self) -> bool {
-        self.weaken_blocked_by.is_none()
-            && self.skip_blocked_by.is_none()
-            && !self.imminent_cooldown_required
-    }
 }
 
 /// Outcome of recovering missing or corrupted daemon state files at startup.
@@ -562,7 +577,7 @@ pub struct StateRecoveryStatus {
     /// Plain-language explanation of what happened.
     pub reason: String,
     /// Path to the preserved `.corrupt` file, if corruption was detected and saved.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub corrupt_path: Option<String>,
 }
 
@@ -746,7 +761,7 @@ pub struct BrowserPolicyStatus {
     pub firefox_restart_required: bool,
     /// Whether a Firefox that was started during a website block is still
     /// running. It keeps the block it read then until it is restarted.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "is_default")]
     pub firefox_restart_to_unblock: bool,
     /// Number of blocked domains omitted because the list exceeded Chromium's
     /// 1,000-entry policy limit.
@@ -763,10 +778,9 @@ pub struct BrowserPolicyStatus {
     /// Number of Firefox allowlist or path-exception rules suppressed (in whole
     /// or for subdomains) because a conflicting narrower path or subdomain block
     /// takes precedence.
-    #[serde(default)]
     pub firefox_exceptions_suppressed: usize,
     /// Last browser policy write error from the enforcer, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub error: Option<String>,
 }
 
@@ -777,23 +791,13 @@ pub struct ExtensionStatus {
     /// Whether any companion browser extension has recently checked in.
     pub connected: bool,
     /// Connected browsers (e.g. `"Chrome"`, `"Firefox"`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub browsers: Vec<String>,
     /// Extension version reported on the most recent heartbeat, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub version: Option<String>,
     /// Unix timestamp (whole seconds) of the most recent heartbeat (`0` if never seen).
-    #[serde(default)]
     pub last_seen_secs: u64,
-}
-
-impl ExtensionStatus {
-    pub fn is_default(&self) -> bool {
-        !self.connected
-            && self.browsers.is_empty()
-            && self.version.is_none()
-            && self.last_seen_secs == 0
-    }
 }
 
 /// Active block metadata exposed read-only to the companion browser extension.
@@ -802,13 +806,25 @@ impl ExtensionStatus {
 pub struct ExtensionBlockMeta {
     pub block_id: String,
     pub block_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub unblock_at: Option<f64>,
     pub break_available: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub message: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub redirect_url: Option<String>,
+}
+
+impl ExtensionBlockMeta {
+    /// Adds another block of the same website: the one that ends last counts,
+    /// and a break only helps if both have one.
+    pub fn merge(&mut self, other: &Self) {
+        let break_available = self.break_available && other.break_available;
+        if other.unblock_at > self.unblock_at {
+            self.clone_from(other);
+        }
+        self.break_available = break_available;
+    }
 }
 
 /// Active website allowlist rule exposed read-only to the companion browser extension.
@@ -828,23 +844,23 @@ pub struct ExtensionState {
     pub now: f64,
     pub active: bool,
     pub plan_generation: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub blocked_rules: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub exceptions: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub url_patterns: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub url_pattern_exceptions: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub allowlists: Vec<ExtensionAllowlist>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub domain_meta: BTreeMap<String, ExtensionBlockMeta>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub rule_meta: BTreeMap<String, ExtensionBlockMeta>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     pub seq: u64,
     pub ts: f64,
@@ -852,9 +868,9 @@ pub struct Event {
     pub kind: String,
     pub title: String,
     pub body: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub block_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub block_name: Option<String>,
 }
 
@@ -864,10 +880,10 @@ pub struct Event {
 pub struct BlockDayStats {
     pub focus_seconds: f64,
     pub blocked_apps: u32,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub apps: BTreeMap<String, u32>,
     pub blocked_websites: u32,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub websites: BTreeMap<String, u32>,
 }
 
@@ -879,31 +895,34 @@ pub struct DayStats {
     pub apps: BTreeMap<String, u32>,
     pub blocked_websites: u32,
     pub websites: BTreeMap<String, u32>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub blocks: BTreeMap<String, BlockDayStats>,
 }
 
 impl DayStats {
-    /// Project per-block statistics for `block_id` into a [`DayStats`] view.
-    ///
-    /// Returns [`DayStats::default`] if `block_id` is not present in
-    /// [`DayStats::blocks`]. When `retain_block` is `true`, the returned
-    /// [`DayStats::blocks`] contains a single entry for `block_id`; when
-    /// `false`, `blocks` is left empty.
+    /// What of this day is about one block, itself in [`DayStats::blocks`] with
+    /// `retain_block`.
     pub fn project_block(&self, block_id: &str, retain_block: bool) -> Self {
-        let Some(b) = self.blocks.get(block_id) else {
+        let Some(b) = self.blocks.get(block_id).cloned() else {
             return Self::default();
         };
-        let mut blocks = BTreeMap::new();
-        if retain_block {
-            blocks.insert(block_id.to_string(), b.clone());
-        }
+        let blocks = retain_block
+            .then(|| (block_id.to_string(), b.clone()))
+            .into_iter()
+            .collect();
+        let BlockDayStats {
+            focus_seconds,
+            blocked_apps,
+            apps,
+            blocked_websites,
+            websites,
+        } = b;
         Self {
-            focus_seconds: b.focus_seconds,
-            blocked_apps: b.blocked_apps,
-            apps: b.apps.clone(),
-            blocked_websites: b.blocked_websites,
-            websites: b.websites.clone(),
+            focus_seconds,
+            blocked_apps,
+            apps,
+            blocked_websites,
+            websites,
             blocks,
         }
     }
@@ -940,11 +959,11 @@ pub struct SessionRecord {
     pub block_name: String,
     pub trigger: SessionTrigger,
     pub start_ts: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub end_ts: Option<f64>,
     pub focus_seconds: f64,
     pub blocked_count: u32,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub note: String,
 }
 
@@ -958,337 +977,4 @@ pub struct SessionHistoryPage {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn day_stats_deserializes_legacy_json_without_website_fields() {
-        let legacy = r#"{"focus_seconds": 1800.0, "blocked_apps": 3, "apps": {"steam": 3}}"#;
-        let parsed: DayStats = serde_json::from_str(legacy).unwrap();
-        assert_eq!(parsed.focus_seconds, 1800.0);
-        assert_eq!(parsed.blocked_apps, 3);
-        assert_eq!(parsed.apps.get("steam"), Some(&3));
-        assert_eq!(parsed.blocked_websites, 0);
-        assert!(parsed.websites.is_empty());
-    }
-
-    #[test]
-    fn day_stats_round_trips_website_fields() {
-        let mut websites = BTreeMap::new();
-        websites.insert("reddit.com".into(), 7);
-        websites.insert("youtube.com".into(), 2);
-        let original = DayStats {
-            focus_seconds: 3600.0,
-            blocked_apps: 1,
-            apps: BTreeMap::from([("discord".into(), 1)]),
-            blocked_websites: 9,
-            websites,
-            ..Default::default()
-        };
-        let json = serde_json::to_string(&original).unwrap();
-        let parsed: DayStats = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, original);
-    }
-
-    #[test]
-    fn status_deserializes_legacy_json_without_browser_policies() {
-        let legacy = r#"{
-            "version": "0.3.0",
-            "now": 1700000000.0,
-            "frozen_until": 0.0,
-            "blocks": [],
-            "settings": {},
-            "net": {},
-            "hardcore": {},
-            "capabilities": {"os": "Linux", "browser_policies": true}
-        }"#;
-        let parsed: Status = serde_json::from_str(legacy).unwrap();
-        assert_eq!(parsed.version, "0.3.0");
-        assert!(parsed.capabilities.browser_policies);
-        assert_eq!(parsed.browser_policies, BrowserPolicyStatus::default());
-        assert!(parsed.browser_policies.browsers.is_empty());
-        assert!(!parsed.browser_policies.firefox_skipped_non_admin);
-        assert!(!parsed.browser_policies.firefox_restart_required);
-        assert_eq!(parsed.browser_policies.chromium_blocked_truncated, 0);
-        assert_eq!(parsed.browser_policies.chromium_allowed_truncated, 0);
-        assert_eq!(parsed.browser_policies.firefox_blocked_truncated, 0);
-        assert_eq!(parsed.browser_policies.firefox_allowed_truncated, 0);
-        assert_eq!(parsed.browser_policies.firefox_exceptions_suppressed, 0);
-        assert!(parsed.browser_policies.error.is_none());
-    }
-
-    #[test]
-    fn status_round_trips_browser_policies() {
-        let original = Status {
-            version: "0.3.1".into(),
-            now: 1700000000.0,
-            browser_policies: BrowserPolicyStatus {
-                browsers: vec![
-                    BrowserEntry {
-                        name: "Chrome".into(),
-                        state: BrowserEnforcementState::Enforcing,
-                    },
-                    BrowserEntry {
-                        name: "Firefox".into(),
-                        state: BrowserEnforcementState::RestartRequired,
-                    },
-                ],
-                firefox_skipped_non_admin: false,
-                firefox_restart_required: true,
-                firefox_restart_to_unblock: true,
-                chromium_blocked_truncated: 25,
-                chromium_allowed_truncated: 3,
-                firefox_blocked_truncated: 24,
-                firefox_allowed_truncated: 3,
-                firefox_exceptions_suppressed: 2,
-                error: Some("permission denied".into()),
-            },
-            ..Default::default()
-        };
-        let json = serde_json::to_string(&original).unwrap();
-        let parsed: Status = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, original);
-    }
-
-    #[test]
-    fn status_omits_absent_state_recovery_and_round_trips_present_notice() {
-        let clean = Status::default();
-        let clean_json = serde_json::to_string(&clean).unwrap();
-        assert!(
-            !clean_json.contains("state_recovery"),
-            "clean Status should omit state_recovery, got: {clean_json}"
-        );
-        let parsed_clean: Status = serde_json::from_str(&clean_json).unwrap();
-        assert_eq!(parsed_clean.state_recovery, None);
-
-        let recovered = Status {
-            version: "0.3.1".into(),
-            state_recovery: Some(StateRecoveryStatus {
-                outcome: StateRecoveryOutcome::RestoredFromBackup,
-                reason: "Saved state could not be read, so DeepWork restored the previous backup."
-                    .into(),
-                corrupt_path: Some("/var/lib/deepwork/state.json.corrupt".into()),
-            }),
-            ..Default::default()
-        };
-        let json = serde_json::to_string(&recovered).unwrap();
-        assert!(json.contains("\"state_recovery\""));
-        assert!(json.contains("\"restored_from_backup\""));
-        assert!(json.contains("/var/lib/deepwork/state.json.corrupt"));
-        let parsed: Status = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, recovered);
-
-        // Without corrupt_path, the nested field is also omitted.
-        let reset = Status {
-            state_recovery: Some(StateRecoveryStatus {
-                outcome: StateRecoveryOutcome::ResetToEmpty,
-                reason: "Saved state was missing and its backup could not be read.".into(),
-                corrupt_path: None,
-            }),
-            ..Default::default()
-        };
-        let reset_json = serde_json::to_string(&reset).unwrap();
-        assert!(reset_json.contains("\"reset_to_empty\""));
-        assert!(!reset_json.contains("corrupt_path"));
-        let parsed_reset: Status = serde_json::from_str(&reset_json).unwrap();
-        assert_eq!(parsed_reset, reset);
-    }
-
-    #[test]
-    fn dismiss_state_recovery_request_serializes() {
-        let json = serde_json::to_string(&Request::DismissStateRecovery).unwrap();
-        assert_eq!(json, r#"{"cmd":"dismiss_state_recovery"}"#);
-        let parsed: Request = serde_json::from_str(&json).unwrap();
-        assert!(matches!(parsed, Request::DismissStateRecovery));
-    }
-
-    #[test]
-    fn event_block_fields_are_optional_and_backward_compatible() {
-        let legacy =
-            r#"{"seq":7,"ts":1700000000.0,"kind":"frozen","title":"Frozen","body":"Locked"}"#;
-        let parsed_legacy: Event = serde_json::from_str(legacy).unwrap();
-        assert_eq!(parsed_legacy.seq, 7);
-        assert_eq!(parsed_legacy.kind, "frozen");
-        assert_eq!(parsed_legacy.block_id, None);
-        assert_eq!(parsed_legacy.block_name, None);
-
-        let serialized_none = serde_json::to_string(&parsed_legacy).unwrap();
-        assert!(!serialized_none.contains("block_id"));
-        assert!(!serialized_none.contains("block_name"));
-
-        let with_block = Event {
-            seq: 8,
-            ts: 1700000001.0,
-            kind: "block_started".into(),
-            title: "Focus is on".into(),
-            body: "Time to focus.".into(),
-            block_id: Some("b-123".into()),
-            block_name: Some("Focus".into()),
-        };
-        let json = serde_json::to_string(&with_block).unwrap();
-        assert!(json.contains("\"block_id\":\"b-123\""));
-        assert!(json.contains("\"block_name\":\"Focus\""));
-        let round_trip: Event = serde_json::from_str(&json).unwrap();
-        assert_eq!(round_trip, with_block);
-    }
-
-    #[test]
-    fn legacy_day_stats_and_settings_deserialize_with_defaults() {
-        let legacy_day = r#"{"focus_seconds": 900.0, "blocked_apps": 1, "apps": {"steam": 1}}"#;
-        let day: DayStats = serde_json::from_str(legacy_day).unwrap();
-        assert!(day.blocks.is_empty());
-
-        let legacy_settings = r#"{"block_doh": true, "https_filter": false}"#;
-        let settings: Settings = serde_json::from_str(legacy_settings).unwrap();
-        assert_eq!(
-            settings.streak_goal_minutes,
-            crate::model::DEFAULT_STREAK_GOAL_MINUTES
-        );
-        // Default streak_goal_minutes is omitted on the wire to stay within Status wire budget.
-        let serialized = serde_json::to_string(&Settings::default()).unwrap();
-        assert!(!serialized.contains("streak_goal_minutes"));
-
-        let custom = Settings {
-            streak_goal_minutes: 30,
-            ..Default::default()
-        };
-        let custom_json = serde_json::to_string(&custom).unwrap();
-        assert!(custom_json.contains("\"streak_goal_minutes\":30"));
-        let parsed: Settings = serde_json::from_str(&custom_json).unwrap();
-        assert_eq!(parsed.streak_goal_minutes, 30);
-
-        assert!(crate::model::validate_streak_goal_minutes(0).is_err());
-        assert!(crate::model::validate_streak_goal_minutes(1).is_ok());
-        assert!(crate::model::validate_streak_goal_minutes(1440).is_ok());
-        assert!(crate::model::validate_streak_goal_minutes(1441).is_err());
-    }
-
-    #[test]
-    fn legacy_stats_request_and_session_record_round_trip() {
-        let legacy_req = r#"{"cmd":"stats","days":60}"#;
-        let req: Request = serde_json::from_str(legacy_req).unwrap();
-        assert!(matches!(
-            req,
-            Request::Stats {
-                days: 60,
-                start_date: None,
-                end_date: None,
-                block_id: None
-            }
-        ));
-
-        let rec = SessionRecord {
-            id: "sess-1".into(),
-            block_id: "b1".into(),
-            block_name: "Deep Work".into(),
-            trigger: SessionTrigger::Manual,
-            start_ts: 1_700_000_000.0,
-            end_ts: Some(1_700_001_800.0),
-            focus_seconds: 1800.0,
-            blocked_count: 3,
-            note: "Finished draft".into(),
-        };
-        let json = serde_json::to_string(&rec).unwrap();
-        let parsed: SessionRecord = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, rec);
-    }
-
-    #[test]
-    fn block_status_cooldown_phase_handles_pending_claimable_and_expiry() {
-        let unlock_at = 1_700_000_600.0;
-        let expected_claim_until = unlock_at + COOLDOWN_CLAIM_WINDOW;
-
-        // No cooldown timestamps -> Idle.
-        let mut b = BlockStatus::default();
-        assert_eq!(b.cooldown_phase(unlock_at - 10.0), CooldownPhase::Idle);
-
-        // Prior poll before unlock_at: cooldown_claim_until is still 0.0.
-        b.cooldown_unlock_at = unlock_at;
-        b.cooldown_claim_until = 0.0;
-        assert_eq!(
-            b.cooldown_phase(unlock_at - 1.0),
-            CooldownPhase::Pending { unlock_at }
-        );
-
-        // Crossing unlock_at before the next daemon poll -> Claimable with derived deadline.
-        assert_eq!(
-            b.cooldown_phase(unlock_at),
-            CooldownPhase::Claimable {
-                claim_until: expected_claim_until,
-            }
-        );
-        assert_eq!(
-            b.cooldown_phase(expected_claim_until - 0.5),
-            CooldownPhase::Claimable {
-                claim_until: expected_claim_until,
-            }
-        );
-
-        // Once the derived claim window expires -> Idle.
-        assert_eq!(b.cooldown_phase(expected_claim_until), CooldownPhase::Idle);
-        assert_eq!(
-            b.cooldown_phase(expected_claim_until + 10.0),
-            CooldownPhase::Idle
-        );
-
-        // Explicit daemon-reported cooldown_claim_until (e.g. after extension) takes precedence.
-        let extended_claim_until = expected_claim_until + COOLDOWN_CLAIM_WINDOW;
-        b.cooldown_claim_until = extended_claim_until;
-        assert_eq!(
-            b.cooldown_phase(expected_claim_until + 10.0),
-            CooldownPhase::Claimable {
-                claim_until: extended_claim_until,
-            }
-        );
-        assert_eq!(b.cooldown_phase(extended_claim_until), CooldownPhase::Idle);
-    }
-
-    #[test]
-    fn day_stats_project_block_copies_fields_and_respects_retain_block() {
-        let b1 = BlockDayStats {
-            focus_seconds: 1200.0,
-            blocked_apps: 3,
-            apps: BTreeMap::from([("steam".into(), 2), ("discord".into(), 1)]),
-            blocked_websites: 5,
-            websites: BTreeMap::from([("reddit.com".into(), 5)]),
-        };
-        let b2 = BlockDayStats {
-            focus_seconds: 600.0,
-            blocked_apps: 1,
-            apps: BTreeMap::from([("slack".into(), 1)]),
-            blocked_websites: 2,
-            websites: BTreeMap::from([("x.com".into(), 2)]),
-        };
-        let day = DayStats {
-            focus_seconds: 1800.0,
-            blocked_apps: 4,
-            apps: BTreeMap::from([
-                ("discord".into(), 1),
-                ("slack".into(), 1),
-                ("steam".into(), 2),
-            ]),
-            blocked_websites: 7,
-            websites: BTreeMap::from([("reddit.com".into(), 5), ("x.com".into(), 2)]),
-            blocks: BTreeMap::from([("b1".into(), b1.clone()), ("b2".into(), b2)]),
-        };
-
-        let retained = day.project_block("b1", true);
-        assert_eq!(retained.focus_seconds, 1200.0);
-        assert_eq!(retained.blocked_apps, 3);
-        assert_eq!(retained.apps, b1.apps);
-        assert_eq!(retained.blocked_websites, 5);
-        assert_eq!(retained.websites, b1.websites);
-        assert_eq!(retained.blocks, BTreeMap::from([("b1".into(), b1.clone())]));
-
-        let stripped = day.project_block("b1", false);
-        assert_eq!(stripped.focus_seconds, 1200.0);
-        assert_eq!(stripped.blocked_apps, 3);
-        assert_eq!(stripped.apps, b1.apps);
-        assert_eq!(stripped.blocked_websites, 5);
-        assert_eq!(stripped.websites, b1.websites);
-        assert!(stripped.blocks.is_empty());
-
-        assert_eq!(day.project_block("missing", true), DayStats::default());
-        assert_eq!(day.project_block("missing", false), DayStats::default());
-    }
-}
+mod tests;

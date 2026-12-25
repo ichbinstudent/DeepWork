@@ -18,6 +18,9 @@ pangocairo = "0.22.9"
 serde.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+deepwork-core = { workspace = true, features = ["testing"] }
+
 [build-dependencies]
 glib-build-tools = "0.22.8"
 

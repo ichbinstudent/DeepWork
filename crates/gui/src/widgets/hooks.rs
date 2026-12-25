@@ -42,31 +42,23 @@ pub fn populate_hook_rows(
         test_btn.set_sensitive(!row.text().trim().is_empty());
         row.add_suffix(&test_btn);
 
-        {
-            let test_btn = test_btn.clone();
-            let on_change = on_change.clone();
-            row.connect_changed(move |r| {
-                let text = r.text().to_string();
-                test_btn.set_sensitive(!text.trim().is_empty());
-                if !apply_on_button {
-                    on_change(kind, text);
-                }
-            });
-        }
+        row.connect_changed(with!([test_btn, on_change], move |r| {
+            let text = r.text().to_string();
+            test_btn.set_sensitive(!text.trim().is_empty());
+            if !apply_on_button {
+                on_change(kind, text);
+            }
+        }));
 
         if apply_on_button {
-            let on_change = on_change.clone();
-            row.connect_apply(move |r| {
+            row.connect_apply(with!([on_change], move |r| {
                 on_change(kind, r.text().to_string());
-            });
+            }));
         }
 
         {
             let row_weak = row.downgrade();
-            let status = status.clone();
-            let error = error.clone();
-            let test_context = test_context.clone();
-            test_btn.connect_clicked(move |btn| {
+            test_btn.connect_clicked(with!([status, error, test_context], move |btn| {
                 let Some(row) = row_weak.upgrade() else {
                     return;
                 };
@@ -96,9 +88,7 @@ pub fn populate_hook_rows(
                 let status_done = status.clone();
                 let error_done = error.clone();
                 glib::spawn_future_local(async move {
-                    let Ok(res) = rx.recv().await else {
-                        return;
-                    };
+                    let Ok(res) = rx.recv().await else { return };
                     if let Some(btn) = btn_weak.upgrade() {
                         let has_text = row_done
                             .upgrade()
@@ -118,7 +108,7 @@ pub fn populate_hook_rows(
                         }
                     }
                 });
-            });
+            }));
         }
 
         group.add(&row);

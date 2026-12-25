@@ -1,4 +1,4 @@
-//! Pomodoro session helpers and switch/rounds UI section for the single-block start dialog.
+//! Pomodoro breaks in the dialog that starts a block.
 
 use std::rc::Rc;
 
@@ -6,79 +6,68 @@ use adw::prelude::*;
 use deepwork_core::model::{MAX_SESSION_MINUTES, PomodoroOverride};
 use deepwork_core::protocol::BlockStatus;
 
+use super::timer::Timer;
 use crate::util::MODE_DURATION;
 
-use super::timer_controls::TimerControls;
-
-pub(crate) const DEFAULT_SESSION_POMODORO: PomodoroOverride = PomodoroOverride {
+pub(super) const DEFAULT: PomodoroOverride = PomodoroOverride {
     break_every: 25,
     break_length: 5,
     long_break_length: 15,
     long_break_every: 4,
 };
 
-/// Total session minutes needed for `rounds` focus intervals under `pomo`
-/// (including the `rounds - 1` short/long breaks between focus intervals).
-pub(crate) fn pomodoro_rounds_minutes(pomo: PomodoroOverride, rounds: u32) -> u32 {
-    if rounds == 0 || pomo.break_every == 0 {
-        return 0;
-    }
-    let focus = rounds.saturating_mul(pomo.break_every);
-    let breaks_count = rounds - 1;
-    let breaks = if pomo.has_long_breaks() {
-        let long_breaks = breaks_count / pomo.long_break_every;
-        let short_breaks = breaks_count - long_breaks;
-        short_breaks
-            .saturating_mul(pomo.break_length)
-            .saturating_add(long_breaks.saturating_mul(pomo.long_break_length))
+/// How many minutes so many rounds of work take, with the breaks between them.
+pub(super) fn minutes_for(rhythm: PomodoroOverride, rounds: u32) -> u32 {
+    let breaks = rounds.saturating_sub(1);
+    let long = if rhythm.has_long_breaks() {
+        breaks / rhythm.long_break_every
     } else {
-        breaks_count.saturating_mul(pomo.break_length)
+        0
     };
-    focus.saturating_add(breaks).min(MAX_SESSION_MINUTES)
+    let minutes = rounds * rhythm.break_every
+        + (breaks - long) * rhythm.break_length
+        + long * rhythm.long_break_length;
+    minutes.min(MAX_SESSION_MINUTES)
 }
 
-pub(crate) fn format_pomodoro_rhythm(pomo: PomodoroOverride) -> String {
-    if pomo.has_long_breaks() {
-        format!(
-            "{}m focus · {}m break · {}m long every {}",
-            pomo.break_every, pomo.break_length, pomo.long_break_length, pomo.long_break_every
-        )
-    } else {
-        format!("{}m focus · {}m break", pomo.break_every, pomo.break_length)
+pub(super) fn describe(rhythm: PomodoroOverride) -> String {
+    let PomodoroOverride {
+        break_every,
+        break_length,
+        long_break_length,
+        long_break_every,
+    } = rhythm;
+    let mut text = format!("{break_every}m focus · {break_length}m break");
+    if rhythm.has_long_breaks() {
+        text += &format!(" · {long_break_length}m long every {long_break_every}");
     }
+    text
 }
 
-/// Compute the `Request::StartBlock` Pomodoro override for a session launch.
-pub(crate) fn start_pomodoro_override(
-    current: &BlockStatus,
-    want_on: bool,
-    session_pomo: PomodoroOverride,
-) -> Option<PomodoroOverride> {
-    let config_on = current.config.pomodoro_config().is_enabled();
-    if want_on {
-        if config_on || current.pomodoro.is_some() {
-            None
-        } else {
-            Some(session_pomo)
-        }
-    } else if config_on || current.pomodoro.is_some() {
-        Some(PomodoroOverride::disabled())
-    } else {
-        None
-    }
+fn has_breaks(block: &BlockStatus) -> bool {
+    block.config.pomodoro_config().is_enabled() || block.pomodoro.is_some()
 }
 
-/// If enabling Pomodoro breaks in the start dialog is disallowed by the block's
-/// lock state, returns a user-facing subtitle explaining why the toggle is disabled.
-pub(crate) fn pomodoro_switch_lock_reason(
+/// What to send to the service so that the session has breaks or not, if it
+/// wouldn't be like that anyway.
+pub(super) fn override_for(
     block: &BlockStatus,
-    extending: bool,
-    initial_pomo_on: bool,
-) -> Option<&'static str> {
-    if initial_pomo_on {
-        return None;
-    }
-    if extending && block.locked {
+    wanted: bool,
+    rhythm: PomodoroOverride,
+) -> Option<PomodoroOverride> {
+    let change = if wanted {
+        rhythm
+    } else {
+        PomodoroOverride::disabled()
+    };
+    (wanted != has_breaks(block)).then_some(change)
+}
+
+/// Why breaks can't be turned on, which would weaken a locked block.
+pub(super) fn why_locked(block: &BlockStatus, is_on: bool) -> Option<&'static str> {
+    if is_on {
+        None
+    } else if block.active && block.locked {
         Some("Locked: Pomodoro breaks can't be added while running")
     } else if block.commitment_locked {
         Some("Locked: Pomodoro breaks can't be added before a committed schedule")
@@ -89,106 +78,76 @@ pub(crate) fn pomodoro_switch_lock_reason(
     }
 }
 
-#[derive(Clone)]
-pub(super) struct PomodoroSection {
-    group: adw::PreferencesGroup,
+pub(super) struct Pomodoro {
+    pub(super) group: adw::PreferencesGroup,
     switch: adw::SwitchRow,
-    rounds_row: adw::SpinRow,
-    session_pomo: PomodoroOverride,
+    rounds: adw::SpinRow,
+    rhythm: PomodoroOverride,
 }
 
-impl PomodoroSection {
-    pub(super) fn new(block: &BlockStatus, extending: bool) -> Self {
-        let saved_pomo = block.config.pomodoro_config();
-        let session_pomo = if saved_pomo.is_enabled() {
-            saved_pomo
-        } else {
-            DEFAULT_SESSION_POMODORO
-        };
-        let initial_pomo_on = if extending {
+impl Pomodoro {
+    pub(super) fn new(block: &BlockStatus) -> Self {
+        let saved = block.config.pomodoro_config();
+        let rhythm = if saved.is_enabled() { saved } else { DEFAULT };
+        let is_on = if block.active {
             block.pomodoro.is_some()
         } else {
-            saved_pomo.is_enabled()
+            saved.is_enabled()
         };
+        let locked = why_locked(block, is_on);
+        let subtitle = locked.map_or_else(|| describe(rhythm), String::from);
         let switch = adw::SwitchRow::builder()
             .title("Pomodoro breaks")
-            .subtitle(format_pomodoro_rhythm(session_pomo))
-            .active(initial_pomo_on)
+            .subtitle(subtitle)
+            .active(is_on)
+            .sensitive(locked.is_none())
             .build();
-        if let Some(reason) = pomodoro_switch_lock_reason(block, extending, initial_pomo_on) {
-            switch.set_sensitive(false);
-            switch.set_subtitle(reason);
-        }
-        let rounds_row = crate::util::number_row(0.0, 24.0, 1.0);
-        rounds_row.set_title("Work rounds");
-        rounds_row.set_subtitle("0 to set duration manually");
-        rounds_row.set_value(0.0);
-        rounds_row.set_visible(initial_pomo_on);
-
+        let rounds = crate::util::number_row(0.0, 24.0, 1.0);
+        rounds.set_title("Work rounds");
+        rounds.set_subtitle("0 to set duration manually");
+        rounds.set_visible(is_on);
         let group = adw::PreferencesGroup::new();
         group.add(&switch);
-        group.add(&rounds_row);
-
+        group.add(&rounds);
         Self {
             group,
             switch,
-            rounds_row,
-            session_pomo,
+            rounds,
+            rhythm,
         }
     }
 
-    pub(super) fn group(&self) -> &adw::PreferencesGroup {
-        &self.group
-    }
-
+    /// The duration isn't that of a number of rounds any more.
     pub(super) fn reset_rounds(&self) {
-        self.rounds_row.set_value(0.0);
+        self.rounds.set_value(0.0);
     }
 
-    pub(super) fn override_for(&self, current: &BlockStatus) -> Option<PomodoroOverride> {
-        start_pomodoro_override(current, self.switch.is_active(), self.session_pomo)
+    pub(super) fn override_for(&self, block: &BlockStatus) -> Option<PomodoroOverride> {
+        override_for(block, self.switch.is_active(), self.rhythm)
     }
 
-    pub(super) fn sync_visibility(&self, mode: u32, is_later: bool) {
-        self.group.set_visible(!is_later);
-        self.rounds_row
-            .set_visible(self.switch.is_active() && mode == MODE_DURATION);
+    pub(super) fn show_rounds(&self, timer: &Timer) {
+        self.rounds
+            .set_visible(self.switch.is_active() && timer.mode.get() == MODE_DURATION);
     }
 
-    pub(super) fn connect_signals(
-        &self,
-        timer: &TimerControls,
-        on_rounds_minutes: Rc<dyn Fn(u32)>,
-    ) {
-        {
-            let pomo = self.clone();
-            let timer = timer.clone();
-            let on_rounds = on_rounds_minutes.clone();
-            self.switch.connect_active_notify(move |sw| {
-                let active = sw.is_active();
-                pomo.rounds_row
-                    .set_visible(active && timer.mode() == MODE_DURATION);
-                if !active {
-                    timer.with_updating(|| pomo.reset_rounds());
-                } else {
-                    let r = pomo.rounds_row.value() as u32;
-                    if r > 0 {
-                        on_rounds(pomodoro_rounds_minutes(pomo.session_pomo, r));
-                    }
+    /// `chosen` gets the minutes when a number of rounds is chosen.
+    pub(super) fn connect(self: &Rc<Self>, timer: &Rc<Timer>, chosen: impl Fn(u32) + 'static) {
+        self.switch.connect_active_notify(with!(
+            [timer],
+            weak!([this = self], |switch| {
+                this.show_rounds(&timer);
+                if !switch.is_active() {
+                    timer.quietly(|| this.reset_rounds());
                 }
-            });
-        }
-        {
-            let timer = timer.clone();
-            let session_pomo = self.session_pomo;
-            self.rounds_row.connect_value_notify(move |row| {
-                if !timer.is_updating() {
-                    let r = row.value() as u32;
-                    if r > 0 {
-                        on_rounds_minutes(pomodoro_rounds_minutes(session_pomo, r));
-                    }
-                }
-            });
-        }
+            })
+        ));
+        let (timer, rhythm) = (timer.clone(), self.rhythm);
+        self.rounds.connect_value_notify(move |rounds| {
+            let rounds = rounds.value() as u32;
+            if rounds > 0 && !timer.is_quiet() {
+                chosen(minutes_for(rhythm, rounds));
+            }
+        });
     }
 }

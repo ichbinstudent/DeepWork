@@ -1,268 +1,167 @@
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    CustomList, ExitCooldownAction, LockKind, MAX_CUSTOM_LISTS, MAX_WEBSITES,
-    custom_list_update_weakens_block, minute_of_week_in, new_custom_list_id, validate_custom_list,
+    Block, CustomList, MAX_CUSTOM_LISTS, MAX_WEBSITES, custom_list_update_weakens_block,
+    new_custom_list_id, validate_custom_list,
 };
 use deepwork_core::protocol::ErrorCode;
 
-use super::{Daemon, MAX_TOTAL_WEBSITES, R, RequestError};
+use super::{Daemon, MAX_TOTAL_WEBSITES, R, refuse, unlocked_active};
+
+/// How many website rules all blocks and custom lists have together.
+pub(super) fn total_websites(blocks: &[Block], lists: &[CustomList]) -> usize {
+    let blocks = blocks.iter().map(|b| b.config.website_rules());
+    blocks.chain(lists.iter().map(|l| l.websites.len())).sum()
+}
+
+/// Refuses a change (`by`) after which there would be too many website rules.
+pub(super) fn check_total(total: usize, by: &str) -> R<()> {
+    if total <= MAX_TOTAL_WEBSITES {
+        return Ok(());
+    }
+    Err(format!(
+        "All blocks and custom lists together can hold at most {MAX_TOTAL_WEBSITES} websites \
+         ({by} would bring the total to {total})"
+    )
+    .into())
+}
+
+/// Gives a list an ID that no other one has, if it has none.
+pub(super) fn ensure_id(list: &mut CustomList, others: &[CustomList]) {
+    while list.id.is_empty() || others.iter().any(|l| l.id == list.id) {
+        list.id = new_custom_list_id();
+    }
+}
+
+fn uses(b: &Block, list_id: &str) -> bool {
+    b.config.lists.iter().any(|l| l == list_id)
+}
 
 impl Daemon {
-    pub(super) fn check_total_websites_for_custom_list(
-        &self,
-        id: Option<&str>,
-        new_count: usize,
-    ) -> R<()> {
-        if let Some(id) = id {
-            let Some(old) = self.p.custom_lists.iter().find(|l| l.id == id) else {
-                return Ok(());
-            };
-            if new_count <= old.websites.len() {
-                return Ok(());
-            }
-        } else if new_count == 0 {
+    /// Refuses more websites than fit. Changes that don't add any always do,
+    /// e.g. on an existing state file that already exceeds the limit.
+    pub(super) fn check_total_websites(&self, old: usize, new: usize) -> R<()> {
+        if new <= old {
             return Ok(());
         }
-        let other_blocks: usize = self
-            .p
-            .blocks
-            .iter()
-            .map(|b| b.config.websites.len() + b.config.website_exceptions.len())
-            .sum();
-        let other_lists: usize = self
-            .p
-            .custom_lists
-            .iter()
-            .filter(|l| Some(l.id.as_str()) != id)
-            .map(|l| l.websites.len())
-            .sum();
-        let total = other_blocks
-            .saturating_add(other_lists)
-            .saturating_add(new_count);
-        if total > MAX_TOTAL_WEBSITES {
-            return Err(format!(
-                "All blocks and custom lists together can hold at most {MAX_TOTAL_WEBSITES} \
-                 websites (this would bring the total to {total})"
-            )
-            .into());
+        let total = total_websites(&self.p.blocks, &self.p.custom_lists);
+        check_total(total - old + new, "this")
+    }
+
+    fn custom_list(&self, id: &str) -> R<usize> {
+        let found = self.p.custom_lists.iter().position(|l| l.id == id);
+        let missing = || refuse(ErrorCode::NotFound, format!("Custom list “{id}” not found"));
+        found.map_or_else(missing, Ok)
+    }
+
+    /// The blocks without a lock that are on and block less with `lists` instead
+    /// of the custom lists there are, one of which (`id`) changed. Refuses that
+    /// for locked blocks.
+    pub(super) fn weakened_by_list(
+        &self,
+        id: &str,
+        lists: &[CustomList],
+        refusal: impl Fn(&str) -> String,
+        now: f64,
+    ) -> R<Vec<String>> {
+        let mut weakened = Vec::new();
+        for b in self.p.blocks.iter().filter(|b| uses(b, id)) {
+            let locked = self.settings_locked(b, now);
+            if (locked || unlocked_active(b, now))
+                && custom_list_update_weakens_block(&b.config, &self.p.custom_lists, lists)
+            {
+                if locked {
+                    return refuse(ErrorCode::Locked, refusal(&b.config.name));
+                }
+                weakened.push(b.id.clone());
+            }
         }
-        Ok(())
+        Ok(weakened)
     }
 
     pub(super) fn create_custom_list(&mut self, list: CustomList) -> R<String> {
-        if self.p.custom_lists.len() >= MAX_CUSTOM_LISTS {
+        let lists = &self.p.custom_lists;
+        if lists.len() >= MAX_CUSTOM_LISTS {
             return Err(format!("There can be at most {MAX_CUSTOM_LISTS} custom lists").into());
         }
-        let mut validated = validate_custom_list(list).map_err(|e| e.0)?;
-        if validated.id.is_empty() {
-            loop {
-                let candidate = new_custom_list_id();
-                if !self.p.custom_lists.iter().any(|l| l.id == candidate) {
-                    validated.id = candidate;
-                    break;
-                }
-            }
-        } else if self.p.custom_lists.iter().any(|l| l.id == validated.id) {
-            return Err(format!("Custom list ID “{}” already exists", validated.id).into());
+        let mut list = validate_custom_list(list)?;
+        if !list.id.is_empty() && lists.iter().any(|l| l.id == list.id) {
+            return Err(format!("Custom list ID “{}” already exists", list.id).into());
         }
-        self.check_total_websites_for_custom_list(None, validated.websites.len())?;
-        let id = validated.id.clone();
-        self.p.custom_lists.push(validated);
-        self.bump_config_version();
-        self.config_dirty = true;
+        ensure_id(&mut list, lists);
+        self.check_total_websites(0, list.websites.len())?;
+        let id = list.id.clone();
+        self.p.custom_lists.push(list);
+        self.config_changed();
         Ok(id)
     }
 
     pub(super) fn update_custom_list(
         &mut self,
         id: &str,
-        list: CustomList,
+        mut list: CustomList,
         merge_only: bool,
         now: f64,
     ) -> R<()> {
         self.check_not_frozen(now)?;
-        let Some(idx) = self.p.custom_lists.iter().position(|l| l.id == id) else {
-            return Err(RequestError::new(
-                ErrorCode::NotFound,
-                format!("Custom list “{id}” not found"),
-            ));
-        };
-        let mut incoming = list;
-        incoming.id = id.to_string();
-        let mut validated = validate_custom_list(incoming).map_err(|e| e.0)?;
-
+        let idx = self.custom_list(id)?;
+        let old = &self.p.custom_lists[idx];
+        list.id = id.into();
+        let mut list = validate_custom_list(list)?;
         if merge_only {
-            let mut merged = self.p.custom_lists[idx].websites.clone();
-            let mut seen: BTreeSet<String> = merged.iter().cloned().collect();
-            for site in validated.websites {
-                if seen.insert(site.clone()) {
-                    merged.push(site);
-                }
-            }
-            if merged.len() > MAX_WEBSITES {
+            let had: HashSet<&String> = old.websites.iter().collect();
+            list.websites.retain(|site| !had.contains(site));
+            list.websites.splice(0..0, old.websites.iter().cloned());
+            if list.websites.len() > MAX_WEBSITES {
                 return Err(format!(
                     "A custom list can hold at most {MAX_WEBSITES} websites (merging would result in {})",
-                    merged.len()
+                    list.websites.len()
                 )
                 .into());
             }
-            validated.websites = merged;
         }
-
-        self.check_total_websites_for_custom_list(Some(id), validated.websites.len())?;
-
-        // Check lock-weakening rules for every locked block that references this list,
-        // and collect active or usage-metering unlocked blocks weakened by the change.
-        let mut candidate_lists = self.p.custom_lists.clone();
-        candidate_lists[idx] = validated.clone();
-        let existing_name = self.p.custom_lists[idx].name.clone();
-        let zone = self.effective_zone();
-        let mow = minute_of_week_in(now, &zone);
-        let mut weakened_unlocked = Vec::new();
-        for b in &self.p.blocks {
-            if !b.config.lists.iter().any(|l| l == id) {
-                continue;
-            }
-            let in_window = self.block_window_at(b, now, mow).is_some();
-            let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
-            let settings_locked =
-                self.block_settings_locked_at(b, now, mow, &zone, in_window, in_undo_grace);
-            let unlocked_active = b.config.lock == LockKind::None
-                && (in_window || b.usage_metering_protected_in(now, &zone));
-            if !(settings_locked || unlocked_active) {
-                continue;
-            }
-            if !custom_list_update_weakens_block(&b.config, &self.p.custom_lists, &candidate_lists)
-            {
-                continue;
-            }
-            if settings_locked {
-                return Err(RequestError::new(
-                    ErrorCode::Locked,
-                    format!(
-                        "“{}” is locked, so you can't remove websites from “{existing_name}”. \
-                         You can still add websites or use additive merge.",
-                        b.config.name
-                    ),
-                ));
-            }
-            if unlocked_active {
-                weakened_unlocked.push(b.id.clone());
-            }
-        }
-        if !weakened_unlocked.is_empty() {
-            self.arm_or_check_update_exit_cooldowns(&weakened_unlocked, now)?;
-            for block_id in &weakened_unlocked {
-                if let Some(b) = self.p.blocks.iter_mut().find(|b| b.id == *block_id)
-                    && b.rt
-                        .exit_cooldowns
-                        .remove(&ExitCooldownAction::Update)
-                        .is_some()
-                {
-                    self.runtime_dirty = true;
-                }
-            }
-        }
-
+        self.check_total_websites(old.websites.len(), list.websites.len())?;
+        let mut lists = self.p.custom_lists.clone();
+        lists[idx] = list;
+        let refusal = |block: &str| {
+            format!(
+                "“{block}” is locked, so you can't remove websites from “{}”. \
+                 You can still add websites or use additive merge.",
+                old.name
+            )
+        };
+        let weakened = self.weakened_by_list(id, &lists, refusal, now)?;
+        self.require_exit_cooldowns(&weakened, now)?;
         // Preserve lock priority order before adding newly introduced domains.
         self.order_locked_sites(now);
-        self.p.custom_lists[idx] = validated;
-        self.refresh_block_counts_for_list(id);
-        self.bump_config_version();
-        self.config_dirty = true;
-        self.plan_dirty = true;
+        self.p.custom_lists = lists;
+        self.recount(|b| uses(b, id));
+        self.config_changed();
         Ok(())
     }
 
     pub(super) fn delete_custom_list(&mut self, id: &str, now: f64) -> R<()> {
         self.check_not_frozen(now)?;
-        let Some(idx) = self.p.custom_lists.iter().position(|l| l.id == id) else {
-            return Err(RequestError::new(
-                ErrorCode::NotFound,
-                format!("Custom list “{id}” not found"),
-            ));
-        };
-        let list_name = self.p.custom_lists[idx].name.clone();
-        let mut candidate_lists = self.p.custom_lists.clone();
-        candidate_lists.remove(idx);
-        let zone = self.effective_zone();
-        let mow = minute_of_week_in(now, &zone);
-        let mut weakened_unlocked = Vec::new();
-        for b in &self.p.blocks {
-            if !b.config.lists.iter().any(|l| l == id) {
-                continue;
-            }
-            let in_window = self.block_window_at(b, now, mow).is_some();
-            let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
-            if self.block_settings_locked_at(b, now, mow, &zone, in_window, in_undo_grace) {
-                return Err(RequestError::new(
-                    ErrorCode::Locked,
-                    format!(
-                        "“{}” is locked, so you can't delete “{list_name}”.",
-                        b.config.name
-                    ),
-                ));
-            }
-            let unlocked_active = b.config.lock == LockKind::None
-                && (in_window || b.usage_metering_protected_in(now, &zone));
-            if unlocked_active
-                && custom_list_update_weakens_block(
-                    &b.config,
-                    &self.p.custom_lists,
-                    &candidate_lists,
-                )
-            {
-                weakened_unlocked.push(b.id.clone());
-            }
+        let idx = self.custom_list(id)?;
+        let mut lists = self.p.custom_lists.clone();
+        let list = lists.remove(idx);
+        let locked = |b: &&Block| uses(b, id) && self.settings_locked(b, now);
+        if let Some(b) = self.p.blocks.iter().find(locked) {
+            let (block, list) = (&b.config.name, list.name);
+            let message = format!("“{block}” is locked, so you can't delete “{list}”.");
+            return refuse(ErrorCode::Locked, message);
         }
-        if !weakened_unlocked.is_empty() {
-            self.arm_or_check_update_exit_cooldowns(&weakened_unlocked, now)?;
-            for block_id in &weakened_unlocked {
-                if let Some(b) = self.p.blocks.iter_mut().find(|b| b.id == *block_id)
-                    && b.rt
-                        .exit_cooldowns
-                        .remove(&ExitCooldownAction::Update)
-                        .is_some()
-                {
-                    self.runtime_dirty = true;
-                }
-            }
+        let weakened = self.weakened_by_list(id, &lists, |_| String::new(), now)?;
+        self.require_exit_cooldowns(&weakened, now)?;
+        self.p.custom_lists = lists;
+        let mut changed = HashSet::new();
+        for b in self.p.blocks.iter_mut().filter(|b| uses(b, id)) {
+            Arc::make_mut(&mut b.config).lists.retain(|l| l != id);
+            changed.insert(b.id.clone());
         }
-
-        self.p.custom_lists.remove(idx);
-        let mut affected_ids = Vec::new();
-        for b in &mut self.p.blocks {
-            if b.config.lists.iter().any(|l| l == id) {
-                let mut cfg = (*b.config).clone();
-                cfg.lists.retain(|l| l != id);
-                b.config = Arc::new(cfg);
-                affected_ids.push(b.id.clone());
-            }
-        }
-        for block_id in affected_ids {
-            if let Some(b) = self.p.blocks.iter().find(|b| b.id == block_id) {
-                let counts = b.config.counts(&self.p.custom_lists);
-                self.block_counts.insert(block_id, counts);
-            }
-        }
-        self.bump_config_version();
-        self.config_dirty = true;
-        self.plan_dirty = true;
+        self.recount(|b| changed.contains(&b.id));
+        self.config_changed();
         Ok(())
-    }
-
-    fn refresh_block_counts_for_list(&mut self, list_id: &str) {
-        let updates: Vec<(String, (usize, usize))> = self
-            .p
-            .blocks
-            .iter()
-            .filter(|b| b.config.lists.iter().any(|l| l == list_id))
-            .map(|b| (b.id.clone(), b.config.counts(&self.p.custom_lists)))
-            .collect();
-        for (block_id, counts) in updates {
-            self.block_counts.insert(block_id, counts);
-        }
     }
 }

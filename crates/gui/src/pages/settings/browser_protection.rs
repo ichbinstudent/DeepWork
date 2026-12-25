@@ -1,5 +1,6 @@
 //! "Browser protection" enterprise policy status section.
 
+use gtk::SelectionMode;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -40,7 +41,7 @@ impl BrowserProtectionSection {
         let browser_list = gtk::ListBox::new();
         browser_list.add_css_class("boxed-list");
         crate::a11y::set_label(&browser_list, "Browsers");
-        browser_list.set_selection_mode(gtk::SelectionMode::None);
+        browser_list.set_selection_mode(SelectionMode::None);
         browser_list.set_margin_top(12);
         browser_list.set_visible(false);
         group.add(&browser_list);
@@ -48,7 +49,7 @@ impl BrowserProtectionSection {
         let browser_warnings = gtk::ListBox::new();
         browser_warnings.add_css_class("boxed-list");
         crate::a11y::set_label(&browser_warnings, "Browser warnings");
-        browser_warnings.set_selection_mode(gtk::SelectionMode::None);
+        browser_warnings.set_selection_mode(SelectionMode::None);
         browser_warnings.set_margin_top(12);
         browser_warnings.set_visible(false);
         group.add(&browser_warnings);
@@ -83,41 +84,33 @@ impl BrowserProtectionSection {
             .set_subtitle(&gtk::glib::markup_escape_text(&bp_disp.summary));
         if self.prev_rows.borrow().as_deref() != Some(bp_disp.rows.as_slice()) {
             *self.prev_rows.borrow_mut() = Some(bp_disp.rows.clone());
-            rebuild_listbox(
-                &self.browser_list,
-                &[self.status_row.upcast_ref()],
-                |list| {
-                    list.set_visible(!bp_disp.rows.is_empty());
-                    for item in &bp_disp.rows {
-                        let row = adw::ActionRow::builder()
-                            .title(gtk::glib::markup_escape_text(&item.name).as_str())
-                            .subtitle(gtk::glib::markup_escape_text(&item.subtitle).as_str())
-                            .build();
-                        set_row_key(&row, &item.name);
-                        row.add_prefix(&decorative_icon(item.icon));
-                        list.append(&row);
-                    }
-                },
-            );
+            rebuild_listbox(&self.browser_list, &widgets![self.status_row], |list| {
+                list.set_visible(!bp_disp.rows.is_empty());
+                for item in &bp_disp.rows {
+                    let row = adw::ActionRow::builder()
+                        .title(gtk::glib::markup_escape_text(&item.name).as_str())
+                        .subtitle(gtk::glib::markup_escape_text(&item.subtitle).as_str())
+                        .build();
+                    set_row_key(&row, &item.name);
+                    row.add_prefix(&decorative_icon(item.icon));
+                    list.append(&row);
+                }
+            });
         }
         if self.prev_warnings.borrow().as_deref() != Some(bp_disp.warnings.as_slice()) {
             *self.prev_warnings.borrow_mut() = Some(bp_disp.warnings.clone());
-            rebuild_listbox(
-                &self.browser_warnings,
-                &[self.status_row.upcast_ref()],
-                |list| {
-                    list.set_visible(!bp_disp.warnings.is_empty());
-                    for (title, detail) in &bp_disp.warnings {
-                        let row = adw::ActionRow::builder()
-                            .title(gtk::glib::markup_escape_text(title).as_str())
-                            .subtitle(gtk::glib::markup_escape_text(detail).as_str())
-                            .build();
-                        set_row_key(&row, title);
-                        row.add_prefix(&decorative_icon("dialog-warning-symbolic"));
-                        list.append(&row);
-                    }
-                },
-            );
+            rebuild_listbox(&self.browser_warnings, &widgets![self.status_row], |list| {
+                list.set_visible(!bp_disp.warnings.is_empty());
+                for (title, detail) in &bp_disp.warnings {
+                    let row = adw::ActionRow::builder()
+                        .title(gtk::glib::markup_escape_text(title).as_str())
+                        .subtitle(gtk::glib::markup_escape_text(detail).as_str())
+                        .build();
+                    set_row_key(&row, title);
+                    row.add_prefix(&decorative_icon("dialog-warning-symbolic"));
+                    list.append(&row);
+                }
+            });
         }
         if bp_disp.alert {
             ctx.announce_alert(

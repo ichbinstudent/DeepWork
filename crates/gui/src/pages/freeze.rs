@@ -9,49 +9,26 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 
+use crate::util::{Margins, spawn, vbox};
 use crate::window::Ctx;
-
 use hero::HeroSection;
 use immediate::ImmediateSection;
 use schedule::ScheduleSection;
 
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
-    let header = adw::HeaderBar::new();
     let hero = HeroSection::new();
     let immediate = ImmediateSection::new(ctx);
     let schedule = ScheduleSection::new(ctx);
-    {
-        let (schedule, ctx_weak) = (schedule.clone(), Rc::downgrade(ctx));
-        ctx.set_skip_next_freeze(Rc::new(move || {
-            if let Some(ctx) = ctx_weak.upgrade() {
-                schedule.prompt_skip_next_freeze(&ctx);
-            }
-        }));
-    }
-    {
-        let (schedule, ctx_weak) = (schedule.clone(), Rc::downgrade(ctx));
-        ctx.set_resume_freeze_schedule(Rc::new(move || {
-            if let Some(ctx) = ctx_weak.upgrade() {
-                schedule.prompt_resume_freeze_schedule(&ctx);
-            }
-        }));
-    }
+    ctx.skip_next_freeze
+        .set(weak!([schedule], |()| spawn(schedule.skip_next())));
+    ctx.resume_freeze_schedule
+        .set(weak!([schedule], |()| spawn(schedule.restore())));
 
-    let inner = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(24)
-        .margin_top(18)
-        .margin_bottom(28)
-        .margin_start(18)
-        .margin_end(18)
-        .build();
-    inner.append(&hero.root);
-    inner.append(&immediate.root);
-    inner.append(&schedule.root);
-
+    let content = vbox(24).margins(18, 18).margin_bottom(28).build();
+    append!(content; hero.root, immediate.root, schedule.root);
     let clamp = adw::Clamp::builder()
         .maximum_size(720)
-        .child(&inner)
+        .child(&content)
         .build();
     let scrolled = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
@@ -59,29 +36,24 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .child(&clamp)
         .build();
 
-    let update = {
-        let ctx = ctx.clone();
-        move || {
-            let Some(s) = ctx.store.status() else { return };
-            let now = deepwork_core::now();
-            let frozen = s.frozen_until > now;
-            let caps = ctx.store.capabilities();
-
-            let schedule_fb = schedule.focus_fallback();
-            immediate.update(caps.freeze, frozen, &[&schedule_fb]);
-            hero.update(&ctx, &caps, s.frozen_until, now);
-            schedule.update(&s, caps.freeze, frozen, now);
-        }
-    };
+    let update = with!([ctx], move || {
+        let Some(status) = ctx.store.status() else {
+            return;
+        };
+        let (now, caps) = (deepwork_core::now(), ctx.store.capabilities());
+        let is_frozen = status.frozen_until > now;
+        immediate.update(caps.freeze, is_frozen, &widgets![schedule.switch]);
+        hero.update(&ctx, &caps, status.frozen_until, now);
+        schedule.update(&status, caps.freeze && !is_frozen, now);
+    });
     update();
     ctx.store.subscribe_ui(update);
 
-    let tv = adw::ToolbarView::new();
-    tv.add_top_bar(&header);
-    tv.set_content(Some(&scrolled));
-    tv.upcast()
+    let view = adw::ToolbarView::new();
+    view.add_top_bar(&adw::HeaderBar::new());
+    view.set_content(Some(&scrolled));
+    view.upcast()
 }
 
 #[cfg(test)]
-#[path = "freeze_tests.rs"]
 mod tests;

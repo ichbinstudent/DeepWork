@@ -44,17 +44,17 @@ fn matching_commands_collects_global_then_per_block() {
     let ev_start = sample_event("block_started", Some("b-work"), Some("Deep Work"));
     assert_eq!(
         matching_commands(&ev_start, &hooks),
-        vec!["echo global-start", "echo block-start"]
+        ["echo global-start", "echo block-start"]
     );
 
     let ev_other_block = sample_event("block_started", Some("b-other"), Some("Other"));
     assert_eq!(
         matching_commands(&ev_other_block, &hooks),
-        vec!["echo global-start"]
+        ["echo global-start"]
     );
 
     let ev_end = sample_event("block_ended", Some("b-work"), Some("Deep Work"));
-    assert_eq!(matching_commands(&ev_end, &hooks), vec!["echo block-end"]);
+    assert_eq!(matching_commands(&ev_end, &hooks), ["echo block-end"]);
 
     let ev_unrelated = sample_event("app_blocked", Some("b-work"), Some("Deep Work"));
     assert!(matching_commands(&ev_unrelated, &hooks).is_empty());
@@ -136,27 +136,19 @@ fn run_hook_command_enforces_timeout_cleanly_without_blocking_pool() {
     });
 
     // Fast hook finishes promptly on the pool without being blocked by the slow hook.
-    let fast_res = fast_rx
-        .recv_timeout(Duration::from_secs(3))
-        .expect("fast hook should complete");
+    let fast_res = fast_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     assert!(fast_res.is_success());
     assert!(fast_res.stderr.contains("fast-ok"));
 
     // Slow hook is terminated cleanly near the timeout deadline.
-    let slow_res = slow_rx
-        .recv_timeout(Duration::from_secs(3))
-        .expect("slow hook should time out");
+    let slow_res = slow_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     assert!(slow_res.timed_out, "expected timeout, got: {slow_res:?}");
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "timed-out hook should not wait for full 10s sleep"
-    );
+    assert!(started.elapsed() < Duration::from_secs(3));
 }
 
 #[test]
 fn run_hook_command_keeps_quoted_paths_intact() {
-    let dir = std::env::temp_dir().join(format!("deepwork hook {}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let file = dir.join("out put.txt");
     #[cfg(unix)]
     let command = format!("echo \"$DEEPWORK_EVENT\" > \"{}\"", file.display());
@@ -165,7 +157,6 @@ fn run_hook_command_keeps_quoted_paths_intact() {
     let env = HookEnv::from_event(&sample_event("block_started", None, None));
     let res = run_hook_command(&command, &env, Duration::from_secs(5));
     let written = std::fs::read_to_string(&file);
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(res.is_success(), "{res:?}");
     assert_eq!(written.unwrap().trim(), "block_started");
 }

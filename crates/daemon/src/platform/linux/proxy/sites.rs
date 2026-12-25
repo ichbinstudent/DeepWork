@@ -5,6 +5,7 @@
 //! name could carry a request to a blocked site's server, which picks the
 //! site from the encrypted (HTTPS) or ignored (HTTP) name instead.
 
+use deepwork_core::Held;
 use std::collections::HashMap;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,14 +45,14 @@ impl InFlight {
     }
 
     fn wait(&self) {
-        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        let mut done = self.done.lock().held();
         while !*done {
-            done = self.ready.wait(done).unwrap_or_else(|e| e.into_inner());
+            done = self.ready.wait(done).held();
         }
     }
 
     fn finish(&self) {
-        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        let mut done = self.done.lock().held();
         *done = true;
         self.ready.notify_all();
     }
@@ -66,7 +67,7 @@ struct InFlightGuard<'a> {
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
         {
-            let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = self.in_flight.lock().held();
             if map
                 .get(&self.host)
                 .is_some_and(|e| Arc::ptr_eq(e, &self.entry))
@@ -123,7 +124,7 @@ impl Names {
             }
 
             let guard = {
-                let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                let mut in_flight = self.in_flight.lock().held();
                 if let Some(existing) = in_flight.get(host) {
                     let wait = Arc::clone(existing);
                     drop(in_flight);
@@ -146,7 +147,7 @@ impl Names {
             let found = resolve(host);
             let resolved_at = now();
             let matched = {
-                let mut names = self.names.write().unwrap_or_else(|e| e.into_inner());
+                let mut names = self.names.write().held();
                 if names.len() >= MAX_NAMES && !names.contains_key(host) {
                     names.retain(|_, entry| {
                         resolved_at.saturating_duration_since(entry.at) < RETRY
@@ -190,7 +191,7 @@ impl Names {
     }
 
     fn lookup_cached(&self, host: &str, ip: IpAddr, now: Instant) -> Option<bool> {
-        let names = self.names.read().unwrap_or_else(|e| e.into_inner());
+        let names = self.names.read().held();
         let known = names.get(host)?;
         if known
             .ips
@@ -208,15 +209,12 @@ impl Names {
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.names.read().unwrap_or_else(|e| e.into_inner()).len()
+        self.names.read().held().len()
     }
 
     #[cfg(test)]
     pub(super) fn contains(&self, host: &str) -> bool {
-        self.names
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(host)
+        self.names.read().held().contains_key(host)
     }
 }
 
