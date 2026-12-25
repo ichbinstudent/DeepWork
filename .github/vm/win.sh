@@ -1,14 +1,23 @@
-# sleep (S3), needs a display driver
+# update while blocks run, then sleep
 . ./w.sh
-r 100 <<'P'
-$i = Get-ChildItem D:\, E:\, F:\, G:\ -Filter viogpudo -ErrorAction SilentlyContinue | Select-Object -First 1; "$($i.FullName)"
-$cert = (Get-AuthenticodeSignature "$($i.FullName)\w11\amd64\viogpudo.cat").SignerCertificate; if ($cert) { $s = New-Object Security.Cryptography.X509Certificates.X509Store 'TrustedPublisher', 'LocalMachine'; $s.Open('ReadWrite'); $s.Add($cert); $s.Close() }
-pnputil /add-driver "$($i.FullName)\w11\amd64\viogpudo.inf" /install
+export GH_TOKEN=$INPUT_TOKEN; rm -rf rel2; gh run download 51718516621 -R "$GITHUB_REPOSITORY" -n windows-x64 -D rel2 && cp $(find rel2 -name '*x64-setup.exe') files/setup.exe
+r 200 <<'P'
+Start-Process "$env:ProgramFiles\DeepWork\deepwork.exe"; Start-Sleep 5
+(New-Object Net.WebClient).DownloadFile('http://10.0.2.2:8000/files/setup.exe', 'C:\vm\setup.exe')
+$p = Start-Process C:\vm\setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -PassThru; $null = $p.Handle; $null = $p.WaitForExit(120000); "setup: $($p.ExitCode)"; Start-Sleep 6
+Get-Process deepwork* | Format-Table Name, Id, SessionId, StartTime
 P
-r 20 <<'P'
-shutdown /s /t 3
+st; s m1
+echo "== sleep"
+r 30 <<'P'
+$ctl = 'C:\Program Files\DeepWork\deepworkctl.exe'
+powercfg /h off
+& $ctl start Short 2
+Start-Process "$env:ProgramFiles\DeepWork\deepwork.exe"; Start-Sleep 3
+Start-Process powershell -ArgumentList '-NoProfile -Command "Start-Sleep 5; Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.Application]::SetSuspendState(0, $true, $false)"' -WindowStyle Hidden; "sleeping $((Get-Date).ToString('HH:mm:ss'))"
 P
-echo virtio > vga; sleep 5; for i in $(seq 90); do pgrep -f 'qemu-system-x86_64 -name win' >/dev/null || break; sleep 1; done; echo "[off after $i s]"; bash win-start.sh virtio; python3 host.py wait 300; sleep 25; s l1
-r 60 <<'P'
-powercfg /a | Select-Object -First 12; & 'C:\Program Files\DeepWork\deepworkctl.exe' status; Get-CimInstance Win32_VideoController | Format-Table Name, CurrentHorizontalResolution, CurrentVerticalResolution
+sleep 20; python3 host.py qmp '{"execute":"query-status"}'; sleep 140; python3 host.py qmp '{"execute":"query-status"}' '{"execute":"system_wakeup"}'; date +%T; for i in 1 2 3 4; do sleep 2; s n$i; done; python3 host.py wait 60; st; sleep 5; s n5
+r 30 <<'P'
+& 'C:\Program Files\DeepWork\deepworkctl.exe' events | Select-Object -Last 6; Get-Content "$env:ProgramData\DeepWork\*.log" -Tail 8
+Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Power-Troubleshooter'} -MaxEvents 1 -ErrorAction SilentlyContinue | % Message | Select-Object -First 4
 P
