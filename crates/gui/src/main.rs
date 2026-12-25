@@ -27,7 +27,11 @@ mod widgets;
 mod window;
 
 use std::cell::{Cell, RefCell};
+#[cfg(not(windows))]
+use std::collections::HashMap;
 use std::rc::Rc;
+#[cfg(any(not(windows), test))]
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use deepwork_core::client::ClientError;
@@ -51,8 +55,12 @@ pub const TROUBLESHOOTING_URL: &str =
 const RESOURCE_PREFIX: &str = "/io/github/ichbinstudent/DeepWork";
 
 /// GTK and libadwaita draw CSD window shadows from the `window.csd` CSS node.
-/// Load this above their application-priority styles on every platform.
-const NO_WINDOW_SHADOW_CSS: &str = "window.csd { box-shadow: none; }";
+/// Load this above their application-priority styles on every platform. A thin
+/// line marks the edge instead: light windows would run into each other.
+const WINDOW_EDGE_CSS: &str = "window.csd { box-shadow: none; } \
+    window.csd:not(.maximized):not(.fullscreen):not(.tiled):not(.tiled-top):not(.tiled-right)\
+:not(.tiled-bottom):not(.tiled-left) \
+    { outline: 1px solid alpha(currentColor, 0.16); outline-offset: -1px; }";
 
 /// The system font of Windows in the size that current Windows apps use for text, 14 px instead of
 /// the 12 px of classic dialogs that GTK takes over. Small text would be under 10 px otherwise.
@@ -92,11 +100,11 @@ fn load_style() {
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
 
-    let no_shadow = gtk::CssProvider::new();
-    no_shadow.load_from_string(NO_WINDOW_SHADOW_CSS);
+    let edge = gtk::CssProvider::new();
+    edge.load_from_string(WINDOW_EDGE_CSS);
     gtk::style_context_add_provider_for_display(
         &display,
-        &no_shadow,
+        &edge,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
     );
 
@@ -218,6 +226,14 @@ fn toast_message(title: &str, body: &str) -> String {
     }
 }
 
+/// Whether a notification sent at `last` may still be on the screen. KDE Plasma
+/// takes a new one with the same id as a correction of the old one, and doesn't
+/// show it once the old one is gone. The old one has to be withdrawn first then.
+#[cfg(any(not(windows), test))]
+fn still_on_screen(last: Instant, now: Instant) -> bool {
+    now.duration_since(last) < Duration::from_secs(5)
+}
+
 #[cfg(any(not(windows), test))]
 fn build_notification(
     title: &str,
@@ -312,6 +328,9 @@ struct App {
     keep_running: Rc<Cell<bool>>,
     /// Unprivileged background runner for user-configured lifecycle hooks.
     hook_runner: hooks::HookRunner,
+    /// When the last notification with each id was sent.
+    #[cfg(not(windows))]
+    sent: RefCell<HashMap<String, Instant>>,
 }
 
 impl App {
@@ -487,6 +506,11 @@ impl App {
         }
         #[cfg(not(windows))]
         {
+            let now = Instant::now();
+            let last = self.sent.borrow_mut().insert(id.to_string(), now);
+            if last.is_some_and(|last| !still_on_screen(last, now)) {
+                self.app.withdraw_notification(id);
+            }
             let n = build_notification(title, body, urgency, default_action);
             self.app.send_notification(Some(id), &n);
         }
@@ -978,6 +1002,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Launch {
 }
 
 fn main() -> glib::ExitCode {
+    // KDE Plasma and others show this above notifications.
+    glib::set_application_name("DeepWork");
     #[cfg(windows)]
     use_bundled_image_loaders();
     #[cfg(all(windows, target_arch = "aarch64"))]
@@ -1045,6 +1071,8 @@ fn main() -> glib::ExitCode {
         mini_timer: RefCell::new(None),
         keep_running: Rc::new(Cell::new(background)),
         hook_runner: hooks::HookRunner::new(),
+        #[cfg(not(windows))]
+        sent: RefCell::default(),
     });
     let skip_first_window = Rc::new(Cell::new(background));
 

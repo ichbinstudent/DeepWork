@@ -1,17 +1,22 @@
-# the new installer on a clean Windows, and a restart with blocks on
+# restart with blocks on
 . ./w.sh
-export GH_TOKEN=$INPUT_TOKEN; rm -rf rel2; gh run download 51713315630 -R "$GITHUB_REPOSITORY" -n windows-x64 -D rel2 && cp $(find rel2 -name '*x64-setup.exe') files/setup.exe; ls -la files
-r 300 <<'P'
-Get-Process *setup*, deepwork* -ErrorAction SilentlyContinue | Stop-Process -Force
-(New-Object Net.WebClient).DownloadFile('http://10.0.2.2:8000/files/setup.exe', 'C:\vm\setup.exe')
-$p = Start-Process C:\vm\setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -PassThru; $null = $p.Handle; $null = $p.WaitForExit(120000); "setup: $($p.ExitCode)"
-Start-Sleep 5; Get-Service DeepWork | Format-Table Name, Status, StartType
-Get-Process deepwork* | Format-Table Name, Id, SessionId
+r 60 <<'P'
 $env:Path += ';C:\Program Files\DeepWork'
-deepworkctl add Work --lock none example.com example.org
-deepworkctl add Strict --lock strict example.net
-deepworkctl list 
-deepworkctl status
-Get-Content "$env:ProgramData\DeepWork\*.log" -Tail 10
+Start-Process "$env:ProgramFiles\DeepWork\deepwork.exe"; Start-Sleep 8
+deepworkctl start Work 60; deepworkctl start Strict 90 --yes
+Start-Sleep 3; deepworkctl status; Get-Content C:\Windows\System32\drivers\etc\hosts -Tail 12
+Get-Date; (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+schtasks /query /tn DeepWork 2>&1; Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run, HKLM:\Software\Microsoft\Windows\CurrentVersion\Run | Out-String
 P
-s h1
+s i1; c 1062 776; sleep 2; s i2; k esc
+r 20 <<'P'
+shutdown /r /t 3; "restarting"
+P
+sleep 20; python3 host.py wait 300; sleep 25; s i3
+r 60 <<'P'
+$env:Path += ';C:\Program Files\DeepWork'
+deepworkctl status; Get-Date; (Get-CimInstance Win32_OperatingSystem).LastBootUpTime; Get-Content C:\Windows\System32\drivers\etc\hosts -Tail 12
+Get-Process deepwork* | Format-Table Name, Id, SessionId, StartTime; Get-Content "$env:ProgramData\DeepWork\*.log" -Tail 10
+@(Get-ChildItem HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig -ErrorAction SilentlyContinue).Count
+foreach ($n in 'example.com','example.net','www.wikipedia.org') { "$n " + ((Resolve-DnsName $n -Type A -ErrorAction SilentlyContinue).IPAddress -join ' ') }
+P

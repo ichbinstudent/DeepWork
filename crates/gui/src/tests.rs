@@ -18,11 +18,11 @@ use crate::platform::NotificationUrgency;
 use crate::platform::tray_menu::test_util::block;
 
 use super::{
-    APP_ACCELERATORS, Launch, NO_WINDOW_SHADOW_CSS, TraySkipScheduleDecision, TrayStartDecision,
-    USAGE, WindowsNotificationFallback, about_version, build_notification, event_urgency,
-    is_cooldown_error, notification_default_action, notification_id, notification_priority,
-    notification_target_page, parse_args, toast_message, tray_skip_schedule_decision,
-    tray_start_decision, windows_notification_fallback,
+    APP_ACCELERATORS, Duration, Instant, Launch, TraySkipScheduleDecision, TrayStartDecision,
+    USAGE, WINDOW_EDGE_CSS, WindowsNotificationFallback, about_version, build_notification,
+    event_urgency, is_cooldown_error, notification_default_action, notification_id,
+    notification_priority, notification_target_page, parse_args, still_on_screen, toast_message,
+    tray_skip_schedule_decision, tray_start_decision, windows_notification_fallback,
 };
 
 fn event(seq: u64, kind: &str) -> Event {
@@ -270,6 +270,14 @@ fn cooldown_events_use_distinct_ids_and_open_focus_action() {
 }
 
 #[test]
+fn a_repeated_notification_replaces_the_old_one_only_while_that_shows() {
+    let first = Instant::now();
+    assert!(still_on_screen(first, first));
+    assert!(still_on_screen(first, first + Duration::from_secs(3)));
+    assert!(!still_on_screen(first, first + Duration::from_secs(5)));
+}
+
+#[test]
 fn notification_priority_and_build() {
     assert_eq!(
         notification_priority(NotificationUrgency::Info),
@@ -314,11 +322,11 @@ fn toast_message_formats_errors_and_alerts() {
 #[test]
 fn no_window_shadow_css_targets_csd_windows() {
     assert!(
-        NO_WINDOW_SHADOW_CSS.contains("window.csd"),
+        WINDOW_EDGE_CSS.contains("window.csd"),
         "must target GTK's CSD window node"
     );
     assert!(
-        NO_WINDOW_SHADOW_CSS.contains("box-shadow: none"),
+        WINDOW_EDGE_CSS.contains("box-shadow: none"),
         "must clear the CSD window's box-shadow"
     );
 }
@@ -499,6 +507,8 @@ fn app_for_window_lifecycle() -> Rc<super::App> {
         mini_timer: RefCell::new(None),
         keep_running: Rc::new(Cell::new(true)),
         hook_runner: crate::hooks::HookRunner::new(),
+        #[cfg(not(windows))]
+        sent: RefCell::default(),
     })
 }
 

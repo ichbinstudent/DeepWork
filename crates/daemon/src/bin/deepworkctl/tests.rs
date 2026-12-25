@@ -31,6 +31,10 @@ fn add_arguments() {
     );
     assert!(parse_add("x", &[]).is_err());
     assert!(parse_add("x", &["list:nope"]).is_err());
+    assert_eq!(
+        parse_add("x", &["a.com", "--app", "steam"]).unwrap_err(),
+        "unknown add option “--app”"
+    );
     assert_eq!(parse_add("x", &["@chat"]).unwrap().lists, ["chat"]);
     assert!(parse_add("x", &["--lock", "hardcore", "a.com"]).is_err());
     const ONLY_1: &str = if cfg!(target_os = "linux") {

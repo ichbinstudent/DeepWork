@@ -44,7 +44,8 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
   size you left it in.
 - **Larger text on Windows**: The app uses the text size of current Windows apps; small text was hard
   to read.
-- **No window shadow**: GTK's drop shadow is gone on every platform.
+- **No window shadow**: GTK's drop shadow is gone on every platform. A thin line marks the edge of each
+  window.
 - **Statistics count in hours** ("28h 10m" instead of "1d 4h").
 - **New blocks get a colour of their own** as long as there's one left.
 - **`deepworkctl status` and `lists`** keep their columns lined up and leave out what a block doesn't
@@ -79,7 +80,7 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
   stood between the entries, and some couldn't be clicked. In KDE Plasma, submenus could open outside
   the screen. *Show timer in top bar* is gone where the desktop can't show it (KDE Plasma and Xfce).
 - **KDE Plasma**: The tray icon was black on a dark panel, and some symbols in the app were missing or
-  in colour.
+  in colour. When a blocked app or site was opened again, no notification showed.
 - **Changes of the system clock**: An ended freeze or editing lock came back when the clock was set
   back, for example by a flat clock battery or by another system on the same computer. A clock change
   could also put a running block into a break early; it now keeps its rhythm of focus and breaks.

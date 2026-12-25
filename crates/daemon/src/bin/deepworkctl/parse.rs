@@ -89,6 +89,8 @@ pub(crate) fn parse_add(name: &str, rest: &[&str]) -> Result<BlockConfig, String
             cfg.app_mode = mode;
             cfg.apps
                 .push(normalize_app_rule(app, mode).map_err(|e| format!("{a}: {e}"))?);
+        } else if a.starts_with("--") {
+            return Err(format!("unknown add option “{a}”"));
         } else {
             cfg.websites
                 .push(normalize_website_rule(a).map_err(|e| format!("{a}: {e}"))?);
