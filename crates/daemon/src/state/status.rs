@@ -5,8 +5,8 @@ use deepwork_core::model::{
 #[cfg(test)]
 use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::protocol::{
-    BrowserPolicyStatus, Capabilities, ExtensionStatus, HardcoreStatus, NetStatus,
-    StateRecoveryStatus,
+    BrowserPolicyStatus, Capabilities, ExtensionStatus, FreezeGuardStatus, HardcoreStatus,
+    NetStatus, StateRecoveryStatus,
 };
 use serde::Serialize;
 
@@ -49,10 +49,14 @@ impl Daemon {
         } else {
             0.0
         };
-        let next_sched_start = match self.compiled_schedules.get(&b.id) {
-            Some(compiled) => b.next_sched_start_at(now, compiled, mow, zone),
-            None => b.next_sched_start_in(now, zone),
+        let next_weekly_start = match self.compiled_schedules.get(&b.id) {
+            Some(compiled) => b.next_weekly_sched_start_at(now, compiled, mow, zone),
+            None => b.next_weekly_sched_start_in(now, zone),
         };
+        let next_sched_start = [next_weekly_start, b.next_one_off_start(now)]
+            .into_iter()
+            .flatten()
+            .min_by(f64::total_cmp);
         let upcoming_sessions = b.upcoming_one_off_sessions(now);
         BlockStatusWire {
             id: &b.id,
@@ -75,6 +79,7 @@ impl Daemon {
             window_end: window.map(|w| w.1),
             schedule_paused_until,
             next_sched_start,
+            next_weekly_start,
             upcoming_sessions,
             pause_until: if paused { b.rt.pause_until } else { 0.0 },
             break_cooldown_until: effective_break_cooldown_until(b, now),
@@ -146,6 +151,7 @@ impl Daemon {
             } else {
                 0.0
             },
+            freeze_guard: self.freeze_guard_status_at(now, &zone, mow),
             blocks: self
                 .p
                 .blocks
@@ -210,6 +216,8 @@ pub(super) struct BlockStatusWire<'a> {
     schedule_paused_until: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     next_sched_start: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_weekly_start: Option<f64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     upcoming_sessions: Vec<[f64; 2]>,
     pause_until: f64,
@@ -249,6 +257,8 @@ pub(super) struct StatusWire<'a> {
     freeze_skip_until: f64,
     #[serde(skip_serializing_if = "is_zero_f64")]
     freeze_exit_cooldown_until: f64,
+    #[serde(skip_serializing_if = "FreezeGuardStatus::is_default")]
+    freeze_guard: FreezeGuardStatus,
     blocks: Vec<BlockStatusWire<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     custom_lists: Option<&'a [CustomList]>,
@@ -286,6 +296,7 @@ impl From<BlockStatusWire<'_>> for BlockStatus {
             window_end,
             schedule_paused_until,
             next_sched_start,
+            next_weekly_start,
             upcoming_sessions,
             pause_until,
             break_cooldown_until,
@@ -323,6 +334,7 @@ impl From<BlockStatusWire<'_>> for BlockStatus {
             window_end,
             schedule_paused_until,
             next_sched_start,
+            next_weekly_start,
             upcoming_sessions,
             pause_until,
             break_cooldown_until,
@@ -355,6 +367,7 @@ impl From<StatusWire<'_>> for Status {
             frozen_until,
             freeze_skip_until,
             freeze_exit_cooldown_until,
+            freeze_guard,
             blocks,
             custom_lists,
             settings,
@@ -373,6 +386,7 @@ impl From<StatusWire<'_>> for Status {
             frozen_until,
             freeze_skip_until,
             freeze_exit_cooldown_until,
+            freeze_guard,
             blocks: blocks.into_iter().map(BlockStatus::from).collect(),
             custom_lists: custom_lists.map(<[CustomList]>::to_vec).unwrap_or_default(),
             settings: settings.clone(),

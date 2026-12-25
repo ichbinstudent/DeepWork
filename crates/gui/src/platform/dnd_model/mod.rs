@@ -2,17 +2,19 @@
 //! and ownership/restoration state machine.
 
 use deepwork_core::protocol::{BlockStatus, Status};
+use serde::{Deserialize, Serialize};
 
-use crate::prefs::DndPrefs;
+use crate::prefs::{self, DndPrefs};
 
 /// Default message shown when automatic OS Do Not Disturb is unavailable on the current desktop.
 #[cfg_attr(windows, allow(dead_code))]
-pub const UNSUPPORTED_DND_DETAIL: &str = "Automatic Do Not Disturb is not supported on this \
-    desktop environment. You can use Automation hooks below to toggle notifications with a \
-    custom command.";
+pub const UNSUPPORTED_DND_DETAIL: &str = "Automatic Do Not Disturb isn't supported on this \
+    desktop. You can turn notifications off and on with your own commands in Settings, \
+    Advanced, Automation hooks.";
 
 /// Which native OS notification suppression backend is active.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[allow(dead_code)]
 pub enum DndBackendKind {
     Gnome,
@@ -87,6 +89,20 @@ pub fn desired_dnd(status: Option<&Status>, prefs: &DndPrefs) -> bool {
         .any(|block| block_qualifies_for_dnd(block, prefs.pause_during_breaks))
 }
 
+/// Note on disk that DeepWork turned this desktop's notifications off, or that
+/// they are back on. If the app is killed in between, the next start turns them
+/// back on ([`dnd_left_on`]) instead of taking that for the user's own choice.
+pub fn note_dnd_held(desktop: DndBackendKind, held: bool) {
+    if dnd_left_on(desktop) != held {
+        prefs::save_dnd_held(held.then_some(desktop));
+    }
+}
+
+/// Whether DeepWork turned this desktop's notifications off and not back on.
+pub fn dnd_left_on(desktop: DndBackendKind) -> bool {
+    prefs::load().dnd_held == Some(desktop)
+}
+
 /// Action the OS backend should execute in response to a state-machine transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DndAction {
@@ -102,6 +118,10 @@ pub enum DndAction {
 /// coordinating asynchronous OS reads/writes without losing transitions.
 #[derive(Debug, Default)]
 pub struct DndStateMachine {
+    /// Whether the backend can run actions yet ([`Self::start`]).
+    ready: bool,
+    /// An earlier run was killed before it could turn OS DND back off.
+    left_on: bool,
     /// Whether DeepWork is currently holding an active DND session for enforcing blocks.
     engaged: bool,
     /// Snapshot of the OS DND state taken immediately before DeepWork engaged.
@@ -124,13 +144,16 @@ impl DndStateMachine {
         self.engaged && self.prior_os_dnd == Some(false)
     }
 
-    /// Latest desired DND state recorded by the controller.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn latest_desired(&self) -> bool {
-        self.latest_desired
+    /// The backend is ready: return the first OS action to run (if any).
+    /// `left_on`: an earlier run turned OS DND on and never back off.
+    pub fn start(&mut self, left_on: bool) -> DndAction {
+        self.ready = true;
+        self.left_on = left_on;
+        self.next_action()
     }
 
-    /// Record a new desired DND state and return the next OS action to run (if any).
+    /// Record a new desired DND state and return the next OS action to run (if
+    /// any). Nothing runs before [`Self::start`].
     pub fn set_desired(&mut self, desired: bool) -> DndAction {
         self.latest_desired = desired;
         self.next_action()
@@ -181,8 +204,12 @@ impl DndStateMachine {
     }
 
     fn next_action(&mut self) -> DndAction {
-        if self.in_flight {
+        if !self.ready || self.in_flight {
             return DndAction::NoOp;
+        }
+        if std::mem::take(&mut self.left_on) {
+            self.in_flight = true;
+            return DndAction::Restore(false);
         }
         if self.latest_desired && !self.engaged {
             self.in_flight = true;

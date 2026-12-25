@@ -84,6 +84,8 @@ function render(status) {
       troubleshootEl.hidden = false;
     }
     if (hintEl) {
+      hintEl.textContent =
+        "DeepWork isn't answering. Make sure it is installed and its service is running.";
       hintEl.hidden = Boolean(troubleshootEl);
     }
     announce(formatPopupStatusAnnouncement(status));
@@ -101,7 +103,7 @@ function render(status) {
   if (hintEl) {
     hintEl.hidden = false;
     hintEl.textContent =
-      "Read-only companion extension. Manage blocks in the DeepWork desktop app.";
+      "Shows DeepWork's own page on blocked websites. Manage your blocks in the DeepWork app.";
   }
   announce(formatPopupStatusAnnouncement(status));
 }

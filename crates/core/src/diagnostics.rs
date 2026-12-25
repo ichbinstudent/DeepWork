@@ -188,9 +188,10 @@ pub(crate) fn format_diagnostics_with_native_hosts(
         lines.push(format!("Browser policies: detected=[{browsers}]"));
         lines.push(format!(
             "Browser warnings: firefox_skipped_non_admin={}, firefox_restart_required={}, \
-             firefox_exceptions_suppressed={}",
+             firefox_restart_to_unblock={}, firefox_exceptions_suppressed={}",
             bp.firefox_skipped_non_admin,
             bp.firefox_restart_required,
+            bp.firefox_restart_to_unblock,
             bp.firefox_exceptions_suppressed
         ));
         lines.push(format!(

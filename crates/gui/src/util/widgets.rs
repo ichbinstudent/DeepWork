@@ -2,15 +2,17 @@
 
 use adw::prelude::*;
 use deepwork_core::model::LockKind;
-use gtk::gdk;
+use gtk::{gdk, glib};
 
 /// Remove GTK's CSD shadow margin from a libadwaita window.
 ///
 /// Libadwaita windows keep their real header bars in the content and use an
 /// invisible titlebar placeholder. Disabling decorations hides only that
-/// placeholder, while also removing the invisible edge-resize grips.
+/// placeholder. It also removes the grips in the invisible margin, so the
+/// window gets its own along the inside of its edges.
 pub fn remove_window_shadow(window: &impl IsA<gtk::Window>) {
     window.set_decorated(false);
+    super::resize_edges::add_resize_edges(window.upcast_ref());
 }
 
 pub fn color_rgba_for_theme(name: &str, dark: bool) -> gdk::RGBA {
@@ -131,14 +133,15 @@ pub fn action_button_row(
         .title(title)
         .subtitle(subtitle)
         .build();
-    let button = text_button_labeled(button_label, button_classes, accessible_name);
+    let button = text_button(button_label, button_classes);
     row.add_suffix(&button);
     row.set_activatable_widget(Some(&button));
+    crate::a11y::set_label(&button, accessible_name);
     row.set_focusable(false);
     (row, button)
 }
 
-/// A `gtk::ListBoxRow` whose header (optional prefix + wrapping title/subtitle)
+/// A list row whose header (optional prefix + wrapping title/subtitle)
 /// and trailing action controls live in `adw::WrapBox` containers so pills and
 /// buttons wrap naturally onto additional lines at narrow widths or 200% text
 /// scaling without crushing titles or forcing horizontal overflow.
@@ -204,12 +207,15 @@ impl WrappingActionRow {
         outer.append(&header_box);
         outer.append(&actions);
 
-        let row = gtk::ListBoxRow::builder()
+        // A preferences row, because `adw::PreferencesGroup` puts any other widget
+        // below its list.
+        let row = adw::PreferencesRow::builder()
             .activatable(activatable)
             .selectable(false)
             .focusable(activatable)
             .child(&outer)
-            .build();
+            .build()
+            .upcast::<gtk::ListBoxRow>();
         crate::a11y::set_labelled_by(&row, &[title.upcast_ref()]);
         crate::a11y::set_described_by(&row, &[subtitle.upcast_ref()]);
 
@@ -229,6 +235,14 @@ impl WrappingActionRow {
     pub fn add_action(&self, widget: &impl IsA<gtk::Widget>) {
         self.actions.append(widget);
     }
+}
+
+/// A size in pixels that fits normal text, for the text size of the system.
+pub fn text_px(size: i32) -> i32 {
+    let settings = gtk::Settings::default();
+    adw::LengthUnit::Sp
+        .to_px(f64::from(size), settings.as_ref())
+        .round() as i32
 }
 
 /// Mutually-exclusive duration preset toggles that wrap cleanly on narrow widths.
@@ -296,6 +310,117 @@ impl WrapToggleGroup {
                 }
             });
         }
+    }
+}
+
+/// Escape in `search` clears it, or calls `when_empty`. GTK's search entry keeps
+/// the key to itself, so a dialog around it wouldn't close.
+pub fn wire_search_escape(search: &gtk::SearchEntry, when_empty: impl Fn() + 'static) {
+    search.connect_stop_search(move |search| {
+        if search.text().is_empty() {
+            when_empty();
+        } else {
+            search.set_text("");
+        }
+    });
+}
+
+/// Whether a scroll event moves up or down rather than sideways. Shift turns
+/// the wheel sideways.
+fn scrolls_vertically(event: &gdk::ScrollEvent) -> bool {
+    let (dx, dy) = match event.direction() {
+        gdk::ScrollDirection::Up | gdk::ScrollDirection::Down => (0.0, 1.0),
+        gdk::ScrollDirection::Smooth => event.deltas(),
+        _ => (1.0, 0.0),
+    };
+    dy.abs() > dx.abs()
+        && !event
+            .modifier_state()
+            .contains(gdk::ModifierType::SHIFT_MASK)
+}
+
+fn scroll_controllers(widget: &gtk::Widget) -> Vec<gtk::EventControllerScroll> {
+    widget
+        .observe_controllers()
+        .iter::<glib::Object>()
+        .filter_map(|c| c.ok()?.downcast().ok())
+        .collect()
+}
+
+/// Let the page scroll while the pointer is over `input` (a time field or a
+/// slider), instead of changing its value on the way past.
+pub fn ignore_wheel(input: &impl IsA<gtk::Widget>) {
+    for scroll in scroll_controllers(input.upcast_ref()) {
+        scroll.set_propagation_phase(gtk::PropagationPhase::None);
+    }
+}
+
+/// Let the page scroll while the pointer is over `scrolled`, which only scrolls
+/// sideways. GTK would swallow the wheel there.
+pub fn pass_on_vertical_scroll(scrolled: &gtk::ScrolledWindow) {
+    let both = gtk::EventControllerScrollFlags::BOTH_AXES;
+    let own = scroll_controllers(scrolled.upcast_ref());
+    let watcher = gtk::EventControllerLegacy::new();
+    watcher.set_propagation_phase(gtk::PropagationPhase::Capture);
+    watcher.connect_event(move |_, event| {
+        if let Some(event) = event.downcast_ref::<gdk::ScrollEvent>() {
+            let vertical = scrolls_vertically(event);
+            for scroll in &own {
+                let flags = scroll.flags().difference(both);
+                scroll.set_flags(if vertical { flags } else { flags | both });
+            }
+        }
+        glib::Propagation::Proceed
+    });
+    scrolled.add_controller(watcher);
+}
+
+/// An `adw::SpinRow` for whole numbers that assistive technologies can see.
+/// libadwaita gives it the role "presentation", which hides it with everything
+/// in it; the role can only be set while it's created.
+pub fn number_row(min: f64, max: f64, step: f64) -> adw::SpinRow {
+    adw::SpinRow::builder()
+        .accessible_role(gtk::AccessibleRole::ListItem)
+        .adjustment(&gtk::Adjustment::new(min, min, max, step, step * 10.0, 0.0))
+        .climb_rate(step)
+        .digits(0)
+        .numeric(true)
+        .build()
+}
+
+/// A segmented switch between the modes of a form ("Duration", "Until"), set
+/// apart from the pills that pick a value within a mode.
+#[derive(Clone)]
+pub struct ModeSwitch {
+    pub widget: adw::ToggleGroup,
+    modes: std::rc::Rc<[u32]>,
+}
+
+impl ModeSwitch {
+    /// The first of `choices` starts out active.
+    pub fn new(accessible_name: &str, choices: &[(u32, &str)]) -> Self {
+        let widget = adw::ToggleGroup::builder()
+            .halign(gtk::Align::Center)
+            .css_classes(["round"])
+            .build();
+        crate::a11y::set_label(widget.upcast_ref::<gtk::Widget>(), accessible_name);
+        for (_, label) in choices {
+            widget.add(adw::Toggle::builder().label(*label).build());
+        }
+        widget.set_active(0);
+        Self {
+            widget,
+            modes: choices.iter().map(|(mode, _)| *mode).collect(),
+        }
+    }
+
+    pub fn connect_changed(&self, f: impl Fn(u32) + 'static) {
+        let modes = self.modes.clone();
+        self.widget.connect_active_notify(move |group| {
+            if let Some(mode) = modes.get(group.active() as usize) {
+                f(*mode);
+            }
+        });
     }
 }
 

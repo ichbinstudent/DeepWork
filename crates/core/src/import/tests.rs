@@ -159,7 +159,7 @@ fn import_report_clauses_formats_all_fields_and_plurals() {
     };
     assert_eq!(
         import_report_clauses(&single),
-        vec!["1 added", "settings applied", "1 stats day merged"]
+        vec!["1 added", "settings applied", "1 day of statistics merged"]
     );
 
     let full = ImportReport {
@@ -177,7 +177,7 @@ fn import_report_clauses_formats_all_fields_and_plurals() {
             "3 updated",
             "4 unchanged",
             "settings applied",
-            "5 stats days merged",
+            "5 days of statistics merged",
         ]
     );
 }
@@ -222,7 +222,7 @@ fn competitor_summary_clauses_formats_optional_fields_and_nouns() {
             "1 exception",
             "1 window title",
             "1 app",
-            "1 daily limit",
+            "1 usage limit",
             "1 unsupported rule skipped",
         ]
     );
@@ -245,7 +245,7 @@ fn competitor_summary_clauses_formats_optional_fields_and_nouns() {
             "2 exceptions",
             "2 window titles",
             "3 apps",
-            "2 daily limits",
+            "2 usage limits",
             "4 unsupported rules skipped",
         ]
     );

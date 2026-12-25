@@ -42,6 +42,7 @@ cp extension/manifest.json extension/manifest.firefox.json extension/tokens.css 
 cp extension/icons/* "$work/$name/extension/icons/"
 cp extension/src/* "$work/$name/extension/src/"
 cp extension/native-messaging/deepwork-native-host.sh "$work/$name/extension/native-messaging/"
+cp -R packaging/linux/man "$work/$name/"
 cp install.sh uninstall.sh README.md LICENSE "$work/THIRD-PARTY-NOTICES.txt" "$work/$name/"
 tar -C "$work" -czf "$out/$name.tar.gz" "$name"
 

@@ -451,6 +451,12 @@ fn check_cleanup_allowed(
 }
 
 fn main() {
+    // Only root may write to the folders it creates, however it is started.
+    // SAFETY: umask only sets this process's file mode mask and can't fail.
+    #[cfg(unix)]
+    unsafe {
+        libc::umask(0o022);
+    }
     // Started by the Windows service control manager.
     #[cfg(windows)]
     if std::env::args().nth(1).as_deref() == Some("--service") {
@@ -464,6 +470,11 @@ fn main() {
     #[cfg(windows)]
     if std::env::args().nth(1).as_deref() == Some(platform::windows::procs::CLOSE_WINDOWS) {
         platform::windows::procs::close_windows_command(std::env::args().nth(2));
+        return;
+    }
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some(platform::windows::procs::CLOSE_WINDOW_TITLES) {
+        platform::windows::procs::close_window_titles_command(std::env::args().nth(2));
         return;
     }
     #[cfg(windows)]
@@ -826,6 +837,9 @@ fn run() {
     }
 }
 
+/// How often to look what the current sessions support (seconds).
+const CAPABILITIES_EVERY: f64 = 10.0;
+
 fn run_enforcement_loop(
     daemon: &Arc<RwLock<Daemon>>,
     enforcer: &mut Enforcer,
@@ -834,6 +848,7 @@ fn run_enforcement_loop(
     sleep_step: Duration,
 ) {
     let mut prev_mono: Option<f64> = None;
+    let mut caps_checked = f64::NEG_INFINITY;
     while !should_stop() {
         let wall = deepwork_core::now();
         let mono = steady_seconds();
@@ -857,6 +872,16 @@ fn run_enforcement_loop(
 
         let outcome = enforcer.apply_shared(&plan);
         let website_blocks = enforcer.drain_blocked_websites_attributed();
+        let new_caps = (mono - caps_checked >= CAPABILITIES_EVERY).then(|| {
+            caps_checked = mono;
+            let mut caps = daemon
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .caps
+                .clone();
+            enforcer.refresh_session_capabilities(&mut caps);
+            caps
+        });
 
         {
             let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
@@ -878,6 +903,9 @@ fn run_enforcement_loop(
                 outcome.active_metered_blocks,
                 user_active,
             );
+            if let Some(caps) = new_caps {
+                d.caps = caps;
+            }
             d.net = enforcer.net_status();
             d.browser_policies = enforcer.browser_policy_status();
             d.hardcore = enforcer.hardcore_status();

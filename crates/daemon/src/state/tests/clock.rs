@@ -102,6 +102,76 @@ fn clock_jump_preserves_remaining_time() {
     assert!((d.p.blocks[0].rt.session_until - (T + 3600.0 + 7200.0)).abs() < 1.0);
 }
 
+/// After the clock went back, the end of a freeze or of a block's protection
+/// lies in the future again. Both are over all the same, also when the
+/// clock is put right later.
+#[test]
+fn what_has_ended_stays_ended_when_the_clock_goes_back() {
+    let cfg = BlockConfig {
+        lock: LockKind::Strict,
+        protect_until: T + 60.0,
+        ..sites()
+    };
+    let (mut d, _) = daemon_with(cfg, None);
+    d.p.frozen_until = T + 60.0;
+    d.p.guesses.insert("x".into(), (3, T + 60.0));
+    let protected = |d: &Daemon, now: f64| d.p.blocks[0].config.protect_until > now;
+    assert!(d.tick(T, 1.0, 1.0).frozen);
+    assert!(protected(&d, T));
+
+    let over = T + 100.0;
+    assert!(!d.tick(over, 100.0, 100.0).frozen);
+    let back = over + 1.0 - 2.0 * 3600.0;
+    assert!(!d.tick(back, back - over, 1.0).frozen, "still over");
+    assert!(!protected(&d, back), "the block can still be changed");
+    assert!(d.p.guesses["x"].1 <= back, "no new wait for the password");
+
+    let right = back + 1.0 + 2.0 * 3600.0;
+    assert!(!d.tick(right, right - back, 1.0).frozen);
+    assert!(!protected(&d, right));
+
+    // One that's running keeps the time it has left.
+    d.p.frozen_until = right + 600.0;
+    let back = right + 1.0 - DAY;
+    assert!(d.tick(back, back - right, 1.0).frozen);
+    assert!((d.p.frozen_until - back - 599.0).abs() < 1e-3);
+}
+
+/// The clock can't bring a break closer or put it off.
+#[test]
+fn clock_jump_keeps_the_rhythm_of_focus_and_breaks() {
+    for skew in [17.0 * 60.0, -17.0 * 60.0, -DAY, 3.0 * 3600.0] {
+        let cfg = BlockConfig {
+            break_every: 25,
+            break_length: 5,
+            ..sites()
+        };
+        let (mut d, id) = daemon_with(cfg, None);
+        d.handle(
+            Request::StartBlock {
+                id,
+                minutes: 120,
+                pomodoro: None,
+            },
+            T,
+        );
+        d.tick(T + 1.0, 1.0, 1.0);
+        d.tick(T + 600.0, 599.0, 599.0);
+        let now = T + 601.0 + skew;
+        assert!(!d.tick(now, skew + 1.0, 1.0).domains.is_empty());
+        let left = d.p.blocks[0].pomodoro_detail(now).unwrap();
+        assert_eq!(left.cycle, 1);
+        assert!(
+            (left.seconds_until_switch - (25.0 * 60.0 - 601.0)).abs() < 2.0,
+            "after {skew} s: {left:?}"
+        );
+
+        // The history shows how long it has really been on.
+        let length = now - d.sessions.last().unwrap().start_ts;
+        assert!((length - 601.0).abs() < 2.0, "after {skew} s: {length} s");
+    }
+}
+
 /// A request right after a time zone change, before the next tick, sees
 /// the window that was running too: it can't delete or turn off the block.
 #[test]
@@ -272,8 +342,9 @@ fn end_break_after_time_zone_change_does_not_inflate_allowance() {
         "cannot take another break after mid-break zone shift"
     );
 
-    // Normal midnight rollover in `sys` still restores the full allowance.
-    assert_eq!(d.p.blocks[0].allowance_left(t + DAY), 600.0);
+    // Days that weren't today in either zone still have the full allowance.
+    // (Tomorrow is short of the minute used if it was already on in `prev`.)
+    assert_eq!(d.p.blocks[0].allowance_left(t + 2.0 * DAY), 600.0);
 }
 
 #[test]
@@ -1347,7 +1418,8 @@ fn preserve_scheduled_window_respects_session_start_rules_across_zone_and_clock_
     let jumped = T + skew + 1.0;
     assert!(d_jump.adjust_for_clock_jump(jumped, skew + 1.0, 1.0));
     // Active session_start is NOT replaced by the scheduled window's start (only session_until extends).
-    assert!((d_jump.p.blocks[0].rt.session_start - (T - 120.0)).abs() < 1e-6);
+    // It moves with the clock, so the session has been on for as long as before.
+    assert!((d_jump.p.blocks[0].rt.session_start - (T + skew - 120.0)).abs() < 1e-6);
     let expected_until = jumped + (jump_sched_end - (T + 1.0));
     assert!((d_jump.p.blocks[0].rt.session_until - expected_until).abs() < 1e-6);
 

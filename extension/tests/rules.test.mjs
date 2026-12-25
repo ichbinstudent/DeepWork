@@ -164,6 +164,45 @@ test("evaluateNavigation enforces fail-closed intersection across multiple allow
   assert.equal(blockedByFirst.meta.block_name, "Docs Only");
 });
 
+test("blocks that allow only some websites leave this computer alone", () => {
+  const state = {
+    now: 1000,
+    active: true,
+    plan_generation: 6,
+    blocked_rules: [],
+    exceptions: [],
+    allowlists: [{ block_id: "al1", rules: ["docs.rs"], meta: { block_name: "Docs Only" } }],
+    domain_meta: {},
+    rule_meta: {},
+  };
+  const local = buildDynamicRules(state, BLOCK_PAGE_BASE, 100).rules.find(
+    (r) => r.action.type === "allow" && r.condition.regexFilter,
+  );
+  const regex = new RegExp(local.condition.regexFilter, "i");
+
+  for (const url of [
+    "http://localhost/",
+    "http://localhost:3000/a?b",
+    "https://app.localhost:8443/",
+    "http://127.0.0.1:8000/",
+    "http://[::1]:5173/",
+  ]) {
+    assert.equal(evaluateNavigation(url, state).blocked, false, url);
+    assert.ok(regex.test(url), url);
+  }
+  for (const url of [
+    "https://localhost.example/",
+    "https://notlocalhost/",
+    "http://localhost:80@news.example/",
+    "http://news.example/.localhost/",
+    "http://127.0.0.1.example/",
+    "http://192.168.1.10/",
+  ]) {
+    assert.equal(evaluateNavigation(url, state).blocked, true, url);
+    assert.ok(!regex.test(url), url);
+  }
+});
+
 test("resolveSafeRedirect validates scheme, rejects credentials/CRLF, and prevents loops", () => {
   const state = {
     now: 1000,
@@ -635,7 +674,7 @@ test("extension HTML surfaces and Firefox manifest include WCAG landmarks, live 
 
   const blockHtml = read("../block.html");
   assert.match(blockHtml, /<link rel="stylesheet" href="tokens\.css">/);
-  assert.match(blockHtml, /<button type="button" id="countdown-toggle"[^>]*aria-pressed="false"/);
+  assert.match(blockHtml, /<button type="button" id="countdown-toggle"[^>]*>Hide countdown</);
   assert.match(blockHtml, /role="status"[^>]*aria-live="polite"/);
 
   const firefoxManifest = JSON.parse(read("../manifest.firefox.json"));
@@ -950,5 +989,73 @@ test("background script tracks blocked URLs per tab, clears on completion/close,
     else globalThis.chrome = prevChrome;
     if (prevBrowser === undefined) delete globalThis.browser;
     else globalThis.browser = prevBrowser;
+  }
+});
+
+test("background script notices that the service is gone, and forgets its blocks after a while", async () => {
+  const listeners = {};
+  const event = (name) => ({ addListener: (f) => (listeners[name] = f) });
+  const updates = [];
+  const prevChrome = globalThis.chrome;
+  const prevBrowser = globalThis.browser;
+  const { setInterval } = globalThis;
+  const prevDateNow = Date.now;
+  let nowMs = 1_700_000_000_000;
+  Date.now = () => nowMs;
+  globalThis.setInterval = () => 0;
+  delete globalThis.browser;
+  globalThis.chrome = {
+    runtime: {
+      getURL: (path) => `chrome-extension://id/${path}`,
+      getManifest: () => ({ version: "1" }),
+      connectNative: () => ({
+        onMessage: event("native"),
+        onDisconnect: event("disconnect"),
+        postMessage: () => {},
+      }),
+      onMessage: event("message"),
+    },
+    webNavigation: { onBeforeNavigate: event("navigate") },
+    tabs: { update: async (...args) => updates.push(args) },
+  };
+  const connected = () => {
+    let status = null;
+    listeners.message({ type: "get_status" }, {}, (reply) => (status = reply));
+    return status.connected;
+  };
+  const open = () => listeners.navigate({ frameId: 0, tabId: 1, url: "https://reddit.com/" });
+  const state = {
+    ok: true,
+    data: { now: 1, active: true, plan_generation: 1, blocked_rules: ["reddit.com"], allowlists: [] },
+  };
+  const down = { ok: false, error: "The DeepWork service isn't running" };
+
+  try {
+    await import("../src/background.js?service-down");
+    listeners.native(state);
+    assert.equal(connected(), true);
+
+    // A restart: the popup tells, and the page stays blocked.
+    nowMs += 10_000;
+    listeners.native(down);
+    assert.equal(connected(), false);
+    open();
+    assert.equal(updates.length, 1);
+
+    // Gone for good.
+    nowMs += 60_000;
+    listeners.native(down);
+    open();
+    assert.equal(updates.length, 1);
+
+    listeners.native(state);
+    assert.equal(connected(), true);
+    open();
+    assert.equal(updates.length, 3); // Also the page opened in between.
+  } finally {
+    Date.now = prevDateNow;
+    globalThis.setInterval = setInterval;
+    globalThis.chrome = prevChrome;
+    globalThis.browser = prevBrowser;
   }
 });

@@ -69,7 +69,14 @@ pub fn draw_focus_circle(cr: &cairo::Context, fg: &gdk::RGBA, cx: f64, cy: f64, 
 }
 
 /// Set `AccessibleProperty::Label` on an accessible widget.
+///
+/// GTK links a button to its visible text, and libadwaita a row's
+/// activatable widget to the row's title. Those links would win over `label`,
+/// so call this after `set_activatable_widget`.
 pub fn set_label(widget: &impl IsA<gtk::Accessible>, label: &str) {
+    if widget.is::<gtk::Button>() || widget.is::<gtk::CheckButton>() {
+        widget.reset_relation(gtk::AccessibleRelation::LabelledBy);
+    }
     widget.update_property(&[Property::Label(label)]);
 }
 

@@ -31,6 +31,7 @@ pub use state::{
 
 pub const MINI_TIMER_TITLE: &str = "DeepWork Mini Timer";
 const DEFAULT_WIDTH: i32 = 260;
+const MIN_WIDTH: i32 = 160;
 const QUICK_ADD_MINUTES: u32 = 15;
 const PHASE_ANNOUNCE_KEY: &str = "mini_timer_phase";
 
@@ -78,6 +79,9 @@ impl MiniTimer {
             .title(MINI_TIMER_TITLE)
             .default_width(DEFAULT_WIDTH)
             .default_height(1)
+            // Libadwaita windows are at least 360×200 otherwise.
+            .width_request(MIN_WIDTH)
+            .height_request(1)
             .build();
         crate::util::remove_window_shadow(&window);
         window.add_css_class("mini-timer-window");

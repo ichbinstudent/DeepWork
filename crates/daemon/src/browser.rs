@@ -58,7 +58,7 @@ pub trait PolicyStore: Send {
         exceptions: &[String],
     ) -> std::io::Result<()>;
 
-    /// Human-readable names of browsers managed by this policy store.
+    /// Names of the installed browsers that read their policies here.
     fn browser_names(&self) -> Vec<String> {
         Vec::new()
     }
@@ -91,6 +91,22 @@ pub const CHROMIUM_MAX_ENTRIES: usize = 1000;
 /// (each domain adds two wildcard rules). Matches [`CHROMIUM_MAX_ENTRIES`];
 /// the hosts file still covers the rest.
 pub const FIREFOX_MAX_ENTRIES: usize = CHROMIUM_MAX_ENTRIES;
+
+/// All websites, for a block that allows only some. Unlike `*`, this leaves
+/// local files and the browser's own tools alone.
+pub const CHROMIUM_ALL_SITES: [&str; 2] = ["http://*", "https://*"];
+const FIREFOX_ALL_SITES: &str = "*://*/*";
+
+/// This computer. Blocks that allow only some websites don't cover it: it is
+/// no website, and people can't add it to the ones that are allowed.
+pub const LOCAL_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
+
+/// How many `domains`, and `allowed` ones, fit into Chromium's lists next to
+/// [`CHROMIUM_ALL_SITES`] and [`LOCAL_HOSTS`].
+pub const CHROMIUM_ALLOW_MODE_CAPS: (usize, usize) = (
+    CHROMIUM_MAX_ENTRIES - CHROMIUM_ALL_SITES.len(),
+    CHROMIUM_MAX_ENTRIES - LOCAL_HOSTS.len(),
+);
 
 /// Translate a normalized website rule into Firefox `WebsiteFilter` match
 /// patterns `(apex_pattern, subdomain_pattern)`.
@@ -141,16 +157,18 @@ pub fn chromium_policy(
             }
         }
         Some(allowed_domains) => {
-            let mut blocklist: Vec<String> =
-                Vec::with_capacity(1 + domains.len().min(CHROMIUM_MAX_ENTRIES.saturating_sub(1)));
-            blocklist.push("*".to_string());
-            let extra: BTreeSet<&String> = domains
-                .iter()
-                .take(CHROMIUM_MAX_ENTRIES.saturating_sub(1))
+            let (domain_cap, allowed_cap) = CHROMIUM_ALLOW_MODE_CAPS;
+            let first: BTreeSet<&String> = domains.iter().take(domain_cap).collect();
+            let blocklist: Vec<&str> = CHROMIUM_ALL_SITES
+                .into_iter()
+                .chain(first.into_iter().map(String::as_str))
                 .collect();
-            blocklist.extend(extra.into_iter().cloned());
-            let allowlist: BTreeSet<&String> =
-                allowed_domains.iter().take(CHROMIUM_MAX_ENTRIES).collect();
+            let first: BTreeSet<&String> = allowed_domains.iter().take(allowed_cap).collect();
+            let allowlist: Vec<&str> = first
+                .into_iter()
+                .map(String::as_str)
+                .chain(LOCAL_HOSTS)
+                .collect();
             json!({
                 "DnsOverHttpsMode": "off",
                 "BuiltInDnsClientEnabled": false,
@@ -273,7 +291,7 @@ fn build_firefox_policy(
             }
             Some(allowed_domains) => {
                 let mut seen_block = seeded_string_set(&block);
-                push_unique_string(&mut block, &mut seen_block, "<all_urls>".to_string());
+                push_unique_string(&mut block, &mut seen_block, FIREFOX_ALL_SITES.to_string());
                 for d in domains
                     .iter()
                     .take(FIREFOX_MAX_ENTRIES)
@@ -283,8 +301,10 @@ fn build_firefox_policy(
                     push_unique_string(&mut block, &mut seen_block, apex);
                     push_unique_string(&mut block, &mut seen_block, sub);
                 }
-                let (ex_list, suppressed) =
+                let (mut ex_list, suppressed) =
                     build_firefox_exceptions(original, allowed_domains, domains, true);
+                ex_list.extend(LOCAL_HOSTS.map(|h| json!(format!("*://{h}/*"))));
+                ex_list.push(json!("*://*.localhost/*"));
                 exceptions_suppressed = suppressed;
                 filter.insert("Exceptions".into(), Value::Array(ex_list));
             }
@@ -534,6 +554,12 @@ struct FirefoxCache {
     /// `policies.json` was last updated. `None` when process tracking is
     /// unavailable (e.g. macOS), preserving `restart_required` until idle.
     stale_firefox_procs: Option<HashSet<(u32, u64)>>,
+    /// While the file has a URL filter: the running Firefoxes that started
+    /// before it got there, so they don't use it. `None` when not known.
+    without_filter: Option<HashSet<(u32, u64)>>,
+    /// The running Firefoxes that read a filter which is gone from the file.
+    /// They use it until they are restarted.
+    old_filter: HashSet<(u32, u64)>,
     exceptions_suppressed: usize,
 }
 
@@ -590,11 +616,22 @@ pub(crate) fn is_firefox_process(p: &Proc) -> bool {
         || p.app_id.as_deref().is_some_and(is_firefox_app_id)
 }
 
-fn running_firefox_procs(processes: &dyn ProcessTable) -> HashSet<(u32, u64)> {
-    processes
-        .list()
-        .into_iter()
-        .filter(is_firefox_process)
+fn running_firefox_procs(processes: &dyn ProcessTable) -> Vec<Proc> {
+    let mut procs = processes.list();
+    procs.retain(is_firefox_process);
+    procs
+}
+
+fn proc_ids(procs: &[Proc]) -> HashSet<(u32, u64)> {
+    procs.iter().map(|p| (p.pid, p.start_time)).collect()
+}
+
+/// The ids of the running Firefoxes, without their helper processes.
+fn main_proc_ids(procs: &[Proc]) -> HashSet<(u32, u64)> {
+    let pids: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
+    procs
+        .iter()
+        .filter(|p| !pids.contains(&p.ppid))
         .map(|p| (p.pid, p.start_time))
         .collect()
 }
@@ -619,6 +656,23 @@ fn refresh_firefox_restart_required(ff: &mut FirefoxCache, processes: Option<&dy
 }
 
 impl FirefoxCache {
+    /// The file gets a URL filter now.
+    fn filter_added(&mut self, running: &[Proc]) {
+        let running = main_proc_ids(running);
+        self.old_filter.retain(|id| running.contains(id));
+        self.without_filter = Some(running.difference(&self.old_filter).copied().collect());
+    }
+
+    /// The file has no URL filter (any more).
+    fn filter_removed(&mut self, running: &[Proc]) {
+        let mut running = main_proc_ids(running);
+        match self.without_filter.take() {
+            Some(without) => running.retain(|id| !without.contains(id)),
+            None => running.retain(|id| self.old_filter.contains(id)),
+        }
+        self.old_filter = running;
+    }
+
     fn load_backup(
         &mut self,
         backup: &Path,
@@ -675,7 +729,7 @@ impl<'a> PolicySlices<'a> {
             allowed,
             exceptions,
             CHROMIUM_MAX_ENTRIES,
-            true,
+            CHROMIUM_ALLOW_MODE_CAPS,
             false,
         )
     }
@@ -690,7 +744,7 @@ impl<'a> PolicySlices<'a> {
             allowed,
             exceptions,
             FIREFOX_MAX_ENTRIES,
-            false,
+            (FIREFOX_MAX_ENTRIES, FIREFOX_MAX_ENTRIES),
             true,
         )
     }
@@ -700,7 +754,7 @@ impl<'a> PolicySlices<'a> {
         allowed: Option<&'a [String]>,
         exceptions: &'a [String],
         max_entries: usize,
-        reserve_allowlist_wildcard: bool,
+        (allow_mode_domains, allow_mode_allowed): (usize, usize),
         keep_all_domains_in_allowlist: bool,
     ) -> Self {
         if domains.is_empty() && allowed.is_none() {
@@ -712,8 +766,8 @@ impl<'a> PolicySlices<'a> {
                 allowed_truncated: 0,
             };
         }
-        let domain_cap = if reserve_allowlist_wildcard && allowed.is_some() {
-            max_entries.saturating_sub(1)
+        let domain_cap = if allowed.is_some() {
+            allow_mode_domains
         } else {
             max_entries
         };
@@ -722,7 +776,7 @@ impl<'a> PolicySlices<'a> {
         } else {
             &domains[..domains.len().min(domain_cap)]
         };
-        let top_allowed = allowed.map(|a| &a[..a.len().min(max_entries)]);
+        let top_allowed = allowed.map(|a| &a[..a.len().min(allow_mode_allowed)]);
         let top_exceptions = if allowed.is_some() {
             &[]
         } else {
@@ -730,7 +784,7 @@ impl<'a> PolicySlices<'a> {
         };
         let blocked_truncated = domains.len().saturating_sub(domain_cap);
         let allowed_truncated = match allowed {
-            Some(a) => a.len().saturating_sub(max_entries),
+            Some(a) => a.len().saturating_sub(allow_mode_allowed),
             None => exceptions.len().saturating_sub(max_entries),
         };
         Self {
@@ -750,6 +804,7 @@ struct BackendOutcome {
     detected: bool,
     firefox_skipped_non_admin: bool,
     firefox_restart_required: bool,
+    firefox_restart_to_unblock: bool,
     firefox_exceptions_suppressed: usize,
 }
 
@@ -782,6 +837,7 @@ fn build_status(
         browsers,
         firefox_skipped_non_admin: firefox.firefox_skipped_non_admin,
         firefox_restart_required: firefox.firefox_restart_required,
+        firefox_restart_to_unblock: firefox.firefox_restart_to_unblock,
         chromium_blocked_truncated: if chromium_detected {
             chromium_slices.blocked_truncated
         } else {
@@ -850,6 +906,11 @@ impl Policies {
 
     fn lock_cache(&self) -> MutexGuard<'_, PolicyCache> {
         self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether to look again whether Firefox was restarted, after a block.
+    pub fn waits_for_firefox(&self) -> bool {
+        self.lock_cache().status.firefox_restart_to_unblock
     }
 
     /// Latest browser policy status captured during the most recent `apply` cycle.
@@ -979,8 +1040,8 @@ impl Policies {
         let Some(store) = &self.layout.chromium_store else {
             return outcome;
         };
-        outcome.detected = true;
         let names = store.browser_names();
+        outcome.detected = !names.is_empty();
         let store_err = store.apply(domains, allowed, exceptions).err();
         if let Some(e) = &store_err {
             outcome.errors.push(format!("chromium policy store: {e}"));
@@ -1017,7 +1078,10 @@ impl Policies {
         let dir = file.parent().unwrap_or(Path::new("/"));
         let detected = self.installed(markers) || file.exists();
         if inactive {
-            let restore_res = self.restore_firefox(policy);
+            let restore_res = self.restore_firefox(policy, processes);
+            if let Ok(restart_to_unblock) = restore_res {
+                outcome.firefox_restart_to_unblock = restart_to_unblock;
+            }
             if let Err(e) = &restore_res {
                 outcome.errors.push(format!("firefox: {e}"));
             }
@@ -1079,6 +1143,8 @@ impl Policies {
             processes,
         ) {
             Ok((restart_required, exceptions_suppressed)) => {
+                // A connected extension blocks new websites right away.
+                let restart_required = restart_required && !defer_url_filter;
                 outcome.firefox_restart_required = restart_required;
                 outcome.firefox_exceptions_suppressed = exceptions_suppressed;
                 let state = if restart_required {
@@ -1272,7 +1338,8 @@ impl Policies {
         }
 
         let current = read_policies(&file)?;
-        if !backup.exists() {
+        let first = !backup.exists();
+        if first {
             // Remember what was there before (or that nothing was).
             let (orig_text, orig_val) = match &current {
                 Some((text, val)) => (text.clone(), val.clone()),
@@ -1302,15 +1369,19 @@ impl Policies {
                 serde_json::to_string_pretty(&out.value)?.as_bytes(),
                 0o644,
             )?;
-            match processes {
-                Some(table) => {
-                    let running = running_firefox_procs(table);
+            match processes.map(running_firefox_procs) {
+                Some(running) => {
+                    if defer_url_filter {
+                        ff.filter_removed(&running);
+                    } else if first || ff.last_defer_url_filter == Some(true) {
+                        ff.filter_added(&running);
+                    }
                     if running.is_empty() {
                         ff.restart_required = false;
                         ff.stale_firefox_procs = None;
                     } else {
                         ff.restart_required = true;
-                        ff.stale_firefox_procs = Some(running);
+                        ff.stale_firefox_procs = Some(proc_ids(&running));
                     }
                 }
                 None => {
@@ -1333,8 +1404,13 @@ impl Policies {
 
     /// Take our settings out of Firefox's `policies.json` again, so nothing
     /// of ours (such as encrypted DNS being off) stays while no websites are
-    /// blocked. What others changed in the meantime stays.
-    fn restore_firefox(&self, policy: &str) -> std::io::Result<()> {
+    /// blocked. What others changed in the meantime stays. Returns whether a
+    /// running Firefox still has a block that is over.
+    fn restore_firefox(
+        &self,
+        policy: &str,
+        processes: Option<&dyn ProcessTable>,
+    ) -> std::io::Result<bool> {
         let backup = self.firefox_backup();
         let mut guard = self.lock_cache();
         let ff = &mut guard.firefox;
@@ -1349,14 +1425,17 @@ impl Policies {
         ff.exceptions_suppressed = 0;
 
         let Ok((orig, original)) = ff.load_backup(&backup, false) else {
-            return Ok(());
+            if !ff.old_filter.is_empty() {
+                ff.filter_removed(&processes.map(running_firefox_procs).unwrap_or_default());
+            }
+            return Ok(!ff.old_filter.is_empty());
         };
         let file = self.path(policy);
         let current = match read_policies(&file) {
             // Someone is editing it: try again next time.
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                 eprintln!("deepwork: {e}");
-                return Ok(());
+                return Ok(false);
             }
             other => other?,
         };
@@ -1377,7 +1456,8 @@ impl Policies {
         }
         fs::remove_file(backup)?;
         ff.backup = None;
-        Ok(())
+        ff.filter_removed(&processes.map(running_firefox_procs).unwrap_or_default());
+        Ok(!ff.old_filter.is_empty())
     }
 
     /// Undo everything (used on uninstall).
@@ -1397,7 +1477,7 @@ impl Policies {
             store.apply(&[], None, &[])?;
         }
         if let Some((policy, _)) = self.layout.firefox {
-            self.restore_firefox(policy)?;
+            self.restore_firefox(policy, None)?;
         }
         Ok(())
     }

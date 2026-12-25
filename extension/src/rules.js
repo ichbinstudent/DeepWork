@@ -406,6 +406,11 @@ export function toDnrRegexFilter(rawPattern) {
   return combined.length <= 512 ? combined : null;
 }
 
+// This computer. Blocks that allow only some websites don't cover it, like in
+// the browser policies (`LOCAL_HOSTS` in `crates/daemon/src/browser.rs`).
+const LOCAL_URL = "^https?://([^/?#@]*\\.)?(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9]+)?(/|$)";
+const localUrlRegex = new RegExp(LOCAL_URL, "i");
+
 /**
  * Compute a specificity score for a parsed rule so narrower path/subdomain
  * rules take precedence over broader parent rules.
@@ -589,7 +594,8 @@ export function evaluateNavigation(urlString, state, options = {}) {
   const allowlists = Array.isArray(state.allowlists) ? state.allowlists : [];
   for (const allowlist of allowlists) {
     const rules = Array.isArray(allowlist.rules) ? allowlist.rules : [];
-    const allowed = rules.some((raw) => urlMatchesRule(parsed, raw));
+    const allowed =
+      localUrlRegex.test(parsed.origin) || rules.some((raw) => urlMatchesRule(parsed, raw));
     if (!allowed) {
       const meta = allowlist.meta || null;
       const redirectUrl = options.skipRedirectCheck
@@ -730,6 +736,15 @@ export function buildDynamicRules(state, blockPageBaseUrl, maxRules = DEFAULT_MA
         },
       });
     }
+    pushRule({
+      priority: 2,
+      action: { type: "allow" },
+      condition: {
+        regexFilter: LOCAL_URL,
+        isUrlFilterCaseSensitive: false,
+        resourceTypes: ["main_frame"],
+      },
+    });
     for (const rawAllowed of al.rules || []) {
       const parsed = parseRule(rawAllowed);
       const urlFilter = toDnrUrlFilter(parsed);

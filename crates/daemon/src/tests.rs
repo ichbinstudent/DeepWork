@@ -198,6 +198,65 @@ fn startup_enforcement_runs_immediately_without_waiting() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// The service starts before anyone signs in, so what a session supports has to
+/// be looked up again later.
+#[test]
+fn capabilities_follow_the_session() {
+    struct Session(Arc<AtomicBool>);
+
+    impl platform::WindowGuard for Session {
+        fn available(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn close_matching(&mut self, _rules: &[(String, String)]) -> Vec<platform::WindowClose> {
+            Vec::new()
+        }
+        fn supports_foreground_pids(&self) -> bool {
+            self.available()
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!("dw-session-caps-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("state")).unwrap();
+    let opts = Options {
+        root: root.clone(),
+        state_dir: root.join("state"),
+        sandbox: true,
+        force_net: false,
+        filter_uid_min: 1000,
+        filter_ports: (0, 0),
+    };
+    let signed_in = Arc::new(AtomicBool::new(false));
+    let mut plat = platform::unsupported(&opts);
+    plat.windows = Some(Box::new(Session(Arc::clone(&signed_in))));
+    let mut enforcer = Enforcer::new(plat, &opts);
+    let daemon = Arc::new(RwLock::new(Daemon::new(
+        state::Persisted::default(),
+        enforcer.boot_id(),
+        enforcer.capabilities(),
+    )));
+    let saver = persist::Saver::new(opts.state_dir.join("state.json"), Arc::clone(&daemon));
+    let mut tick = |expected: bool| {
+        let called = std::sync::atomic::AtomicUsize::new(0);
+        run_enforcement_loop(
+            &daemon,
+            &mut enforcer,
+            &saver,
+            || called.fetch_add(1, Ordering::SeqCst) >= 1,
+            Duration::ZERO,
+        );
+        let d = daemon.read().unwrap();
+        assert_eq!(d.caps.window_titles, expected);
+        assert_eq!(d.caps.foreground_metering, expected);
+    };
+    tick(false);
+    signed_in.store(true, Ordering::SeqCst);
+    tick(true);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn cleanup_enforces_locks_and_recovery_policy() {
     use deepwork_core::model::{Block, BlockConfig, LockKind, system_zone};

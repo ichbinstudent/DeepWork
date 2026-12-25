@@ -2,7 +2,9 @@ use deepwork_core::model::{
     CompiledSchedule, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_SECONDS, MAX_WARNING_MINUTES, Settings,
     TimeZone, freeze_schedule_weakening, minute_of_week_in, settings_weakening, validate_settings,
 };
-use deepwork_core::protocol::ErrorCode;
+use deepwork_core::protocol::{
+    ErrorCode, FreezeBlockGuard, FreezeBlockGuardReason, FreezeGuardStatus,
+};
 
 use super::blocks::commitment_weakening_error;
 use super::warnings::WarningKind;
@@ -38,6 +40,52 @@ impl Daemon {
         let zone = self.effective_zone();
         let mow = minute_of_week_in(now, &zone);
         self.freeze_imminent_in(now, &zone, mow)
+    }
+
+    fn blocking_block_for_freeze(
+        &self,
+        include_session_lock: bool,
+        now: f64,
+        zone: &TimeZone,
+        mow: f64,
+    ) -> Option<FreezeBlockGuard> {
+        if let Some(b) = self.p.blocks.iter().find(|b| {
+            let in_window = self.block_window_at(b, now, mow).is_some();
+            let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, zone);
+            self.block_settings_locked_at(b, now, mow, zone, in_window, in_undo_grace)
+                || (include_session_lock
+                    && b.session_locked_for_window(now, &self.boot_id, in_window, in_undo_grace))
+        }) {
+            return Some(FreezeBlockGuard {
+                block_name: b.config.name.clone(),
+                reason: FreezeBlockGuardReason::Locked,
+            });
+        }
+        if let Some(b) = self.p.blocks.iter().find(|b| {
+            self.block_window_at(b, now, mow).is_some() || b.usage_metering_protected_in(now, zone)
+        }) {
+            return Some(FreezeBlockGuard {
+                block_name: b.config.name.clone(),
+                reason: FreezeBlockGuardReason::Active,
+            });
+        }
+        None
+    }
+
+    pub(super) fn freeze_guard_status_at(
+        &self,
+        now: f64,
+        zone: &TimeZone,
+        mow: f64,
+    ) -> FreezeGuardStatus {
+        if !self.caps.freeze || !self.p.settings.freeze_schedule_enabled {
+            return FreezeGuardStatus::default();
+        }
+        FreezeGuardStatus {
+            weaken_blocked_by: self.blocking_block_for_freeze(false, now, zone, mow),
+            skip_blocked_by: self.blocking_block_for_freeze(true, now, zone, mow),
+            imminent_cooldown_required: self.freeze_imminent_in(now, zone, mow),
+        }
     }
 
     fn require_freeze_exit_cooldown(&mut self, action_desc: &str, now: f64) -> R<()> {
@@ -80,31 +128,18 @@ impl Daemon {
         zone: &TimeZone,
         mow: f64,
     ) -> R<()> {
-        if let Some(b) = self.p.blocks.iter().find(|b| {
-            let in_window = self.block_window_at(b, now, mow).is_some();
-            let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, zone);
-            self.block_settings_locked_at(b, now, mow, zone, in_window, in_undo_grace)
-                || (include_session_lock
-                    && b.session_locked_for_window(now, &self.boot_id, in_window, in_undo_grace))
-        }) {
-            return Err(RequestError::new(
-                ErrorCode::Locked,
-                format!(
+        if let Some(guard) = self.blocking_block_for_freeze(include_session_lock, now, zone, mow) {
+            let msg = match guard.reason {
+                FreezeBlockGuardReason::Locked | FreezeBlockGuardReason::Unknown => format!(
                     "“{}” is locked, so you can't {action} right now.",
-                    b.config.name
+                    guard.block_name
                 ),
-            ));
-        }
-        if let Some(b) = self.p.blocks.iter().find(|b| {
-            self.block_window_at(b, now, mow).is_some() || b.usage_metering_protected_in(now, zone)
-        }) {
-            return Err(RequestError::new(
-                ErrorCode::Locked,
-                format!(
+                FreezeBlockGuardReason::Active => format!(
                     "“{}” is currently active, so you can't {action} right now.",
-                    b.config.name
+                    guard.block_name
                 ),
-            ));
+            };
+            return Err(RequestError::new(ErrorCode::Locked, msg));
         }
         Ok(())
     }
@@ -248,5 +283,20 @@ impl Daemon {
         self.runtime_dirty = true;
         self.plan_dirty = true;
         Ok(end)
+    }
+
+    pub(super) fn resume_freeze_schedule(&mut self) -> R<()> {
+        if !self.caps.freeze {
+            return Err(RequestError::new(
+                ErrorCode::Unsupported,
+                format!("Freeze isn't available on {} yet", self.caps.os),
+            ));
+        }
+        self.p.freeze_skip_until = 0.0;
+        self.sent_warnings
+            .retain(|k| k.kind != WarningKind::FreezeStarting);
+        self.runtime_dirty = true;
+        self.plan_dirty = true;
+        Ok(())
     }
 }

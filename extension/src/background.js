@@ -12,6 +12,9 @@ const HEARTBEAT_ALARM = "deepwork-heartbeat";
 // Daemon heartbeat TTL is 20s; poll every 10s (and via alarm every 1 min as a
 // service-worker wake safety net; Chrome 120+ allows periodInMinutes >= 0.5).
 const POLL_INTERVAL_MS = 10_000;
+// The service is back within seconds when it restarts. After this long without
+// it, forget the blocks: nothing would tell when they end.
+const STATE_TTL_MS = 60_000;
 
 let nativePort = null;
 let connected = false;
@@ -222,12 +225,16 @@ function scheduleReconnect() {
   reconnectDelayMs = Math.min(reconnectDelayMs * 2, 30_000);
 }
 
-function handleDisconnect() {
-  nativePort = null;
-  connected = false;
+function forgetState() {
   currentState = null;
   early.clear();
   clearDynamicRules().catch(() => {});
+}
+
+function handleDisconnect() {
+  nativePort = null;
+  connected = false;
+  forgetState();
   scheduleReconnect();
 }
 
@@ -243,7 +250,12 @@ function connectNative() {
         return;
       }
       if (msg.ok === false) {
-        lastError = msg.error || "Daemon returned an error";
+        // The native host runs, but the service doesn't answer it.
+        lastError = msg.error || "The DeepWork service returned an error";
+        connected = false;
+        if (Date.now() - lastSyncAt > STATE_TTL_MS) {
+          forgetState();
+        }
         return;
       }
       connected = true;

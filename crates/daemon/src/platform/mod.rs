@@ -90,8 +90,9 @@ pub trait System: Send {
     fn flush_dns(&self) {}
     /// Close open connections to websites (port 443 or 80) at these
     /// addresses, so browsers reconnect and hit the block. Only outgoing
-    /// connections, and on Linux only people's own, never root's or a
-    /// service's.
+    /// connections, and only people's own, never root's or a service's.
+    /// HTTP/3 connections can't be closed, so those are refused for a while
+    /// instead; no addresses means that a site was unblocked, and ends that.
     fn cut_connections(&self, _ips: &[IpAddr]) {}
     /// Whether [`System::lock_screen`] works (needed by Freeze).
     fn can_lock_screen(&self) -> bool {
@@ -213,6 +214,12 @@ pub trait NetGuard: Send {
     fn drain_site_blocks(&mut self) -> Vec<SiteBlockEvent> {
         Vec::new()
     }
+    /// Refuse lookups of exactly these names, most important first. The
+    /// hosts file only answers programs that ask the system for an address.
+    /// Newer browsers also ask DNS for a site's HTTPS record, which can hold
+    /// addresses too, and Firefox then goes there whatever the hosts file
+    /// says (it only checks that file when it starts).
+    fn hide_names(&mut self, _names: Vec<String>) {}
     fn status(&self) -> NetStatus;
     /// Return and reset per-domain website block counts since the last drain.
     fn drain_blocked_websites(&mut self) -> BlockedWebsiteCounts {
@@ -309,16 +316,7 @@ impl Platform {
         let chromium_policies = self.browsers.as_ref().is_some_and(Layout::has_chromium);
         let firefox_policies = self.browsers.as_ref().is_some_and(Layout::has_firefox);
         let browser_policies = chromium_policies || firefox_policies;
-        let idle_detection = self.system.supports_idle_detection()
-            || self
-                .windows
-                .as_ref()
-                .is_some_and(|w| w.supports_idle_detection());
-        let foreground_metering = self
-            .windows
-            .as_ref()
-            .is_some_and(|w| w.supports_foreground_pids());
-        Capabilities {
+        let mut caps = Capabilities {
             os: self.os.into(),
             websites: self.system.hosts_file().is_some(),
             website_allowlist: browser_policies || net.filter,
@@ -328,7 +326,6 @@ impl Platform {
             firefox_policies,
             apps: self.processes.is_some(),
             app_allowlist: self.processes.as_ref().is_some_and(|p| p.knows_apps()),
-            window_titles: self.windows.as_ref().is_some_and(|w| w.available()),
             encrypted_dns: net.doh,
             https_filter: net.filter,
             tunnels: net.tunnels,
@@ -337,9 +334,20 @@ impl Platform {
             hardcore: self.admin.is_some(),
             usage_limit_apps: self.processes.is_some(),
             usage_limit_websites: net.filter,
-            idle_detection,
-            foreground_metering,
-        }
+            ..Capabilities::default()
+        };
+        self.refresh_session_capabilities(&mut caps);
+        caps
+    }
+
+    /// Bring those parts of `caps` up to date that depend on who is signed in.
+    /// The service starts before that.
+    pub fn refresh_session_capabilities(&self, caps: &mut Capabilities) {
+        let windows = self.windows.as_ref();
+        caps.window_titles = windows.is_some_and(|w| w.available());
+        caps.idle_detection = self.system.supports_idle_detection()
+            || windows.is_some_and(|w| w.supports_idle_detection());
+        caps.foreground_metering = windows.is_some_and(|w| w.supports_foreground_pids());
     }
 }
 

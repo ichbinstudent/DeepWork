@@ -94,15 +94,25 @@ pub fn log_and_format_json_serialize_error(err: &impl std::fmt::Display) -> Stri
     "Couldn't prepare the export file. Try again.".to_string()
 }
 
-/// Compact duration for tiles and the ring: "0m", "45m", "2h 05m".
+/// Compact duration for tiles and the ring: "0m", "45m", "2h", "2h 5m".
 pub fn short_duration(secs: f64) -> String {
     if secs < 60.0 {
         return "0m".into();
     }
     deepwork_core::format_duration(secs)
         .replace(" min", "m")
-        .replace(" h ", "h ")
-        .replace(" d ", "d ")
+        .replace(" h", "h")
+        .replace(" d", "d")
+}
+
+/// Compact total of focus time, always in hours: "45m", "2h 5m", "28h 10m".
+pub fn focus_total(secs: f64) -> String {
+    let minutes = (secs.max(0.0) / 60.0) as u64;
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h {m}m"),
+    }
 }
 
 pub fn plural(n: usize, one: &str, many: &str) -> String {
@@ -116,11 +126,7 @@ pub fn list_summary_for(l: &FilterList, os: TargetOs) -> String {
     if !l.websites.is_empty() {
         parts.push(plural(l.websites.len(), "website", "websites"));
     }
-    let app_count = l
-        .apps_for(os)
-        .map(|a| a.label.unwrap_or(a.rule))
-        .collect::<std::collections::BTreeSet<_>>()
-        .len();
+    let app_count = l.counted_apps(os).len();
     if app_count > 0 {
         parts.push(plural(app_count, "app", "apps"));
     }
@@ -153,7 +159,10 @@ pub fn block_summary(cfg: &BlockConfig) -> String {
     if !cfg.lists.is_empty() {
         parts.push(plural(cfg.lists.len(), "list", "lists"));
     }
-    let (sites, apps) = (cfg.effective_websites().len(), cfg.effective_apps().len());
+    let (sites, apps) = (
+        cfg.effective_websites().len(),
+        cfg.counted_apps(TargetOs::current()).len(),
+    );
     match cfg.allowed_websites() {
         Some(allowed) => parts.push(all_websites_but(allowed.len())),
         None if sites > 0 => parts.push(plural(sites, "website", "websites")),
@@ -237,7 +246,7 @@ pub fn idle_block_summary(b: &BlockStatus, now: f64) -> String {
     }
     if b.config.schedule_enabled
         && b.schedule_paused_until > now
-        && let Some(next) = b.next_sched_start
+        && let Some(next) = b.next_weekly_start
     {
         s.push_str(&format!(" · Next: {}", format_time(next)));
     } else if b.commitment_locked {

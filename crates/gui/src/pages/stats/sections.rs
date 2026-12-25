@@ -8,7 +8,7 @@ use deepwork_core::protocol::{DayStats, Stats};
 
 use crate::a11y;
 use crate::apps;
-use crate::util::{plural, rebuild_listbox, set_row_key, short_duration};
+use crate::util::{focus_total, plural, rebuild_listbox, set_row_key};
 use crate::widgets::chart::BarChart;
 use crate::window::Ctx;
 
@@ -143,11 +143,11 @@ impl SummaryTilesSection {
 
         self.today
             .value
-            .set_label(&short_duration(get(&day_key(0, input.now)).focus_seconds));
+            .set_label(&focus_total(get(&day_key(0, input.now)).focus_seconds));
 
         set_tile_title(&self.range_tile, &input.resolved.tile_title);
         let range_days: Vec<DayStats> = input.resolved.dates.iter().map(|k| get(k)).collect();
-        self.range_focus.value.set_label(&short_duration(
+        self.range_focus.value.set_label(&focus_total(
             range_days.iter().map(|d| d.focus_seconds).sum(),
         ));
 
@@ -323,6 +323,7 @@ impl TopBlockedSection {
             .selection_mode(gtk::SelectionMode::None)
             .build();
         websites_list.add_css_class("boxed-list");
+        a11y::set_label(&websites_list, "Most blocked websites");
         websites_group.add(&websites_list);
 
         let apps_group = adw::PreferencesGroup::builder()
@@ -333,6 +334,7 @@ impl TopBlockedSection {
             .selection_mode(gtk::SelectionMode::None)
             .build();
         apps_list.add_css_class("boxed-list");
+        a11y::set_label(&apps_list, "Most blocked apps");
         apps_group.add(&apps_list);
 
         Self {

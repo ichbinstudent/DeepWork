@@ -82,13 +82,16 @@ Copy-Item "$Bin/deepwork-daemon.exe", "$Bin/deepworkctl.exe", README.md, LICENSE
 # the service (registered in windows\deepwork.iss).
 $extension = Join-Path $stage 'browser-extension'
 New-Item -ItemType Directory $extension | Out-Null
-Copy-Item extension/manifest.json, extension/manifest.firefox.json, extension/tokens.css, extension/block.*, extension/popup.*, extension/icons, extension/src $extension -Recurse
+Copy-Item extension/manifest.json, extension/manifest.firefox.json, extension/*.html, extension/*.css, extension/*.js, extension/icons, extension/src $extension -Recurse
 Copy-Item extension/native-messaging/deepwork-native-host.cmd $stage
 foreach ($family in 'chromium', 'firefox') {
     $hostManifest = Get-Content "extension/native-messaging/io.github.ichbinstudent.deepwork.$family.json" -Raw | ConvertFrom-Json
     $hostManifest.path = 'deepwork-native-host.cmd' # next to the manifest
     $hostManifest | ConvertTo-Json | Set-Content -Encoding ascii (Join-Path $stage "native-host-$family.json")
 }
+# This computer may have DLLs that a new one doesn't.
+python .github/scripts/check_windows_imports.py $stage
+if ($LASTEXITCODE -ne 0) { throw 'check_windows_imports.py failed' }
 # Version information, icon and manifest in every program (file properties,
 # Task Manager, SmartScreen).
 $rcedit = Join-Path $cacheDir 'rcedit-x64.exe'
@@ -98,6 +101,25 @@ $programs = @(
     @{ File = 'deepwork-daemon.exe'; Description = 'DeepWork service'; Manifest = 'windows\tools.manifest' },
     @{ File = 'deepworkctl.exe'; Description = 'DeepWork command line'; Manifest = 'windows\tools.manifest' }
 )
+# GCC links a manifest of its own into the app (language "neutral"), which
+# Windows prefers to the one that rcedit adds (English).
+Add-Type -Namespace DeepWork -Name Resources -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+static extern IntPtr BeginUpdateResourceW(string file, bool deleteAll);
+[DllImport("kernel32.dll", SetLastError = true)]
+static extern bool UpdateResourceW(IntPtr update, IntPtr type, IntPtr name, ushort language, IntPtr data, uint size);
+[DllImport("kernel32.dll", SetLastError = true)]
+static extern bool EndUpdateResourceW(IntPtr update, bool discard);
+
+// Whether there was one.
+public static bool RemoveNeutralManifest(string file) {
+    IntPtr update = BeginUpdateResourceW(file, false);
+    if (update == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+    bool found = UpdateResourceW(update, (IntPtr)24, (IntPtr)1, 0, IntPtr.Zero, 0);
+    if (!EndUpdateResourceW(update, !found)) throw new System.ComponentModel.Win32Exception();
+    return found;
+}
+'@
 foreach ($p in $programs) {
     & $rcedit (Join-Path $stage $p.File) `
         --set-version-string FileDescription $p.Description `
@@ -108,6 +130,9 @@ foreach ($p in $programs) {
         --set-file-version $version --set-product-version $version `
         --set-icon windows\deepwork.ico --application-manifest $p.Manifest
     if ($LASTEXITCODE -ne 0) { throw "rcedit failed on $($p.File)" }
+    if ([DeepWork.Resources]::RemoveNeutralManifest((Join-Path $stage $p.File))) {
+        Write-Host "$($p.File): removed the compiler's manifest"
+    }
 }
 
 # Authenticode signing, when a certificate is configured: WINDOWS_SIGN_PFX

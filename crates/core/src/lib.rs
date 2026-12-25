@@ -48,18 +48,17 @@ pub fn now() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// "1 h 05 min", "12 min", "45 s"
+/// "2 d 3 h", "1 h 5 min", "1 h", "12 min", "45 s"
 pub fn format_duration(secs: f64) -> String {
     let s = secs.max(0.0).round() as u64;
     let (d, h, m) = (s / 86_400, (s % 86_400) / 3600, (s % 3600) / 60);
-    if d > 0 {
-        format!("{d} d {h} h")
-    } else if h > 0 {
-        format!("{h} h {m:02} min")
-    } else if m > 0 {
-        format!("{m} min")
-    } else {
-        format!("{s} s")
+    match (d, h, m) {
+        (0, 0, 0) => format!("{s} s"),
+        (0, 0, m) => format!("{m} min"),
+        (0, h, 0) => format!("{h} h"),
+        (0, h, m) => format!("{h} h {m} min"),
+        (d, 0, _) => format!("{d} d"),
+        (d, h, _) => format!("{d} d {h} h"),
     }
 }
 
@@ -96,48 +95,110 @@ fn hm(m: u32) -> String {
     format!("{:02}:{:02}", m / 60, m % 60)
 }
 
-/// Human summary of a weekly schedule, e.g. "Weekdays 09:00–17:00".
+/// Human summary of a weekly schedule, e.g. "Weekdays 09:00–17:00" or
+/// "Weekdays 09:00–17:00, weekends 10:00–15:00".
 pub fn describe_schedule(ranges: &[[u32; 2]]) -> String {
     if ranges.is_empty() {
         return "No times selected".into();
     }
-    // Split into per-day intra-day ranges.
-    let mut days: [Vec<[u32; 2]>; 7] = Default::default();
-    for r in ranges {
-        let mut a = r[0];
-        while a < r[1] {
-            let d = (a / 1440) as usize;
-            let end = r[1].min((d as u32 + 1) * 1440);
-            days[d].push([a - d as u32 * 1440, end - d as u32 * 1440]);
-            a = end;
+    let days = ranges_by_start_day(ranges);
+    // Days with the same times, in order of their first day.
+    let mut groups: Vec<(&Vec<[u32; 2]>, Vec<usize>)> = Vec::new();
+    for (day, times) in days.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
+        match groups.iter_mut().find(|(t, _)| *t == times) {
+            Some((_, same)) => same.push(day),
+            None => groups.push((times, vec![day])),
         }
     }
-    let active: Vec<usize> = (0..7).filter(|d| !days[*d].is_empty()).collect();
-    let first = &days[active[0]];
-    if active.iter().all(|d| &days[*d] == first) {
-        let which = match active.as_slice() {
-            [0, 1, 2, 3, 4, 5, 6] => "Every day".to_string(),
-            [0, 1, 2, 3, 4] => "Weekdays".to_string(),
-            [5, 6] => "Weekends".to_string(),
-            ds => ds
-                .iter()
-                .map(|d| DAY_NAMES[*d])
-                .collect::<Vec<_>>()
-                .join(", "),
+    if let [(times, days)] = groups.as_slice() {
+        if days.len() == 7 && **times == [[0, 1440]] {
+            return "All day, every day".into();
+        }
+        return format!("{} {}", day_names(days), day_times(times));
+    }
+    if groups.len() == 2 && groups.iter().all(|(times, _)| times.len() == 1) {
+        let [first, second] = [&groups[0], &groups[1]];
+        let second_days = match day_names(&second.1) {
+            days if days.starts_with("Week") => days.to_lowercase(),
+            days => days,
         };
-        let times = if first == &vec![[0, 1440]] {
-            "all day".to_string()
-        } else {
-            first
-                .iter()
-                .map(|r| format!("{}–{}", hm(r[0]), hm(r[1])))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        return format!("{which} {times}");
+        return format!(
+            "{} {}, {second_days} {}",
+            day_names(&first.1),
+            day_times(first.0),
+            day_times(second.0)
+        );
     }
     let total: u32 = ranges.iter().map(|r| r[1] - r[0]).sum();
-    format!("{} h per week", (total as f64 / 60.0).round())
+    if total < 60 {
+        format!("{total} min per week")
+    } else {
+        format!("{} h per week", (f64::from(total) / 60.0).round())
+    }
+}
+
+/// Split weekly `ranges` (sorted, not overlapping) into minutes of the day they
+/// start on. A night stays in one piece and ends past 1440; anything of a day or
+/// longer is split at midnight.
+fn ranges_by_start_day(ranges: &[[u32; 2]]) -> [Vec<[u32; 2]>; 7] {
+    const DAY: u32 = 1440;
+    const WEEK: u32 = 7 * DAY;
+    let mut ranges = ranges.to_vec();
+    // Sunday night goes on into Monday.
+    if let [[0, monday_end], .., [sunday_start, WEEK]] = ranges[..]
+        && WEEK - sunday_start + monday_end < DAY
+    {
+        ranges.remove(0);
+        if let Some(last) = ranges.last_mut() {
+            last[1] = WEEK + monday_end;
+        }
+    }
+    let mut days: [Vec<[u32; 2]>; 7] = Default::default();
+    for [start, end] in ranges {
+        let mut from = start;
+        while from < end {
+            let day = from / DAY;
+            let to = if end - start < DAY {
+                end
+            } else {
+                end.min((day + 1) * DAY)
+            };
+            days[day as usize].push([from - day * DAY, to - day * DAY]);
+            from = to;
+        }
+    }
+    days
+}
+
+/// "Every day", "Weekdays", "Weekends", "Mon–Thu", "Mon, Wed"
+fn day_names(days: &[usize]) -> String {
+    match days {
+        [0, 1, 2, 3, 4, 5, 6] => "Every day".into(),
+        [0, 1, 2, 3, 4] => "Weekdays".into(),
+        [5, 6] => "Weekends".into(),
+        [first, .., last] if days.len() > 2 && last - first == days.len() - 1 => {
+            format!("{}–{}", DAY_NAMES[*first], DAY_NAMES[*last])
+        }
+        _ => days
+            .iter()
+            .map(|d| DAY_NAMES[*d])
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
+fn day_times(times: &[[u32; 2]]) -> String {
+    if times == [[0, 1440]] {
+        return "all day".into();
+    }
+    times
+        .iter()
+        .map(|[start, end]| {
+            let end = if *end > 1440 { end - 1440 } else { *end };
+            format!("{}–{}", hm(*start), hm(end))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(test)]

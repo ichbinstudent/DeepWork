@@ -17,9 +17,10 @@
     <ul>
       <li>Blocks with their own websites, apps, schedule and lock</li>
       <li>Website blocking in every browser, with browser policies for the Chromium family and Firefox</li>
-      <li>Locks: random text, password, strict, until restart, and hardcore mode</li>
-      <li>Breaks, pomodoro and daily allowances</li>
-      <li>Statistics, a top-bar indicator and notifications</li>
+      <li>Weekly schedules and usage limits that turn blocks on by themselves</li>
+      <li>Locks: random text, password, cooldown, strict, until restart, and hardcore mode</li>
+      <li>Breaks and Pomodoro cycles</li>
+      <li>Statistics, a top-bar indicator, sounds and notifications</li>
     </ul>
   </description>
   <launchable type="desktop-id">io.github.ichbinstudent.DeepWork.desktop</launchable>
@@ -44,6 +45,18 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="0.5.0" date="2026-12-25">
+      <description>
+        <p>New in this version:</p>
+        <ul>
+          <li>Turn off other apps' notifications while a block runs</li>
+          <li>Chimes and background sounds</li>
+          <li>Usage limits per hour, period or week</li>
+          <li>Clearer settings, block editor and schedules, also in narrow windows</li>
+          <li>Many fixes, for example for dialogs that were cut off and for blocks that allow only some websites</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.4.3" date="2026-12-24">
       <description>
         <p>Blocked sites show a new page that counts down to the end of the block, and the Windows installer includes the browser extension that shows it on HTTPS sites. Private windows stay blocked while the extension is connected, and the app draws more smoothly on Windows on ARM.</p>

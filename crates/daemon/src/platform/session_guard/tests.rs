@@ -223,6 +223,7 @@ struct MockBackend {
     spawn_count: Arc<AtomicUsize>,
     local_activity_calls: Arc<AtomicUsize>,
     local_close_calls: Arc<AtomicUsize>,
+    fallback_close_calls: Arc<AtomicUsize>,
     exited_helpers: Arc<AtomicUsize>,
     fail_next_spawns: Arc<Mutex<usize>>,
     hang_next_spawn: Arc<AtomicBool>,
@@ -240,6 +241,7 @@ impl MockBackend {
             spawn_count: Arc::new(AtomicUsize::new(0)),
             local_activity_calls: Arc::new(AtomicUsize::new(0)),
             local_close_calls: Arc::new(AtomicUsize::new(0)),
+            fallback_close_calls: Arc::new(AtomicUsize::new(0)),
             exited_helpers: Arc::new(AtomicUsize::new(0)),
             fail_next_spawns: Arc::new(Mutex::new(0)),
             hang_next_spawn: Arc::new(AtomicBool::new(false)),
@@ -387,6 +389,22 @@ impl SessionGuardBackend for MockBackend {
             control,
         })
     }
+
+    fn close_titles_fallback(
+        &self,
+        session_id: u32,
+        rules: &[(String, String)],
+    ) -> Vec<WindowClose> {
+        self.fallback_close_calls.fetch_add(1, Ordering::SeqCst);
+        rules
+            .iter()
+            .map(|(pat, blk)| WindowClose {
+                title: format!("fallback-s{session_id}-{pat}"),
+                rule: pat.clone(),
+                block: blk.clone(),
+            })
+            .collect()
+    }
 }
 
 #[test]
@@ -409,6 +427,7 @@ fn single_helper_spawn_per_active_session_across_many_ticks() {
         },
     );
     let spawn_count = backend.spawn_count.clone();
+    let fallback_close_calls = backend.fallback_close_calls.clone();
 
     let mut manager = SessionGuardManager::new(backend);
     let start = Instant::now();
@@ -445,6 +464,11 @@ fn single_helper_spawn_per_active_session_across_many_ticks() {
         spawn_count.load(Ordering::SeqCst),
         2,
         "expected exactly 1 helper spawn per active session across 60 ticks"
+    );
+    assert_eq!(
+        fallback_close_calls.load(Ordering::SeqCst),
+        0,
+        "healthy persistent helpers must never trigger one-shot fallback"
     );
     assert!(
         total_closes > 0,
@@ -712,4 +736,150 @@ fn in_session_direct_execution_spawns_zero_helpers() {
     assert_eq!(spawn_count.load(Ordering::SeqCst), 0);
     assert_eq!(local_activity.load(Ordering::SeqCst), 1);
     assert_eq!(local_close.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn unexpected_exits_cap_backoff_and_run_rate_limited_fallback() {
+    let backend = MockBackend::new(vec![1]);
+    backend.set_report(
+        1,
+        SessionActivityReport {
+            foreground_pid: Some(808),
+            idle_ms: Some(100),
+            locked: false,
+        },
+    );
+    let spawn_count = backend.spawn_count.clone();
+    let fallback_calls = backend.fallback_close_calls.clone();
+    let killers = backend.helper_killers.clone();
+    let fail_next = backend.fail_next_spawns.clone();
+
+    let mut manager = SessionGuardManager::new(backend);
+    let t0 = Instant::now();
+    let rules = vec![("YouTube".into(), "Focus".into())];
+
+    // Helper #1 starts and becomes healthy.
+    let _ = manager.user_activity_at(t0);
+    assert!(wait_until(Duration::from_secs(2), || {
+        manager.foreground_pids_at(t0) == Some(HashSet::from([808]))
+    }));
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+    assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+
+    // Kill helper #1 unexpectedly on next activity poll.
+    killers
+        .lock()
+        .unwrap()
+        .get(&1)
+        .unwrap()
+        .store(true, Ordering::SeqCst);
+    let t1 = t0 + ACTIVITY_POLL_INTERVAL;
+    let _ = manager.user_activity_at(t1);
+    assert!(wait_until(Duration::from_secs(2), || {
+        manager.drain_events(t1);
+        !manager.workers.contains_key(&1)
+    }));
+
+    // While in initial backoff, close_matching runs the one-shot fallback
+    // immediately and rate-limits subsequent calls within FALLBACK_CLOSE_INTERVAL.
+    let closed_fb = manager.close_matching_at(&rules, t1 + Duration::from_millis(200));
+    assert_eq!(closed_fb.len(), 1);
+    assert_eq!(closed_fb[0].title, "fallback-s1-YouTube");
+    assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+
+    let closed_throttled = manager.close_matching_at(&rules, t1 + Duration::from_millis(700));
+    assert!(closed_throttled.is_empty());
+    assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+
+    // Simulate repeated respawn failures after the previously healthy helper
+    // exited: backoff must stay capped at MAX_ENFORCEMENT_BACKOFF (5s), never 30s.
+    *fail_next.lock().unwrap() = 5;
+    let mut now = t1 + INITIAL_SPAWN_BACKOFF;
+    for _ in 0..5 {
+        let _ = manager.close_matching_at(&rules, now);
+        let state = manager.backoff.get(&1).copied().unwrap();
+        let delay = state.next_spawn_at.saturating_duration_since(now);
+        assert!(
+            delay <= MAX_ENFORCEMENT_BACKOFF,
+            "enforcement respawn delay {delay:?} exceeded cap {MAX_ENFORCEMENT_BACKOFF:?}"
+        );
+        // Advance to just after the capped backoff to trigger the next retry.
+        now = state.next_spawn_at;
+    }
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 6);
+
+    // Fallback ran periodically during the backoff window, never on every tick.
+    let fb_during_outage = fallback_calls.load(Ordering::SeqCst);
+    assert!(
+        fb_during_outage >= 2,
+        "expected fallback to run during backoff outage, got {fb_during_outage}"
+    );
+
+    // Next attempt (at `now`, <= 5s after the last failure) succeeds and
+    // restores the persistent helper without further fallback calls.
+    let _ = manager.close_matching_at(&rules, now);
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 7);
+    assert!(wait_until(Duration::from_secs(2), || {
+        manager
+            .close_matching_at(&[], now)
+            .iter()
+            .any(|c| c.title == "s1-YouTube")
+    }));
+
+    let fb_after_recovery = fallback_calls.load(Ordering::SeqCst);
+    let _ = manager.close_matching_at(&rules, now + FALLBACK_CLOSE_INTERVAL * 2);
+    assert_eq!(
+        fallback_calls.load(Ordering::SeqCst),
+        fb_after_recovery,
+        "fallback must stop once persistent helper is healthy again"
+    );
+}
+
+#[test]
+fn idle_max_backoff_is_clamped_when_window_enforcement_starts() {
+    let backend = MockBackend::new(vec![1]);
+    let spawn_count = backend.spawn_count.clone();
+    let fallback_calls = backend.fallback_close_calls.clone();
+    let fail_next = backend.fail_next_spawns.clone();
+    *fail_next.lock().unwrap() = 6;
+
+    let mut manager = SessionGuardManager::new(backend);
+    let mut now = Instant::now();
+
+    // Drive idle activity polling through 6 consecutive spawn failures so
+    // non-enforcing backoff reaches MAX_SPAWN_BACKOFF (30s).
+    for _ in 0..6 {
+        let _ = manager.user_activity_at(now);
+        let state = manager.backoff.get(&1).copied().unwrap();
+        now = state.next_spawn_at.max(now + ACTIVITY_POLL_INTERVAL);
+    }
+    let state = manager.backoff.get(&1).copied().unwrap();
+    assert_eq!(
+        state
+            .next_spawn_at
+            .saturating_duration_since(state.failed_at),
+        MAX_SPAWN_BACKOFF
+    );
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 6);
+
+    // Before MAX_ENFORCEMENT_BACKOFF elapses, active window-title enforcement
+    // runs the one-shot fallback instead of skipping silently.
+    let rules = vec![("Reddit".into(), "Strict".into())];
+    let closed_early = manager.close_matching_at(&rules, state.failed_at + Duration::from_secs(1));
+    assert_eq!(closed_early.len(), 1);
+    assert_eq!(closed_early[0].title, "fallback-s1-Reddit");
+    assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 6);
+
+    // Once MAX_ENFORCEMENT_BACKOFF (5s) elapses — long before the 30s idle
+    // backoff — active enforcement retries and spawns the persistent helper.
+    let t_retry = state.failed_at + MAX_ENFORCEMENT_BACKOFF;
+    let _ = manager.close_matching_at(&rules, t_retry);
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 7);
+    assert!(wait_until(Duration::from_secs(2), || {
+        manager
+            .close_matching_at(&[], t_retry)
+            .iter()
+            .any(|c| c.title == "s1-Reddit")
+    }));
 }

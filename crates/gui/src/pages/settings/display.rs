@@ -84,7 +84,7 @@ pub(super) fn firewall_status_display(
             priority: gtk::AccessibleAnnouncementPriority::Medium,
             alert: false,
         }
-    } else if settings.block_doh || settings.https_filter {
+    } else if settings.block_doh || (settings.https_filter && os == "Linux") {
         FirewallStatusDisplay {
             icon: "security-low-symbolic",
             text: "Waiting for the next website block".to_string(),
@@ -212,6 +212,14 @@ fn browser_warnings(bp: &BrowserPolicyStatus) -> Vec<(String, String)> {
                 .to_string(),
         ));
     }
+    if bp.firefox_restart_to_unblock {
+        warnings.push((
+            "Restart Firefox".to_string(),
+            "The block is over, but Firefox was started during it and keeps it until it is \
+             restarted."
+                .to_string(),
+        ));
+    }
     if bp.firefox_exceptions_suppressed > 0 {
         let count = bp.firefox_exceptions_suppressed;
         let verb = if count == 1 { "was" } else { "were" };
@@ -254,11 +262,12 @@ fn browser_state_key(bp: &BrowserPolicyStatus, caps: &Capabilities) -> String {
         .map(|b| format!("{}:{}", b.name, browser_state_label(b.state)))
         .collect();
     format!(
-        "cap={}|err={}|skip={}|restart={}|ff_sup={}|trunc={},{},{},{}|b={}",
+        "cap={}|err={}|skip={}|restart={},{}|ff_sup={}|trunc={},{},{},{}|b={}",
         caps.browser_policies,
         bp.error.is_some(),
         bp.firefox_skipped_non_admin,
         bp.firefox_restart_required,
+        bp.firefox_restart_to_unblock,
         bp.firefox_exceptions_suppressed,
         bp.chromium_blocked_truncated,
         bp.chromium_allowed_truncated,
@@ -326,6 +335,16 @@ fn browser_status_summary(bp: &BrowserPolicyStatus, caps: &Capabilities) -> Brow
             spoken,
             gtk::AccessibleAnnouncementPriority::High,
             true,
+        )
+    } else if bp.firefox_restart_to_unblock {
+        let summary = "Restart Firefox to open the websites that were blocked".to_string();
+        let spoken = format!("Browser protection notice: {summary}.");
+        (
+            "dialog-information-symbolic",
+            summary,
+            spoken,
+            gtk::AccessibleAnnouncementPriority::Medium,
+            false,
         )
     } else if has_truncation {
         let summary = "Some domains exceed the 1,000-entry browser policy limit".to_string();
@@ -497,7 +516,7 @@ pub(super) fn activity_settings_display(caps: &Capabilities) -> ActivitySettings
         "Idle and screen-lock detection is not available on this system."
     };
     let foreground_subtitle = if caps.foreground_metering {
-        "Count daily app usage only while the app's window is active. \
+        "Count app usage only while the app's window is active. \
          Minimized or tray apps pause automatically."
     } else {
         "Active-window tracking is not available in this desktop session. \
@@ -537,8 +556,7 @@ pub(crate) fn extension_status_display(ext: &ExtensionStatus) -> ExtensionStatus
         ExtensionStatusDisplay {
             icon: "security-high-symbolic",
             subtitle: format!(
-                "Connected ({browsers}){version_suffix} · Showing in-tab block pages and \
-                 redirects for HTTPS and HTTP sites"
+                "Connected ({browsers}){version_suffix} · Blocked websites show your block page"
             ),
             action_label: "Troubleshoot",
             action_suggested: false,
@@ -547,9 +565,8 @@ pub(crate) fn extension_status_display(ext: &ExtensionStatus) -> ExtensionStatus
     } else {
         ExtensionStatusDisplay {
             icon: "security-low-symbolic",
-            subtitle: "Not connected · Blocked HTTPS sites show the browser's own message. \
-                       With DeepWork's extension for Chrome, Edge, Brave or Firefox they \
-                       show your block page or redirect"
+            subtitle: "Not connected · With the optional DeepWork extension, blocked websites \
+                       show your block page instead of a browser error"
                 .to_string(),
             action_label: "Set up",
             action_suggested: true,

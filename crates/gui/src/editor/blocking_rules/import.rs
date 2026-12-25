@@ -122,8 +122,8 @@ fn format_non_website_note(feedback: ImportFeedback) -> Option<String> {
     if feedback.ignored_usage_limits > 0 {
         non_website.push(plural(
             feedback.ignored_usage_limits,
-            "daily limit",
-            "daily limits",
+            "usage limit",
+            "usage limits",
         ));
     }
     (!non_website.is_empty()).then(|| {

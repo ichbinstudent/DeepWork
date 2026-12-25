@@ -104,7 +104,7 @@ const countdown = createCountdownController({
     const toggleBtn = byId("countdown-toggle");
     if (toggleBtn) {
       toggleBtn.hidden = !active;
-      toggleBtn.setAttribute("aria-pressed", String(paused));
+      toggleBtn.textContent = paused ? "Show countdown" : "Hide countdown";
     }
     byId("dial-group")?.classList.toggle("is-paused", paused);
   },

@@ -82,6 +82,14 @@ impl FilterList {
     pub fn apps_for(&self, os: TargetOs) -> impl Iterator<Item = &'static AppRule> {
         self.apps.iter().filter(move |a| a.platforms.matches(os))
     }
+
+    /// Names of the applications this list closes on `os`: each once, however
+    /// many rules it takes.
+    pub fn counted_apps(&self, os: TargetOs) -> std::collections::BTreeSet<&'static str> {
+        self.apps_for(os)
+            .map(|a| a.label.unwrap_or(a.rule))
+            .collect()
+    }
 }
 
 const LINUX: Platforms = Platforms::LINUX;

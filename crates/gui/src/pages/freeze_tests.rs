@@ -1,11 +1,13 @@
 use super::state::{
     RemoteSync, SaveStart, ScheduleDraftState, bedtime_daily_ranges, freeze_cooldown_display,
-    lunch_weekdays_ranges, next_freeze_display, weakening_confirmation_copy, weeknights_ranges,
+    freeze_guard_notice, lunch_weekdays_ranges, next_freeze_display, restore_confirmation_copy,
+    weakening_confirmation_copy, weeknights_ranges,
 };
 use deepwork_core::model::{
     EXIT_COOLDOWN_GRACE, Settings, WEEK_MINUTES, minute_of_week_in, system_zone,
     validate_freeze_schedule,
 };
+use deepwork_core::protocol::{FreezeBlockGuard, FreezeBlockGuardReason, FreezeGuardStatus};
 
 #[test]
 fn freeze_presets_pass_validation() {
@@ -39,13 +41,79 @@ fn next_freeze_display_handles_disabled_imminent_and_skipped_states() {
     assert!(imminent.can_skip);
     assert!(imminent.imminent);
 
-    // Skipped upcoming window: can_skip = false, shows skipped state.
+    // Skipped upcoming window (before window starts): can_restore = true, does not lock immediately.
     let skip_until = now + 75.0 * 60.0;
     let skipped = next_freeze_display(&settings, skip_until, now, false, true).unwrap();
     assert_eq!(skipped.title, "Next freeze skipped");
     assert!(!skipped.can_skip);
+    assert!(skipped.can_restore);
+    assert_eq!(skipped.restore_locks_until, None);
     assert!(!skipped.imminent);
     assert!(skipped.subtitle.contains("Skipped until"));
+
+    // Skipped while now is INSIDE the skipped window: restore_locks_until is Some.
+    let inside = now + 30.0 * 60.0;
+    let skipped_inside = next_freeze_display(&settings, skip_until, inside, false, true).unwrap();
+    assert!(!skipped_inside.can_skip);
+    assert!(skipped_inside.can_restore);
+    assert!(skipped_inside.restore_locks_until.is_some());
+}
+
+#[test]
+fn freeze_guard_notice_formats_locks_and_imminent_cooldown_and_restore_copy() {
+    let empty = FreezeGuardStatus::default();
+    assert!(freeze_guard_notice(&empty, false, true, false).is_none());
+
+    // Imminent cooldown notice shown upfront when no active countdown yet.
+    let imminent = FreezeGuardStatus {
+        imminent_cooldown_required: true,
+        ..Default::default()
+    };
+    let notice = freeze_guard_notice(&imminent, false, true, false).unwrap();
+    assert_eq!(notice.icon_name, "alarm-symbolic");
+    assert!(notice.message.contains("cooldown"));
+    // Hidden while live countdown is already shown or when frozen/unsupported.
+    assert!(freeze_guard_notice(&imminent, true, true, false).is_none());
+    assert!(freeze_guard_notice(&imminent, false, true, true).is_none());
+    assert!(freeze_guard_notice(&imminent, false, false, false).is_none());
+
+    // Same block locking both weaken (Active) and skip (Locked) names the block once.
+    let same_block = FreezeGuardStatus {
+        weaken_blocked_by: Some(FreezeBlockGuard {
+            block_name: "Deep Work".into(),
+            reason: FreezeBlockGuardReason::Active,
+        }),
+        skip_blocked_by: Some(FreezeBlockGuard {
+            block_name: "Deep Work".into(),
+            reason: FreezeBlockGuardReason::Locked,
+        }),
+        imminent_cooldown_required: true,
+    };
+    let same_notice = freeze_guard_notice(&same_block, false, true, false).unwrap();
+    assert_eq!(same_notice.icon_name, "dialog-warning-symbolic");
+    assert!(same_notice.message.contains("Deep Work"));
+    assert!(same_notice.message.contains("Strengthening edits"));
+
+    // Distinct blocks for weaken vs skip mention both blocks.
+    let distinct = FreezeGuardStatus {
+        weaken_blocked_by: Some(FreezeBlockGuard {
+            block_name: "Work".into(),
+            reason: FreezeBlockGuardReason::Active,
+        }),
+        skip_blocked_by: Some(FreezeBlockGuard {
+            block_name: "Social".into(),
+            reason: FreezeBlockGuardReason::Locked,
+        }),
+        imminent_cooldown_required: false,
+    };
+    let distinct_notice = freeze_guard_notice(&distinct, false, true, false).unwrap();
+    assert!(distinct_notice.message.contains("Work"));
+    assert!(distinct_notice.message.contains("Social"));
+
+    // In-window restore confirmation warns about immediate lock.
+    let prompt = restore_confirmation_copy(1_800_003_600.0);
+    assert!(prompt.heading.contains("Restore"));
+    assert!(prompt.body.contains("lock your computer immediately"));
 }
 
 #[test]
@@ -286,7 +354,7 @@ fn hero_section_marks_icon_decorative_and_exposes_level_one_heading() {
             .first_child()
             .and_downcast::<gtk::Image>()
             .expect("hero icon child");
-        assert_eq!(icon.icon_name().as_deref(), Some("weather-snow-symbolic"));
+        assert_eq!(icon.icon_name().as_deref(), Some("dw-snowflake-symbolic"));
         assert_eq!(icon.pixel_size(), 64);
         assert_eq!(icon.halign(), gtk::Align::Center);
         assert_eq!(icon.accessible_role(), gtk::AccessibleRole::Presentation);
@@ -388,5 +456,67 @@ fn schedule_cooldown_banner_exposes_status_role_and_deduplicates_announcements()
 
         ctx.window.close();
         crate::util::tests::pump_events();
+    });
+}
+
+#[test]
+fn schedule_section_surfaces_guard_notice_disables_skip_and_shows_restore() {
+    use adw::prelude::*;
+    use deepwork_core::protocol::Status;
+
+    if !crate::util::tests::has_display() {
+        return;
+    }
+    crate::util::tests::run_on_gtk_thread(|| {
+        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+        let section = super::schedule::ScheduleSection::new(&ctx);
+        assert_eq!(
+            section.guard_box.accessible_role(),
+            gtk::AccessibleRole::Status
+        );
+
+        let now = (deepwork_core::now() / 60.0).floor() * 60.0;
+        let m = minute_of_week_in(now, &system_zone()).floor() as u32;
+        let ranges = if m + 120 <= WEEK_MINUTES {
+            vec![[m + 30, m + 90]]
+        } else {
+            vec![[60, 120]]
+        };
+
+        let mut status = Status {
+            now,
+            settings: Settings {
+                freeze_schedule: ranges,
+                freeze_schedule_enabled: true,
+                ..Settings::default()
+            },
+            freeze_guard: FreezeGuardStatus {
+                weaken_blocked_by: Some(FreezeBlockGuard {
+                    block_name: "Deep Focus".into(),
+                    reason: FreezeBlockGuardReason::Locked,
+                }),
+                skip_blocked_by: Some(FreezeBlockGuard {
+                    block_name: "Deep Focus".into(),
+                    reason: FreezeBlockGuardReason::Locked,
+                }),
+                imminent_cooldown_required: false,
+            },
+            ..Status::default()
+        };
+
+        section.update(&status, true, false, now);
+        assert!(section.root.is_sensitive());
+        assert!(section.guard_box.get_visible());
+        assert!(section.guard_label.label().contains("Deep Focus"));
+        assert!(section.skip_btn.get_visible());
+        assert!(!section.skip_btn.is_sensitive());
+        assert!(!section.restore_btn.get_visible());
+
+        // When skipped, restore_btn becomes visible and sensitive even while locked.
+        status.freeze_skip_until = now + 3600.0;
+        section.update(&status, true, false, now);
+        assert!(!section.skip_btn.get_visible());
+        assert!(section.restore_btn.get_visible());
+        assert!(section.restore_btn.is_sensitive());
     });
 }

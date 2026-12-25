@@ -391,7 +391,7 @@ impl Daemon {
         let dt = mono_dt.clamp(0.0, 5.0);
 
         let mut actively_metering = HashSet::new();
-        let mut pending_warnings: Vec<(String, u32, u32)> = Vec::new();
+        let mut pending_warnings: Vec<UsageWarning> = Vec::new();
         let warning_minutes = self.p.settings.warning_minutes.clone();
 
         for b in &mut self.p.blocks {
@@ -426,8 +426,14 @@ impl Daemon {
         self.emit_usage_warnings(now, pending_warnings);
     }
 
-    fn emit_usage_warnings(&mut self, now: f64, pending_warnings: Vec<(String, u32, u32)>) {
-        for (name, lead, period_minutes) in pending_warnings {
+    fn emit_usage_warnings(&mut self, now: f64, pending_warnings: Vec<UsageWarning>) {
+        for UsageWarning {
+            block_id,
+            name,
+            lead,
+            period_minutes,
+        } in pending_warnings
+        {
             let mins = minutes_text(lead);
             let body = if period_minutes == deepwork_core::model::DEFAULT_USAGE_LIMIT_PERIOD_MINUTES
             {
@@ -435,11 +441,13 @@ impl Daemon {
             } else {
                 format!("{mins} of usage left in this period before blocking starts.")
             };
-            self.push_event(
+            self.push_block_event(
                 now,
                 "usage_warning",
                 format!("{name} limit almost reached"),
                 body,
+                Some(block_id),
+                Some(name),
             );
         }
     }
@@ -507,13 +515,20 @@ fn accumulate_metered_usage(
     }
 }
 
+struct UsageWarning {
+    block_id: String,
+    name: String,
+    lead: u32,
+    period_minutes: u32,
+}
+
 fn collect_usage_warnings(
     b: &Block,
     period_key: &str,
     transition: (f64, f64, f64),
     warning_minutes: &[u32],
     sent_usage_warnings: &mut HashSet<(String, String, u32)>,
-    pending_warnings: &mut Vec<(String, u32, u32)>,
+    pending_warnings: &mut Vec<UsageWarning>,
 ) {
     let (prev, next, limit_secs) = transition;
     let prev_left = limit_secs - prev;
@@ -529,7 +544,12 @@ fn collect_usage_warnings(
             && prev_left > (lead_secs - 60.0).max(0.0)
             && sent_usage_warnings.insert((b.id.clone(), period_key.to_string(), lead))
         {
-            pending_warnings.push((b.config.name.clone(), lead, period_minutes));
+            pending_warnings.push(UsageWarning {
+                block_id: b.id.clone(),
+                name: b.config.name.clone(),
+                lead,
+                period_minutes,
+            });
         }
     }
 }
