@@ -19,14 +19,7 @@ fn make_site_row(site: &str) -> (adw::ActionRow, gtk::Button) {
 /// Skips cleanly in headless environments without a display server.
 #[test]
 fn focus_preservation_and_transitions_gtk() {
-    if !crate::util::tests::has_display() {
-        return;
-    }
     run_on_gtk_thread(|| {
-        if let Some(settings) = gtk::Settings::default() {
-            settings.set_gtk_enable_animations(false);
-        }
-
         let win = adw::Window::builder()
             .default_width(500)
             .default_height(400)

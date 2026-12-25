@@ -143,14 +143,7 @@ fn until_picker_popover_wraps_calendar_with_default_done_button() {
 
 #[test]
 fn until_picker_calendar_navigation_stays_open_and_confirms_via_done_enter_or_escape() {
-    if !crate::util::tests::has_display() {
-        return;
-    }
     run_on_gtk_thread(|| {
-        if let Some(settings) = gtk::Settings::default() {
-            settings.set_gtk_enable_animations(false);
-        }
-
         let now = deepwork_core::now();
         let init = default_until_target(now, 30, None);
         let picker = UntilPicker::new("Target date", None, now, init);

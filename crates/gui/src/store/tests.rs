@@ -1,10 +1,9 @@
+use super::*;
+use deepwork_core::client::OfflineKind;
+use deepwork_core::model::BlockConfig;
+use deepwork_core::protocol::{BlockStatus, Capabilities, DayStats, ErrorCode, Status};
 use std::cell::Cell;
 use std::rc::Rc;
-
-use deepwork_core::model::BlockConfig;
-use deepwork_core::protocol::{BlockStatus, Capabilities, DayStats, Status};
-
-use super::*;
 
 fn make_status(
     config_version: u64,
@@ -149,9 +148,6 @@ fn exposes_typed_error_while_offline_and_clears_on_success() {
 
 #[test]
 fn error_updates_and_clears_across_polls() {
-    use deepwork_core::client::OfflineKind;
-    use deepwork_core::protocol::ErrorCode;
-
     let store = Store::offline();
     assert_eq!(store.error(), None);
 

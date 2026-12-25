@@ -1,12 +1,11 @@
-use std::cell::Cell;
-use std::rc::Rc;
-
+use super::*;
+use crate::announce::Announcer;
+use crate::util::tests::{assert_accessible_label, pump_events, run_on_gtk_thread};
+use crate::window::tests::test_app;
 use deepwork_core::model::{BlockConfig, LockKind, PomodoroDetail, PomodoroPhase};
 use deepwork_core::protocol::{BlockStatus, Capabilities, HardcoreStatus, NetStatus, Status};
-
-use super::*;
-use crate::util::tests::run_on_gtk_thread;
-use crate::window::tests::test_app;
+use std::cell::Cell;
+use std::rc::Rc;
 
 fn make_block(id: &str, name: &str, active: bool, locked: bool) -> BlockStatus {
     make!(
@@ -369,8 +368,6 @@ fn noop_callbacks() -> MiniTimerCallbacks {
 
 #[test]
 fn phase_announcements_cover_all_seven_phases_and_deduplicate_ticks() {
-    use crate::announce::Announcer;
-
     // 1. Offline (High priority)
     let offline = derive_mini_timer_state(None, 0.0);
     let a_offline = mini_timer_announcement(&offline);
@@ -545,7 +542,7 @@ fn mini_timer_is_resizable_reflowable_and_exposes_status_semantics() {
         store.set_status(Ok(make_status(vec![b])), true);
         assert_eq!(mini.title_label.label(), long_title);
         assert_eq!(mini.title_label.tooltip_text().as_deref(), Some(long_title));
-        crate::util::tests::assert_accessible_label(&mini.title_label, long_title);
+        assert_accessible_label(&mini.title_label, long_title);
 
         mini.hide(false);
     });
@@ -565,7 +562,7 @@ fn mini_timer_announces_only_phase_changes_when_visible_and_main_ui_hidden() {
         // Showing in Idle seeds announcer silently (no startup burst).
         let startup = crate::announce::capture_announcements(|| {
             mini.show(false);
-            crate::util::tests::pump_events();
+            pump_events();
         });
         assert!(
             startup.is_empty(),
@@ -649,7 +646,7 @@ fn mini_timer_announces_only_phase_changes_when_visible_and_main_ui_hidden() {
         );
 
         mini.hide(false);
-        crate::util::tests::pump_events();
+        pump_events();
     });
 }
 
@@ -663,7 +660,7 @@ fn mini_timer_announces_initial_offline_on_startup_when_main_ui_hidden() {
         let mini = MiniTimer::new(&app, store, noop_callbacks());
         let startup = crate::announce::capture_announcements(|| {
             mini.show(false);
-            crate::util::tests::pump_events();
+            pump_events();
         });
         assert_eq!(startup.len(), 1);
         assert_eq!(startup[0].message, "DeepWork service offline.");
@@ -673,7 +670,7 @@ fn mini_timer_announces_initial_offline_on_startup_when_main_ui_hidden() {
         );
 
         mini.hide(false);
-        crate::util::tests::pump_events();
+        pump_events();
     });
 }
 
@@ -693,10 +690,7 @@ fn mini_timer_multi_block_overflow_badge_tooltips_and_a11y_labels() {
         store.set_status(Ok(make_status(vec![b1.clone()])), true);
         assert_eq!(mini.title_label.label(), "Deep Work");
         assert!(!mini.overflow_badge.get_visible());
-        crate::util::tests::assert_accessible_label(
-            &mini.add_time_btn,
-            "Add 15 minutes to Deep Work",
-        );
+        assert_accessible_label(&mini.add_time_btn, "Add 15 minutes to Deep Work");
 
         // Two-block session displays b2's name + "+1" badge and targets b2 in tooltips & a11y.
         let mut b2 = make_block("b2", "Social", true, true);
@@ -711,7 +705,7 @@ fn mini_timer_multi_block_overflow_badge_tooltips_and_a11y_labels() {
             mini.overflow_badge.tooltip_text().as_deref(),
             Some("1 other active block:\nDeep Work — Focus")
         );
-        crate::util::tests::assert_accessible_label(&mini.add_time_btn, "Add 15 minutes to Social");
+        assert_accessible_label(&mini.add_time_btn, "Add 15 minutes to Social");
         assert_eq!(
             mini.add_time_btn.tooltip_text().as_deref(),
             Some("Add 15 minutes to Social…")
@@ -755,6 +749,6 @@ fn mini_timer_multi_block_overflow_badge_tooltips_and_a11y_labels() {
         );
 
         mini.hide(false);
-        crate::util::tests::pump_events();
+        pump_events();
     });
 }

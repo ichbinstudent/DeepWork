@@ -1,3 +1,4 @@
+use crate::util::tests::{pump_events, run_on_gtk_thread};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -524,36 +525,33 @@ fn app_for_window_lifecycle() -> Rc<super::App> {
 
 #[test]
 fn show_reuses_hidden_window_and_rebuilds_destroyed_window() {
-    if !crate::util::tests::has_display() {
-        return;
-    }
-    crate::util::tests::run_on_gtk_thread(|| {
+    run_on_gtk_thread(|| {
         let app = app_for_window_lifecycle();
         let first = app.show(None);
-        crate::util::tests::pump_events();
+        pump_events();
         assert!(first.window.is_realized());
 
         first.window.close();
-        crate::util::tests::pump_events();
+        pump_events();
         assert!(!first.window.is_visible());
         assert!(first.window.is_realized());
 
         let reopened = app.show(None);
-        crate::util::tests::pump_events();
+        pump_events();
         assert!(Rc::ptr_eq(&first, &reopened));
         assert!(reopened.window.is_visible());
 
         reopened.window.destroy();
-        crate::util::tests::pump_events();
+        pump_events();
         assert!(!reopened.window.is_realized());
 
         let rebuilt = app.show(None);
-        crate::util::tests::pump_events();
+        pump_events();
         assert!(!Rc::ptr_eq(&reopened, &rebuilt));
         assert!(rebuilt.window.is_realized());
         assert!(rebuilt.window.is_visible());
         rebuilt.window.destroy();
-        crate::util::tests::pump_events();
+        pump_events();
     });
 }
 

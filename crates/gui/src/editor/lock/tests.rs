@@ -1,4 +1,5 @@
 use super::*;
+use crate::util::tests::{pump_events, run_on_gtk_thread};
 
 #[test]
 fn validate_protect_date_rejects_past_and_unlocked() {
@@ -58,35 +59,26 @@ fn initial_protect_date_prefers_future_timestamp_or_tomorrow() {
 
 #[test]
 fn confirm_hardcore_cancel_restores_trigger_focus() {
-    if !crate::util::tests::has_display() {
-        return;
-    }
-    crate::util::tests::run_on_gtk_thread(|| {
-        if let Some(settings) = gtk::Settings::default() {
-            settings.set_gtk_enable_animations(false);
-        }
-        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+    run_on_gtk_thread(|| {
+        let ctx = crate::window::tests::test_ctx([]);
         let trigger = gtk::Button::with_label("Save");
         ctx.window.set_content(Some(&trigger));
         ctx.window.present();
-        crate::util::tests::pump_events();
+        pump_events();
 
         assert!(trigger.grab_focus());
-        crate::util::tests::pump_events();
+        pump_events();
 
         let cfg = make!(deepwork_core::model::BlockConfig, name: "Hardcore Block", lock: LockKind::Hardcore);
         let (ed, _) = Editor::new(&ctx, None, cfg.clone(), &cfg, None, true);
         let confirmed = Rc::new(Cell::new(false));
         let confirmed_cb = confirmed.clone();
         confirm_hardcore(&ed, move || confirmed_cb.set(true));
-        crate::util::tests::pump_events();
+        pump_events();
 
-        let dialog = ctx
-            .window
-            .visible_dialog()
-            .expect("confirm_hardcore AlertDialog should be visible");
+        let dialog = ctx.dialog();
         dialog.force_close();
-        crate::util::tests::pump_events();
+        pump_events();
 
         assert!(!confirmed.get());
         assert!(
@@ -94,6 +86,6 @@ fn confirm_hardcore_cancel_restores_trigger_focus() {
             "canceling confirm_hardcore should restore focus to the trigger control"
         );
         ctx.window.close();
-        crate::util::tests::pump_events();
+        pump_events();
     });
 }

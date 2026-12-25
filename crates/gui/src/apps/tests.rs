@@ -1,4 +1,5 @@
 use super::*;
+use crate::platform::gio_apps::CachedApp;
 
 fn sample(name: &str, rule: &str) -> AppEntry {
     sample_with_allow(name, rule, None)
@@ -18,7 +19,6 @@ fn sample_with_allow(name: &str, rule: &str, allow_path: Option<&str>) -> AppEnt
 fn resolve_installed_sorts_case_insensitively_and_defers_icons() {
     #[cfg(target_os = "linux")]
     {
-        use crate::platform::gio_apps::CachedApp;
         let snapshot = vec![
             CachedApp {
                 name: "zed".into(),

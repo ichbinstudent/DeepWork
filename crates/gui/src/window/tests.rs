@@ -1,14 +1,18 @@
+use super::*;
+use crate::pages::stats::history::SessionHistorySection;
+use crate::util::tests::{Find, assert_accessible_label, pump_events, run_on_gtk_thread};
+use crate::util::{AsyncFocusGuard, row_key};
+use deepwork_core::model::{BlockConfig, LockKind, today_key};
+use deepwork_core::protocol::{
+    BlockStatus, BrowserPolicyStatus, Capabilities, DayStats, HardcoreStatus, NetStatus,
+    SessionRecord, SessionTrigger, Stats, Status, UnlockScope,
+};
 #[cfg(unix)]
 use deepwork_core::testing::MockDaemon;
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::rc::Rc;
-
-use deepwork_core::model::{BlockConfig, LockKind};
-use deepwork_core::protocol::{BlockStatus, Capabilities, HardcoreStatus, NetStatus, Status};
-
-use super::*;
-use crate::util::row_key;
-use crate::util::tests::run_on_gtk_thread;
+use std::time::Duration;
 
 fn make_block(id: &str, name: &str, active: bool, locked: bool) -> BlockStatus {
     let now = deepwork_core::now();
@@ -43,54 +47,6 @@ fn make_status(config_version: u64, blocks: Vec<BlockStatus>) -> Status {
     }
 }
 
-fn walk_widgets(root: &gtk::Widget, visit: &mut impl FnMut(&gtk::Widget)) {
-    visit(root);
-    let mut child = root.first_child();
-    while let Some(c) = child {
-        walk_widgets(&c, visit);
-        child = c.next_sibling();
-    }
-}
-
-fn find_stack_page(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
-    let mut found = None;
-    walk_widgets(root, &mut |w| {
-        if found.is_none()
-            && let Some(stack) = w.downcast_ref::<gtk::Stack>()
-            && let Some(child) = stack.child_by_name(name)
-        {
-            found = Some(child);
-        }
-    });
-    found
-}
-
-fn find_row_by_key(root: &gtk::Widget, key: &str) -> Option<gtk::ListBoxRow> {
-    let mut found = None;
-    walk_widgets(root, &mut |w| {
-        if found.is_none()
-            && let Some(row) = w.downcast_ref::<gtk::ListBoxRow>()
-            && row_key(row).as_deref() == Some(key)
-        {
-            found = Some(row.clone());
-        }
-    });
-    found
-}
-
-fn find_button_with_label(root: &gtk::Widget, label: &str) -> Option<gtk::Button> {
-    let mut found = None;
-    walk_widgets(root, &mut |w| {
-        if found.is_none()
-            && let Some(btn) = w.downcast_ref::<gtk::Button>()
-            && btn.label().as_deref() == Some(label)
-        {
-            found = Some(btn.clone());
-        }
-    });
-    found
-}
-
 /// Reuse a single registered `adw::Application` on the dedicated GTK test thread;
 /// registering multiple `adw::Application` instances in the same process fails on Windows.
 pub(crate) fn test_app() -> adw::Application {
@@ -108,13 +64,34 @@ pub(crate) fn test_app() -> adw::Application {
     APP.with(|app| (**app).clone())
 }
 
-pub(crate) fn build_test_ctx(blocks: Vec<BlockStatus>) -> (adw::Application, Rc<Store>, Rc<Ctx>) {
-    let app = test_app();
+impl Ctx {
+    /// The page on top of the list of blocks, such as an editor.
+    pub(crate) fn page(&self) -> adw::NavigationPage {
+        self.blocks_nav.visible_page().unwrap()
+    }
+
+    pub(crate) fn at_list(&self) -> bool {
+        let page = self.blocks_nav.visible_page().unwrap();
+        page.tag().as_deref() == Some("list")
+    }
+
+    #[track_caller]
+    pub(crate) fn dialog(&self) -> adw::Dialog {
+        self.window.visible_dialog().expect("an open dialog")
+    }
+}
+
+impl Store {
+    fn show(self: &Rc<Self>, config_version: u64, blocks: impl Into<Vec<BlockStatus>>) {
+        self.set_status(Ok(make_status(config_version, blocks.into())), false);
+    }
+}
+
+pub(crate) fn test_ctx(blocks: impl Into<Vec<BlockStatus>>) -> Rc<Ctx> {
     let store = Store::offline();
     store.set_ui_visible(true);
-    store.set_status(Ok(make_status(1, blocks)), false);
-    let ctx = build(&app, store.clone(), Rc::new(Cell::new(false)));
-    (app, store, ctx)
+    store.show(1, blocks);
+    build(&test_app(), store, Rc::new(Cell::new(false)))
 }
 
 #[test]
@@ -122,7 +99,7 @@ fn controls_are_exposed_to_assistive_technologies() {
     run_on_gtk_thread(|| {
         let idle = make_block("blk-idle", "Social", false, false);
         let running = make_block("blk-running", "Deep Focus", true, false);
-        let (_app, _store, ctx) = build_test_ctx(vec![idle.clone(), running.clone()]);
+        let ctx = test_ctx([idle.clone(), running.clone()]);
         let check = || crate::util::tests::assert_controls_exposed(ctx.window.upcast_ref());
         for page in ["focus", "freeze", "stats", "settings"] {
             ctx.go(page);
@@ -148,29 +125,20 @@ fn editor_pushes_onto_focus_without_switching_sidebar_page() {
         let idle = make_block("blk-idle", "Social", false, false);
         let locked = make_block("blk-locked", "Deep Focus", true, true);
         let unlocked = make_block("blk-locked", "Deep Focus", true, false);
-        let (_app, _store, ctx) = build_test_ctx(vec![idle.clone(), locked.clone()]);
+        let ctx = test_ctx([idle.clone(), locked.clone()]);
 
         // 1. Opening editor from Focus pushes onto Focus navigation view without changing page.
         assert_eq!(ctx.current_page(), "focus");
-        assert!(find_stack_page(ctx.window.upcast_ref(), "blocks").is_none());
+        assert!(
+            !ctx.window
+                .has(|s: &gtk::Stack| s.child_by_name("blocks").is_some())
+        );
         crate::editor::open(&ctx, None);
         assert_eq!(ctx.current_page(), "focus");
-        assert_ne!(
-            ctx.blocks_nav
-                .visible_page()
-                .and_then(|p| p.tag())
-                .as_deref(),
-            Some("list")
-        );
+        assert!(!ctx.at_list());
         assert!(ctx.blocks_nav.pop());
         assert_eq!(ctx.current_page(), "focus");
-        assert_eq!(
-            ctx.blocks_nav
-                .visible_page()
-                .and_then(|p| p.tag())
-                .as_deref(),
-            Some("list")
-        );
+        assert!(ctx.at_list());
 
         // 2. Opening editor for an existing block from Focus stays on Focus.
         crate::editor::open(&ctx, Some(&idle));
@@ -204,14 +172,15 @@ fn editor_cold_cache_updates_rows_asynchronously_and_ignores_closed_editor() {
         let mut block = make_block("blk-apps", "Focus", false, false);
         block.config.apps = vec!["org.mozilla.firefox".into()];
         block.config.lists = vec!["social".into()];
-        let (_app, _store, ctx) = build_test_ctx(vec![block.clone()]);
+        let ctx = test_ctx([block.clone()]);
 
         let (tx, rx) = async_channel::bounded(1);
         crate::editor::open_with_pending_apps(&ctx, Some(&block), rx);
 
         // Before background discovery completes, the app row shows the raw rule name.
-        let page = ctx.blocks_nav.visible_page().expect("editor page");
-        let row = find_row_by_key(page.upcast_ref(), "org.mozilla.firefox")
+        let page = ctx.page();
+        let row = page
+            .find_row("org.mozilla.firefox")
             .and_then(|r| r.downcast::<adw::ActionRow>().ok())
             .expect("app action row");
         assert_eq!(row.title().as_str(), "org.mozilla.firefox");
@@ -238,7 +207,8 @@ fn editor_cold_cache_updates_rows_asynchronously_and_ignores_closed_editor() {
         while main_ctx.iteration(false) {}
 
         // Open editor rows now show the resolved friendly name and filter list app name.
-        let updated_row = find_row_by_key(page.upcast_ref(), "org.mozilla.firefox")
+        let updated_row = page
+            .find_row("org.mozilla.firefox")
             .and_then(|r| r.downcast::<adw::ActionRow>().ok())
             .expect("updated app action row");
         assert_eq!(updated_row.title().as_str(), "Firefox");
@@ -247,16 +217,11 @@ fn editor_cold_cache_updates_rows_asynchronously_and_ignores_closed_editor() {
             Some("org.mozilla.firefox")
         );
 
-        let mut list_has_custom_name = false;
-        walk_widgets(page.upcast_ref(), &mut |w| {
-            if let Some(action_row) = w.downcast_ref::<adw::ActionRow>()
-                && action_row.title().as_str() == "Applications"
+        let list_has_custom_name = page.has(|action_row: &adw::ActionRow| {
+            action_row.title().as_str() == "Applications"
                 && action_row
                     .subtitle()
                     .is_some_and(|s| s.contains("Tokodon (Custom)"))
-            {
-                list_has_custom_name = true;
-            }
         });
         assert!(
             list_has_custom_name,
@@ -275,62 +240,27 @@ fn editor_cold_cache_updates_rows_asynchronously_and_ignores_closed_editor() {
     });
 }
 
-fn has_icon_named(root: &gtk::Widget, icon_name: &str) -> bool {
-    let mut found = false;
-    walk_widgets(root, &mut |w| {
-        if !found
-            && let Some(img) = w.downcast_ref::<gtk::Image>()
-            && img.icon_name().as_deref() == Some(icon_name)
-        {
-            found = true;
-        }
-    });
-    found
-}
-
-fn find_button_by_name(root: &gtk::Widget, name: &str) -> Option<gtk::Button> {
-    let expected = format!("dw-ctrl:{name}");
-    let mut found = None;
-    walk_widgets(root, &mut |w| {
-        if found.is_none()
-            && let Some(btn) = w.downcast_ref::<gtk::Button>()
-            && btn.widget_name() == expected
-        {
-            found = Some(btn.clone());
-        }
-    });
-    found
-}
-
 #[test]
 fn focus_page_renders_chevrons_quick_start_and_activates_running_rows() {
     run_on_gtk_thread(|| {
-        let (_app, store, ctx) = build_test_ctx(vec![]);
-        let focus_page =
-            find_stack_page(ctx.window.upcast_ref(), "focus").expect("focus page in stack");
+        let ctx = test_ctx([]);
+        let focus_page = ctx.window.stack_page("focus");
 
         // Empty state: Create Your First Block is visible, quick-start is hidden, no dropdown.
-        let mut has_dropdown = false;
-        walk_widgets(&focus_page, &mut |w| {
-            if w.is::<gtk::DropDown>() {
-                has_dropdown = true;
-            }
-        });
+        let has_dropdown = focus_page.has(|_: &gtk::DropDown| true);
         assert!(!has_dropdown, "Focus hero must not render a DropDown");
         assert!(
-            find_button_with_label(&focus_page, "Start…").is_none(),
+            focus_page.find_button("Start…").is_none(),
             "Focus hero must not render duplicate Start… button"
         );
-        let create_btn = find_button_with_label(&focus_page, "Create Your First Block")
-            .expect("Create Your First Block button");
+        let create_btn = focus_page.button("Create Your First Block");
         assert!(create_btn.get_visible());
-        let quick_start_btn = find_button_by_name(&focus_page, "quick-start")
-            .expect("quick-start button exists in hero");
+        let quick_start_btn = focus_page.control::<gtk::Button>("quick-start");
         assert!(!quick_start_btn.get_visible());
 
         // Idle state: quick-start button is visible and idle row has go-next chevron.
         let idle = make_block("blk-idle", "Social", false, false);
-        store.set_status(Ok(make_status(2, vec![idle.clone()])), false);
+        ctx.store.show(2, [idle.clone()]);
 
         assert!(!create_btn.get_visible());
         assert!(quick_start_btn.get_visible());
@@ -339,19 +269,19 @@ fn focus_page_renders_chevrons_quick_start_and_activates_running_rows() {
                 .label()
                 .is_some_and(|l| l.starts_with("Start Social · "))
         );
-        let idle_row = find_row_by_key(&focus_page, "blk-idle").expect("idle row on focus");
-        assert!(has_icon_named(idle_row.upcast_ref(), "go-next-symbolic"));
-        assert!(find_button_with_label(idle_row.upcast_ref(), "Start").is_some());
+        let idle_row = focus_page.row("blk-idle");
+        assert!(idle_row.has_icon("go-next-symbolic"));
+        assert!(idle_row.find_button("Start").is_some());
 
         // Running state: quick-start is hidden, running row has go-next chevron and is activatable.
         let running = make_block("blk-run", "Deep Work", true, false);
-        store.set_status(Ok(make_status(3, vec![running, idle])), false);
+        ctx.store.show(3, [running, idle]);
 
         assert!(!create_btn.get_visible());
         assert!(!quick_start_btn.get_visible());
-        let running_row = find_row_by_key(&focus_page, "blk-run").expect("running row on focus");
+        let running_row = focus_page.row("blk-run");
         assert!(running_row.is_activatable());
-        assert!(has_icon_named(running_row.upcast_ref(), "go-next-symbolic"));
+        assert!(running_row.has_icon("go-next-symbolic"));
 
         // Activating the running row pushes the editor on Focus without changing sidebar page.
         let running_list = running_row
@@ -360,13 +290,7 @@ fn focus_page_renders_chevrons_quick_start_and_activates_running_rows() {
             .expect("running row parent is ListBox");
         running_list.emit_by_name::<()>("row-activated", &[&running_row]);
         assert_eq!(ctx.current_page(), "focus");
-        assert_ne!(
-            ctx.blocks_nav
-                .visible_page()
-                .and_then(|p| p.tag())
-                .as_deref(),
-            Some("list")
-        );
+        assert!(!ctx.at_list());
         assert!(ctx.blocks_nav.pop());
         assert_eq!(ctx.current_page(), "focus");
     });
@@ -376,12 +300,10 @@ fn focus_page_renders_chevrons_quick_start_and_activates_running_rows() {
 fn focus_quick_start_opens_start_dialog_for_locked_block() {
     run_on_gtk_thread(|| {
         let locked_idle = make_block("blk-locked", "Deep Focus", false, true);
-        let (_app, _store, ctx) = build_test_ctx(vec![locked_idle]);
-        let focus_page =
-            find_stack_page(ctx.window.upcast_ref(), "focus").expect("focus page in stack");
+        let ctx = test_ctx([locked_idle]);
+        let focus_page = ctx.window.stack_page("focus");
 
-        let quick_start_btn = find_button_by_name(&focus_page, "quick-start")
-            .expect("quick-start button exists in hero");
+        let quick_start_btn = focus_page.control::<gtk::Button>("quick-start");
         assert!(quick_start_btn.get_visible());
         assert!(
             quick_start_btn
@@ -390,10 +312,7 @@ fn focus_quick_start_opens_start_dialog_for_locked_block() {
         );
 
         quick_start_btn.emit_clicked();
-        let dialog = ctx
-            .window
-            .visible_dialog()
-            .expect("quick-starting a locked block must open the Start confirmation dialog");
+        let dialog = ctx.dialog();
         assert_eq!(dialog.title(), "Start block");
         dialog.force_close();
     });
@@ -401,33 +320,21 @@ fn focus_quick_start_opens_start_dialog_for_locked_block() {
 
 #[test]
 fn editor_push_focuses_name_and_pop_restores_focus_list_focus_gtk() {
-    if !crate::util::tests::has_display() {
-        return;
-    }
     run_on_gtk_thread(|| {
-        if let Some(settings) = gtk::Settings::default() {
-            settings.set_gtk_enable_animations(false);
-        }
-        let pump = || {
-            let ctx = gtk::glib::MainContext::default();
-            while ctx.iteration(false) {}
-        };
-
         let b1 = make_block("blk-1", "Work", false, false);
         let b2 = make_block("blk-2", "Social", false, false);
-        let (_app, store, ctx) = build_test_ctx(vec![b1.clone(), b2.clone()]);
+        let ctx = test_ctx([b1.clone(), b2.clone()]);
         ctx.window.present();
-        pump();
+        pump_events();
 
-        let focus_page =
-            find_stack_page(ctx.window.upcast_ref(), "focus").expect("focus page in stack");
-        let row2 = find_row_by_key(&focus_page, "blk-2").expect("blk-2 row");
+        let focus_page = ctx.window.stack_page("focus");
+        let row2 = focus_page.row("blk-2");
         assert!(row2.grab_focus());
-        pump();
+        pump_events();
 
         // 1. Pushing editor focuses the Name entry row.
         crate::editor::open(&ctx, Some(&b2));
-        pump();
+        pump_events();
         let focused = RootExt::focus(&ctx.window).expect("editor should have focused widget");
         assert!(
             focused.is::<gtk::Text>(),
@@ -436,8 +343,8 @@ fn editor_push_focuses_name_and_pop_restores_focus_list_focus_gtk() {
 
         // 2. Popping editor returns focus to the matching block row (blk-2).
         assert!(ctx.blocks_nav.pop());
-        pump();
-        let row2 = find_row_by_key(&focus_page, "blk-2").expect("blk-2 row after pop");
+        pump_events();
+        let row2 = focus_page.row("blk-2");
         assert!(
             crate::util::has_focus_within(&row2),
             "popping editor should restore focus to the edited block row"
@@ -445,11 +352,11 @@ fn editor_push_focuses_name_and_pop_restores_focus_list_focus_gtk() {
 
         // 3. Deleting the edited block and popping focuses the nearest surviving row (blk-1).
         crate::editor::open(&ctx, Some(&b2));
-        pump();
-        store.set_status(Ok(make_status(2, vec![b1.clone()])), false);
+        pump_events();
+        ctx.store.show(2, [b1.clone()]);
         assert!(ctx.blocks_nav.pop());
-        pump();
-        let row1 = find_row_by_key(&focus_page, "blk-1").expect("blk-1 row");
+        pump_events();
+        let row1 = focus_page.row("blk-1");
         assert!(
             crate::util::has_focus_within(&row1),
             "deleting blk-2 and popping should focus surviving row blk-1"
@@ -457,12 +364,11 @@ fn editor_push_focuses_name_and_pop_restores_focus_list_focus_gtk() {
 
         // 4. Deleting the last block and popping focuses the empty-state Create Your First Block button.
         crate::editor::open(&ctx, Some(&b1));
-        pump();
-        store.set_status(Ok(make_status(3, vec![])), false);
+        pump_events();
+        ctx.store.show(3, []);
         assert!(ctx.blocks_nav.pop());
-        pump();
-        let empty_btn = find_button_with_label(&focus_page, "Create Your First Block")
-            .expect("Create Your First Block empty button");
+        pump_events();
+        let empty_btn = focus_page.button("Create Your First Block");
         assert!(
             crate::util::has_focus_within(&empty_btn),
             "deleting last block and popping should focus empty-state Create Your First Block button"
@@ -535,26 +441,25 @@ fn offline_presentation_tailors_copy_and_command_visibility() {
 #[test]
 fn offline_page_hides_command_row_when_no_command_and_shows_copy_controls() {
     run_on_gtk_thread(|| {
-        let (_app, store, ctx) = build_test_ctx(vec![]);
-        let offline =
-            find_stack_page(ctx.window.upcast_ref(), "offline").expect("offline stack page");
+        let ctx = test_ctx([]);
+        let offline = ctx.window.stack_page("offline");
 
-        let copy_cmd =
-            find_button_with_label(&offline, "Copy command").expect("Copy command button");
+        let copy_cmd = offline.button("Copy command");
         let cmd_row = copy_cmd
             .parent()
             .expect("Copy command button is inside cmd_row");
-        let copy_diag =
-            find_button_with_label(&offline, "Copy diagnostics").expect("Copy diagnostics button");
+        let copy_diag = offline.button("Copy diagnostics");
         assert!(copy_diag.get_visible());
 
         // ServiceNotRunning shows command row with START_SERVICE.
-        store.set_status(Err(ClientError::ServiceNotRunning), false);
+        ctx.store
+            .set_status(Err(ClientError::ServiceNotRunning), false);
         assert!(cmd_row.get_visible());
         assert!(copy_diag.get_visible());
 
         // PermissionDenied shows command row with PERMISSION_CMD.
-        store.set_status(Err(ClientError::PermissionDenied), false);
+        ctx.store
+            .set_status(Err(ClientError::PermissionDenied), false);
         assert!(cmd_row.get_visible());
 
         // SpoofedService, Protocol, and Unavailable hide the entire command row.
@@ -563,7 +468,7 @@ fn offline_page_hides_command_row_when_no_command_and_shows_copy_controls() {
             ClientError::Protocol("bad json".into()),
             ClientError::Unavailable("broken pipe".into()),
         ] {
-            store.set_status(Err(err), false);
+            ctx.store.set_status(Err(err), false);
             assert!(
                 !cmd_row.get_visible(),
                 "command row must be hidden when presentation.command is None"
@@ -681,19 +586,6 @@ fn windows_hides_freeze_keeps_settings_visible_and_falls_back_to_focus() {
 #[test]
 fn settings_page_gates_sections_and_skips_firewall_announcements_on_windows_and_macos() {
     run_on_gtk_thread(|| {
-        fn find_group(root: &gtk::Widget, title: &str) -> adw::PreferencesGroup {
-            let mut found = None;
-            walk_widgets(root, &mut |w| {
-                if found.is_none()
-                    && let Some(g) = w.downcast_ref::<adw::PreferencesGroup>()
-                    && g.title() == title
-                {
-                    found = Some(g.clone());
-                }
-            });
-            found.unwrap_or_else(|| panic!("PreferencesGroup '{title}' not found"))
-        }
-
         for caps in [windows_caps(), macos_caps()] {
             let app = test_app();
             let store = Store::offline();
@@ -711,13 +603,12 @@ fn settings_page_gates_sections_and_skips_firewall_announcements_on_windows_and_
             ctx.go("settings");
             assert_eq!(ctx.current_page(), "settings");
 
-            let settings_page = find_stack_page(ctx.window.upcast_ref(), "settings")
-                .expect("settings stack page exists");
-            assert!(find_group(&settings_page, "Notifications").get_visible());
-            assert!(find_group(&settings_page, "Backup and transfer").get_visible());
-            assert!(find_group(&settings_page, "Help").get_visible());
-            assert!(!find_group(&settings_page, "Website blocking").get_visible());
-            assert!(!find_group(&settings_page, "Hardcore mode").get_visible());
+            let settings_page = ctx.window.stack_page("settings");
+            assert!(settings_page.group("Notifications").get_visible());
+            assert!(settings_page.group("Backup and transfer").get_visible());
+            assert!(settings_page.group("Help").get_visible());
+            assert!(!settings_page.group("Website blocking").get_visible());
+            assert!(!settings_page.group("Hardcore mode").get_visible());
             assert!(
                 !ctx.has_announcement_state("firewall"),
                 "firewall announcements must not fire when Website blocking is hidden on {}",
@@ -728,7 +619,7 @@ fn settings_page_gates_sections_and_skips_firewall_announcements_on_windows_and_
             let mut linux_status = make_status(2, vec![]);
             linux_status.capabilities = Capabilities::all("Linux");
             store.set_status(Ok(linux_status), false);
-            assert!(find_group(&settings_page, "Website blocking").get_visible());
+            assert!(settings_page.group("Website blocking").get_visible());
             assert!(ctx.has_announcement_state("firewall"));
 
             ctx.window.destroy();
@@ -827,64 +718,33 @@ fn format_import_summary_includes_counts_and_save_reminder() {
 #[test]
 fn editor_schedule_labels_and_inline_validation_error() {
     run_on_gtk_thread(|| {
-        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        let ctx = test_ctx([]);
         crate::editor::open(&ctx, None);
-        let page = ctx.blocks_nav.visible_page().expect("editor page");
+        let page = ctx.page();
 
-        let mut range_builder = None;
-        walk_widgets(page.upcast_ref(), &mut |w| {
-            if range_builder.is_none() && w.has_css_class("schedule-range-builder") {
-                range_builder = Some(w.clone());
-            }
-        });
-        let range_builder = range_builder.expect("schedule-range-builder box");
+        let range_builder = page.get(|w: &gtk::Widget| w.has_css_class("schedule-range-builder"));
 
         // Visible labels match "Start time" and "End time" (no "From" / "to").
-        let mut labels = Vec::new();
-        let mut day_buttons = Vec::new();
-        let mut spins = Vec::new();
-        let mut day_box = None;
-        let mut form_error_box = None;
-        let mut overnight_hint = None;
-        walk_widgets(&range_builder, &mut |w| {
-            if let Some(lbl) = w.downcast_ref::<gtk::Label>() {
-                let text = lbl.label().to_string();
-                if text == "Overnight: continues into the next day" {
-                    overnight_hint = Some(lbl.clone());
-                }
-                labels.push(text);
-            }
-            if let Some(btn) = w.downcast_ref::<gtk::ToggleButton>()
-                && btn.has_css_class("schedule-day-btn")
-            {
-                day_buttons.push(btn.clone());
-            }
-            if let Some(spin) = w.downcast_ref::<gtk::SpinButton>() {
-                spins.push(spin.clone());
-            }
-            if day_box.is_none() && w.is::<adw::WrapBox>() {
-                day_box = Some(w.clone());
-            }
-            if form_error_box.is_none() && w.has_css_class("form-error") {
-                form_error_box = Some(w.clone());
-            }
-        });
-        assert!(labels.iter().any(|l| l == "Start time"));
-        assert!(labels.iter().any(|l| l == "End time"));
-        assert!(!labels.iter().any(|l| l == "From" || l == "to"));
+        let labels = range_builder.all::<gtk::Label>();
+        let mut day_buttons = range_builder.all::<gtk::ToggleButton>();
+        day_buttons.retain(|b| b.has_css_class("schedule-day-btn"));
+        let labelled = |text| labels.iter().find(|l| l.label() == text);
+        assert!(labelled("Start time").is_some());
+        assert!(labelled("End time").is_some());
+        assert!(labelled("From").is_none() && labelled("to").is_none());
         assert_eq!(day_buttons.len(), 7);
+        let spins = range_builder.all::<gtk::SpinButton>();
         assert_eq!(spins.len(), 2);
 
-        let day_box = day_box.expect("day_box WrapBox");
-        let err_box = form_error_box.expect("inline schedule FormError");
-        let overnight_hint = overnight_hint.expect("overnight schedule hint label");
+        let day_box = range_builder.get(|_: &adw::WrapBox| true);
+        let err_box = range_builder.get(|w: &gtk::Widget| w.has_css_class("form-error"));
+        let overnight_hint = labelled("Overnight: continues into the next day").unwrap();
         let err_label = err_box
             .first_child()
             .and_then(|c| c.next_sibling())
             .and_then(|c| c.downcast::<gtk::Label>().ok())
             .expect("error label");
-        let add_range_btn =
-            find_button_with_label(&range_builder, "Add range").expect("Add range button");
+        let add_range_btn = range_builder.button("Add range");
 
         assert!(!err_box.get_visible());
         assert!(!overnight_hint.get_visible());
@@ -963,57 +823,35 @@ fn editor_schedule_spinbutton_a11y_and_pause_label() {
         let mut block = make_block("blk-sched", "Focus Block", false, false);
         block.config.schedule_enabled = true;
         block.config.schedule = vec![[540, 1020]];
-        let (_app, store, ctx) = build_test_ctx(vec![block.clone()]);
+        let ctx = test_ctx([block.clone()]);
         crate::editor::open(&ctx, Some(&block));
-        let page = ctx.blocks_nav.visible_page().expect("editor page");
+        let page = ctx.page();
 
-        let mut range_builder = None;
-        walk_widgets(page.upcast_ref(), &mut |w| {
-            if range_builder.is_none() && w.has_css_class("schedule-range-builder") {
-                range_builder = Some(w.clone());
-            }
-        });
-        let range_builder = range_builder.expect("schedule-range-builder box");
-        let pause_btn =
-            find_button_with_label(page.upcast_ref(), "Pause schedule").expect("pause button");
+        let range_builder = page.get(|w: &gtk::Widget| w.has_css_class("schedule-range-builder"));
+        let pause_btn = page.button("Pause schedule");
 
         // Unpaused state: visible "Pause schedule" and accessible "Pause schedule for Focus Block".
         assert_eq!(pause_btn.label().as_deref(), Some("Pause schedule"));
-        crate::util::tests::assert_accessible_label(&pause_btn, "Pause schedule for Focus Block");
+        assert_accessible_label(&pause_btn, "Pause schedule for Focus Block");
 
         // Transition block to paused -> visible "Change…" and accessible "Change pause for Focus Block".
         let mut paused_block = block.clone();
         paused_block.schedule_paused_until = deepwork_core::now() + 3600.0;
-        store.set_status(Ok(make_status(2, vec![paused_block])), false);
+        ctx.store.show(2, [paused_block]);
         assert_eq!(pause_btn.label().as_deref(), Some("Change…"));
-        crate::util::tests::assert_accessible_label(&pause_btn, "Change pause for Focus Block");
+        assert_accessible_label(&pause_btn, "Change pause for Focus Block");
 
         // Transition back to unpaused -> accessible label syncs back.
-        store.set_status(Ok(make_status(3, vec![block])), false);
+        ctx.store.show(3, [block]);
         assert_eq!(pause_btn.label().as_deref(), Some("Pause schedule"));
-        crate::util::tests::assert_accessible_label(&pause_btn, "Pause schedule for Focus Block");
+        assert_accessible_label(&pause_btn, "Pause schedule for Focus Block");
 
         // Verify SpinButton ValueText, DescribedBy format hint, and focus-out invalid text handling.
-        let mut spins = Vec::new();
-        let mut format_hint = None;
-        let mut form_error_box = None;
-        walk_widgets(&range_builder, &mut |w| {
-            if let Some(spin) = w.downcast_ref::<gtk::SpinButton>() {
-                spins.push(spin.clone());
-            }
-            if let Some(lbl) = w.downcast_ref::<gtk::Label>()
-                && lbl.label().contains("24-hour times")
-            {
-                format_hint = Some(lbl.clone());
-            }
-            if form_error_box.is_none() && w.has_css_class("form-error") {
-                form_error_box = Some(w.clone());
-            }
-        });
+        let spins = range_builder.all::<gtk::SpinButton>();
         assert_eq!(spins.len(), 2);
         let start_spin = &spins[0];
         let end_spin = &spins[1];
-        let format_hint = format_hint.expect("visible 24-hour time hint label");
+        let format_hint = range_builder.get(|l: &gtk::Label| l.label().contains("24-hour times"));
         assert!(format_hint.get_visible());
 
         crate::util::tests::assert_accessible_value_text(start_spin, "09:00");
@@ -1028,9 +866,8 @@ fn editor_schedule_spinbutton_a11y_and_pause_label() {
             ));
         }
 
-        let err_box = form_error_box.expect("inline schedule FormError");
-        let add_range_btn =
-            find_button_with_label(&range_builder, "Add range").expect("Add range button");
+        let err_box = range_builder.get(|w: &gtk::Widget| w.has_css_class("form-error"));
+        let add_range_btn = range_builder.button("Add range");
 
         // Invalid text + focus-out update() + Add range -> preserves text and reports error.
         start_spin.set_text("9am");
@@ -1057,33 +894,16 @@ fn editor_schedule_spinbutton_a11y_and_pause_label() {
 #[test]
 fn editor_password_error_order_and_hardcore_save_confirmation() {
     run_on_gtk_thread(|| {
-        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        let ctx = test_ctx([]);
         crate::editor::open(&ctx, None);
-        let page = ctx.blocks_nav.visible_page().expect("editor page");
+        let page = ctx.page();
 
         // Locate lock_group (PreferencesGroup with title "Lock").
-        let mut lock_group = None;
-        walk_widgets(page.upcast_ref(), &mut |w| {
-            if lock_group.is_none()
-                && let Some(g) = w.downcast_ref::<adw::PreferencesGroup>()
-                && g.title() == "Lock"
-            {
-                lock_group = Some(g.clone());
-            }
-        });
-        let lock_group = lock_group.expect("Lock preferences group");
+        let lock_group = page.get(|g: &adw::PreferencesGroup| g.title() == "Lock");
 
         // Locate the internal GtkListBox of lock_group and verify direct row order:
         // PasswordEntryRow -> form-error-row -> "Protect settings until".
-        let mut listbox = None;
-        walk_widgets(lock_group.upcast_ref(), &mut |w| {
-            if listbox.is_none()
-                && let Some(lb) = w.downcast_ref::<gtk::ListBox>()
-            {
-                listbox = Some(lb.clone());
-            }
-        });
-        let listbox = listbox.expect("Lock preferences group ListBox");
+        let listbox = lock_group.get(|_: &gtk::ListBox| true);
 
         let mut order: Vec<&'static str> = Vec::new();
         let mut lock_row = None;
@@ -1130,13 +950,9 @@ fn editor_password_error_order_and_hardcore_save_confirmation() {
         );
 
         // Clicking Create with Hardcore newly selected opens the Hardcore confirmation dialog.
-        let create_btn =
-            find_button_with_label(page.upcast_ref(), "Create").expect("Create button");
+        let create_btn = page.button("Create");
         create_btn.emit_clicked();
-        let dialog = ctx
-            .window
-            .visible_dialog()
-            .expect("Create with Hardcore should open confirm_hardcore dialog");
+        let dialog = ctx.dialog();
         let alert = dialog
             .downcast::<adw::AlertDialog>()
             .expect("confirm_hardcore should be an AlertDialog");
@@ -1149,22 +965,10 @@ fn editor_password_error_order_and_hardcore_save_confirmation() {
 fn unlock_random_challenge_is_selectable() {
     run_on_gtk_thread(|| {
         let locked = make_block("blk-rand", "Deep Focus", true, true);
-        let (_app, _store, ctx) = build_test_ctx(vec![locked.clone()]);
+        let ctx = test_ctx([locked.clone()]);
         crate::dialogs::unlock(&ctx, &locked);
-        let dialog = ctx
-            .window
-            .visible_dialog()
-            .expect("unlock_random should present a dialog");
-        let mut shown = None;
-        walk_widgets(dialog.upcast_ref(), &mut |w| {
-            if shown.is_none()
-                && let Some(lbl) = w.downcast_ref::<gtk::Label>()
-                && lbl.has_css_class("challenge")
-            {
-                shown = Some(lbl.clone());
-            }
-        });
-        let shown = shown.expect("challenge label in unlock_random dialog");
+        let dialog = ctx.dialog();
+        let shown = dialog.get(|lbl: &gtk::Label| lbl.has_css_class("challenge"));
         assert!(
             shown.is_selectable(),
             "unlock_random challenge label must be selectable for caret navigation"
@@ -1175,8 +979,6 @@ fn unlock_random_challenge_is_selectable() {
 
 #[test]
 fn debug_shot_retries_until_dimensions_node_and_renderer_are_ready() {
-    use std::time::Duration;
-
     let before_deadline = Duration::from_millis(2500);
 
     // 0x0 allocation retries before deadline.
@@ -1230,8 +1032,6 @@ fn debug_shot_retries_until_dimensions_node_and_renderer_are_ready() {
 
 #[test]
 fn debug_shot_captures_when_ready_and_times_out_at_deadline() {
-    use std::time::Duration;
-
     let ready = DebugShotProbe {
         width: 1000,
         height: 760,
@@ -1270,8 +1070,6 @@ fn debug_shot_captures_when_ready_and_times_out_at_deadline() {
 
 #[test]
 fn debug_shot_plan_parses_batch_pages_and_preserves_single_page_mode() {
-    use std::path::PathBuf;
-
     assert_eq!(
         parse_debug_pages(" focus , blocks, , settings "),
         ["focus", "blocks", "settings"]
@@ -1315,59 +1113,25 @@ fn debug_shot_plan_parses_batch_pages_and_preserves_single_page_mode() {
     assert_eq!(empty_pages, single);
 }
 
-fn find_search_entry(root: &gtk::Widget, control_name: &str) -> Option<gtk::SearchEntry> {
-    let target = format!("dw-ctrl:{control_name}");
-    let mut found = None;
-    walk_widgets(root, &mut |w| {
-        if found.is_none()
-            && w.widget_name().as_str() == target
-            && let Some(entry) = w.downcast_ref::<gtk::SearchEntry>()
-        {
-            found = Some(entry.clone());
-        }
-    });
-    found
-}
-
-fn find_remove_button(row: &gtk::ListBoxRow) -> Option<gtk::Button> {
-    let mut found = None;
-    walk_widgets(row.upcast_ref(), &mut |w| {
-        if found.is_none()
-            && w.widget_name().as_str() == "dw-ctrl:remove"
-            && let Some(btn) = w.downcast_ref::<gtk::Button>()
-        {
-            found = Some(btn.clone());
-        }
-    });
-    found
-}
-
-fn find_preferences_group_by_prefix(
-    root: &gtk::Widget,
-    prefix: &str,
-) -> Option<adw::PreferencesGroup> {
-    let mut found = None;
-    walk_widgets(root, &mut |w| {
-        if found.is_none()
-            && let Some(group) = w.downcast_ref::<adw::PreferencesGroup>()
-            && group.title().as_str().starts_with(prefix)
-        {
-            found = Some(group.clone());
-        }
-    });
-    found
-}
-
 fn list_row_keys_in_group(group: &adw::PreferencesGroup) -> Vec<String> {
-    let mut keys = Vec::new();
-    walk_widgets(group.upcast_ref(), &mut |w| {
-        if let Some(row) = w.downcast_ref::<gtk::ListBoxRow>()
-            && let Some(key) = row_key(row)
-        {
-            keys.push(key);
-        }
-    });
-    keys
+    let rows = group.all::<gtk::ListBoxRow>();
+    rows.iter().filter_map(row_key).collect()
+}
+
+fn open_choose_apps(ctx: &Ctx) -> adw::Dialog {
+    let choose = |b: &gtk::Button| {
+        b.child()
+            .and_downcast::<adw::ButtonContent>()
+            .is_some_and(|c| c.label() == "Choose apps")
+    };
+    let page = ctx.page();
+    page.group("Applications").get(choose).emit_clicked();
+    ctx.dialog()
+}
+
+fn app_check(dialog: &adw::Dialog, app_name: &str) -> gtk::CheckButton {
+    let row: adw::ActionRow = dialog.titled(app_name);
+    row.activatable_widget().and_downcast().unwrap()
 }
 
 fn set_search_query(entry: &gtk::SearchEntry, query: &str) {
@@ -1388,13 +1152,12 @@ fn website_list_search_pagination_empty_state_and_clean_dirty_guard() {
                 }
             })
             .collect();
-        let (_app, _store, ctx) = build_test_ctx(vec![block.clone()]);
+        let ctx = test_ctx([block.clone()]);
 
         crate::editor::open(&ctx, Some(&block));
-        let page = ctx.blocks_nav.visible_page().expect("editor page");
-        let sites_group =
-            find_preferences_group_by_prefix(page.upcast_ref(), "Websites").expect("sites group");
-        let search = find_search_entry(page.upcast_ref(), "sites-search").expect("sites search");
+        let page = ctx.page();
+        let sites_group = page.group("Websites");
+        let search = page.control::<gtk::SearchEntry>("sites-search");
 
         assert!(search.property::<bool>("visible"));
         assert!(search.is_sensitive());
@@ -1408,7 +1171,8 @@ fn website_list_search_pagination_empty_state_and_clean_dirty_guard() {
         assert_eq!(initial_keys[100], "__more__");
         assert_eq!(initial_keys[101], "__clear__");
 
-        let more_row = find_row_by_key(sites_group.upcast_ref(), "__more__")
+        let more_row = sites_group
+            .find_row("__more__")
             .and_then(|r| r.downcast::<adw::ButtonRow>().ok())
             .expect("interactive Show more ButtonRow");
         assert_eq!(more_row.title().as_str(), "Show 100 more (150 remaining)");
@@ -1417,7 +1181,8 @@ fn website_list_search_pagination_empty_state_and_clean_dirty_guard() {
         more_row.emit_by_name::<()>("activated", &[]);
         let page2_keys = list_row_keys_in_group(&sites_group);
         assert_eq!(page2_keys.len(), 202);
-        let more_row2 = find_row_by_key(sites_group.upcast_ref(), "__more__")
+        let more_row2 = sites_group
+            .find_row("__more__")
             .and_then(|r| r.downcast::<adw::ButtonRow>().ok())
             .expect("second Show more ButtonRow");
         assert_eq!(more_row2.title().as_str(), "Show 50 more (50 remaining)");
@@ -1426,7 +1191,7 @@ fn website_list_search_pagination_empty_state_and_clean_dirty_guard() {
         more_row2.emit_by_name::<()>("activated", &[]);
         let page3_keys = list_row_keys_in_group(&sites_group);
         assert_eq!(page3_keys.len(), 251);
-        assert!(find_row_by_key(sites_group.upcast_ref(), "__more__").is_none());
+        assert!(sites_group.find_row("__more__").is_none());
         assert!(page3_keys.contains(&"target-old.example.org".to_string()));
 
         // Typing into search does NOT mark the editor dirty.
@@ -1442,20 +1207,19 @@ fn website_list_search_pagination_empty_state_and_clean_dirty_guard() {
         // Searching for a non-existent domain shows the empty-state row.
         set_search_query(&search, "does-not-exist");
         assert_eq!(sites_group.title().as_str(), "Websites (0 of 250)");
-        assert!(find_row_by_key(sites_group.upcast_ref(), "__empty__").is_some());
+        assert!(sites_group.find_row("__empty__").is_some());
         assert!(!ctx.has_unsaved_editor_changes());
 
         // Search back to target-old and remove only that domain; active filter stays intact.
         set_search_query(&search, "target-old");
-        let target_row =
-            find_row_by_key(sites_group.upcast_ref(), "target-old.example.org").expect("row");
-        let rm = find_remove_button(&target_row).expect("remove button");
+        let target_row = sites_group.row("target-old.example.org");
+        let rm = target_row.control::<gtk::Button>("remove");
         assert!(rm.is_sensitive());
         rm.emit_clicked();
 
         assert_eq!(search.text().as_str(), "target-old");
         assert_eq!(sites_group.title().as_str(), "Websites (0 of 249)");
-        assert!(find_row_by_key(sites_group.upcast_ref(), "__empty__").is_some());
+        assert!(sites_group.find_row("__empty__").is_some());
         assert!(ctx.has_unsaved_editor_changes());
 
         // Clearing search resets pagination back to 100 rows.
@@ -1491,49 +1255,35 @@ fn locked_block_mode_search_enforces_tighten_only_for_sites_and_exceptions() {
                 }
             })
             .collect();
-        let (_app, _store, ctx) = build_test_ctx(vec![block.clone()]);
+        let ctx = test_ctx([block.clone()]);
 
         crate::editor::open(&ctx, Some(&block));
-        let page = ctx.blocks_nav.visible_page().expect("editor page");
-        let sites_group =
-            find_preferences_group_by_prefix(page.upcast_ref(), "Websites").expect("sites group");
-        let exc_group = find_preferences_group_by_prefix(page.upcast_ref(), "Website exceptions")
-            .expect("exceptions group");
-        let sites_search =
-            find_search_entry(page.upcast_ref(), "sites-search").expect("sites search");
-        let exc_search =
-            find_search_entry(page.upcast_ref(), "exceptions-search").expect("exceptions search");
+        let page = ctx.page();
+        let sites_group = page.group("Websites");
+        let exc_group = page.group("Website exceptions");
+        let sites_search = page.control::<gtk::SearchEntry>("sites-search");
+        let exc_search = page.control::<gtk::SearchEntry>("exceptions-search");
 
         assert!(sites_search.is_sensitive());
         assert!(exc_search.is_sensitive());
 
         // Original blocked website beyond row 100 is searchable, but Remove is disabled.
         set_search_query(&sites_search, "original-old");
-        let orig_row = find_row_by_key(sites_group.upcast_ref(), "original-old.example.com")
-            .expect("original old site");
-        let orig_rm = find_remove_button(&orig_row).expect("remove button");
+        let orig_row = sites_group.row("original-old.example.com");
+        let orig_rm = orig_row.control::<gtk::Button>("remove");
         assert!(
             !orig_rm.is_sensitive(),
             "locked blocked website must keep Remove disabled"
         );
 
         // Add a new unsaved website while locked; searching finds it with Remove enabled.
-        let mut add_site_row = None;
-        walk_widgets(sites_group.upcast_ref(), &mut |w| {
-            if add_site_row.is_none()
-                && let Some(entry) = w.downcast_ref::<adw::EntryRow>()
-            {
-                add_site_row = Some(entry.clone());
-            }
-        });
-        let add_site = add_site_row.expect("add_site EntryRow");
+        let add_site = sites_group.get(|_: &adw::EntryRow| true);
         add_site.set_text("unsaved-new.example.net");
         add_site.emit_by_name::<()>("apply", &[]);
 
         set_search_query(&sites_search, "unsaved-new");
-        let new_row = find_row_by_key(sites_group.upcast_ref(), "unsaved-new.example.net")
-            .expect("newly added site");
-        let new_rm = find_remove_button(&new_row).expect("remove button");
+        let new_row = sites_group.row("unsaved-new.example.net");
+        let new_rm = new_row.control::<gtk::Button>("remove");
         assert!(
             new_rm.is_sensitive(),
             "unsaved website added while locked must be removable"
@@ -1544,26 +1294,26 @@ fn locked_block_mode_search_enforces_tighten_only_for_sites_and_exceptions() {
         // Older website exception beyond row 100 is searchable and removable while locked.
         set_search_query(&exc_search, "old-exception");
         assert_eq!(exc_group.title().as_str(), "Website exceptions (1 of 130)");
-        let exc_row = find_row_by_key(exc_group.upcast_ref(), "old-exception.example.org")
-            .expect("old exception row");
-        let exc_rm = find_remove_button(&exc_row).expect("exception remove button");
+        let exc_row = exc_group.row("old-exception.example.org");
+        let exc_rm = exc_row.control::<gtk::Button>("remove");
         assert!(
             exc_rm.is_sensitive(),
             "website exceptions must stay removable while locked"
         );
         exc_rm.emit_clicked();
         assert_eq!(exc_group.title().as_str(), "Website exceptions (0 of 129)");
-        assert!(find_row_by_key(exc_group.upcast_ref(), "__empty__").is_some());
+        assert!(exc_group.find_row("__empty__").is_some());
 
         // Pagination on exceptions works too.
         set_search_query(&exc_search, "");
         assert_eq!(exc_group.title().as_str(), "Website exceptions (129)");
-        let exc_more = find_row_by_key(exc_group.upcast_ref(), "__more__")
+        let exc_more = exc_group
+            .find_row("__more__")
             .and_then(|r| r.downcast::<adw::ButtonRow>().ok())
             .expect("exceptions Show more row");
         assert_eq!(exc_more.title().as_str(), "Show 29 more (29 remaining)");
         exc_more.emit_by_name::<()>("activated", &[]);
-        assert!(find_row_by_key(exc_group.upcast_ref(), "__more__").is_none());
+        assert!(exc_group.find_row("__more__").is_none());
 
         assert!(ctx.blocks_nav.pop());
     });
@@ -1584,27 +1334,26 @@ fn locked_allow_mode_search_removes_older_allowed_website() {
                 }
             })
             .collect();
-        let (_app, _store, ctx) = build_test_ctx(vec![block.clone()]);
+        let ctx = test_ctx([block.clone()]);
 
         crate::editor::open(&ctx, Some(&block));
-        let page = ctx.blocks_nav.visible_page().expect("editor page");
-        let sites_group = find_preferences_group_by_prefix(page.upcast_ref(), "Allowed websites")
-            .expect("allowed websites group");
-        let search = find_search_entry(page.upcast_ref(), "sites-search").expect("sites search");
+        let page = ctx.page();
+        let sites_group = page.group("Allowed websites");
+        let search = page.control::<gtk::SearchEntry>("sites-search");
 
         assert!(search.is_sensitive());
         set_search_query(&search, "docs.rs");
         assert_eq!(sites_group.title().as_str(), "Allowed websites (1 of 125)");
 
-        let docs_row = find_row_by_key(sites_group.upcast_ref(), "docs.rs").expect("docs.rs row");
-        let rm = find_remove_button(&docs_row).expect("remove button");
+        let docs_row = sites_group.row("docs.rs");
+        let rm = docs_row.control::<gtk::Button>("remove");
         assert!(
             rm.is_sensitive(),
             "allowed websites must be removable in locked Allow mode"
         );
         rm.emit_clicked();
         assert_eq!(sites_group.title().as_str(), "Allowed websites (0 of 124)");
-        assert!(find_row_by_key(sites_group.upcast_ref(), "__empty__").is_some());
+        assert!(sites_group.find_row("__empty__").is_some());
 
         assert!(ctx.blocks_nav.pop());
     });
@@ -1618,133 +1367,44 @@ fn editor_duplicates_locked_block_into_unlocked_draft() {
         locked.protected = true;
         locked.config.protect_until = deepwork_core::now() + 86_400.0;
 
-        let (_app, _store, ctx) = build_test_ctx(vec![locked.clone()]);
+        let ctx = test_ctx([locked.clone()]);
 
         // Inside the locked block's editor, Duplicate Block is sensitive while Delete Block is not.
         crate::editor::open(&ctx, Some(&locked));
-        let edit_page = ctx.blocks_nav.visible_page().expect("edit page pushed");
-        let mut dup_row: Option<adw::ButtonRow> = None;
-        let mut del_row: Option<adw::ButtonRow> = None;
-        walk_widgets(edit_page.upcast_ref(), &mut |w| {
-            if let Some(btn_row) = w.downcast_ref::<adw::ButtonRow>() {
-                if btn_row.title() == "Duplicate Block" {
-                    dup_row = Some(btn_row.clone());
-                } else if btn_row.title() == "Delete Block" {
-                    del_row = Some(btn_row.clone());
-                }
-            }
-        });
-        let dup_row = dup_row.expect("Duplicate Block button row exists");
-        let del_row = del_row.expect("Delete Block button row exists");
+        let edit_page = ctx.page();
+        let dup_row = edit_page.titled::<adw::ButtonRow>("Duplicate Block");
+        let del_row = edit_page.titled::<adw::ButtonRow>("Delete Block");
         assert!(dup_row.is_sensitive());
         assert!(!del_row.is_sensitive());
 
         // Activating Duplicate Block replaces the locked editor with an unlocked new-block draft.
         dup_row.activate();
-        let dup_page = ctx
-            .blocks_nav
-            .visible_page()
-            .expect("duplicate editor page replaced edit page");
+        let dup_page = ctx.page();
         assert_eq!(dup_page.title(), "New block");
-        assert!(find_button_with_label(dup_page.upcast_ref(), "Create").is_some());
-        let mut name_text = None;
-        let mut banner_revealed = None;
-        walk_widgets(dup_page.upcast_ref(), &mut |w| {
-            if name_text.is_none()
-                && let Some(entry) = w.downcast_ref::<adw::EntryRow>()
-                && entry.title() == "Name"
-            {
-                name_text = Some(entry.text().to_string());
-            }
-            if banner_revealed.is_none()
-                && let Some(banner) = w.downcast_ref::<gtk::Revealer>()
-                && banner.has_css_class("locked-banner")
-            {
-                banner_revealed = Some(banner.reveals_child());
-            }
-        });
-        assert_eq!(name_text.as_deref(), Some("Work (Copy)"));
-        assert_eq!(banner_revealed, Some(false));
+        assert!(dup_page.find_button("Create").is_some());
+        let name: adw::EntryRow = dup_page.titled("Name");
+        assert_eq!(name.text(), "Work (Copy)");
+        let banner = dup_page.get(|r: &gtk::Revealer| r.has_css_class("locked-banner"));
+        assert!(!banner.reveals_child());
         ctx.blocks_nav.pop();
     });
-}
-
-fn find_switch_row_by_title(root: &gtk::Widget, title: &str) -> Option<adw::SwitchRow> {
-    let mut found = None;
-    walk_widgets(root, &mut |w| {
-        if found.is_none()
-            && let Some(row) = w.downcast_ref::<adw::SwitchRow>()
-            && row.title() == title
-        {
-            found = Some(row.clone());
-        }
-    });
-    found
-}
-
-fn find_entry_row_by_title(root: &gtk::Widget, title: &str) -> Option<adw::EntryRow> {
-    let mut found = None;
-    walk_widgets(root, &mut |w| {
-        if found.is_none()
-            && let Some(row) = w.downcast_ref::<adw::EntryRow>()
-            && row.title() == title
-        {
-            found = Some(row.clone());
-        }
-    });
-    found
-}
-
-fn find_preferences_group_by_title_prefix(
-    root: &gtk::Widget,
-    prefix: &str,
-) -> Option<adw::PreferencesGroup> {
-    let mut found = None;
-    walk_widgets(root, &mut |w| {
-        if found.is_none()
-            && let Some(group) = w.downcast_ref::<adw::PreferencesGroup>()
-            && group.title().starts_with(prefix)
-        {
-            found = Some(group.clone());
-        }
-    });
-    found
-}
-
-fn find_remove_button_in_row(row: &gtk::ListBoxRow) -> Option<gtk::Button> {
-    let mut found = None;
-    walk_widgets(row.upcast_ref(), &mut |w| {
-        if found.is_none()
-            && let Some(btn) = w.downcast_ref::<gtk::Button>()
-            && btn.icon_name().as_deref() == Some("user-trash-symbolic")
-        {
-            found = Some(btn.clone());
-        }
-    });
-    found
 }
 
 #[test]
 fn editor_mode_switches_stash_pending_inputs_and_clear_errors() {
     run_on_gtk_thread(|| {
-        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        let ctx = test_ctx([]);
         ctx.go("focus");
         crate::editor::open(&ctx, None);
 
-        let page = ctx.blocks_nav.visible_page().expect("editor page pushed");
-        let root = page.upcast_ref::<gtk::Widget>();
+        let root = &ctx.page();
 
-        let site_switch = find_switch_row_by_title(root, "Block all websites except these")
-            .expect("website allow-only switch exists");
-        let add_site = find_entry_row_by_title(
-            root,
+        let site_switch = root.titled::<adw::SwitchRow>("Block all websites except these");
+        let add_site = root.titled::<adw::EntryRow>(
             "Add website or URL path, e.g. reddit.com or youtube.com/shorts",
-        )
-        .expect("add_site entry exists");
-        let app_switch = find_switch_row_by_title(root, "Block all apps except these")
-            .expect("app allow-only switch exists");
-        let add_app = find_entry_row_by_title(root, "Add by process name, e.g. steam")
-            .expect("add_app entry exists");
+        );
+        let app_switch = root.titled::<adw::SwitchRow>("Block all apps except these");
+        let add_app = root.titled::<adw::EntryRow>("Add by process name, e.g. steam");
 
         // Trigger a website validation error, then switch to Allow mode:
         // error clears immediately and pending text is stashed for Block mode.
@@ -1788,7 +1448,7 @@ fn editor_mode_switches_stash_pending_inputs_and_clear_errors() {
         // Applying a valid app commits it cleanly without a re-entrant RefCell borrow panic.
         add_app.emit_by_name::<()>("apply", &[]);
         assert_eq!(add_app.text(), "");
-        assert!(find_row_by_key(root, "steam").is_some());
+        assert!(root.find_row("steam").is_some());
 
         ctx.blocks_nav.pop();
     });
@@ -1800,13 +1460,11 @@ fn editor_exceptions_group_gates_on_website_lists_mode_and_saved_exceptions() {
         let is_group_visible = |g: &adw::PreferencesGroup| g.property::<bool>("visible");
 
         // 1. New manual-only block hides Website exceptions.
-        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        let ctx = test_ctx([]);
         ctx.go("focus");
         crate::editor::open(&ctx, None);
-        let page = ctx.blocks_nav.visible_page().expect("editor page pushed");
-        let exceptions_group =
-            find_preferences_group_by_title_prefix(page.upcast_ref(), "Website exceptions")
-                .expect("exceptions_group exists");
+        let page = ctx.page();
+        let exceptions_group = page.group("Website exceptions");
         assert!(!is_group_visible(&exceptions_group));
         ctx.blocks_nav.pop();
 
@@ -1814,10 +1472,8 @@ fn editor_exceptions_group_gates_on_website_lists_mode_and_saved_exceptions() {
         let mut app_list_block = make_block("blk-browsers", "Offline", false, false);
         app_list_block.config.lists = vec!["browsers".into()];
         crate::editor::open(&ctx, Some(&app_list_block));
-        let page = ctx.blocks_nav.visible_page().expect("editor page pushed");
-        let exceptions_group =
-            find_preferences_group_by_title_prefix(page.upcast_ref(), "Website exceptions")
-                .expect("exceptions_group exists");
+        let page = ctx.page();
+        let exceptions_group = page.group("Website exceptions");
         assert!(!is_group_visible(&exceptions_group));
         ctx.blocks_nav.pop();
 
@@ -1826,15 +1482,11 @@ fn editor_exceptions_group_gates_on_website_lists_mode_and_saved_exceptions() {
         let mut social_block = make_block("blk-social", "Social", false, false);
         social_block.config.lists = vec!["social".into()];
         crate::editor::open(&ctx, Some(&social_block));
-        let page = ctx.blocks_nav.visible_page().expect("editor page pushed");
-        let root = page.upcast_ref::<gtk::Widget>();
-        let exceptions_group = find_preferences_group_by_title_prefix(root, "Website exceptions")
-            .expect("exceptions_group exists");
+        let root = &ctx.page();
+        let exceptions_group = root.group("Website exceptions");
         let add_exception =
-            find_entry_row_by_title(root, "Add exception or path, e.g. youtube.com/@mitocw")
-                .expect("add_exception entry exists");
-        let site_switch = find_switch_row_by_title(root, "Block all websites except these")
-            .expect("website allow-only switch exists");
+            root.titled::<adw::EntryRow>("Add exception or path, e.g. youtube.com/@mitocw");
+        let site_switch = root.titled::<adw::SwitchRow>("Block all websites except these");
         assert!(is_group_visible(&exceptions_group));
 
         site_switch.set_active(true);
@@ -1844,10 +1496,8 @@ fn editor_exceptions_group_gates_on_website_lists_mode_and_saved_exceptions() {
         assert!(is_group_visible(&exceptions_group));
 
         add_exception.set_text("linkedin.com");
-        let list_row = find_row_by_key(root, "social").expect("social list row exists");
-        find_remove_button_in_row(&list_row)
-            .expect("remove button on social list row")
-            .emit_clicked();
+        let list_row = root.row("social");
+        list_row.control::<gtk::Button>("remove").emit_clicked();
         assert!(!is_group_visible(&exceptions_group));
         assert_eq!(add_exception.text(), "");
         ctx.blocks_nav.pop();
@@ -1858,42 +1508,23 @@ fn editor_exceptions_group_gates_on_website_lists_mode_and_saved_exceptions() {
         exc_block.config.lists = vec!["social".into()];
         exc_block.config.website_exceptions = vec!["linkedin.com".into()];
         crate::editor::open(&ctx, Some(&exc_block));
-        let page = ctx.blocks_nav.visible_page().expect("editor page pushed");
-        let root = page.upcast_ref::<gtk::Widget>();
-        let exceptions_group = find_preferences_group_by_title_prefix(root, "Website exceptions")
-            .expect("exceptions_group exists");
+        let root = &ctx.page();
+        let exceptions_group = root.group("Website exceptions");
         assert!(is_group_visible(&exceptions_group));
 
-        let list_row = find_row_by_key(root, "social").expect("social list row exists");
-        find_remove_button_in_row(&list_row)
-            .expect("remove button on social list row")
-            .emit_clicked();
+        let list_row = root.row("social");
+        list_row.control::<gtk::Button>("remove").emit_clicked();
         assert!(is_group_visible(&exceptions_group));
 
-        let exc_row = find_row_by_key(root, "linkedin.com").expect("exception row exists");
-        find_remove_button_in_row(&exc_row)
-            .expect("remove button on exception row")
-            .emit_clicked();
+        let exc_row = root.row("linkedin.com");
+        exc_row.control::<gtk::Button>("remove").emit_clicked();
         assert!(!is_group_visible(&exceptions_group));
         ctx.blocks_nav.pop();
     });
 }
 
-fn find_name_entry(root: &gtk::Widget) -> adw::EntryRow {
-    let mut found = None;
-    walk_widgets(root, &mut |w| {
-        if found.is_none()
-            && let Some(entry) = w.downcast_ref::<adw::EntryRow>()
-            && entry.title() == "Name"
-        {
-            found = Some(entry.clone());
-        }
-    });
-    found.expect("Name entry row in editor")
-}
-
 fn activate_row_in_page(page: &gtk::Widget, key: &str) {
-    let row = find_row_by_key(page, key).expect("block row in page");
+    let row = page.row(key);
     let list = row
         .parent()
         .and_then(|p| p.downcast::<gtk::ListBox>().ok())
@@ -1902,24 +1533,21 @@ fn activate_row_in_page(page: &gtk::Widget, key: &str) {
 }
 
 fn respond_discard_dialog(ctx: &Ctx, response: &str) {
-    let dialog = ctx
-        .window
-        .visible_dialog()
-        .expect("discard confirmation dialog should be visible");
+    let dialog = ctx.dialog();
     let alert = dialog
         .downcast::<adw::AlertDialog>()
         .expect("discard dialog should be an AlertDialog");
     assert_eq!(alert.heading().as_deref(), Some("Discard unsaved changes?"));
     alert.force_close();
     alert.emit_by_name::<()>("response", &[&response]);
-    crate::util::tests::pump_events();
+    pump_events();
 }
 
 #[test]
 fn single_editor_ctrl_n_reuses_clean_new_and_replaces_clean_existing() {
     run_on_gtk_thread(|| {
         let block = make_block("blk-1", "Social", false, false);
-        let (_app, _store, ctx) = build_test_ctx(vec![block.clone()]);
+        let ctx = test_ctx([block.clone()]);
 
         assert_eq!(ctx.current_page(), "focus");
         assert_eq!(ctx.blocks_nav.navigation_stack().n_items(), 1);
@@ -1941,10 +1569,7 @@ fn single_editor_ctrl_n_reuses_clean_new_and_replaces_clean_existing() {
         assert_eq!(ctx.current_page(), "focus");
         assert_eq!(ctx.blocks_nav.navigation_stack().n_items(), 2);
         assert_eq!(ctx.active_editor_target(), Some(EditorTarget::New));
-        let new_page = ctx
-            .blocks_nav
-            .visible_page()
-            .expect("new-block editor page");
+        let new_page = ctx.page();
         assert_eq!(new_page.title(), "New block");
 
         // Pressing Ctrl+N again while the clean new-block editor is active reuses it.
@@ -1965,12 +1590,12 @@ fn single_editor_ctrl_n_reuses_clean_new_and_replaces_clean_existing() {
 fn single_editor_ctrl_n_guards_dirty_editor() {
     run_on_gtk_thread(|| {
         let block = make_block("blk-1", "Social", false, false);
-        let (_app, _store, ctx) = build_test_ctx(vec![block.clone()]);
+        let ctx = test_ctx([block.clone()]);
 
         assert_eq!(ctx.current_page(), "focus");
         crate::editor::open(&ctx, Some(&block));
-        let orig_page = ctx.blocks_nav.visible_page().expect("editor page");
-        let name = find_name_entry(orig_page.upcast_ref());
+        let orig_page = ctx.page();
+        let name = orig_page.titled::<adw::EntryRow>("Name");
         name.set_text("Social Edited");
         assert!(ctx.has_unsaved_editor_changes());
 
@@ -1992,10 +1617,7 @@ fn single_editor_ctrl_n_guards_dirty_editor() {
         assert_eq!(ctx.blocks_nav.navigation_stack().n_items(), 2);
         assert_eq!(ctx.active_editor_target(), Some(EditorTarget::New));
         assert!(!ctx.has_unsaved_editor_changes());
-        let new_page = ctx
-            .blocks_nav
-            .visible_page()
-            .expect("replacement new-block page");
+        let new_page = ctx.page();
         assert_eq!(new_page.title(), "New block");
 
         // Closing the replacement editor returns to the Focus list.
@@ -2011,16 +1633,15 @@ fn single_editor_same_block_reuses_dirty_draft_and_different_block_guards() {
     run_on_gtk_thread(|| {
         let b1 = make_block("blk-1", "Work", true, false);
         let b2 = make_block("blk-2", "Social", false, false);
-        let (_app, _store, ctx) = build_test_ctx(vec![b1.clone(), b2.clone()]);
-        let focus_page =
-            find_stack_page(ctx.window.upcast_ref(), "focus").expect("focus page in stack");
+        let ctx = test_ctx([b1.clone(), b2.clone()]);
+        let focus_page = ctx.window.stack_page("focus");
 
         // Open blk-1 from Focus and make it dirty.
         activate_row_in_page(&focus_page, "blk-1");
         assert_eq!(ctx.current_page(), "focus");
         assert_eq!(ctx.blocks_nav.navigation_stack().n_items(), 2);
-        let b1_page = ctx.blocks_nav.visible_page().expect("blk-1 editor page");
-        let name = find_name_entry(b1_page.upcast_ref());
+        let b1_page = ctx.page();
+        let name = b1_page.titled::<adw::EntryRow>("Name");
         name.set_text("Work Draft");
         assert!(ctx.has_unsaved_editor_changes());
 
@@ -2060,7 +1681,7 @@ fn single_editor_same_block_reuses_dirty_draft_and_different_block_guards() {
             ctx.active_editor_target(),
             Some(EditorTarget::Block("blk-2".into()))
         );
-        let b2_page = ctx.blocks_nav.visible_page().expect("blk-2 editor page");
+        let b2_page = ctx.page();
         assert_eq!(b2_page.title(), "Social");
         assert!(!ctx.has_unsaved_editor_changes());
 
@@ -2086,7 +1707,7 @@ fn single_editor_same_block_reuses_dirty_draft_and_different_block_guards() {
 #[test]
 fn choose_app_shows_empty_placeholder_syncs_tabs_and_respects_locks() {
     run_on_gtk_thread(|| {
-        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        let ctx = test_ctx([]);
         let make_app = |name: &str, rule: &str| crate::apps::AppEntry {
             name: name.into(),
             icon: crate::apps::LazyIcon::none(),
@@ -2128,34 +1749,12 @@ fn choose_app_shows_empty_placeholder_syncs_tabs_and_respects_locks() {
             },
         );
 
-        let mut search: Option<gtk::SearchEntry> = None;
-        let mut stack: Option<adw::ViewStack> = None;
-        walk_widgets(dialog.upcast_ref(), &mut |w| {
-            if search.is_none()
-                && let Some(s) = w.downcast_ref::<gtk::SearchEntry>()
-            {
-                search = Some(s.clone());
-            }
-            if stack.is_none()
-                && let Some(st) = w.downcast_ref::<adw::ViewStack>()
-            {
-                stack = Some(st.clone());
-            }
-        });
-        let search = search.expect("search entry in choose_app");
-        let stack = stack.expect("view stack in choose_app");
+        let search = dialog.get(|_: &gtk::SearchEntry| true);
+        let stack = dialog.get(|_: &adw::ViewStack| true);
 
         let find_tab_list = |tab: &str| -> gtk::ListBox {
             let page = stack.child_by_name(tab).expect("tab page");
-            let mut found = None;
-            walk_widgets(page.upcast_ref(), &mut |w| {
-                if found.is_none()
-                    && let Some(lb) = w.downcast_ref::<gtk::ListBox>()
-                {
-                    found = Some(lb.clone());
-                }
-            });
-            found.expect("listbox in tab")
+            page.find(|_: &gtk::ListBox| true).expect("listbox in tab")
         };
 
         let find_row_check =
@@ -2312,16 +1911,9 @@ fn state_recovery_banner_shows_announces_and_dismisses() {
         store.set_status(Ok(initial), false);
         let ctx = build(&app, store.clone(), Rc::new(Cell::new(false)));
 
-        let mut banner_widget: Option<adw::Banner> = None;
-        walk_widgets(ctx.window.upcast_ref(), &mut |w| {
-            if banner_widget.is_none()
-                && let Some(b) = w.downcast_ref::<adw::Banner>()
-                && b.widget_name() == "state-recovery-banner"
-            {
-                banner_widget = Some(b.clone());
-            }
-        });
-        let banner = banner_widget.expect("state-recovery-banner exists");
+        let banner = ctx
+            .window
+            .get(|b: &adw::Banner| b.widget_name() == "state-recovery-banner");
         assert!(banner.is_revealed());
         assert!(banner.title().contains("restored the previous backup"));
         assert!(
@@ -2359,8 +1951,6 @@ fn state_recovery_banner_shows_announces_and_dismisses() {
 
 #[test]
 fn browser_policy_banner_prioritizes_warnings_and_hides_when_clean() {
-    use deepwork_core::protocol::BrowserPolicyStatus;
-
     assert_eq!(browser_policy_banner(&BrowserPolicyStatus::default()), None);
 
     // All warnings active -> policy error takes highest priority.
@@ -2410,26 +2000,17 @@ fn browser_policy_banner_prioritizes_warnings_and_hides_when_clean() {
 
 #[test]
 fn browser_policy_banner_shows_announces_opens_settings_and_hides_when_resolved() {
-    use deepwork_core::protocol::BrowserPolicyStatus;
-
     run_on_gtk_thread(|| {
-        let (_app, store, ctx) = build_test_ctx(vec![]);
-        let mut banner_widget: Option<adw::Banner> = None;
-        walk_widgets(ctx.window.upcast_ref(), &mut |w| {
-            if banner_widget.is_none()
-                && let Some(b) = w.downcast_ref::<adw::Banner>()
-                && b.widget_name() == "browser-policy-banner"
-            {
-                banner_widget = Some(b.clone());
-            }
-        });
-        let banner = banner_widget.expect("browser-policy-banner exists");
+        let ctx = test_ctx([]);
+        let banner = ctx
+            .window
+            .get(|b: &adw::Banner| b.widget_name() == "browser-policy-banner");
         assert!(!banner.is_revealed());
 
         // Activate restart_required warning while on Focus page.
         let mut warned = make_status(2, vec![]);
         warned.browser_policies = make!(BrowserPolicyStatus, firefox_restart_required: true);
-        store.set_status(Ok(warned.clone()), false);
+        ctx.store.set_status(Ok(warned.clone()), false);
         assert!(banner.is_revealed());
         assert!(banner.title().contains("Restart Firefox"));
         assert_eq!(banner.button_label().as_deref(), Some("Open Settings"));
@@ -2452,7 +2033,7 @@ fn browser_policy_banner_shows_announces_opens_settings_and_hides_when_resolved(
         assert_eq!(ctx.current_page(), "settings");
 
         // Resolving all warnings hides the banner automatically.
-        store.set_status(Ok(make_status(3, vec![])), false);
+        ctx.store.show(3, []);
         assert!(!banner.is_revealed());
     });
 }
@@ -2471,39 +2052,18 @@ fn focus_search_filters_idle_blocks_shows_empty_state_and_preserves_query_on_pol
         let mut games = make_block("b3", "Games", false, true);
         games.config.apps = vec!["steam".into()];
 
-        store.set_status(
-            Ok(make_status(
-                1,
-                vec![video.clone(), social.clone(), games.clone()],
-            )),
-            false,
-        );
+        store.show(1, [video.clone(), social.clone(), games.clone()]);
         let ctx = build(&app, store.clone(), Rc::new(Cell::new(false)));
 
-        let focus_page = find_stack_page(ctx.window.upcast_ref(), "focus").expect("focus page");
+        let focus_page = ctx.window.stack_page("focus");
 
         // Start session button is visible with 3 idle blocks.
-        let start_session_btn =
-            find_button_with_label(&focus_page, "Start session").expect("Start session button");
+        let start_session_btn = focus_page.button("Start session");
         assert!(start_session_btn.get_visible());
 
         // Find SearchBar and SearchEntry.
-        let mut search_bar: Option<gtk::SearchBar> = None;
-        let mut search_entry: Option<gtk::SearchEntry> = None;
-        walk_widgets(&focus_page, &mut |w| {
-            if search_bar.is_none()
-                && let Some(bar) = w.downcast_ref::<gtk::SearchBar>()
-            {
-                search_bar = Some(bar.clone());
-            }
-            if search_entry.is_none()
-                && let Some(entry) = w.downcast_ref::<gtk::SearchEntry>()
-            {
-                search_entry = Some(entry.clone());
-            }
-        });
-        let search_bar = search_bar.expect("search bar");
-        let search_entry = search_entry.expect("search entry");
+        let search_bar = focus_page.get(|_: &gtk::SearchBar| true);
+        let search_entry = focus_page.get(|_: &gtk::SearchEntry| true);
 
         // Activating win.focus-search opens the search bar.
         assert!(!search_bar.is_search_mode());
@@ -2512,52 +2072,44 @@ fn focus_search_filters_idle_blocks_shows_empty_state_and_preserves_query_on_pol
 
         // Typing "video" filters others_list to only Video Sites.
         search_entry.set_text("video");
-        assert!(find_row_by_key(&focus_page, "b1").is_some());
-        assert!(find_row_by_key(&focus_page, "b2").is_none());
-        assert!(find_row_by_key(&focus_page, "b3").is_none());
+        assert!(focus_page.find_row("b1").is_some());
+        assert!(focus_page.find_row("b2").is_none());
+        assert!(focus_page.find_row("b3").is_none());
 
         // Background status poll with unchanged config preserves active search text and filter.
-        store.set_status(
-            Ok(make_status(
-                1,
-                vec![video.clone(), social.clone(), games.clone()],
-            )),
-            false,
-        );
+        store.show(1, [video.clone(), social.clone(), games.clone()]);
         assert_eq!(search_entry.text().as_str(), "video");
-        assert!(find_row_by_key(&focus_page, "b1").is_some());
-        assert!(find_row_by_key(&focus_page, "b2").is_none());
+        assert!(focus_page.find_row("b1").is_some());
+        assert!(focus_page.find_row("b2").is_none());
 
         // Typing a non-matching query shows Clear search button and does not show onboarding create_btn.
         search_entry.set_text("zzzz-no-match");
-        assert!(find_row_by_key(&focus_page, "b1").is_none());
-        let clear_btn =
-            find_button_with_label(&focus_page, "Clear search").expect("Clear search button");
+        assert!(focus_page.find_row("b1").is_none());
+        let clear_btn = focus_page.button("Clear search");
         assert!(clear_btn.get_visible());
-        let create_btn =
-            find_button_with_label(&focus_page, "Create Your First Block").expect("create_btn");
+        let create_btn = focus_page.button("Create Your First Block");
         assert!(!create_btn.get_visible());
 
         // Clicking Clear search clears text, closes search bar, and restores all 3 idle blocks.
         clear_btn.emit_clicked();
         assert_eq!(search_entry.text().as_str(), "");
         assert!(!search_bar.is_search_mode());
-        assert!(find_row_by_key(&focus_page, "b1").is_some());
-        assert!(find_row_by_key(&focus_page, "b2").is_some());
-        assert!(find_row_by_key(&focus_page, "b3").is_some());
+        assert!(focus_page.find_row("b1").is_some());
+        assert!(focus_page.find_row("b2").is_some());
+        assert!(focus_page.find_row("b3").is_some());
 
         // Escape (stop-search) while searching clears query and closes search bar.
         WidgetExt::activate_action(&ctx.window, "win.focus-search", None).unwrap();
         search_entry.set_text("steam");
-        assert!(find_row_by_key(&focus_page, "b3").is_some());
-        assert!(find_row_by_key(&focus_page, "b1").is_none());
+        assert!(focus_page.find_row("b3").is_some());
+        assert!(focus_page.find_row("b1").is_none());
         search_entry.emit_by_name::<()>("stop-search", &[]);
         assert_eq!(search_entry.text().as_str(), "");
         assert!(!search_bar.is_search_mode());
-        assert!(find_row_by_key(&focus_page, "b1").is_some());
+        assert!(focus_page.find_row("b1").is_some());
 
         // With only 1 idle block, Start session button is hidden.
-        store.set_status(Ok(make_status(2, vec![video])), false);
+        store.show(2, [video]);
         assert!(!start_session_btn.get_visible());
     });
 }
@@ -2576,55 +2128,24 @@ fn focus_search_filters_running_and_idle_blocks_and_stays_available_when_all_run
         let mut idle_video = make_block("i1", "Video Evening", false, false);
         idle_video.config.websites = vec!["twitch.tv".into()];
 
-        store.set_status(
-            Ok(make_status(
-                1,
-                vec![
-                    running_video.clone(),
-                    running_news.clone(),
-                    idle_video.clone(),
-                ],
-            )),
-            false,
+        store.show(
+            1,
+            [
+                running_video.clone(),
+                running_news.clone(),
+                idle_video.clone(),
+            ],
         );
         let ctx = build(&app, store.clone(), Rc::new(Cell::new(false)));
-        let focus_page = find_stack_page(ctx.window.upcast_ref(), "focus").expect("focus page");
+        let focus_page = ctx.window.stack_page("focus");
 
-        let mut search_bar: Option<gtk::SearchBar> = None;
-        let mut search_entry: Option<gtk::SearchEntry> = None;
-        let mut search_btn: Option<gtk::ToggleButton> = None;
-        let mut running_group: Option<adw::PreferencesGroup> = None;
-        let mut others_group: Option<adw::PreferencesGroup> = None;
-        walk_widgets(&focus_page, &mut |w| {
-            if search_bar.is_none()
-                && let Some(bar) = w.downcast_ref::<gtk::SearchBar>()
-            {
-                search_bar = Some(bar.clone());
-            }
-            if search_entry.is_none()
-                && let Some(entry) = w.downcast_ref::<gtk::SearchEntry>()
-            {
-                search_entry = Some(entry.clone());
-            }
-            if search_btn.is_none()
-                && let Some(btn) = w.downcast_ref::<gtk::ToggleButton>()
-                && btn.icon_name().as_deref() == Some("system-search-symbolic")
-            {
-                search_btn = Some(btn.clone());
-            }
-            if let Some(group) = w.downcast_ref::<adw::PreferencesGroup>() {
-                match group.title().as_str() {
-                    "Running now" => running_group = Some(group.clone()),
-                    "Your blocks" => others_group = Some(group.clone()),
-                    _ => {}
-                }
-            }
+        let search_bar = focus_page.get(|_: &gtk::SearchBar| true);
+        let search_entry = focus_page.get(|_: &gtk::SearchEntry| true);
+        let search_btn = focus_page.get(|b: &gtk::ToggleButton| {
+            b.icon_name().as_deref() == Some("system-search-symbolic")
         });
-        let search_bar = search_bar.expect("search bar");
-        let search_entry = search_entry.expect("search entry");
-        let search_btn = search_btn.expect("search btn");
-        let running_group = running_group.expect("Running now group");
-        let others_group = others_group.expect("Your blocks group");
+        let running_group = focus_page.group("Running now");
+        let others_group = focus_page.group("Your blocks");
 
         // Search filters both Running now and Your blocks live.
         WidgetExt::activate_action(&ctx.window, "win.focus-search", None).unwrap();
@@ -2632,65 +2153,41 @@ fn focus_search_filters_running_and_idle_blocks_and_stays_available_when_all_run
         search_entry.set_text("video");
         assert!(running_group.get_visible());
         assert!(others_group.get_visible());
-        assert!(find_row_by_key(&focus_page, "r1").is_some());
-        assert!(find_row_by_key(&focus_page, "r2").is_none());
-        assert!(find_row_by_key(&focus_page, "i1").is_some());
+        assert!(focus_page.find_row("r1").is_some());
+        assert!(focus_page.find_row("r2").is_none());
+        assert!(focus_page.find_row("i1").is_some());
 
         // Live countdown subtitles continue updating for visible running blocks.
-        let before_sub = {
-            let row = find_row_by_key(&focus_page, "r1").expect("r1 row");
-            let mut sub = String::new();
-            walk_widgets(row.upcast_ref(), &mut |w| {
-                if let Some(lbl) = w.downcast_ref::<gtk::Label>()
-                    && lbl.has_css_class("subtitle")
-                {
-                    sub = lbl.label().to_string();
-                }
-            });
-            sub
+        let subtitle = || {
+            let labels = focus_page.row("r1").all::<gtk::Label>();
+            labels
+                .iter()
+                .rfind(|l| l.has_css_class("subtitle"))
+                .unwrap()
+                .label()
         };
+        let before_sub = subtitle();
         let mut updated_video = running_video.clone();
         updated_video.window_end = Some(deepwork_core::now() + 7200.0);
-        store.set_status(
-            Ok(make_status(
-                1,
-                vec![
-                    updated_video.clone(),
-                    running_news.clone(),
-                    idle_video.clone(),
-                ],
-            )),
-            false,
+        store.show(
+            1,
+            [
+                updated_video.clone(),
+                running_news.clone(),
+                idle_video.clone(),
+            ],
         );
-        let after_sub = {
-            let row = find_row_by_key(&focus_page, "r1").expect("r1 row");
-            let mut sub = String::new();
-            walk_widgets(row.upcast_ref(), &mut |w| {
-                if let Some(lbl) = w.downcast_ref::<gtk::Label>()
-                    && lbl.has_css_class("subtitle")
-                {
-                    sub = lbl.label().to_string();
-                }
-            });
-            sub
-        };
+        let after_sub = subtitle();
         assert_ne!(before_sub, after_sub);
 
         // Unmatched query hides both groups and shows a single "No blocks match" empty state.
         search_entry.set_text("unmatched-xyz");
         assert!(!running_group.get_visible());
         assert!(!others_group.get_visible());
-        let mut has_no_blocks_match = false;
-        walk_widgets(&focus_page, &mut |w| {
-            if let Some(lbl) = w.downcast_ref::<gtk::Label>()
-                && lbl.label().contains("No blocks match “unmatched-xyz”")
-            {
-                has_no_blocks_match = true;
-            }
-        });
+        let has_no_blocks_match = focus_page
+            .has(|lbl: &gtk::Label| lbl.label().contains("No blocks match “unmatched-xyz”"));
         assert!(has_no_blocks_match);
-        let clear_btn =
-            find_button_with_label(&focus_page, "Clear search").expect("Clear search button");
+        let clear_btn = focus_page.button("Clear search");
         assert!(clear_btn.get_visible());
         clear_btn.emit_clicked();
         assert!(!search_bar.is_search_mode());
@@ -2698,14 +2195,14 @@ fn focus_search_filters_running_and_idle_blocks_and_stays_available_when_all_run
         assert!(others_group.get_visible());
 
         // When ALL blocks are running, search_btn stays visible and Ctrl+F opens search.
-        store.set_status(Ok(make_status(2, vec![updated_video, running_news])), false);
+        store.show(2, [updated_video, running_news]);
         assert!(search_btn.get_visible());
         assert!(!others_group.get_visible());
         WidgetExt::activate_action(&ctx.window, "win.focus-search", None).unwrap();
         assert!(search_bar.is_search_mode());
         search_entry.set_text("news");
-        assert!(find_row_by_key(&focus_page, "r1").is_none());
-        assert!(find_row_by_key(&focus_page, "r2").is_some());
+        assert!(focus_page.find_row("r1").is_none());
+        assert!(focus_page.find_row("r2").is_some());
     });
 }
 
@@ -2724,64 +2221,22 @@ fn start_session_select_all_scopes_to_visible_rows_and_reports_hidden_selections
         social.config.websites = vec!["reddit.com".into()];
         let blocks = vec![work, study, social];
 
-        store.set_status(Ok(make_status(1, blocks.clone())), false);
+        store.show(1, blocks.clone());
         let ctx = build(&app, store, Rc::new(Cell::new(false)));
 
         ctx.window.present();
-        let main_ctx = gtk::glib::MainContext::default();
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
 
         crate::dialogs::start_session(&ctx, &blocks);
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
 
-        let dialog = ctx
-            .window
-            .visible_dialog()
-            .expect("Start session dialog should be visible");
-        let dialog_widget = dialog.upcast_ref::<gtk::Widget>();
+        let dialog = ctx.dialog();
+        let filter_entry = dialog.get(|_: &gtk::SearchEntry| true);
+        let selection_label = dialog.get(|l: &gtk::Label| l.label().contains("of 3 selected"));
+        let select_all_btn = dialog.button("Select all");
+        let clear_btn = dialog.button("Clear");
 
-        let mut filter_entry: Option<gtk::SearchEntry> = None;
-        let mut selection_label: Option<gtk::Label> = None;
-        let mut checks: Vec<(String, gtk::CheckButton)> = Vec::new();
-        walk_widgets(dialog_widget, &mut |w| {
-            if filter_entry.is_none()
-                && let Some(entry) = w.downcast_ref::<gtk::SearchEntry>()
-            {
-                filter_entry = Some(entry.clone());
-            }
-            if selection_label.is_none()
-                && let Some(lbl) = w.downcast_ref::<gtk::Label>()
-                && lbl.label().contains("of 3 selected")
-            {
-                selection_label = Some(lbl.clone());
-            }
-            if let Some(row) = w.downcast_ref::<gtk::ListBoxRow>()
-                && let Some(key) = row_key(row)
-            {
-                walk_widgets(row.upcast_ref(), &mut |rw| {
-                    if let Some(cb) = rw.downcast_ref::<gtk::CheckButton>() {
-                        checks.push((key.clone(), cb.clone()));
-                    }
-                });
-            }
-        });
-        let filter_entry = filter_entry.expect("filter entry");
-        let selection_label = selection_label.expect("selection label");
-        let select_all_btn =
-            find_button_with_label(dialog_widget, "Select all").expect("Select all button");
-        let clear_btn = find_button_with_label(dialog_widget, "Clear").expect("Clear button");
-
-        let is_checked = |id: &str| {
-            checks
-                .iter()
-                .find(|(k, _)| k == id)
-                .map(|(_, c)| c.is_active())
-                .unwrap()
-        };
+        let is_checked = |id: &str| dialog.row(id).get(|_: &gtk::CheckButton| true).is_active();
 
         assert_eq!(selection_label.label().as_str(), "0 of 3 selected");
         assert!(select_all_btn.is_sensitive());
@@ -2821,26 +2276,17 @@ fn start_session_select_all_scopes_to_visible_rows_and_reports_hidden_selections
 
         dialog.close();
         ctx.window.close();
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
     });
 }
 
 #[test]
 fn toast_and_toast_error_emit_single_announcements_with_expected_priority() {
     run_on_gtk_thread(|| {
-        let app = test_app();
-        let store = Store::offline();
-        store.set_ui_visible(true);
-        store.set_status(Ok(make_status(1, vec![])), false);
-        let ctx = build(&app, store, Rc::new(Cell::new(false)));
+        let ctx = test_ctx([]);
 
         ctx.window.present();
-        let main_ctx = gtk::glib::MainContext::default();
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
 
         let medium = crate::announce::capture_announcements(|| {
             ctx.toast("Exported 1 block to backup.json");
@@ -2860,26 +2306,18 @@ fn toast_and_toast_error_emit_single_announcements_with_expected_priority() {
         assert_eq!(high[0].priority, gtk::AccessibleAnnouncementPriority::High);
 
         ctx.window.close();
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
     });
 }
 
 #[test]
 fn choose_app_toggle_error_displays_inline_banner_and_announces_high() {
     run_on_gtk_thread(|| {
-        let app = test_app();
-        let store = Store::offline();
-        store.set_ui_visible(true);
-        store.set_status(Ok(make_status(1, vec![])), false);
-        let ctx = build(&app, store, Rc::new(Cell::new(false)));
+        let ctx = test_ctx([]);
 
         ctx.window.present();
         let main_ctx = gtk::glib::MainContext::default();
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
 
         let entry = crate::apps::AppEntry {
             name: "Steam".into(),
@@ -2904,23 +2342,8 @@ fn choose_app_toggle_error_displays_inline_banner_and_announces_high() {
         }
         assert!(dialog.is_mapped(), "apps dialog should be mapped");
 
-        let mut check: Option<gtk::CheckButton> = None;
-        let mut form_error: Option<gtk::Box> = None;
-        walk_widgets(dialog.upcast_ref(), &mut |w| {
-            if check.is_none()
-                && let Some(c) = w.downcast_ref::<gtk::CheckButton>()
-            {
-                check = Some(c.clone());
-            }
-            if form_error.is_none()
-                && w.has_css_class("form-error")
-                && let Some(b) = w.downcast_ref::<gtk::Box>()
-            {
-                form_error = Some(b.clone());
-            }
-        });
-        let check = check.expect("app row check button");
-        let form_error = form_error.expect("inline form-error banner inside apps dialog");
+        let check = dialog.get(|_: &gtk::CheckButton| true);
+        let form_error = dialog.get(|b: &gtk::Box| b.has_css_class("form-error"));
         assert!(!check.is_active());
         assert!(!form_error.is_visible());
 
@@ -2944,27 +2367,20 @@ fn choose_app_toggle_error_displays_inline_banner_and_announces_high() {
 
         dialog.close();
         ctx.window.close();
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
     });
 }
 
 fn pump_until(mut cond: impl FnMut() -> bool, timeout: std::time::Duration) -> bool {
-    let main_ctx = gtk::glib::MainContext::default();
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
         if cond() {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    while main_ctx.pending() {
-        main_ctx.iteration(false);
-    }
+    pump_events();
     cond()
 }
 
@@ -2979,18 +2395,9 @@ fn make_locked_block(id: &str, name: &str, lock: LockKind, active: bool) -> Bloc
 
 #[cfg(unix)]
 fn submit_password_unlock(dialog: &adw::Dialog, button_label: &str) {
-    let mut pw: Option<adw::PasswordEntryRow> = None;
-    walk_widgets(dialog.upcast_ref(), &mut |w| {
-        if pw.is_none()
-            && let Some(entry) = w.downcast_ref::<adw::PasswordEntryRow>()
-        {
-            pw = Some(entry.clone());
-        }
-    });
-    let pw = pw.expect("password entry in unlock dialog");
+    let pw = dialog.get(|_: &adw::PasswordEntryRow| true);
     pw.set_text("secret");
-    let go =
-        find_button_with_label(dialog.upcast_ref(), button_label).expect("unlock submit button");
+    let go = dialog.button(button_label);
     go.emit_clicked();
 }
 
@@ -2998,7 +2405,6 @@ fn submit_password_unlock(dialog: &adw::Dialog, button_label: &str) {
 #[test]
 fn standalone_unlock_emits_non_blocking_toast_without_alert_dialog() {
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     use deepwork_core::protocol::{Request, Response, UnlockScope};
 
@@ -3025,7 +2431,7 @@ fn standalone_unlock_emits_non_blocking_toast_without_alert_dialog() {
         let app = test_app();
         let store = Rc::new(Store::with_client(daemon.client()));
         store.set_ui_visible(true);
-        store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+        store.show(1, [initial.clone()]);
         let ctx = build(&app, store, Rc::new(Cell::new(false)));
         ctx.window.present();
         assert!(pump_until(
@@ -3035,10 +2441,7 @@ fn standalone_unlock_emits_non_blocking_toast_without_alert_dialog() {
 
         let announced = crate::announce::capture_announcements(|| {
             crate::dialogs::unlock(&ctx, &initial);
-            let dialog = ctx
-                .window
-                .visible_dialog()
-                .expect("password unlock dialog should open");
+            let dialog = ctx.dialog();
             assert!(dialog.downcast_ref::<adw::AlertDialog>().is_none());
             submit_password_unlock(&dialog, "Unlock Session");
             assert!(
@@ -3074,7 +2477,6 @@ fn standalone_unlock_emits_non_blocking_toast_without_alert_dialog() {
 #[test]
 fn pause_schedule_unlock_opens_pause_dialog_for_password_and_cooldown() {
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     use deepwork_core::protocol::{Request, Response, UnlockScope};
 
@@ -3110,7 +2512,7 @@ fn pause_schedule_unlock_opens_pause_dialog_for_password_and_cooldown() {
             let app = test_app();
             let store = Rc::new(Store::with_client(daemon.client()));
             store.set_ui_visible(true);
-            store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+            store.show(1, [initial.clone()]);
             let ctx = build(&app, store, Rc::new(Cell::new(false)));
             ctx.window.present();
             assert!(pump_until(
@@ -3120,15 +2522,11 @@ fn pause_schedule_unlock_opens_pause_dialog_for_password_and_cooldown() {
 
             let announced = crate::announce::capture_announcements(|| {
                 crate::dialogs::pause_schedule(&ctx, &initial);
-                let unlock_dialog = ctx
-                    .window
-                    .visible_dialog()
-                    .expect("unlock dialog should open before pause_schedule");
+                let unlock_dialog = ctx.dialog();
                 if lock == LockKind::Password {
                     submit_password_unlock(&unlock_dialog, button_label);
                 } else {
-                    let btn = find_button_with_label(unlock_dialog.upcast_ref(), button_label)
-                        .expect("cooldown confirm button");
+                    let btn = unlock_dialog.button(button_label);
                     btn.emit_clicked();
                 }
                 assert!(
@@ -3143,10 +2541,7 @@ fn pause_schedule_unlock_opens_pause_dialog_for_password_and_cooldown() {
                 );
             });
 
-            let visible = ctx
-                .window
-                .visible_dialog()
-                .expect("Pause schedule dialog should remain visible");
+            let visible = ctx.dialog();
             assert!(
                 visible.downcast_ref::<adw::AlertDialog>().is_none(),
                 "no blocking AlertDialog should stack over Pause schedule for {lock:?}"
@@ -3174,7 +2569,6 @@ fn skip_next_schedule_unlock_avoids_alert_and_preserves_outcome_toast_order() {
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     };
-    use std::time::Duration;
 
     use deepwork_core::protocol::{ErrorCode, Request, Response, UnlockScope};
 
@@ -3210,7 +2604,7 @@ fn skip_next_schedule_unlock_avoids_alert_and_preserves_outcome_toast_order() {
             let app = test_app();
             let store = Rc::new(Store::with_client(daemon.client()));
             store.set_ui_visible(true);
-            store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+            store.show(1, [initial.clone()]);
             let ctx = build(&app, store, Rc::new(Cell::new(false)));
             ctx.window.present();
             assert!(pump_until(
@@ -3220,10 +2614,7 @@ fn skip_next_schedule_unlock_avoids_alert_and_preserves_outcome_toast_order() {
 
             let announced = crate::announce::capture_announcements(|| {
                 crate::dialogs::skip_next_schedule(&ctx, &initial);
-                let dialog = ctx
-                    .window
-                    .visible_dialog()
-                    .expect("unlock dialog should open before skip_next_schedule");
+                let dialog = ctx.dialog();
                 submit_password_unlock(&dialog, "Unlock Settings");
                 assert!(
                     pump_until(|| skipped.load(Ordering::SeqCst), Duration::from_secs(2)),
@@ -3284,7 +2675,7 @@ fn skip_next_schedule_unlock_avoids_alert_and_preserves_outcome_toast_order() {
             let app = test_app();
             let store = Rc::new(Store::with_client(daemon.client()));
             store.set_ui_visible(true);
-            store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+            store.show(1, [initial.clone()]);
             let ctx = build(&app, store, Rc::new(Cell::new(false)));
             ctx.window.present();
             assert!(pump_until(
@@ -3293,10 +2684,7 @@ fn skip_next_schedule_unlock_avoids_alert_and_preserves_outcome_toast_order() {
             ));
 
             crate::dialogs::skip_next_schedule(&ctx, &initial);
-            let unlock_dialog = ctx
-                .window
-                .visible_dialog()
-                .expect("unlock dialog should open");
+            let unlock_dialog = ctx.dialog();
             submit_password_unlock(&unlock_dialog, "Unlock Settings");
             assert!(
                 pump_until(
@@ -3308,7 +2696,7 @@ fn skip_next_schedule_unlock_avoids_alert_and_preserves_outcome_toast_order() {
                 ),
                 "confirm_action_with_cooldown should open after unlock"
             );
-            let visible = ctx.window.visible_dialog().unwrap();
+            let visible = ctx.dialog();
             assert!(visible.downcast_ref::<adw::AlertDialog>().is_none());
             assert_eq!(visible.title(), "Skip next window");
 
@@ -3323,7 +2711,6 @@ fn skip_next_schedule_unlock_avoids_alert_and_preserves_outcome_toast_order() {
 #[test]
 fn locked_banner_unlock_reopens_editor_with_preserved_draft_and_no_alert() {
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     use deepwork_core::protocol::{Request, Response, UnlockScope};
 
@@ -3350,7 +2737,7 @@ fn locked_banner_unlock_reopens_editor_with_preserved_draft_and_no_alert() {
         let app = test_app();
         let store = Rc::new(Store::with_client(daemon.client()));
         store.set_ui_visible(true);
-        store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+        store.show(1, [initial.clone()]);
         let ctx = build(&app, store, Rc::new(Cell::new(false)));
         ctx.window.present();
         assert!(pump_until(
@@ -3359,33 +2746,17 @@ fn locked_banner_unlock_reopens_editor_with_preserved_draft_and_no_alert() {
         ));
 
         crate::editor::open(&ctx, Some(&initial));
-        let editor_page = ctx
-            .blocks_nav
-            .visible_page()
-            .expect("editor page should be visible");
-        let name_entry = find_name_entry(editor_page.upcast_ref());
+        let editor_page = ctx.page();
+        let name_entry = editor_page.titled::<adw::EntryRow>("Name");
         name_entry.set_text("Deep Focus Draft");
 
-        let mut locked_banner: Option<gtk::Revealer> = None;
-        walk_widgets(editor_page.upcast_ref(), &mut |w| {
-            if locked_banner.is_none()
-                && let Some(r) = w.downcast_ref::<gtk::Revealer>()
-                && r.has_css_class("locked-banner")
-            {
-                locked_banner = Some(r.clone());
-            }
-        });
-        let locked_banner = locked_banner.expect("locked banner revealer");
+        let locked_banner = editor_page.get(|r: &gtk::Revealer| r.has_css_class("locked-banner"));
         assert!(locked_banner.reveals_child());
-        let unlock_btn = find_button_with_label(locked_banner.upcast_ref(), "Unlock…")
-            .expect("locked banner Unlock… button");
+        let unlock_btn = locked_banner.button("Unlock…");
 
         let announced = crate::announce::capture_announcements(|| {
             unlock_btn.emit_clicked();
-            let dialog = ctx
-                .window
-                .visible_dialog()
-                .expect("password unlock dialog should open from banner");
+            let dialog = ctx.dialog();
             submit_password_unlock(&dialog, "Unlock Settings");
             assert!(
                 pump_until(
@@ -3397,22 +2768,12 @@ fn locked_banner_unlock_reopens_editor_with_preserved_draft_and_no_alert() {
         });
 
         assert!(ctx.window.visible_dialog().is_none());
-        let reopened_page = ctx
-            .blocks_nav
-            .visible_page()
-            .expect("reopened editor page should be visible");
-        let reopened_name = find_name_entry(reopened_page.upcast_ref());
+        let reopened_page = ctx.page();
+        let reopened_name = reopened_page.titled::<adw::EntryRow>("Name");
         assert_eq!(reopened_name.text().as_str(), "Deep Focus Draft");
 
-        let mut reopened_banner_revealed = false;
-        walk_widgets(reopened_page.upcast_ref(), &mut |w| {
-            if let Some(r) = w.downcast_ref::<gtk::Revealer>()
-                && r.has_css_class("locked-banner")
-                && r.reveals_child()
-            {
-                reopened_banner_revealed = true;
-            }
-        });
+        let reopened_banner_revealed = reopened_page
+            .has(|r: &gtk::Revealer| r.has_css_class("locked-banner") && r.reveals_child());
         assert!(
             !reopened_banner_revealed,
             "reopened editor should be unlocked"
@@ -3432,8 +2793,6 @@ fn locked_banner_unlock_reopens_editor_with_preserved_draft_and_no_alert() {
 
 #[test]
 fn non_unlockable_locks_keep_blocking_explain_alert_dialog() {
-    use deepwork_core::protocol::UnlockScope;
-
     run_on_gtk_thread(|| {
         let now = deepwork_core::now();
         let cases = [
@@ -3449,17 +2808,14 @@ fn non_unlockable_locks_keep_blocking_explain_alert_dialog() {
             if protected {
                 b.config.protect_until = now + 3600.0;
             }
-            let (_app, _store, ctx) = build_test_ctx(vec![b.clone()]);
+            let ctx = test_ctx([b.clone()]);
             let scope = if protected {
                 UnlockScope::Settings
             } else {
                 UnlockScope::Session
             };
             crate::dialogs::unlock_then(&ctx, &b, scope, Rc::new(|| {}));
-            let dialog = ctx
-                .window
-                .visible_dialog()
-                .expect("non-unlockable lock should present explain AlertDialog");
+            let dialog = ctx.dialog();
             let alert = dialog
                 .downcast::<adw::AlertDialog>()
                 .expect("non-unlockable lock dialog should remain an AlertDialog");
@@ -3474,7 +2830,7 @@ fn non_unlockable_locks_keep_blocking_explain_alert_dialog() {
 #[ignore = "benchmark"]
 fn bench_app_chooser_and_rule_sync() {
     run_on_gtk_thread(|| {
-        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        let ctx = test_ctx([]);
         let make_entry = |i: usize| crate::apps::AppEntry {
             name: format!("App {i:03}"),
             icon: crate::apps::LazyIcon::from_bgra(32, 32, vec![128u8; 32 * 32 * 4]),
@@ -3514,24 +2870,10 @@ fn bench_app_chooser_and_rule_sync() {
         let open_elapsed = t_open.elapsed();
 
         // Collect first 50 checkboxes in the Installed tab.
-        let mut stack: Option<adw::ViewStack> = None;
-        walk_widgets(dialog.upcast_ref(), &mut |w| {
-            if stack.is_none()
-                && let Some(st) = w.downcast_ref::<adw::ViewStack>()
-            {
-                stack = Some(st.clone());
-            }
-        });
-        let stack = stack.expect("view stack");
+        let stack = dialog.get(|_: &adw::ViewStack| true);
         let installed_page = stack.child_by_name("installed").expect("installed page");
-        let mut checks = Vec::new();
-        walk_widgets(installed_page.upcast_ref(), &mut |w| {
-            if checks.len() < 50
-                && let Some(c) = w.downcast_ref::<gtk::CheckButton>()
-            {
-                checks.push(c.clone());
-            }
-        });
+        let mut checks = installed_page.all::<gtk::CheckButton>();
+        checks.truncate(50);
         assert_eq!(checks.len(), 50);
 
         // 2. Benchmark 50 checkbox toggles.
@@ -3559,10 +2901,7 @@ fn bench_app_chooser_and_rule_sync() {
             .collect();
         let t_render = std::time::Instant::now();
         let _ = tx.send_blocking(snapshot);
-        let main_ctx = gtk::glib::MainContext::default();
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
         let render_elapsed = t_render.elapsed();
         ctx.blocks_nav.pop();
 
@@ -3576,12 +2915,10 @@ fn bench_app_chooser_and_rule_sync() {
 #[test]
 fn choose_app_paginates_500_entries_defers_icons_and_preserves_sync() {
     run_on_gtk_thread(|| {
-        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        let ctx = test_ctx([]);
         ctx.window.present();
         let main_ctx = gtk::glib::MainContext::default();
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
 
         let make_entry = |i: usize| crate::apps::AppEntry {
             name: format!("App {i:03}"),
@@ -3628,39 +2965,13 @@ fn choose_app_paginates_500_entries_defers_icons_and_preserves_sync() {
         }
         assert!(dialog.is_mapped(), "choose_app dialog should map");
 
-        let mut search: Option<gtk::SearchEntry> = None;
-        let mut stack: Option<adw::ViewStack> = None;
-        walk_widgets(dialog.upcast_ref(), &mut |w| {
-            if search.is_none()
-                && let Some(s) = w.downcast_ref::<gtk::SearchEntry>()
-            {
-                search = Some(s.clone());
-            }
-            if stack.is_none()
-                && let Some(st) = w.downcast_ref::<adw::ViewStack>()
-            {
-                stack = Some(st.clone());
-            }
-        });
-        let search = search.expect("search entry");
-        let stack = stack.expect("view stack");
+        let search = dialog.get(|_: &gtk::SearchEntry| true);
+        let stack = dialog.get(|_: &adw::ViewStack| true);
 
         let find_tab_list = |tab: &str| -> (gtk::ScrolledWindow, gtk::ListBox) {
             let page = stack.child_by_name(tab).expect("tab page");
-            let mut sw = None;
-            let mut lb = None;
-            walk_widgets(page.upcast_ref(), &mut |w| {
-                if sw.is_none()
-                    && let Some(s) = w.downcast_ref::<gtk::ScrolledWindow>()
-                {
-                    sw = Some(s.clone());
-                }
-                if lb.is_none()
-                    && let Some(l) = w.downcast_ref::<gtk::ListBox>()
-                {
-                    lb = Some(l.clone());
-                }
-            });
+            let sw = page.find(|_: &gtk::ScrolledWindow| true);
+            let lb = page.find(|_: &gtk::ListBox| true);
             (sw.expect("scrolled window"), lb.expect("listbox"))
         };
 
@@ -3745,7 +3056,8 @@ fn choose_app_paginates_500_entries_defers_icons_and_preserves_sync() {
         assert!(!state.borrow().iter().any(|r| r == "multi-b"));
 
         // 4. Activating the Show more row appends page 2, and edge-reached appends page 3.
-        let more_row = find_row_by_key(installed_list.upcast_ref(), "__more__")
+        let more_row = installed_list
+            .find_row("__more__")
             .and_then(|r| r.downcast::<adw::ButtonRow>().ok())
             .expect("Show more row exists");
         more_row.emit_by_name::<()>("activated", &[]);
@@ -3770,9 +3082,7 @@ fn choose_app_paginates_500_entries_defers_icons_and_preserves_sync() {
 
         dialog.force_close();
         ctx.window.close();
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
     });
 }
 
@@ -3782,7 +3092,7 @@ fn editor_choose_app_updates_app_rows_incrementally() {
     run_on_gtk_thread(|| {
         let mut block = make_block("blk-inc-apps", "Incremental Apps", false, false);
         block.config.apps = vec!["existing-app".into()];
-        let (_app, _store, ctx) = build_test_ctx(vec![block.clone()]);
+        let ctx = test_ctx([block.clone()]);
         ctx.go("focus");
         let (tx, rx) = async_channel::bounded(1);
         crate::editor::open_with_pending_apps(&ctx, Some(&block), rx);
@@ -3804,48 +3114,16 @@ fn editor_choose_app_updates_app_rows_incrementally() {
             },
         ];
         let _ = tx.send_blocking(snapshot);
-        let main_ctx = gtk::glib::MainContext::default();
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
 
-        let page = ctx.blocks_nav.visible_page().expect("editor page");
-        let root = page.upcast_ref::<gtk::Widget>();
-        let apps_group = find_preferences_group_by_title_prefix(root, "Applications")
-            .expect("apps preferences group");
+        let root = &ctx.page();
+        let apps_group = root.group("Applications");
         assert_eq!(apps_group.title().as_str(), "Applications (1)");
         assert_eq!(list_row_keys_in_group(&apps_group), ["existing-app"]);
 
         // Open Choose apps from the editor header suffix button.
-        let mut choose_btn: Option<gtk::Button> = None;
-        walk_widgets(apps_group.upcast_ref(), &mut |w| {
-            if choose_btn.is_none()
-                && let Some(btn) = w.downcast_ref::<gtk::Button>()
-                && let Some(child) = btn.child()
-                && let Some(content) = child.downcast_ref::<adw::ButtonContent>()
-                && content.label().as_str() == "Choose apps"
-            {
-                choose_btn = Some(btn.clone());
-            }
-        });
-        choose_btn.expect("Choose apps button").emit_clicked();
-
-        let dialog = ctx
-            .window
-            .visible_dialog()
-            .expect("choose_app dialog presented");
-        let mut multi_check: Option<gtk::CheckButton> = None;
-        walk_widgets(dialog.upcast_ref(), &mut |w| {
-            if multi_check.is_none()
-                && let Some(action) = w.downcast_ref::<adw::ActionRow>()
-                && action.title().as_str() == "Multi Rule App"
-            {
-                multi_check = action
-                    .activatable_widget()
-                    .and_then(|aw| aw.downcast::<gtk::CheckButton>().ok());
-            }
-        });
-        let multi_check = multi_check.expect("Multi Rule App check button");
+        let dialog = open_choose_apps(&ctx);
+        let multi_check = app_check(&dialog, "Multi Rule App");
 
         // Checking prepends both rules in exact reverse-config order (rule-two on top, then rule-one).
         multi_check.set_active(true);
@@ -3870,81 +3148,18 @@ fn editor_choose_app_updates_app_rows_incrementally() {
 fn editor_choose_app_refreshes_usage_limit_controls_incrementally() {
     run_on_gtk_thread(|| {
         fn usage_limit_widgets(
-            root: &gtk::Widget,
+            root: &impl IsA<gtk::Widget>,
         ) -> (adw::SwitchRow, adw::SpinRow, adw::ComboRow, adw::ActionRow) {
-            let usage_group = find_preferences_group_by_title_prefix(root, "Usage limit")
-                .expect("Daily usage limit group");
-            let mut usage_switch = None;
-            let mut usage_minutes = None;
-            let mut usage_period = None;
-            let mut usage_notice = None;
-            walk_widgets(usage_group.upcast_ref(), &mut |w| {
-                if usage_switch.is_none()
-                    && let Some(sw) = w.downcast_ref::<adw::SwitchRow>()
-                    && sw.title() == "Block after a usage limit"
-                {
-                    usage_switch = Some(sw.clone());
-                } else if usage_minutes.is_none()
-                    && let Some(sp) = w.downcast_ref::<adw::SpinRow>()
-                    && sp.title() == "Allowed time (minutes)"
-                {
-                    usage_minutes = Some(sp.clone());
-                } else if usage_period.is_none()
-                    && let Some(cb) = w.downcast_ref::<adw::ComboRow>()
-                    && cb.title() == "Reset period"
-                {
-                    usage_period = Some(cb.clone());
-                } else if usage_notice.is_none()
-                    && let Some(row) = w.downcast_ref::<adw::ActionRow>()
-                    && !row.is::<adw::SwitchRow>()
-                    && !row.is::<adw::SpinRow>()
-                    && !row.is::<adw::ComboRow>()
-                {
-                    usage_notice = Some(row.clone());
-                }
-            });
+            let usage_group = root.group("Usage limit");
+            let notice = |r: &adw::ActionRow| {
+                !(r.is::<adw::SwitchRow>() || r.is::<adw::SpinRow>() || r.is::<adw::ComboRow>())
+            };
             (
-                usage_switch.expect("usage limit switch"),
-                usage_minutes.expect("allowed time spinner"),
-                usage_period.expect("Reset period selector"),
-                usage_notice.expect("usage notice row"),
+                usage_group.titled("Block after a usage limit"),
+                usage_group.titled("Allowed time (minutes)"),
+                usage_group.titled("Reset period"),
+                usage_group.get(notice),
             )
-        }
-
-        fn open_choose_apps_dialog(
-            ctx: &Rc<Ctx>,
-            apps_group: &adw::PreferencesGroup,
-        ) -> adw::Dialog {
-            let mut choose_btn: Option<gtk::Button> = None;
-            walk_widgets(apps_group.upcast_ref(), &mut |w| {
-                if choose_btn.is_none()
-                    && let Some(btn) = w.downcast_ref::<gtk::Button>()
-                    && let Some(child) = btn.child()
-                    && let Some(content) = child.downcast_ref::<adw::ButtonContent>()
-                    && content.label().as_str() == "Choose apps"
-                {
-                    choose_btn = Some(btn.clone());
-                }
-            });
-            choose_btn.expect("Choose apps button").emit_clicked();
-            ctx.window
-                .visible_dialog()
-                .expect("choose_app dialog presented")
-        }
-
-        fn find_app_check(dialog: &adw::Dialog, app_name: &str) -> gtk::CheckButton {
-            let mut check = None;
-            walk_widgets(dialog.upcast_ref(), &mut |w| {
-                if check.is_none()
-                    && let Some(action) = w.downcast_ref::<adw::ActionRow>()
-                    && action.title().as_str() == app_name
-                {
-                    check = action
-                        .activatable_widget()
-                        .and_then(|aw| aw.downcast::<gtk::CheckButton>().ok());
-                }
-            });
-            check.expect("app check button")
         }
 
         let is_visible = |w: &gtk::Widget| w.property::<bool>("visible");
@@ -3967,20 +3182,15 @@ fn editor_choose_app_refreshes_usage_limit_controls_incrementally() {
 
         // 1. New empty block: checking an app via Choose apps enables Daily usage limit
         //    and hides the empty-rules notice; unchecking the last app disables an active switch.
-        let (_app, store, ctx) = build_test_ctx(vec![]);
+        let ctx = test_ctx([]);
         ctx.go("focus");
         let (tx, rx) = async_channel::bounded(1);
         crate::editor::open_with_pending_apps(&ctx, None, rx);
         let _ = tx.send_blocking(snapshot.clone());
-        let main_ctx = gtk::glib::MainContext::default();
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
 
-        let page = ctx.blocks_nav.visible_page().expect("editor page");
-        let root = page.upcast_ref::<gtk::Widget>();
-        let apps_group = find_preferences_group_by_title_prefix(root, "Applications")
-            .expect("apps preferences group");
+        let root = &ctx.page();
+        let apps_group = root.group("Applications");
         let (usage_switch, usage_minutes, usage_period, usage_notice) = usage_limit_widgets(root);
 
         assert!(!usage_switch.is_sensitive());
@@ -3988,8 +3198,8 @@ fn editor_choose_app_refreshes_usage_limit_controls_incrementally() {
         assert!(is_visible(usage_notice.upcast_ref()));
         assert_eq!(usage_notice.title().as_str(), "Add a rule to track usage");
 
-        let dialog = open_choose_apps_dialog(&ctx, &apps_group);
-        let discord_check = find_app_check(&dialog, "Discord");
+        let dialog = open_choose_apps(&ctx);
+        let discord_check = app_check(&dialog, "Discord");
 
         discord_check.set_active(true);
         assert_eq!(list_row_keys_in_group(&apps_group), ["discord"]);
@@ -4020,28 +3230,21 @@ fn editor_choose_app_refreshes_usage_limit_controls_incrementally() {
         persisted.config.apps = vec!["discord".into()];
         persisted.config.usage_limit_enabled = true;
         persisted.config.usage_limit_minutes = 30;
-        store.set_status(Ok(make_status(2, vec![persisted.clone()])), false);
+        ctx.store.show(2, [persisted.clone()]);
 
         let (tx, rx) = async_channel::bounded(1);
         crate::editor::open_with_pending_apps(&ctx, Some(&persisted), rx);
         let _ = tx.send_blocking(snapshot.clone());
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
 
-        let page = ctx
-            .blocks_nav
-            .visible_page()
-            .expect("persisted editor page");
-        let root = page.upcast_ref::<gtk::Widget>();
-        let apps_group = find_preferences_group_by_title_prefix(root, "Applications")
-            .expect("apps preferences group");
+        let root = &ctx.page();
+        let apps_group = root.group("Applications");
         let (usage_switch, usage_minutes, _usage_period, usage_notice) = usage_limit_widgets(root);
         assert!(usage_switch.is_active());
         assert!(usage_switch.is_sensitive());
 
-        let dialog = open_choose_apps_dialog(&ctx, &apps_group);
-        let discord_check = find_app_check(&dialog, "Discord");
+        let dialog = open_choose_apps(&ctx);
+        let discord_check = app_check(&dialog, "Discord");
         discord_check.set_active(false);
         assert!(list_row_keys_in_group(&apps_group).is_empty());
         assert!(usage_switch.is_active());
@@ -4056,26 +3259,22 @@ fn editor_choose_app_refreshes_usage_limit_controls_incrementally() {
         // 3. Locked persisted block with an existing usage limit keeps the switch active
         //    and insensitive when another app is toggled via Choose apps.
         persisted.settings_locked = true;
-        store.set_status(Ok(make_status(3, vec![persisted.clone()])), false);
+        ctx.store.show(3, [persisted.clone()]);
 
         let (tx, rx) = async_channel::bounded(1);
         crate::editor::open_with_pending_apps(&ctx, Some(&persisted), rx);
         let _ = tx.send_blocking(snapshot);
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
 
-        let page = ctx.blocks_nav.visible_page().expect("locked editor page");
-        let root = page.upcast_ref::<gtk::Widget>();
-        let apps_group = find_preferences_group_by_title_prefix(root, "Applications")
-            .expect("apps preferences group");
+        let root = &ctx.page();
+        let apps_group = root.group("Applications");
         let (usage_switch, _usage_minutes, _usage_period, _usage_notice) =
             usage_limit_widgets(root);
         assert!(usage_switch.is_active());
         assert!(!usage_switch.is_sensitive());
 
-        let dialog = open_choose_apps_dialog(&ctx, &apps_group);
-        let steam_check = find_app_check(&dialog, "Steam");
+        let dialog = open_choose_apps(&ctx);
+        let steam_check = app_check(&dialog, "Steam");
         steam_check.set_active(true);
         assert_eq!(list_row_keys_in_group(&apps_group), ["steam", "discord"]);
         assert!(usage_switch.is_active());
@@ -4089,49 +3288,27 @@ fn editor_choose_app_refreshes_usage_limit_controls_incrementally() {
 #[test]
 fn stats_page_custom_date_range_error_uses_form_error_widget() {
     run_on_gtk_thread(|| {
-        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        let ctx = test_ctx([]);
         ctx.go("stats");
-        let stats_page = find_stack_page(ctx.window.upcast_ref(), "stats")
-            .expect("stats page should exist in stack");
+        let stats_page = ctx.window.stack_page("stats");
 
         // Find the Date range dropdown and switch to Custom range (index 5).
-        let mut dropdowns = Vec::new();
-        walk_widgets(&stats_page, &mut |w| {
-            if let Some(dd) = w.downcast_ref::<gtk::DropDown>() {
-                dropdowns.push(dd.clone());
-            }
-        });
-        let range_dd = dropdowns
-            .into_iter()
-            .find(|dd| dd.selected() == 1)
-            .expect("expected date-range dropdown defaulting to Last 14 days");
+        let range_dd = stats_page.get(|dd: &gtk::DropDown| dd.selected() == 1);
         range_dd.set_selected(5);
 
         // Locate start_entry (first gtk::Entry in custom date row) and Apply button.
-        let mut entries = Vec::new();
-        walk_widgets(&stats_page, &mut |w| {
-            if let Some(entry) = w.downcast_ref::<gtk::Entry>() {
-                entries.push(entry.clone());
-            }
-        });
+        let entries = stats_page.all::<gtk::Entry>();
         assert!(entries.len() >= 2, "expected start and end date entries");
         let start_entry = &entries[0];
-        let apply_btn =
-            find_button_with_label(&stats_page, "Apply").expect("expected Apply button");
+        let apply_btn = stats_page.button("Apply");
 
         // Enter an invalid date and click Apply.
         start_entry.set_text("not-a-date");
         apply_btn.emit_clicked();
 
         // FormError container (.form-error) should be visible and bound to start_entry.
-        let mut form_errors = Vec::new();
-        walk_widgets(&stats_page, &mut |w| {
-            if w.has_css_class("form-error") {
-                form_errors.push(w.clone());
-            }
-        });
         assert!(
-            form_errors.iter().any(|w| w.get_visible()),
+            stats_page.has(|w: &gtk::Widget| w.has_css_class("form-error") && w.get_visible()),
             "expected FormError (.form-error) container to be visible on invalid custom date"
         );
         assert!(
@@ -4155,7 +3332,7 @@ fn stats_page_custom_date_range_error_uses_form_error_widget() {
             "switching away from Custom range should clear FormError"
         );
         assert!(
-            form_errors.iter().all(|w| !w.get_visible()),
+            !stats_page.has(|w: &gtk::Widget| w.has_css_class("form-error") && w.get_visible()),
             "switching away from Custom range should hide FormError container"
         );
     });
@@ -4163,14 +3340,10 @@ fn stats_page_custom_date_range_error_uses_form_error_widget() {
 
 #[test]
 fn stats_page_stats_version_bump_updates_summary_tiles() {
-    use deepwork_core::model::today_key;
-    use deepwork_core::protocol::{DayStats, Stats};
-
     run_on_gtk_thread(|| {
-        let (_app, store, ctx) = build_test_ctx(vec![]);
+        let ctx = test_ctx([]);
         ctx.go("stats");
-        let stats_page = find_stack_page(ctx.window.upcast_ref(), "stats")
-            .expect("stats page should exist in stack");
+        let stats_page = ctx.window.stack_page("stats");
 
         let today = today_key(deepwork_core::now());
         let mut stats_v1 = Stats::new();
@@ -4181,20 +3354,11 @@ fn stats_page_stats_version_bump_updates_summary_tiles() {
                 ..Default::default()
             },
         );
-        store.set_stats(stats_v1);
-        let v1 = store.stats_version();
+        ctx.store.set_stats(stats_v1);
+        let v1 = ctx.store.stats_version();
 
-        let has_label = |text: &str| {
-            let mut found = false;
-            walk_widgets(&stats_page, &mut |w| {
-                if let Some(lbl) = w.downcast_ref::<gtk::Label>()
-                    && lbl.label().as_str() == text
-                {
-                    found = true;
-                }
-            });
-            found
-        };
+        let has_label =
+            |text: &str| stats_page.has(|lbl: &gtk::Label| lbl.label().as_str() == text);
         assert!(has_label("30m"), "expected initial 30m summary tile");
 
         let mut stats_v2 = Stats::new();
@@ -4205,9 +3369,9 @@ fn stats_page_stats_version_bump_updates_summary_tiles() {
                 ..Default::default()
             },
         );
-        store.set_stats(stats_v2);
+        ctx.store.set_stats(stats_v2);
         assert!(
-            store.stats_version() > v1,
+            ctx.store.stats_version() > v1,
             "stats_version should increment when focus_seconds changes"
         );
         assert!(
@@ -4220,54 +3384,26 @@ fn stats_page_stats_version_bump_updates_summary_tiles() {
 #[test]
 fn stats_custom_date_range_labels_hint_and_form_error() {
     run_on_gtk_thread(|| {
-        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        let ctx = test_ctx([]);
         ctx.go("stats");
-        let stats_page = find_stack_page(ctx.window.upcast_ref(), "stats")
-            .expect("stats stack page should exist");
+        let stats_page = ctx.window.stack_page("stats");
 
-        let mut range_dropdown = None;
-        walk_widgets(&stats_page, &mut |w| {
-            if range_dropdown.is_none()
-                && let Some(dd) = w.downcast_ref::<gtk::DropDown>()
-                && let Some(model) = dd.model().and_downcast::<gtk::StringList>()
-                && model.string(5).as_deref() == Some("Custom range")
-            {
-                range_dropdown = Some(dd.clone());
-            }
+        let range_dropdown = stats_page.get(|dd: &gtk::DropDown| {
+            let model = dd.model().and_downcast::<gtk::StringList>();
+            model.is_some_and(|m| m.string(5).as_deref() == Some("Custom range"))
         });
-        let range_dropdown = range_dropdown.expect("date range dropdown should exist");
         range_dropdown.set_selected(5);
 
-        let mut start_label = None;
-        let mut end_label = None;
-        let mut format_hint = None;
-        let mut entries = Vec::new();
-        let mut form_error_box = None;
-        walk_widgets(&stats_page, &mut |w| {
-            if let Some(lbl) = w.downcast_ref::<gtk::Label>() {
-                match lbl.label().as_str() {
-                    "Start date" => start_label = Some(lbl.clone()),
-                    "End date" => end_label = Some(lbl.clone()),
-                    "Format: YYYY-MM-DD" => format_hint = Some(lbl.clone()),
-                    _ => {}
-                }
-            } else if let Some(entry) = w.downcast_ref::<gtk::Entry>()
-                && entry.placeholder_text().as_deref() == Some("YYYY-MM-DD")
-            {
-                entries.push(entry.clone());
-            } else if let Some(b) = w.downcast_ref::<gtk::Box>()
-                && b.has_css_class("form-error")
-            {
-                form_error_box = Some(b.clone());
-            }
-        });
-
-        let start_label = start_label.expect("visible Start date label should exist");
-        let end_label = end_label.expect("visible End date label should exist");
-        let format_hint = format_hint.expect("visible Format: YYYY-MM-DD hint should exist");
-        assert!(start_label.get_visible());
-        assert!(end_label.get_visible());
-        assert!(format_hint.get_visible());
+        for text in ["Start date", "End date", "Format: YYYY-MM-DD"] {
+            assert!(
+                stats_page
+                    .get(|l: &gtk::Label| l.label() == text)
+                    .get_visible()
+            );
+        }
+        let mut entries = stats_page.all::<gtk::Entry>();
+        entries.retain(|e| e.placeholder_text().as_deref() == Some("YYYY-MM-DD"));
+        let form_error_box = stats_page.find(|b: &gtk::Box| b.has_css_class("form-error"));
         assert_eq!(entries.len(), 2, "expected start and end date entries");
         let start_entry = &entries[0];
         let end_entry = &entries[1];
@@ -4285,8 +3421,7 @@ fn stats_custom_date_range_labels_hint_and_form_error() {
             ));
         }
 
-        let apply_btn = find_button_with_label(&stats_page, "Apply")
-            .expect("Apply button should exist in custom date range");
+        let apply_btn = stats_page.button("Apply");
         let form_error_box = form_error_box.expect("FormError container should exist");
         assert!(!form_error_box.get_visible());
 
@@ -4325,32 +3460,15 @@ fn stats_custom_date_range_labels_hint_and_form_error() {
 
 #[test]
 fn stats_export_dialog_restores_focus_to_export_button() {
-    use std::time::Duration;
-
-    if !crate::util::tests::has_display() {
-        return;
-    }
     run_on_gtk_thread(|| {
-        if let Some(settings) = gtk::Settings::default() {
-            settings.set_gtk_enable_animations(false);
-        }
-        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        let ctx = test_ctx([]);
         ctx.go("stats");
         ctx.window.present();
         pump_until(|| ctx.window.is_visible(), Duration::from_secs(1));
 
-        let stats_page = find_stack_page(ctx.window.upcast_ref(), "stats")
-            .expect("stats stack page should exist");
-        let mut export_btn = None;
-        walk_widgets(&stats_page, &mut |w| {
-            if export_btn.is_none()
-                && let Some(btn) = w.downcast_ref::<gtk::Button>()
-                && btn.tooltip_text().as_deref() == Some("Export")
-            {
-                export_btn = Some(btn.clone());
-            }
-        });
-        let export_btn = export_btn.expect("Export button should exist in stats header");
+        let stats_page = ctx.window.stack_page("stats");
+        let export_btn =
+            stats_page.get(|btn: &gtk::Button| btn.tooltip_text().as_deref() == Some("Export"));
         assert!(export_btn.grab_focus());
         pump_until(
             || crate::util::has_focus_within(&export_btn),
@@ -4382,22 +3500,8 @@ fn stats_export_dialog_restores_focus_to_export_button() {
 
 #[test]
 fn stats_history_focus_preservation_and_note_editor_a11y() {
-    use std::time::Duration;
-
-    use deepwork_core::protocol::{SessionRecord, SessionTrigger};
-
-    use crate::pages::stats::history::SessionHistorySection;
-    use crate::util::AsyncFocusGuard;
-    use crate::util::tests::assert_accessible_label;
-
-    if !crate::util::tests::has_display() {
-        return;
-    }
     run_on_gtk_thread(|| {
-        if let Some(settings) = gtk::Settings::default() {
-            settings.set_gtk_enable_animations(false);
-        }
-        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        let ctx = test_ctx([]);
         let history = SessionHistorySection::new_for_test(&ctx);
         ctx.window.set_content(Some(history.test_widget()));
         ctx.window.present();
@@ -4431,27 +3535,10 @@ fn stats_history_focus_preservation_and_note_editor_a11y() {
         );
 
         // Verify row keys and edit-note button accessible labels.
-        let row1 = find_row_by_key(history.test_list().upcast_ref(), "s1")
-            .expect("row s1 should be tagged with set_row_key");
-        let mut edit_btn_1 = None;
-        let mut cancel_btn_1 = None;
-        let mut entry_1 = None;
-        walk_widgets(row1.upcast_ref(), &mut |w| {
-            if w.widget_name().as_str() == "dw-ctrl:edit-note"
-                && let Some(b) = w.downcast_ref::<gtk::Button>()
-            {
-                edit_btn_1 = Some(b.clone());
-            } else if let Some(b) = w.downcast_ref::<gtk::Button>()
-                && b.label().as_deref() == Some("Cancel")
-            {
-                cancel_btn_1 = Some(b.clone());
-            } else if let Some(e) = w.downcast_ref::<gtk::Entry>() {
-                entry_1 = Some(e.clone());
-            }
-        });
-        let edit_btn_1 = edit_btn_1.expect("edit_btn should be tagged with dw-ctrl:edit-note");
-        let cancel_btn_1 = cancel_btn_1.expect("Cancel button should exist in inline editor");
-        let entry_1 = entry_1.expect("Note entry should exist in inline editor");
+        let row1 = history.test_list().row("s1");
+        let edit_btn_1: gtk::Button = row1.control("edit-note");
+        let cancel_btn_1 = row1.button("Cancel");
+        let entry_1 = row1.get(|_: &gtk::Entry| true);
         assert_eq!(edit_btn_1.tooltip_text().as_deref(), Some("Add note"));
         assert_accessible_label(&edit_btn_1, "Add note for Deep Work");
 
@@ -4535,17 +3622,15 @@ fn editor_window_titles_group_hides_when_unsupported_and_empty_and_after_removin
         wayland_caps.window_titles = false;
 
         // 1. Unsupported platform (Wayland) with no window title rules hides the group.
-        let (_app, store, ctx) = build_test_ctx(vec![]);
+        let ctx = test_ctx([]);
         let mut status = make_status(1, vec![]);
         status.capabilities = wayland_caps;
-        store.set_status(Ok(status), false);
+        ctx.store.set_status(Ok(status), false);
 
         ctx.go("focus");
         crate::editor::open(&ctx, None);
-        let page = ctx.blocks_nav.visible_page().expect("editor page pushed");
-        let root = page.upcast_ref::<gtk::Widget>();
-        let group = find_preferences_group_by_title_prefix(root, "Window titles")
-            .expect("window_titles_group exists");
+        let root = &ctx.page();
+        let group = root.group("Window titles");
         assert!(!is_group_visible(&group));
         ctx.blocks_nav.pop();
 
@@ -4555,51 +3640,39 @@ fn editor_window_titles_group_hides_when_unsupported_and_empty_and_after_removin
         migrated.config.window_titles = vec!["YouTube".into()];
         let mut status = make_status(2, vec![migrated.clone()]);
         status.capabilities = macos_caps();
-        store.set_status(Ok(status), false);
+        ctx.store.set_status(Ok(status), false);
 
         crate::editor::open(&ctx, Some(&migrated));
-        let page = ctx.blocks_nav.visible_page().expect("editor page pushed");
-        let root = page.upcast_ref::<gtk::Widget>();
-        let group = find_preferences_group_by_title_prefix(root, "Window titles")
-            .expect("window_titles_group exists");
+        let root = &ctx.page();
+        let group = root.group("Window titles");
         assert!(is_group_visible(&group));
         assert!(
             group
                 .description()
                 .is_some_and(|d| d.contains("macOS") && d.contains("Existing rules are kept"))
         );
-        let add_entry = find_entry_row_by_title(
-            root,
-            "Add keyword or wildcard pattern, e.g. YouTube or sports*",
-        )
-        .expect("add_window_title entry exists");
+        let add_entry = root
+            .titled::<adw::EntryRow>("Add keyword or wildcard pattern, e.g. YouTube or sports*");
         assert!(!add_entry.is_sensitive());
 
-        let row = find_row_by_key(root, "YouTube").expect("migrated rule row exists");
-        find_remove_button_in_row(&row)
-            .expect("remove button exists")
-            .emit_clicked();
+        let row = root.row("YouTube");
+        row.control::<gtk::Button>("remove").emit_clicked();
         assert!(!is_group_visible(&group));
         ctx.blocks_nav.pop();
 
         // 3. Supported platform shows the group even when empty and explains substring/wildcard matching.
         let status = make_status(3, vec![]);
-        store.set_status(Ok(status), false);
+        ctx.store.set_status(Ok(status), false);
 
         crate::editor::open(&ctx, None);
-        let page = ctx.blocks_nav.visible_page().expect("editor page pushed");
-        let root = page.upcast_ref::<gtk::Widget>();
-        let group = find_preferences_group_by_title_prefix(root, "Window titles")
-            .expect("window_titles_group exists");
+        let root = &ctx.page();
+        let group = root.group("Window titles");
         assert!(is_group_visible(&group));
         assert!(group.description().is_some_and(|d| {
             d.contains("Plain text matches anywhere in a title") && d.contains('*')
         }));
-        let add_entry = find_entry_row_by_title(
-            root,
-            "Add keyword or wildcard pattern, e.g. YouTube or sports*",
-        )
-        .expect("add_window_title entry exists");
+        let add_entry = root
+            .titled::<adw::EntryRow>("Add keyword or wildcard pattern, e.g. YouTube or sports*");
         assert!(add_entry.is_sensitive());
         ctx.blocks_nav.pop();
     });
@@ -4608,32 +3681,19 @@ fn editor_window_titles_group_hides_when_unsupported_and_empty_and_after_removin
 #[test]
 fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
     run_on_gtk_thread(|| {
-        fn collect_widgets_by_type<T: IsA<gtk::Widget>>(root: &gtk::Widget, out: &mut Vec<T>) {
-            if let Some(w) = root.downcast_ref::<T>() {
-                out.push(w.clone());
-            }
-            let mut child = root.first_child();
-            while let Some(c) = child {
-                collect_widgets_by_type(&c, out);
-                child = c.next_sibling();
-            }
-        }
-
         let is_visible = |w: &gtk::Widget| w.property::<bool>("visible");
 
-        let (_app, store, ctx) = build_test_ctx(vec![]);
+        let ctx = test_ctx([]);
         let status = make_status(1, vec![]);
-        store.set_status(Ok(status), false);
+        ctx.store.set_status(Ok(status), false);
 
         ctx.go("focus");
         crate::editor::open(&ctx, None);
-        let page = ctx.blocks_nav.visible_page().expect("editor page pushed");
-        let root = page.upcast_ref::<gtk::Widget>();
+        let root = &ctx.page();
 
         // 1. Verify section order: Daily usage limit is directly after Schedule,
         //    and Breaks contains only Daily break allowance and Pomodoro breaks.
-        let mut groups: Vec<adw::PreferencesGroup> = Vec::new();
-        collect_widgets_by_type(root, &mut groups);
+        let groups: Vec<adw::PreferencesGroup> = root.all();
         let titles: Vec<String> = groups.iter().map(|g| g.title().to_string()).collect();
         let sched_idx = titles
             .iter()
@@ -4655,21 +3715,18 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
         assert!(breaks_idx > usage_idx);
 
         let breaks_group = &groups[breaks_idx];
-        let mut breaks_switches: Vec<adw::SwitchRow> = Vec::new();
-        collect_widgets_by_type(breaks_group.upcast_ref(), &mut breaks_switches);
+        let breaks_switches: Vec<adw::SwitchRow> = breaks_group.all();
         assert!(
             breaks_switches.is_empty(),
             "Breaks group should not contain Daily usage limit switch"
         );
-        let mut breaks_spins: Vec<adw::SpinRow> = Vec::new();
-        collect_widgets_by_type(breaks_group.upcast_ref(), &mut breaks_spins);
+        let breaks_spins: Vec<adw::SpinRow> = breaks_group.all();
         assert!(
             breaks_spins
                 .iter()
                 .any(|s| s.title() == "Daily break allowance")
         );
-        let mut breaks_expanders: Vec<adw::ExpanderRow> = Vec::new();
-        collect_widgets_by_type(breaks_group.upcast_ref(), &mut breaks_expanders);
+        let breaks_expanders: Vec<adw::ExpanderRow> = breaks_group.all();
         assert!(
             breaks_expanders
                 .iter()
@@ -4678,14 +3735,12 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
 
         // Locate Daily usage limit switch and notice row.
         let usage_group = &groups[usage_idx];
-        let mut usage_switches: Vec<adw::SwitchRow> = Vec::new();
-        collect_widgets_by_type(usage_group.upcast_ref(), &mut usage_switches);
+        let usage_switches: Vec<adw::SwitchRow> = usage_group.all();
         let usage_switch = usage_switches
             .into_iter()
             .find(|s| s.title() == "Block after a usage limit")
             .expect("usage limit switch exists");
-        let mut usage_rows: Vec<adw::ActionRow> = Vec::new();
-        collect_widgets_by_type(usage_group.upcast_ref(), &mut usage_rows);
+        let usage_rows: Vec<adw::ActionRow> = usage_group.all();
         let usage_notice = usage_rows
             .into_iter()
             .find(|r| {
@@ -4701,11 +3756,9 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
         assert!(is_visible(usage_notice.upcast_ref()));
 
         // 3. Add URL path rule -> still disabled with URL path warning.
-        let add_site = find_entry_row_by_title(
-            root,
+        let add_site = root.titled::<adw::EntryRow>(
             "Add website or URL path, e.g. reddit.com or youtube.com/shorts",
-        )
-        .expect("add_site exists");
+        );
         add_site.set_text("youtube.com/shorts");
         add_site.emit_by_name::<()>("apply", &[]);
         assert!(!usage_switch.is_sensitive());
@@ -4717,11 +3770,8 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
         );
 
         // 4. Add window title -> still disabled, notice mentions both path and window title.
-        let add_title = find_entry_row_by_title(
-            root,
-            "Add keyword or wildcard pattern, e.g. YouTube or sports*",
-        )
-        .expect("add_window_title exists");
+        let add_title = root
+            .titled::<adw::EntryRow>("Add keyword or wildcard pattern, e.g. YouTube or sports*");
         add_title.set_text("*sports*");
         add_title.emit_by_name::<()>("apply", &[]);
         assert!(!usage_switch.is_sensitive());
@@ -4745,16 +3795,13 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
         }));
 
         // Remove bare domain -> toggle automatically turns off and disables.
-        let reddit_row = find_row_by_key(root, "reddit.com").expect("reddit.com row exists");
-        find_remove_button_in_row(&reddit_row)
-            .expect("remove button exists")
-            .emit_clicked();
+        let reddit_row = root.row("reddit.com");
+        reddit_row.control::<gtk::Button>("remove").emit_clicked();
         assert!(!usage_switch.is_active());
         assert!(!usage_switch.is_sensitive());
 
         // 6. Add an app -> switch immediately enabled again, mixed notice names Apps.
-        let add_app =
-            find_entry_row_by_title(root, "Add by process name, e.g. steam").expect("add_app");
+        let add_app = root.titled::<adw::EntryRow>("Add by process name, e.g. steam");
         add_app.set_text("discord");
         add_app.emit_by_name::<()>("apply", &[]);
         assert!(usage_switch.is_sensitive());
@@ -4773,15 +3820,12 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
         legacy.config.usage_limit_enabled = true;
         legacy.config.usage_limit_minutes = 30;
         let status = make_status(2, vec![legacy.clone()]);
-        store.set_status(Ok(status), false);
+        ctx.store.set_status(Ok(status), false);
 
         crate::editor::open(&ctx, Some(&legacy));
-        let page = ctx.blocks_nav.visible_page().expect("legacy editor page");
-        let root = page.upcast_ref::<gtk::Widget>();
-        let usage_group =
-            find_preferences_group_by_title_prefix(root, "Usage limit").expect("usage group");
-        let mut usage_switches: Vec<adw::SwitchRow> = Vec::new();
-        collect_widgets_by_type(usage_group.upcast_ref(), &mut usage_switches);
+        let root = &ctx.page();
+        let usage_group = root.group("Usage limit");
+        let usage_switches: Vec<adw::SwitchRow> = usage_group.all();
         let legacy_switch = &usage_switches[0];
         assert!(legacy_switch.is_active());
         assert!(legacy_switch.is_sensitive());
@@ -4789,14 +3833,11 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
 
         legacy.settings_locked = true;
         let status = make_status(3, vec![legacy.clone()]);
-        store.set_status(Ok(status), false);
+        ctx.store.set_status(Ok(status), false);
         crate::editor::open(&ctx, Some(&legacy));
-        let page = ctx.blocks_nav.visible_page().expect("locked editor page");
-        let root = page.upcast_ref::<gtk::Widget>();
-        let usage_group =
-            find_preferences_group_by_title_prefix(root, "Usage limit").expect("usage group");
-        let mut usage_switches: Vec<adw::SwitchRow> = Vec::new();
-        collect_widgets_by_type(usage_group.upcast_ref(), &mut usage_switches);
+        let root = &ctx.page();
+        let usage_group = root.group("Usage limit");
+        let usage_switches: Vec<adw::SwitchRow> = usage_group.all();
         assert!(usage_switches[0].is_active());
         assert!(!usage_switches[0].is_sensitive());
         ctx.blocks_nav.pop();
@@ -4808,7 +3849,6 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
 fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     use deepwork_core::model::EXIT_COOLDOWN_GRACE;
     use deepwork_core::protocol::{ErrorCode, ExitCooldownAction, Request, Response};
@@ -4851,7 +3891,7 @@ fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
             let app = test_app();
             let store = Rc::new(Store::with_client(daemon.client()));
             store.set_ui_visible(true);
-            store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+            store.show(1, [initial.clone()]);
             let ctx = build(&app, store, Rc::new(Cell::new(false)));
             ctx.window.present();
             assert!(pump_until(
@@ -4867,13 +3907,12 @@ fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
                     .is_some_and(|d| d.title() == "Stop block"),
                 Duration::from_secs(2)
             ));
-            let dialog = ctx.window.visible_dialog().unwrap();
+            let dialog = ctx.dialog();
             let root = dialog.upcast_ref::<gtk::Widget>();
-            let restart =
-                find_button_with_label(root, "Restart Cooldown").expect("Restart Cooldown button");
-            let extend = find_button_with_label(root, "Extend 1 min").expect("Extend 1 min button");
-            let confirm = find_button_with_label(root, "Stop Block").expect("Stop Block button");
-            let keep = find_button_with_label(root, "Keep Running").expect("Keep Running button");
+            let restart = root.button("Restart Cooldown");
+            let extend = root.button("Extend 1 min");
+            let confirm = root.button("Stop Block");
+            let keep = root.button("Keep Running");
 
             assert!(restart.is_visible());
             assert!(restart.is_sensitive());
@@ -4947,7 +3986,7 @@ fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
             let app = test_app();
             let store = Rc::new(Store::with_client(daemon.client()));
             store.set_ui_visible(true);
-            store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+            store.show(1, [initial.clone()]);
             let ctx = build(&app, store, Rc::new(Cell::new(false)));
             ctx.window.present();
             assert!(pump_until(
@@ -4981,10 +4020,9 @@ fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
                     .is_some_and(|d| d.title() == "Stop block"),
                 Duration::from_secs(2)
             ));
-            let dialog = ctx.window.visible_dialog().unwrap();
+            let dialog = ctx.dialog();
             let root = dialog.upcast_ref::<gtk::Widget>();
-            let restart =
-                find_button_with_label(root, "Restart Cooldown").expect("Restart Cooldown button");
+            let restart = root.button("Restart Cooldown");
 
             // First click fails with unexpected error -> stays open and retryable.
             restart.emit_clicked();
@@ -5020,7 +4058,6 @@ fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
 #[test]
 fn unlock_cooldown_zero_crossing_before_poll_confirms_unlock_without_idle_flash() {
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     use deepwork_core::protocol::{Request, Response, UnlockScope};
 
@@ -5061,7 +4098,7 @@ fn unlock_cooldown_zero_crossing_before_poll_confirms_unlock_without_idle_flash(
         let app = test_app();
         let store = Rc::new(Store::with_client(daemon.client()));
         store.set_ui_visible(true);
-        store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+        store.show(1, [initial.clone()]);
         let ctx = build(&app, store, Rc::new(Cell::new(false)));
         ctx.window.present();
         assert!(pump_until(
@@ -5070,18 +4107,14 @@ fn unlock_cooldown_zero_crossing_before_poll_confirms_unlock_without_idle_flash(
         ));
 
         crate::dialogs::unlock(&ctx, &initial);
-        let dialog = ctx
-            .window
-            .visible_dialog()
-            .expect("cooldown unlock dialog should open");
+        let dialog = ctx.dialog();
         let root = dialog.upcast_ref::<gtk::Widget>();
 
         assert!(
-            find_button_with_label(root, "Start Cooldown").is_none(),
+            root.find_button("Start Cooldown").is_none(),
             "dialog must not flash Start Cooldown after crossing cooldown_unlock_at"
         );
-        let confirm_btn = find_button_with_label(root, "Confirm Session Unlock")
-            .expect("Confirm Session Unlock button should be rendered immediately");
+        let confirm_btn = root.button("Confirm Session Unlock");
         assert!(confirm_btn.is_visible());
 
         confirm_btn.emit_clicked();
@@ -5104,7 +4137,6 @@ fn unlock_cooldown_zero_crossing_before_poll_confirms_unlock_without_idle_flash(
 #[test]
 fn unlock_cooldown_start_and_cancel_errors_render_inline_without_window_toast() {
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     use deepwork_core::protocol::{Request, Response};
 
@@ -5129,7 +4161,7 @@ fn unlock_cooldown_start_and_cancel_errors_render_inline_without_window_toast() 
             let app = test_app();
             let store = Rc::new(Store::with_client(daemon.client()));
             store.set_ui_visible(true);
-            store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+            store.show(1, [initial.clone()]);
             let ctx = build(&app, store, Rc::new(Cell::new(false)));
             ctx.window.present();
             assert!(pump_until(
@@ -5138,26 +4170,13 @@ fn unlock_cooldown_start_and_cancel_errors_render_inline_without_window_toast() 
             ));
 
             crate::dialogs::unlock(&ctx, &initial);
-            let dialog = ctx
-                .window
-                .visible_dialog()
-                .expect("cooldown unlock dialog should open");
+            let dialog = ctx.dialog();
             let root = dialog.upcast_ref::<gtk::Widget>();
 
-            let mut form_error: Option<gtk::Box> = None;
-            walk_widgets(root, &mut |w| {
-                if form_error.is_none()
-                    && w.has_css_class("form-error")
-                    && let Some(b) = w.downcast_ref::<gtk::Box>()
-                {
-                    form_error = Some(b.clone());
-                }
-            });
-            let form_error = form_error.expect("inline form-error banner inside cooldown dialog");
+            let form_error = root.get(|b: &gtk::Box| b.has_css_class("form-error"));
             assert!(!form_error.is_visible());
 
-            let start_btn =
-                find_button_with_label(root, "Start Cooldown").expect("Start Cooldown button");
+            let start_btn = root.button("Start Cooldown");
             assert!(pump_until(|| start_btn.is_mapped(), Duration::from_secs(2)));
             let announced = crate::announce::capture_announcements(|| {
                 start_btn.emit_clicked();
@@ -5174,12 +4193,8 @@ fn unlock_cooldown_start_and_cancel_errors_render_inline_without_window_toast() 
                 ctx.window.visible_dialog().is_some(),
                 "dialog must stay open on start cooldown error"
             );
-            let mut err_texts = Vec::new();
-            walk_widgets(form_error.upcast_ref(), &mut |w| {
-                if let Some(lbl) = w.downcast_ref::<gtk::Label>() {
-                    err_texts.push(lbl.text().to_string());
-                }
-            });
+            let err_texts: Vec<_> = form_error.all::<gtk::Label>();
+            let err_texts: Vec<_> = err_texts.iter().map(|l| l.text()).collect();
             assert!(
                 err_texts
                     .iter()
@@ -5225,7 +4240,7 @@ fn unlock_cooldown_start_and_cancel_errors_render_inline_without_window_toast() 
             let app = test_app();
             let store = Rc::new(Store::with_client(daemon.client()));
             store.set_ui_visible(true);
-            store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+            store.show(1, [initial.clone()]);
             let ctx = build(&app, store, Rc::new(Cell::new(false)));
             ctx.window.present();
             assert!(pump_until(
@@ -5234,26 +4249,13 @@ fn unlock_cooldown_start_and_cancel_errors_render_inline_without_window_toast() 
             ));
 
             crate::dialogs::unlock(&ctx, &initial);
-            let dialog = ctx
-                .window
-                .visible_dialog()
-                .expect("cooldown unlock dialog should open");
+            let dialog = ctx.dialog();
             let root = dialog.upcast_ref::<gtk::Widget>();
 
-            let mut form_error: Option<gtk::Box> = None;
-            walk_widgets(root, &mut |w| {
-                if form_error.is_none()
-                    && w.has_css_class("form-error")
-                    && let Some(b) = w.downcast_ref::<gtk::Box>()
-                {
-                    form_error = Some(b.clone());
-                }
-            });
-            let form_error = form_error.expect("inline form-error banner inside cooldown dialog");
+            let form_error = root.get(|b: &gtk::Box| b.has_css_class("form-error"));
             assert!(!form_error.is_visible());
 
-            let cancel_btn =
-                find_button_with_label(root, "Cancel Cooldown").expect("Cancel Cooldown button");
+            let cancel_btn = root.button("Cancel Cooldown");
             assert!(pump_until(
                 || cancel_btn.is_mapped(),
                 Duration::from_secs(2)
@@ -5273,12 +4275,8 @@ fn unlock_cooldown_start_and_cancel_errors_render_inline_without_window_toast() 
                 ctx.window.visible_dialog().is_some(),
                 "dialog must stay open on cancel cooldown error"
             );
-            let mut err_texts = Vec::new();
-            walk_widgets(form_error.upcast_ref(), &mut |w| {
-                if let Some(lbl) = w.downcast_ref::<gtk::Label>() {
-                    err_texts.push(lbl.text().to_string());
-                }
-            });
+            let err_texts: Vec<_> = form_error.all::<gtk::Label>();
+            let err_texts: Vec<_> = err_texts.iter().map(|l| l.text()).collect();
             assert!(
                 err_texts
                     .iter()
@@ -5308,12 +4306,10 @@ fn unlock_cooldown_start_and_cancel_errors_render_inline_without_window_toast() 
 #[test]
 fn choose_app_linux_allow_mode_partitions_incompatible_apps_and_auto_expands_on_search() {
     run_on_gtk_thread(|| {
-        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        let ctx = test_ctx([]);
         ctx.window.present();
         let main_ctx = gtk::glib::MainContext::default();
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
 
         let installed = vec![
             crate::apps::AppEntry {
@@ -5378,38 +4374,13 @@ fn choose_app_linux_allow_mode_partitions_incompatible_apps_and_auto_expands_on_
         }
         assert!(dialog.is_mapped(), "choose_app dialog should map");
 
-        let mut search: Option<gtk::SearchEntry> = None;
-        let mut stack: Option<adw::ViewStack> = None;
-        walk_widgets(dialog.upcast_ref(), &mut |w| {
-            if search.is_none()
-                && let Some(s) = w.downcast_ref::<gtk::SearchEntry>()
-            {
-                search = Some(s.clone());
-            }
-            if stack.is_none()
-                && let Some(st) = w.downcast_ref::<adw::ViewStack>()
-            {
-                stack = Some(st.clone());
-            }
-        });
-        let search = search.expect("search entry");
-        let stack = stack.expect("view stack");
+        let search = dialog.get(|_: &gtk::SearchEntry| true);
+        let stack = dialog.get(|_: &adw::ViewStack| true);
         let installed_page = stack.child_by_name("installed").expect("installed tab");
 
-        let mut listboxes: Vec<gtk::ListBox> = Vec::new();
-        let mut expander: Option<adw::ExpanderRow> = None;
-        walk_widgets(installed_page.upcast_ref(), &mut |w| {
-            if let Some(lb) = w.downcast_ref::<gtk::ListBox>()
-                && lb.has_css_class("boxed-list")
-            {
-                listboxes.push(lb.clone());
-            }
-            if expander.is_none()
-                && let Some(exp) = w.downcast_ref::<adw::ExpanderRow>()
-            {
-                expander = Some(exp.clone());
-            }
-        });
+        let mut listboxes = installed_page.all::<gtk::ListBox>();
+        listboxes.retain(|l| l.has_css_class("boxed-list"));
+        let expander = installed_page.find(|_: &adw::ExpanderRow| true);
         assert_eq!(
             listboxes.len(),
             2,
@@ -5463,9 +4434,7 @@ fn choose_app_linux_allow_mode_partitions_incompatible_apps_and_auto_expands_on_
 
         // Searching for an unavailable app auto-expands the unavailable section.
         set_search_query(&search, "Local Tool");
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
         assert!(primary_list.row_at_index(0).is_none());
         assert!(unavailable_list.is_visible());
         assert!(
@@ -5477,14 +4446,8 @@ fn choose_app_linux_allow_mode_partitions_incompatible_apps_and_auto_expands_on_
             "Unavailable in allow-only mode (1)"
         );
 
-        let mut unavailable_rows = Vec::new();
-        walk_widgets(expander.upcast_ref(), &mut |w| {
-            if let Some(action) = w.downcast_ref::<adw::ActionRow>()
-                && action.title() != expander.title()
-            {
-                unavailable_rows.push(action.clone());
-            }
-        });
+        let mut unavailable_rows = expander.all::<adw::ActionRow>();
+        unavailable_rows.retain(|r| r.title() != expander.title());
         assert_eq!(unavailable_rows.len(), 1);
         assert_eq!(unavailable_rows[0].title().as_str(), "Local Tool");
         assert_eq!(
@@ -5496,17 +4459,13 @@ fn choose_app_linux_allow_mode_partitions_incompatible_apps_and_auto_expands_on_
 
         // Searching for a compatible app hides the unavailable section.
         set_search_query(&search, "Firefox");
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
         assert!(primary_list.row_at_index(0).is_some());
         assert!(!unavailable_list.is_visible());
 
         // Clearing search collapses the unavailable section again and restores full counts.
         set_search_query(&search, "");
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
         assert!(unavailable_list.is_visible());
         assert!(!expander.is_expanded());
         assert_eq!(
@@ -5516,17 +4475,12 @@ fn choose_app_linux_allow_mode_partitions_incompatible_apps_and_auto_expands_on_
 
         dialog.close();
         ctx.window.close();
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
     });
 }
 
 #[test]
 fn messages_show_block_names_as_they_are_gtk() {
-    if !crate::util::tests::has_display() {
-        return;
-    }
     run_on_gtk_thread(|| {
         let toast = super::ctx::plain_toast("R&D <3 is on");
         assert!(!toast.uses_markup());
@@ -5537,16 +4491,14 @@ fn messages_show_block_names_as_they_are_gtk() {
 #[test]
 fn narrow_action_rows_use_wrap_box_for_reflow() {
     run_on_gtk_thread(|| {
-        let (_app, store, ctx) = build_test_ctx(vec![]);
+        let ctx = test_ctx([]);
         let mut status = make_status(1, vec![]);
         status.settings.block_quotes = vec!["Stay focused".into()];
-        store.set_status(Ok(status), false);
+        ctx.store.set_status(Ok(status), false);
 
         // 1. Offline page cmd_row is a centered adw::WrapBox with 8px spacing.
-        let offline =
-            find_stack_page(ctx.window.upcast_ref(), "offline").expect("offline stack page");
-        let copy_cmd =
-            find_button_with_label(&offline, "Copy command").expect("Copy command button");
+        let offline = ctx.window.stack_page("offline");
+        let copy_cmd = offline.button("Copy command");
         let cmd_row = copy_cmd
             .parent()
             .and_downcast::<adw::WrapBox>()
@@ -5561,8 +4513,7 @@ fn narrow_action_rows_use_wrap_box_for_reflow() {
         );
 
         // 2. Freeze schedule action_bar is an end-aligned adw::WrapBox with 8px spacing.
-        let save_sched = find_button_with_label(ctx.window.upcast_ref(), "Save schedule")
-            .expect("Save schedule button");
+        let save_sched = ctx.window.button("Save schedule");
         let action_bar = save_sched
             .parent()
             .and_downcast::<adw::WrapBox>()
@@ -5577,20 +4528,10 @@ fn narrow_action_rows_use_wrap_box_for_reflow() {
         );
 
         // 3. Settings block page quote remove button has a quote-specific accessible label.
-        let mut remove_quote_btn = None;
-        walk_widgets(ctx.window.upcast_ref(), &mut |w| {
-            if remove_quote_btn.is_none()
-                && let Some(btn) = w.downcast_ref::<gtk::Button>()
-                && btn.tooltip_text().as_deref() == Some("Remove quote")
-            {
-                remove_quote_btn = Some(btn.clone());
-            }
-        });
-        let remove_quote_btn = remove_quote_btn.expect("Remove quote button should be rendered");
-        crate::util::tests::assert_accessible_label(
-            &remove_quote_btn,
-            "Remove quote: Stay focused",
-        );
+        let remove_quote_btn = ctx
+            .window
+            .get(|btn: &gtk::Button| btn.tooltip_text().as_deref() == Some("Remove quote"));
+        assert_accessible_label(&remove_quote_btn, "Remove quote: Stay focused");
 
         // 4. Session history row header and note editor use adw::WrapBox.
         let history = crate::pages::stats::history::SessionHistorySection::new_for_test(&ctx);
@@ -5612,20 +4553,9 @@ fn narrow_action_rows_use_wrap_box_for_reflow() {
             false,
             None,
         );
-        let row = find_row_by_key(history.test_list().upcast_ref(), "s-wrap")
-            .expect("history row s-wrap");
-        let mut edit_btn = None;
-        let mut entry = None;
-        walk_widgets(row.upcast_ref(), &mut |w| {
-            if w.widget_name().as_str() == "dw-ctrl:edit-note"
-                && let Some(b) = w.downcast_ref::<gtk::Button>()
-            {
-                edit_btn = Some(b.clone());
-            } else if let Some(e) = w.downcast_ref::<gtk::Entry>() {
-                entry = Some(e.clone());
-            }
-        });
-        let edit_btn = edit_btn.expect("edit-note button");
+        let row = history.test_list().row("s-wrap");
+        let entry = row.find(|_: &gtk::Entry| true);
+        let edit_btn: gtk::Button = row.control("edit-note");
         let actions_wrap = edit_btn
             .parent()
             .and_downcast::<adw::WrapBox>()
@@ -5660,11 +4590,8 @@ fn narrow_action_rows_use_wrap_box_for_reflow() {
 
 #[test]
 fn app_and_list_chooser_checkbuttons_expose_contextual_accessible_labels() {
-    if !crate::util::tests::has_display() {
-        return;
-    }
     run_on_gtk_thread(|| {
-        let (_app, store, ctx) = build_test_ctx(vec![]);
+        let ctx = test_ctx([]);
         let mut status = make_status(1, vec![]);
         status.custom_lists = vec![deepwork_core::model::CustomList {
             id: "cl-news".into(),
@@ -5673,7 +4600,7 @@ fn app_and_list_chooser_checkbuttons_expose_contextual_accessible_labels() {
             source_url: None,
             last_refreshed: None,
         }];
-        store.set_status(Ok(status), false);
+        ctx.store.set_status(Ok(status), false);
         ctx.window.present();
         let main_ctx = gtk::glib::MainContext::default();
 
@@ -5699,20 +4626,10 @@ fn app_and_list_chooser_checkbuttons_expose_contextual_accessible_labels() {
             main_ctx.iteration(false);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let mut block_check = None;
-        walk_widgets(block_dialog.upcast_ref(), &mut |w| {
-            if block_check.is_none()
-                && let Some(cb) = w.downcast_ref::<gtk::CheckButton>()
-            {
-                block_check = Some(cb.clone());
-            }
-        });
-        let block_check = block_check.expect("Block mode app CheckButton");
-        crate::util::tests::assert_accessible_label(&block_check, "Block Firefox");
+        let block_check = block_dialog.get(|_: &gtk::CheckButton| true);
+        assert_accessible_label(&block_check, "Block Firefox");
         block_dialog.close();
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
 
         // 2. App chooser in Allow mode labels checkbox "Allow Firefox".
         let allow_dialog = crate::dialogs::choose_app_with_lists(
@@ -5729,20 +4646,10 @@ fn app_and_list_chooser_checkbuttons_expose_contextual_accessible_labels() {
             main_ctx.iteration(false);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let mut allow_check = None;
-        walk_widgets(allow_dialog.upcast_ref(), &mut |w| {
-            if allow_check.is_none()
-                && let Some(cb) = w.downcast_ref::<gtk::CheckButton>()
-            {
-                allow_check = Some(cb.clone());
-            }
-        });
-        let allow_check = allow_check.expect("Allow mode app CheckButton");
-        crate::util::tests::assert_accessible_label(&allow_check, "Allow Firefox");
+        let allow_check = allow_dialog.get(|_: &gtk::CheckButton| true);
+        assert_accessible_label(&allow_check, "Allow Firefox");
         allow_dialog.close();
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
 
         // 3. Filter lists chooser labels both custom list and built-in list checkboxes.
         crate::dialogs::choose_lists(&ctx, vec![], vec![], |_| {});
@@ -5751,31 +4658,18 @@ fn app_and_list_chooser_checkbuttons_expose_contextual_accessible_labels() {
             main_ctx.iteration(false);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let lists_dialog = ctx
-            .window
-            .visible_dialog()
-            .expect("choose_lists dialog should be visible");
-        let mut checks = Vec::new();
-        walk_widgets(lists_dialog.upcast_ref(), &mut |w| {
-            if let Some(cb) = w.downcast_ref::<gtk::CheckButton>() {
-                checks.push(cb.clone());
-            }
-        });
+        let lists_dialog = ctx.dialog();
+        let checks = lists_dialog.all::<gtk::CheckButton>();
         assert!(
             checks.len() >= 2,
             "expected custom list and built-in list checkboxes"
         );
-        crate::util::tests::assert_accessible_label(&checks[0], "Select custom list News");
+        assert_accessible_label(&checks[0], "Select custom list News");
         let first_builtin = deepwork_core::lists::LISTS[0].name;
-        crate::util::tests::assert_accessible_label(
-            &checks[1],
-            &format!("Select filter list {first_builtin}"),
-        );
+        assert_accessible_label(&checks[1], &format!("Select filter list {first_builtin}"));
         lists_dialog.close();
         ctx.window.close();
-        while main_ctx.pending() {
-            main_ctx.iteration(false);
-        }
+        pump_events();
     });
 }
 
@@ -5785,51 +4679,30 @@ fn editor_queued_one_off_sessions_section_syncs_live_and_handles_locks() {
         let s1 = deepwork_core::now() + 3600.0;
         let s2 = s1 + 7200.0;
         let block = make_block("blk-queued", "Deep Focus", false, false);
-        let (_app, store, ctx) = build_test_ctx(vec![block.clone()]);
+        let ctx = test_ctx([block.clone()]);
 
         crate::editor::open(&ctx, Some(&block));
         ctx.window.present();
-        crate::util::tests::pump_events();
-        let page = ctx.blocks_nav.visible_page().expect("editor page");
-        let root = page.upcast_ref::<gtk::Widget>();
+        pump_events();
+        let root = &ctx.page();
 
-        let find_section_heading = |w: &gtk::Widget| -> Option<gtk::Label> {
-            let mut found = None;
-            walk_widgets(w, &mut |child| {
-                if found.is_none()
-                    && let Some(lbl) = child.downcast_ref::<gtk::Label>()
-                    && lbl.label().starts_with("Scheduled one-off sessions")
-                {
-                    found = Some(lbl.clone());
-                }
-            });
-            found
+        let find_section_heading = |w: &adw::NavigationPage| -> Option<gtk::Label> {
+            w.find(|lbl: &gtk::Label| lbl.label().starts_with("Scheduled one-off sessions"))
         };
 
-        let count_cancel_buttons = |section: &gtk::Widget| -> usize {
-            let mut count = 0;
-            walk_widgets(section, &mut |child| {
-                if let Some(btn) = child.downcast_ref::<gtk::Button>()
-                    && btn.label().as_deref() == Some("Cancel")
-                {
-                    count += 1;
-                }
-            });
-            count
+        let count_cancel_buttons = |section: &gtk::Widget| {
+            let buttons = section.all::<gtk::Button>();
+            buttons
+                .iter()
+                .filter(|b| b.label().as_deref() == Some("Cancel"))
+                .count()
         };
 
-        let count_locked_pills = |section: &gtk::Widget| -> usize {
-            let mut count = 0;
-            walk_widgets(section, &mut |child| {
-                if let Some(lbl) = child.downcast_ref::<gtk::Label>()
-                    && lbl.has_css_class("pill-label")
-                    && lbl.has_css_class("locked")
-                    && lbl.label() == "Locked"
-                {
-                    count += 1;
-                }
-            });
-            count
+        let count_locked_pills = |section: &gtk::Widget| {
+            let pill = |l: &&gtk::Label| {
+                l.has_css_class("pill-label") && l.has_css_class("locked") && l.label() == "Locked"
+            };
+            section.all::<gtk::Label>().iter().filter(pill).count()
         };
 
         let heading = find_section_heading(root).expect("queued sessions heading exists");
@@ -5841,7 +4714,7 @@ fn editor_queued_one_off_sessions_section_syncs_live_and_handles_locks() {
         // 2. Live status update with 2 queued sessions shows section with 2 Cancel buttons.
         let mut with_two = block.clone();
         with_two.upcoming_sessions = vec![[s1, s1 + 1800.0], [s2, s2 + 3600.0]];
-        store.set_status(Ok(make_status(2, vec![with_two.clone()])), false);
+        ctx.store.show(2, [with_two.clone()]);
         assert_eq!(
             heading.label().as_str(),
             "Scheduled one-off sessions (2)",
@@ -5856,16 +4729,16 @@ fn editor_queued_one_off_sessions_section_syncs_live_and_handles_locks() {
         let mut strict_locked = with_two.clone();
         strict_locked.config.lock = deepwork_core::model::LockKind::Strict;
         strict_locked.settings_locked = true;
-        store.set_status(Ok(make_status(3, vec![strict_locked])), false);
+        ctx.store.show(3, [strict_locked]);
         assert!(section.is_visible());
         assert_eq!(count_cancel_buttons(&section), 0);
         assert_eq!(count_locked_pills(&section), 2);
 
         // 4. Removing all queued sessions hides the section immediately.
-        store.set_status(Ok(make_status(4, vec![block])), false);
+        ctx.store.show(4, [block]);
         assert!(!section.is_visible());
 
         ctx.window.close();
-        crate::util::tests::pump_events();
+        pump_events();
     });
 }

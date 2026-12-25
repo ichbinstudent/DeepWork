@@ -1,3 +1,4 @@
+use crate::util::tests::{Find, pump_events, run_on_gtk_thread};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -302,7 +303,7 @@ fn start_dialog_pomodoro_switch_lock_reason_guards_locked_blocks() {
 
 #[test]
 fn custom_list_website_editor_disables_tab_capture_and_links_heading() {
-    crate::util::tests::run_on_gtk_thread(|| {
+    run_on_gtk_thread(|| {
         let initial = "example.com\n0.0.0.0\tads.example.com";
         let (sites_heading, text_view, text_scroller) = build_website_editor(initial);
 
@@ -1075,17 +1076,12 @@ fn toggle_selected_list_preserves_canonical_order_across_builtins_and_customs() 
     assert_eq!(cleaned, vec![builtin_second, "custom-a"]);
 }
 
-fn pump_gtk_events() {
-    let ctx = gtk::glib::MainContext::default();
-    while ctx.iteration(false) {}
-}
-
 /// Runs GTK until `widget` is on screen, which can take a few frames.
 /// Announcements for widgets that aren't are left out.
 fn wait_until_mapped(widget: &impl IsA<gtk::Widget>) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !widget.is_mapped() && std::time::Instant::now() < deadline {
-        pump_gtk_events();
+        pump_events();
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(widget.is_mapped(), "the widget should be on screen");
@@ -1093,7 +1089,7 @@ fn wait_until_mapped(widget: &impl IsA<gtk::Widget>) {
 
 #[test]
 fn choose_lists_headings_expose_heading_role_and_level_two() {
-    crate::util::tests::run_on_gtk_thread(|| {
+    run_on_gtk_thread(|| {
         let (custom_heading, builtin_heading) = build_choose_lists_headings();
 
         assert_eq!(custom_heading.label().as_str(), "Custom lists");
@@ -1120,7 +1116,7 @@ fn choose_lists_headings_expose_heading_role_and_level_two() {
 
 #[test]
 fn custom_list_form_error_lifecycle_on_entries_and_text_view() {
-    crate::util::tests::run_on_gtk_thread(|| {
+    run_on_gtk_thread(|| {
         let name_entry = adw::EntryRow::builder().title("List name").build();
         let url_entry = adw::EntryRow::builder().title("URL").build();
         let (_heading, text_view, _scroller) = build_website_editor("");
@@ -1225,11 +1221,7 @@ fn custom_list_form_error_lifecycle_on_entries_and_text_view() {
 
 #[test]
 fn custom_list_async_focus_guard_restores_focus_when_reenabled() {
-    crate::util::tests::run_on_gtk_thread(|| {
-        if let Some(settings) = gtk::Settings::default() {
-            settings.set_gtk_enable_animations(false);
-        }
-
+    run_on_gtk_thread(|| {
         let win = adw::Window::builder()
             .default_width(480)
             .default_height(320)
@@ -1245,45 +1237,41 @@ fn custom_list_async_focus_guard_restores_focus_when_reenabled() {
         root_box.append(&save_btn);
         win.set_content(Some(&root_box));
         win.present();
-        pump_gtk_events();
+        pump_events();
 
         // Disabling and re-enabling fetch_btn restores focus when root focus was dropped.
         assert!(fetch_btn.grab_focus());
-        pump_gtk_events();
+        pump_events();
         assert!(crate::util::has_focus_within(&fetch_btn));
 
         let guard = crate::util::AsyncFocusGuard::capture(&fetch_btn);
         fetch_btn.set_sensitive(false);
-        pump_gtk_events();
+        pump_events();
         fetch_btn.set_sensitive(true);
         assert!(guard.restore());
-        pump_gtk_events();
+        pump_events();
         assert!(crate::util::has_focus_within(&fetch_btn));
 
         // Moving focus elsewhere while save_btn is disabled prevents stealing focus back.
         assert!(save_btn.grab_focus());
-        pump_gtk_events();
+        pump_events();
         let save_guard = crate::util::AsyncFocusGuard::capture(&save_btn);
         save_btn.set_sensitive(false);
         assert!(url_entry.grab_focus());
-        pump_gtk_events();
+        pump_events();
         save_btn.set_sensitive(true);
         assert!(!save_guard.restore());
-        pump_gtk_events();
+        pump_events();
         assert!(crate::util::has_focus_within(&url_entry));
 
         win.destroy();
-        pump_gtk_events();
+        pump_events();
     });
 }
 
 #[test]
 fn custom_list_rebuild_listbox_preserves_row_key_control_and_fallbacks() {
-    crate::util::tests::run_on_gtk_thread(|| {
-        if let Some(settings) = gtk::Settings::default() {
-            settings.set_gtk_enable_animations(false);
-        }
-
+    run_on_gtk_thread(|| {
         let make_custom_row = |id: &str, name: &str, refreshing: bool| {
             let row = adw::ActionRow::builder()
                 .title(name)
@@ -1332,17 +1320,17 @@ fn custom_list_rebuild_listbox_preserves_row_key_control_and_fallbacks() {
         root_box.append(&builtin_list);
         win.set_content(Some(&root_box));
         win.present();
-        pump_gtk_events();
+        pump_events();
 
         let (r1, _rf1, _ed1, _del1) = make_custom_row("cl-1", "Alpha", false);
         let (r2, _rf2, ed2, _del2) = make_custom_row("cl-2", "Beta", false);
         custom_box.append(&r1);
         custom_box.append(&r2);
-        pump_gtk_events();
+        pump_events();
 
         // 1. Focus stays on matching row key and control across reorders.
         assert!(ed2.grab_focus());
-        pump_gtk_events();
+        pump_events();
         crate::util::rebuild_listbox(
             &custom_box,
             &[new_custom_btn.upcast_ref(), builtin_list.upcast_ref()],
@@ -1353,7 +1341,7 @@ fn custom_list_rebuild_listbox_preserves_row_key_control_and_fallbacks() {
                 list.append(&r1);
             },
         );
-        pump_gtk_events();
+        pump_events();
         let focused = RootExt::focus(&win).expect("focus should stay on edit button");
         assert_eq!(focused.widget_name().as_str(), "dw-ctrl:edit");
         let row0 = custom_box.row_at_index(0).expect("cl-2 row");
@@ -1369,9 +1357,9 @@ fn custom_list_rebuild_listbox_preserves_row_key_control_and_fallbacks() {
                 list.append(&r1);
             },
         );
-        pump_gtk_events();
+        pump_events();
         assert!(rf1.grab_focus());
-        pump_gtk_events();
+        pump_events();
 
         crate::util::rebuild_listbox(
             &custom_box,
@@ -1381,7 +1369,7 @@ fn custom_list_rebuild_listbox_preserves_row_key_control_and_fallbacks() {
                 list.append(&r1_refreshing);
             },
         );
-        pump_gtk_events();
+        pump_events();
         let row0 = custom_box.row_at_index(0).expect("cl-1 refreshing row");
         assert!(
             crate::util::has_focus_within(&row0),
@@ -1397,9 +1385,9 @@ fn custom_list_rebuild_listbox_preserves_row_key_control_and_fallbacks() {
                 list.append(&r_last);
             },
         );
-        pump_gtk_events();
+        pump_events();
         assert!(del_last.grab_focus());
-        pump_gtk_events();
+        pump_events();
 
         crate::util::rebuild_listbox(
             &custom_box,
@@ -1408,20 +1396,20 @@ fn custom_list_rebuild_listbox_preserves_row_key_control_and_fallbacks() {
                 list.append(&build_empty_custom_lists_row());
             },
         );
-        pump_gtk_events();
+        pump_events();
         assert!(
             crate::util::has_focus_within(&new_custom_btn),
             "deleting the last custom list should fall back focus to new_custom_btn"
         );
 
         win.destroy();
-        pump_gtk_events();
+        pump_events();
     });
 }
 
 #[test]
 fn dialog_shell_wraps_plain_content_once_and_preserves_existing_scroller() {
-    crate::util::tests::run_on_gtk_thread(|| {
+    run_on_gtk_thread(|| {
         // Plain gtk::Box content gets wrapped in a single vertical ScrolledWindow.
         let plain = super::vbox(12);
         plain.append(&gtk::Label::new(Some("Body")));
@@ -1483,16 +1471,10 @@ fn dialog_shell_wraps_plain_content_once_and_preserves_existing_scroller() {
 
 #[test]
 fn choose_app_pagination_preserves_focus_and_announces_loaded_count() {
-    if !crate::util::tests::has_display() {
-        return;
-    }
-    crate::util::tests::run_on_gtk_thread(|| {
-        if let Some(settings) = gtk::Settings::default() {
-            settings.set_gtk_enable_animations(false);
-        }
-        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+    run_on_gtk_thread(|| {
+        let ctx = crate::window::tests::test_ctx([]);
         ctx.window.present();
-        pump_gtk_events();
+        pump_events();
 
         let make_app = |idx: usize, allow_path: Option<&str>| crate::apps::AppEntry {
             name: format!("App {idx:03}"),
@@ -1512,34 +1494,17 @@ fn choose_app_pagination_preserves_focus_and_announces_loaded_count() {
             vec![],
             |_, _| Ok(vec![]),
         );
-        pump_gtk_events();
+        pump_events();
 
-        fn find_by_key(root: &gtk::Widget, key: &str) -> Option<adw::ButtonRow> {
-            if let Some(row) = root.downcast_ref::<adw::ButtonRow>()
-                && crate::util::row_key(row.upcast_ref()).as_deref() == Some(key)
-            {
-                return Some(row.clone());
-            }
-            let mut child = root.first_child();
-            while let Some(c) = child {
-                if let Some(found) = find_by_key(&c, key) {
-                    return Some(found);
-                }
-                child = c.next_sibling();
-            }
-            None
-        }
-
-        let more_row = find_by_key(dialog.upcast_ref(), "__more__")
-            .expect("Show more row should exist when apps exceed page size");
+        let more_row = dialog.row("__more__");
         wait_until_mapped(&more_row);
         assert!(more_row.grab_focus());
-        pump_gtk_events();
+        pump_events();
         assert!(crate::util::has_focus_within(&more_row));
 
         let recorded = crate::announce::capture_announcements(|| {
             more_row.emit_by_name::<()>("activated", &[]);
-            pump_gtk_events();
+            pump_events();
         });
         assert!(
             RootExt::focus(&ctx.window).is_some(),
@@ -1553,7 +1518,7 @@ fn choose_app_pagination_preserves_focus_and_announces_loaded_count() {
             "activating Show more should record a polite announcement: {recorded:?}"
         );
         dialog.force_close();
-        pump_gtk_events();
+        pump_events();
 
         // Linux allow-only mode: unavailable section rows are insensitive, so activating
         // Show more should move focus back to the ExpanderRow and announce the loaded count.
@@ -1567,36 +1532,20 @@ fn choose_app_pagination_preserves_focus_and_announces_loaded_count() {
                 vec![],
                 |_, _| Ok(vec![]),
             );
-            pump_gtk_events();
+            pump_events();
 
-            fn find_expander(root: &gtk::Widget) -> Option<adw::ExpanderRow> {
-                if let Some(exp) = root.downcast_ref::<adw::ExpanderRow>() {
-                    return Some(exp.clone());
-                }
-                let mut child = root.first_child();
-                while let Some(c) = child {
-                    if let Some(found) = find_expander(&c) {
-                        return Some(found);
-                    }
-                    child = c.next_sibling();
-                }
-                None
-            }
-
-            let expander =
-                find_expander(allow_dialog.upcast_ref()).expect("unavailable ExpanderRow");
+            let expander = allow_dialog.get(|_: &adw::ExpanderRow| true);
             expander.set_expanded(true);
-            pump_gtk_events();
+            pump_events();
 
-            let more_unavail = find_by_key(allow_dialog.upcast_ref(), "__more_unavailable__")
-                .expect("unavailable Show more row");
+            let more_unavail = allow_dialog.row("__more_unavailable__");
             wait_until_mapped(&more_unavail);
             assert!(more_unavail.grab_focus());
-            pump_gtk_events();
+            pump_events();
 
             let recorded = crate::announce::capture_announcements(|| {
                 more_unavail.emit_by_name::<()>("activated", &[]);
-                pump_gtk_events();
+                pump_events();
             });
             assert!(
                 crate::util::has_focus_within(&expander),
@@ -1610,57 +1559,45 @@ fn choose_app_pagination_preserves_focus_and_announces_loaded_count() {
                 "activating unavailable Show more should record a polite announcement: {recorded:?}"
             );
             allow_dialog.force_close();
-            pump_gtk_events();
+            pump_events();
         }
 
         ctx.window.close();
-        pump_gtk_events();
+        pump_events();
     });
 }
 
 #[test]
 fn explain_alert_dialog_restores_focus_on_dismiss() {
-    if !crate::util::tests::has_display() {
-        return;
-    }
-    crate::util::tests::run_on_gtk_thread(|| {
-        if let Some(settings) = gtk::Settings::default() {
-            settings.set_gtk_enable_animations(false);
-        }
-        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+    run_on_gtk_thread(|| {
+        let ctx = crate::window::tests::test_ctx([]);
         let trigger = gtk::Button::with_label("Trigger Explain");
         ctx.window.set_content(Some(&trigger));
         ctx.window.present();
-        pump_gtk_events();
+        pump_events();
 
         assert!(trigger.grab_focus());
-        pump_gtk_events();
+        pump_events();
         assert!(crate::util::has_focus_within(&trigger));
 
         super::explain(&ctx, "Heads up", "Details");
-        pump_gtk_events();
-        let dialog = ctx
-            .window
-            .visible_dialog()
-            .expect("explain AlertDialog should be visible");
+        pump_events();
+        let dialog = ctx.dialog();
         dialog.force_close();
-        pump_gtk_events();
+        pump_events();
 
         assert!(
             crate::util::has_focus_within(&trigger),
             "dismissing explain AlertDialog should restore focus to the trigger control"
         );
         ctx.window.close();
-        pump_gtk_events();
+        pump_events();
     });
 }
 
 #[test]
 fn dialogs_grow_with_the_text_size() {
-    if !crate::util::tests::has_display() {
-        return;
-    }
-    crate::util::tests::run_on_gtk_thread(|| {
+    run_on_gtk_thread(|| {
         let settings = gtk::Settings::default().expect("settings");
         let before = settings.gtk_xft_dpi();
         let content = || gtk::Label::new(Some("Text"));

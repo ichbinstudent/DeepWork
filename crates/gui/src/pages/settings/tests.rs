@@ -1,11 +1,3 @@
-use deepwork_core::client::ClientError;
-use deepwork_core::diagnostics::format_diagnostics;
-use deepwork_core::model::{MAX_BLOCK_QUOTES, Settings};
-use deepwork_core::protocol::{
-    BlockStatus, BrowserEnforcementState, BrowserPolicyStatus, Capabilities, ExtensionStatus,
-    NetStatus, Status,
-};
-
 use super::block_page::{
     format_remove_quote_a11y_label, should_sync_text_field, validate_quote_addition,
 };
@@ -13,6 +5,20 @@ use super::display::{
     activity_settings_display, browser_protection_display, extension_status_display,
     firewall_status_display, should_clear_settings_error, website_blocking_visible,
 };
+use super::notifications::build_dnd_status_view;
+use crate::platform::dnd_model::{DndBackendKind, DndStatus, UNSUPPORTED_DND_DETAIL};
+use crate::prefs::DndPrefs;
+use crate::util::tests::{Find, pump_events, run_on_gtk_thread};
+use adw::prelude::*;
+use deepwork_core::client::ClientError;
+use deepwork_core::diagnostics::format_diagnostics;
+use deepwork_core::model::{BlockConfig, MAX_BLOCK_QUOTES, Settings};
+use deepwork_core::protocol::{
+    BlockStatus, BrowserEnforcementState, BrowserEntry, BrowserPolicyStatus, Capabilities,
+    ExtensionStatus, NetStatus, Status,
+};
+use std::cell::Cell;
+use std::rc::Rc;
 
 fn net_available() -> NetStatus {
     NetStatus {
@@ -150,8 +156,6 @@ fn website_blocking_section_hidden_on_non_linux_without_firewall_capabilities() 
 
 #[test]
 fn browser_protection_display_formats_states_and_hides_raw_error_jargon() {
-    use deepwork_core::protocol::BrowserEntry;
-
     let caps = Capabilities::all("Linux");
 
     // Enforcing browsers without warnings.
@@ -242,9 +246,6 @@ fn browser_protection_display_formats_states_and_hides_raw_error_jargon() {
 
 #[test]
 fn diagnostics_report_includes_system_and_browser_status_and_excludes_private_data() {
-    use deepwork_core::model::BlockConfig;
-    use deepwork_core::protocol::BrowserEntry;
-
     let caps = make!(
         Capabilities, os: "Windows", websites: true, browser_policies: true,
         chromium_policies: true, firefox_policies: true,
@@ -416,11 +417,6 @@ fn format_remove_quote_a11y_label_includes_snippet_and_truncates_long_quotes() {
 
 #[test]
 fn dnd_status_view_handles_unsupported_available_and_error_states() {
-    use crate::platform::dnd_model::{DndBackendKind, DndStatus, UNSUPPORTED_DND_DETAIL};
-    use crate::prefs::DndPrefs;
-
-    use super::notifications::build_dnd_status_view;
-
     let prefs_off = DndPrefs::default();
     let prefs_on = DndPrefs {
         enabled: true,
@@ -474,53 +470,28 @@ fn dnd_status_view_handles_unsupported_available_and_error_states() {
 
 #[test]
 fn quotes_controller_render_preserves_focus_and_falls_back_to_add_row() {
-    use std::cell::Cell;
-    use std::rc::Rc;
-
-    use adw::prelude::*;
-
-    if !crate::util::tests::has_display() {
-        return;
-    }
-    crate::util::tests::run_on_gtk_thread(|| {
-        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+    run_on_gtk_thread(|| {
+        let ctx = crate::window::tests::test_ctx([]);
         let group = adw::PreferencesGroup::new();
         let in_flight = Rc::new(Cell::new(false));
         let (add_row, quotes) = super::block_page::QuotesController::new(&ctx, &group, &in_flight);
         ctx.window.set_content(Some(&group));
         ctx.window.present();
-        crate::util::tests::pump_events();
-
-        fn find_remove_button(root: &gtk::Widget) -> Option<gtk::Button> {
-            if let Some(btn) = root.downcast_ref::<gtk::Button>()
-                && btn.widget_name().as_str() == "dw-ctrl:remove"
-            {
-                return Some(btn.clone());
-            }
-            let mut child = root.first_child();
-            while let Some(c) = child {
-                if let Some(found) = find_remove_button(&c) {
-                    return Some(found);
-                }
-                child = c.next_sibling();
-            }
-            None
-        }
+        pump_events();
 
         quotes.render(&["Stay focused".into(), "Keep building".into()]);
-        crate::util::tests::pump_events();
+        pump_events();
         let first_row = quotes.list.row_at_index(0).expect("first quote row");
-        let first_rm = find_remove_button(first_row.upcast_ref()).expect("first remove button");
+        let first_rm = first_row.control::<gtk::Button>("remove");
         assert!(first_rm.grab_focus());
-        crate::util::tests::pump_events();
+        pump_events();
         assert!(crate::util::has_focus_within(&first_rm));
 
         // Removing the focused first quote moves focus to the next surviving quote's remove button.
         quotes.render(&["Keep building".into()]);
-        crate::util::tests::pump_events();
+        pump_events();
         let remaining_row = quotes.list.row_at_index(0).expect("remaining quote row");
-        let remaining_rm =
-            find_remove_button(remaining_row.upcast_ref()).expect("remaining remove button");
+        let remaining_rm = remaining_row.control::<gtk::Button>("remove");
         assert!(
             crate::util::has_focus_within(&remaining_rm),
             "removing a quote should keep focus on the adjacent quote row's remove button"
@@ -528,7 +499,7 @@ fn quotes_controller_render_preserves_focus_and_falls_back_to_add_row() {
 
         // Removing the last quote moves focus to add_quote_row.
         quotes.render(&[]);
-        crate::util::tests::pump_events();
+        pump_events();
         assert!(!quotes.list.is_visible());
         assert!(
             crate::util::has_focus_within(&add_row),
@@ -536,19 +507,14 @@ fn quotes_controller_render_preserves_focus_and_falls_back_to_add_row() {
         );
 
         ctx.window.close();
-        crate::util::tests::pump_events();
+        pump_events();
     });
 }
 
 #[test]
 fn diagnostic_report_export_restores_focus_without_stealing() {
-    use adw::prelude::*;
-
-    if !crate::util::tests::has_display() {
-        return;
-    }
-    crate::util::tests::run_on_gtk_thread(|| {
-        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+    run_on_gtk_thread(|| {
+        let ctx = crate::window::tests::test_ctx([]);
         let box_ = gtk::Box::new(gtk::Orientation::Vertical, 8);
         let trigger = gtk::Button::with_label("Save report…");
         let other = gtk::Button::with_label("Other control");
@@ -556,7 +522,7 @@ fn diagnostic_report_export_restores_focus_without_stealing() {
         box_.append(&other);
         ctx.window.set_content(Some(&box_));
         ctx.window.present();
-        crate::util::tests::pump_events();
+        pump_events();
 
         let tmp = std::env::temp_dir().join(format!(
             "deepwork-diag-focus-test-{}.txt",
@@ -566,7 +532,7 @@ fn diagnostic_report_export_restores_focus_without_stealing() {
 
         // 1. Focus returns to trigger when user does not move focus elsewhere.
         assert!(trigger.grab_focus());
-        crate::util::tests::pump_events();
+        pump_events();
         let guard = crate::util::AsyncFocusGuard::capture(&trigger);
         super::sections::run_diagnostic_report_export(&ctx, &trigger, file.clone(), guard, || {
             "sample logs".to_string()
@@ -574,10 +540,10 @@ fn diagnostic_report_export_restores_focus_without_stealing() {
         assert!(!trigger.is_sensitive());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while !trigger.is_sensitive() && std::time::Instant::now() < deadline {
-            crate::util::tests::pump_events();
+            pump_events();
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        crate::util::tests::pump_events();
+        pump_events();
         assert!(trigger.is_sensitive());
         assert!(
             crate::util::has_focus_within(&trigger),
@@ -592,13 +558,13 @@ fn diagnostic_report_export_restores_focus_without_stealing() {
         });
         assert!(!trigger.is_sensitive());
         assert!(other.grab_focus());
-        crate::util::tests::pump_events();
+        pump_events();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while !trigger.is_sensitive() && std::time::Instant::now() < deadline {
-            crate::util::tests::pump_events();
+            pump_events();
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        crate::util::tests::pump_events();
+        pump_events();
         assert!(trigger.is_sensitive());
         assert!(
             crate::util::has_focus_within(&other),
@@ -607,69 +573,28 @@ fn diagnostic_report_export_restores_focus_without_stealing() {
 
         let _ = std::fs::remove_file(&tmp);
         ctx.window.close();
-        crate::util::tests::pump_events();
+        pump_events();
     });
 }
 
 #[test]
 fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_reference() {
-    use adw::prelude::*;
-
-    if !crate::util::tests::has_display() {
-        return;
-    }
-    crate::util::tests::run_on_gtk_thread(|| {
-        fn walk(root: &gtk::Widget, f: &mut impl FnMut(&gtk::Widget)) {
-            f(root);
-            let mut child = root.first_child();
-            while let Some(c) = child {
-                walk(&c, f);
-                child = c.next_sibling();
-            }
-        }
-
+    run_on_gtk_thread(|| {
         fn group_titles(root: &gtk::Widget) -> Vec<String> {
-            let mut titles = Vec::new();
-            walk(root, &mut |w| {
-                if let Some(g) = w.downcast_ref::<adw::PreferencesGroup>() {
-                    let t = g.title();
-                    if !t.is_empty() {
-                        titles.push(t.to_string());
-                    }
-                }
-            });
-            titles
+            let groups = root.all::<adw::PreferencesGroup>();
+            let titles = groups.iter().map(|g| g.title().to_string());
+            titles.filter(|t| !t.is_empty()).collect()
         }
 
-        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+        let ctx = crate::window::tests::test_ctx([]);
         let settings_root = super::build(&ctx);
         ctx.window.set_content(Some(&settings_root));
         ctx.window.present();
-        crate::util::tests::pump_events();
+        pump_events();
 
-        let mut stack: Option<adw::ViewStack> = None;
-        let mut switcher: Option<adw::ViewSwitcher> = None;
-        let mut switcher_bar: Option<adw::ViewSwitcherBar> = None;
-        walk(&settings_root, &mut |w| {
-            if stack.is_none()
-                && let Some(s) = w.downcast_ref::<adw::ViewStack>()
-            {
-                stack = Some(s.clone());
-            }
-            if switcher.is_none()
-                && let Some(sw) = w.downcast_ref::<adw::ViewSwitcher>()
-            {
-                switcher = Some(sw.clone());
-            }
-            if switcher_bar.is_none()
-                && let Some(bar) = w.downcast_ref::<adw::ViewSwitcherBar>()
-            {
-                switcher_bar = Some(bar.clone());
-            }
-        });
-        let stack = stack.expect("Settings should contain an adw::ViewStack");
-        let switcher = switcher.expect("Settings should contain an adw::ViewSwitcher");
-        let switcher_bar = switcher_bar.expect("Settings should contain an adw::ViewSwitcherBar");
+        let stack = settings_root.get(|_: &adw::ViewStack| true);
+        let switcher = settings_root.get(|_: &adw::ViewSwitcher| true);
+        let switcher_bar = settings_root.get(|_: &adw::ViewSwitcherBar| true);
         assert_eq!(switcher.stack().as_ref(), Some(&stack));
         assert_eq!(switcher_bar.stack().as_ref(), Some(&stack));
 
@@ -720,57 +645,31 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
             "usage metering",
             "X11",
         ];
-        walk(&settings_root, &mut |w| {
-            if let Some(g) = w.downcast_ref::<adw::PreferencesGroup>() {
-                for text in [
-                    g.title().to_string(),
-                    g.description().map(|d| d.to_string()).unwrap_or_default(),
-                ] {
-                    for term in forbidden {
-                        assert!(
-                            !text.contains(term),
-                            "top-level PreferencesGroup text should not contain {term:?}: {text:?}"
-                        );
-                    }
-                }
+        let mut texts = Vec::new();
+        for g in settings_root.all::<adw::PreferencesGroup>() {
+            texts.extend([g.title(), g.description().unwrap_or_default()]);
+        }
+        for row in settings_root.all::<adw::ExpanderRow>() {
+            texts.extend([row.title(), row.subtitle()]);
+        }
+        for text in texts {
+            for term in forbidden {
+                assert!(!text.contains(term), "{term:?} at the top level: {text:?}");
             }
-            if let Some(row) = w.downcast_ref::<adw::ExpanderRow>() {
-                for text in [row.title().to_string(), row.subtitle().to_string()] {
-                    for term in forbidden {
-                        assert!(
-                            !text.contains(term),
-                            "ExpanderRow header should not contain {term:?}: {text:?}"
-                        );
-                    }
-                }
-            }
-        });
+        }
 
         // Verify Developer reference ExpanderRow starts collapsed and holds technical details inside.
-        let mut dev_expander: Option<adw::ExpanderRow> = None;
-        walk(&advanced, &mut |w| {
-            if let Some(exp) = w.downcast_ref::<adw::ExpanderRow>()
-                && exp.title() == "Developer reference"
-            {
-                dev_expander = Some(exp.clone());
-            }
-        });
-        let dev_expander = dev_expander.expect("Developer reference ExpanderRow in Advanced");
+        let dev_expander: adw::ExpanderRow = advanced.titled("Developer reference");
         assert!(
             !dev_expander.is_expanded(),
             "Developer reference should be collapsed by default"
         );
-        let mut nested_text = String::new();
-        walk(dev_expander.upcast_ref(), &mut |w| {
-            if let Some(row) = w.downcast_ref::<adw::ActionRow>() {
-                nested_text.push_str(&row.title());
-                nested_text.push(' ');
-                if let Some(sub) = row.subtitle() {
-                    nested_text.push_str(&sub);
-                    nested_text.push(' ');
-                }
-            }
-        });
+        let nested = dev_expander.all::<adw::ActionRow>();
+        let nested_text: Vec<_> = nested
+            .iter()
+            .flat_map(|r| [r.title(), r.subtitle().unwrap_or_default()])
+            .collect();
+        let nested_text = nested_text.join(" ");
         assert!(nested_text.contains("DEEPWORK_EVENT"));
         assert!(nested_text.contains("--background"));
         assert!(nested_text.contains("deepworkctl events --json --follow"));
@@ -780,30 +679,19 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
         assert_eq!(stack.visible_child_name().as_deref(), Some("protection"));
 
         // Verify activating the Blocking limits row opens the Blocking limits dialog.
-        let mut limits_row: Option<adw::ActionRow> = None;
-        walk(&backup_help, &mut |w| {
-            if let Some(row) = w.downcast_ref::<adw::ActionRow>()
-                && row.title() == "Blocking limits"
-            {
-                limits_row = Some(row.clone());
-            }
-        });
-        let limits_row = limits_row.expect("Blocking limits ActionRow in Backup & Help");
+        let limits_row: adw::ActionRow = backup_help.titled("Blocking limits");
         assert!(limits_row.is_activatable());
         adw::prelude::ActionRowExt::activate(&limits_row);
-        crate::util::tests::pump_events();
-        let dialog = ctx
-            .window
-            .visible_dialog()
-            .expect("Blocking limits dialog should open");
+        pump_events();
+        let dialog = ctx.dialog();
         assert_eq!(dialog.title(), "Blocking limits");
         dialog.force_close();
-        crate::util::tests::pump_events();
+        pump_events();
 
         // Every category tab must fit within the 320px minimum window width.
         for tab in ["general", "protection", "backup_help", "advanced"] {
             ctx.go_settings_tab(tab);
-            crate::util::tests::pump_events();
+            pump_events();
             let (min_w, _, _, _) = ctx.window.measure(gtk::Orientation::Horizontal, -1);
             assert!(
                 min_w <= 320,
@@ -812,6 +700,6 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
         }
 
         ctx.window.close();
-        crate::util::tests::pump_events();
+        pump_events();
     });
 }

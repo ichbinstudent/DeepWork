@@ -1,4 +1,6 @@
 use super::*;
+use deepwork_core::model::website_rule_covered_by;
+use std::time::{Duration, Instant};
 
 #[test]
 fn app_modes_keep_separate_drafts() {
@@ -788,8 +790,6 @@ fn remove_apps_is_case_insensitive_and_preserves_locked_apps() {
 }
 
 fn reference_browser_scoped_site_reason(config: &BlockConfig, site: &str) -> Option<&'static str> {
-    use deepwork_core::model::website_rule_covered_by;
-
     if is_path_or_wildcard_rule(site) {
         return Some(if website_rule_has_wildcard(site) {
             "Wildcard URL rule — enforced in supported browsers only"
@@ -1053,8 +1053,6 @@ fn browser_scope_indexes_stay_consistent_across_all_draft_lifecycle_and_mutation
 
 #[test]
 fn browser_scope_queries_stay_constant_time_at_max_websites_and_exceptions() {
-    use std::time::{Duration, Instant};
-
     let websites: Vec<String> = (0..MAX_WEBSITES)
         .map(|i| format!("site-{i}.example.com"))
         .collect();

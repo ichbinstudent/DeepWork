@@ -815,7 +815,7 @@ impl NoteEditorController {
 mod tests {
     use super::*;
     use crate::util::tests::run_on_gtk_thread;
-    use crate::window::tests::build_test_ctx;
+    use crate::window::tests::test_ctx;
 
     fn sample_session(id: &str, note: &str) -> SessionRecord {
         SessionRecord {
@@ -843,7 +843,7 @@ mod tests {
     #[test]
     fn open_inline_note_draft_and_active_query_survive_rerender() {
         run_on_gtk_thread(|| {
-            let (_app, _store, ctx) = build_test_ctx(vec![]);
+            let ctx = test_ctx([]);
             let section = SessionHistorySection::new(&ctx);
 
             // Seed two sessions and render.

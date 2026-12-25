@@ -1,17 +1,7 @@
 use super::*;
 use crate::util::has_focus_within;
+use crate::util::tests::Find;
 use crate::util::tests::{assert_accessible_label, pump_events, run_on_gtk_thread};
-
-fn collect_action_rows(root: &gtk::Widget, out: &mut Vec<adw::ActionRow>) {
-    if let Ok(row) = root.clone().downcast::<adw::ActionRow>() {
-        out.push(row);
-    }
-    let mut child = root.first_child();
-    while let Some(c) = child {
-        collect_action_rows(&c, out);
-        child = c.next_sibling();
-    }
-}
 
 #[test]
 fn blocking_limits_scroller_is_focusable_labeled_and_rows_stay_static() {
@@ -23,8 +13,7 @@ fn blocking_limits_scroller_is_focusable_labeled_and_rows_stay_static() {
         );
         assert_accessible_label(&scroller, "Blocking limits");
 
-        let mut rows = Vec::new();
-        collect_action_rows(scroller.upcast_ref(), &mut rows);
+        let rows = scroller.all::<adw::ActionRow>();
         assert!(
             !rows.is_empty(),
             "Blocking limits dialog should contain OS limitation rows"
@@ -41,14 +30,7 @@ fn blocking_limits_scroller_is_focusable_labeled_and_rows_stay_static() {
 
 #[test]
 fn blocking_limits_sets_initial_focus_on_scroller_and_restores_trigger_focus() {
-    if !crate::util::tests::has_display() {
-        return;
-    }
     run_on_gtk_thread(|| {
-        if let Some(settings) = gtk::Settings::default() {
-            settings.set_gtk_enable_animations(false);
-        }
-
         let win = adw::Window::builder()
             .default_width(560)
             .default_height(320)

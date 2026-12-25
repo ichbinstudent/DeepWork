@@ -1,33 +1,11 @@
 use super::super::lists::set_row_key;
 use super::super::tests::{pump_events, run_on_gtk_thread};
 use super::*;
-
-fn find_button(root: &gtk::Widget, label: &str) -> Option<gtk::Button> {
-    if let Some(b) = root.downcast_ref::<gtk::Button>()
-        && b.label().as_deref() == Some(label)
-    {
-        return Some(b.clone());
-    }
-    let mut child = root.first_child();
-    while let Some(c) = child {
-        if let Some(b) = find_button(&c, label) {
-            return Some(b);
-        }
-        child = c.next_sibling();
-    }
-    None
-}
+use crate::util::tests::Find;
 
 #[test]
 fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
-    if !crate::util::tests::has_display() {
-        return;
-    }
     run_on_gtk_thread(|| {
-        if let Some(settings) = gtk::Settings::default() {
-            settings.set_gtk_enable_animations(false);
-        }
-
         let win = adw::Window::builder()
             .default_width(500)
             .default_height(400)
@@ -413,9 +391,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
             responses_cb.borrow_mut().push(resp.to_string());
         });
         pump_events();
-        find_button(alert4.upcast_ref(), "Start now")
-            .expect("confirm button")
-            .emit_clicked();
+        alert4.button("Start now").emit_clicked();
         pump_events();
         assert_eq!(*responses.borrow(), ["confirm"]);
 

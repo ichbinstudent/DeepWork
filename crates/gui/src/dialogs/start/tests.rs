@@ -1,12 +1,13 @@
-use std::collections::BTreeSet;
-
-use deepwork_core::model::{BlockConfig, LockKind, MAX_SESSION_MINUTES};
-use deepwork_core::protocol::BlockStatus;
-use deepwork_core::until::{LocalDateTimeTarget, default_until_target};
-
 use super::confirm::describe_session_lock;
 use super::session::summarize_checklist_selection;
 use super::single_block::{LaterEndSpec, LaterWindowErrorTarget, resolve_later_window};
+use crate::util::tests::{pump_events, run_on_gtk_thread};
+use adw::prelude::*;
+use deepwork_core::model::{BlockConfig, LockKind, MAX_SESSION_MINUTES};
+use deepwork_core::protocol::BlockStatus;
+use deepwork_core::until::{LocalDateTimeTarget, default_until_target};
+use std::collections::BTreeSet;
+use std::rc::Rc;
 
 fn make_block(id: &str, name: &str, lock: LockKind) -> BlockStatus {
     make!(BlockStatus, id: id, config: make!(BlockConfig, name: name, lock: lock))
@@ -216,14 +217,7 @@ fn summarize_checklist_selection_tracks_visible_unchecked_and_hidden_selected() 
 
 #[test]
 fn session_checklist_preserves_focus_and_announces_selection_updates() {
-    use std::rc::Rc;
-
-    use adw::prelude::*;
-
-    if !crate::util::tests::has_display() {
-        return;
-    }
-    crate::util::tests::run_on_gtk_thread(|| {
+    run_on_gtk_thread(|| {
         let blocks = Rc::new(vec![
             make_block("b1", "Work", LockKind::None),
             make_block("b2", "Social", LockKind::None),
@@ -250,15 +244,15 @@ fn session_checklist_preserves_focus_and_announces_selection_updates() {
         }
         checklist.update_controls(false);
         win.present();
-        crate::util::tests::pump_events();
+        pump_events();
 
         // 1. Activating Select all while focused disables it and moves focus to Clear,
         //    recording a polite status announcement.
         assert!(checklist.select_all_btn.grab_focus());
-        crate::util::tests::pump_events();
+        pump_events();
         let recorded = crate::announce::capture_announcements(|| {
             checklist.select_all_btn.emit_clicked();
-            crate::util::tests::pump_events();
+            pump_events();
         });
         assert!(!checklist.select_all_btn.is_sensitive());
         assert!(checklist.clear_sel_btn.is_sensitive());
@@ -279,7 +273,7 @@ fn session_checklist_preserves_focus_and_announces_selection_updates() {
         //    recording a polite status announcement.
         let recorded = crate::announce::capture_announcements(|| {
             checklist.clear_sel_btn.emit_clicked();
-            crate::util::tests::pump_events();
+            pump_events();
         });
         assert!(checklist.select_all_btn.is_sensitive());
         assert!(!checklist.clear_sel_btn.is_sensitive());
@@ -298,9 +292,9 @@ fn session_checklist_preserves_focus_and_announces_selection_updates() {
 
         // 3. Filtering to zero matches disables both buttons and falls back to filter_entry.
         assert!(checklist.select_all_btn.grab_focus());
-        crate::util::tests::pump_events();
+        pump_events();
         checklist.filter_entry.set_text("zzzz");
-        crate::util::tests::pump_events();
+        pump_events();
         assert!(!checklist.select_all_btn.is_sensitive());
         assert!(!checklist.clear_sel_btn.is_sensitive());
         assert!(
@@ -310,6 +304,6 @@ fn session_checklist_preserves_focus_and_announces_selection_updates() {
         assert!(crate::util::has_focus_within(&checklist.filter_entry));
 
         win.close();
-        crate::util::tests::pump_events();
+        pump_events();
     });
 }

@@ -1,20 +1,108 @@
+use super::row_key;
 use adw::prelude::*;
 use gtk::gdk;
+use gtk::glib::translate::{FromGlibPtrFull, IntoGlib, ToGlibPtr};
+use std::sync::{LazyLock, mpsc};
 
-/// Whether widget tests can run: on Linux only with an X11 or Wayland display,
-/// elsewhere always.
-pub(crate) fn has_display() -> bool {
-    !cfg!(target_os = "linux")
-        || std::env::var_os("DISPLAY").is_some()
-        || std::env::var_os("WAYLAND_DISPLAY").is_some()
+/// Finds widgets below a widget, or the widget itself. What has to be there is
+/// returned; the methods called `find_…` return an option.
+pub(crate) trait Find: IsA<gtk::Widget> {
+    fn all<W: IsA<gtk::Widget>>(&self) -> Vec<W> {
+        let itself = self.upcast_ref::<gtk::Widget>();
+        let mut found: Vec<W> = itself.downcast_ref().cloned().into_iter().collect();
+        let mut child = self.first_child();
+        while let Some(c) = child {
+            found.extend(c.all::<W>());
+            child = c.next_sibling();
+        }
+        found
+    }
+
+    fn find<W: IsA<gtk::Widget>>(&self, test: impl Fn(&W) -> bool) -> Option<W> {
+        self.all().into_iter().find(test)
+    }
+
+    #[track_caller]
+    fn get<W: IsA<gtk::Widget>>(&self, test: impl Fn(&W) -> bool) -> W {
+        let found = self.find(test);
+        found.unwrap_or_else(|| panic!("this {} is missing", W::static_type()))
+    }
+
+    fn has<W: IsA<gtk::Widget>>(&self, test: impl Fn(&W) -> bool) -> bool {
+        self.find(test).is_some()
+    }
+
+    fn has_icon(&self, name: &str) -> bool {
+        self.has(|i: &gtk::Image| i.icon_name().as_deref() == Some(name))
+    }
+
+    fn find_button(&self, label: &str) -> Option<gtk::Button> {
+        self.find(|b: &gtk::Button| b.label().as_deref() == Some(label))
+    }
+
+    #[track_caller]
+    fn button(&self, label: &str) -> gtk::Button {
+        let found = self.find_button(label);
+        found.unwrap_or_else(|| panic!("no button {label:?}"))
+    }
+
+    fn find_row(&self, key: &str) -> Option<gtk::ListBoxRow> {
+        self.find(|r| row_key(r).as_deref() == Some(key))
+    }
+
+    #[track_caller]
+    fn row(&self, key: &str) -> gtk::ListBoxRow {
+        let found = self.find_row(key);
+        found.unwrap_or_else(|| panic!("no row {key:?}"))
+    }
+
+    fn find_control<W: IsA<gtk::Widget>>(&self, name: &str) -> Option<W> {
+        self.find(|w: &W| w.as_ref().widget_name().strip_prefix("dw-ctrl:") == Some(name))
+    }
+
+    #[track_caller]
+    fn control<W: IsA<gtk::Widget>>(&self, name: &str) -> W {
+        let found = self.find_control(name);
+        found.unwrap_or_else(|| panic!("no control {name:?}"))
+    }
+
+    fn find_titled<W: IsA<adw::PreferencesRow> + IsA<gtk::Widget>>(
+        &self,
+        title: &str,
+    ) -> Option<W> {
+        self.find(|r: &W| r.title() == title)
+    }
+
+    #[track_caller]
+    fn titled<W: IsA<adw::PreferencesRow> + IsA<gtk::Widget>>(&self, title: &str) -> W {
+        let found = self.find_titled(title);
+        found.unwrap_or_else(|| panic!("no row with the title {title:?}"))
+    }
+
+    fn find_group(&self, prefix: &str) -> Option<adw::PreferencesGroup> {
+        self.find(|g: &adw::PreferencesGroup| g.title().starts_with(prefix))
+    }
+
+    #[track_caller]
+    fn group(&self, prefix: &str) -> adw::PreferencesGroup {
+        let found = self.find_group(prefix);
+        found.unwrap_or_else(|| panic!("no group {prefix:?}"))
+    }
+
+    #[track_caller]
+    fn stack_page(&self, name: &str) -> gtk::Widget {
+        let stacks = self.all::<gtk::Stack>();
+        let page = stacks.iter().find_map(|s| s.child_by_name(name));
+        page.unwrap_or_else(|| panic!("no page {name:?}"))
+    }
 }
+
+impl<T: IsA<gtk::Widget>> Find for T {}
 
 /// Run a GTK4/libadwaita widget test on a single dedicated GTK main thread so
 /// multiple GTK tests in the same binary never panic with "Attempted to
 /// initialize GTK from two different threads".
 pub(crate) fn run_on_gtk_thread(f: impl FnOnce() + Send + 'static) {
-    use std::sync::{LazyLock, mpsc};
-
     type Job = Box<dyn FnOnce() + Send>;
     type Message = (Job, mpsc::Sender<std::thread::Result<()>>);
     static TX: LazyLock<mpsc::Sender<Message>> = LazyLock::new(|| {
@@ -22,6 +110,9 @@ pub(crate) fn run_on_gtk_thread(f: impl FnOnce() + Send + 'static) {
         std::thread::spawn(move || {
             let ok =
                 gtk::init().is_ok() && gdk::Display::default().is_some() && adw::init().is_ok();
+            if let Some(settings) = gtk::Settings::default().filter(|_| ok) {
+                settings.set_gtk_enable_animations(false);
+            }
             while let Ok((job, done)) = rx.recv() {
                 let res = if ok {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
@@ -47,8 +138,6 @@ pub(crate) fn assert_checked_state(
     widget: &impl IsA<gtk::Widget>,
     expected: gtk::AccessibleTristate,
 ) {
-    use gtk::glib::translate::{FromGlibPtrFull, IntoGlib, ToGlibPtr};
-
     let accessible = widget
         .upcast_ref::<gtk::Widget>()
         .upcast_ref::<gtk::Accessible>();
@@ -73,8 +162,6 @@ pub(crate) fn assert_checked_state(
 
 /// What's wrong with `widget`'s `Label` property if it isn't `expected`.
 fn wrong_accessible_label(widget: &gtk::Widget, expected: &str) -> Option<gtk::glib::GString> {
-    use gtk::glib::translate::{FromGlibPtrFull, IntoGlib, ToGlibPtr};
-
     let accessible = widget.upcast_ref::<gtk::Accessible>();
     let expected = std::ffi::CString::new(expected).expect("label without interior NUL");
     unsafe {
@@ -158,8 +245,6 @@ pub(crate) fn assert_controls_exposed(root: &gtk::Widget) {
 
 /// Assert that `widget`'s `Level` property equals `expected`.
 pub(crate) fn assert_accessible_level(widget: &impl IsA<gtk::Widget>, expected: i32) {
-    use gtk::glib::translate::{FromGlibPtrFull, IntoGlib, ToGlibPtr};
-
     let accessible = widget
         .upcast_ref::<gtk::Widget>()
         .upcast_ref::<gtk::Accessible>();
@@ -184,8 +269,6 @@ pub(crate) fn assert_accessible_level(widget: &impl IsA<gtk::Widget>, expected: 
 
 /// Assert that `widget`'s `ValueText` property equals `expected`.
 pub(crate) fn assert_accessible_value_text(widget: &impl IsA<gtk::Widget>, expected: &str) {
-    use gtk::glib::translate::{FromGlibPtrFull, IntoGlib, ToGlibPtr};
-
     let accessible = widget
         .upcast_ref::<gtk::Widget>()
         .upcast_ref::<gtk::Accessible>();

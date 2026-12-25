@@ -3,11 +3,16 @@ use super::state::{
     freeze_guard_notice, lunch_weekdays_ranges, next_freeze_display, restore_confirmation_copy,
     weakening_confirmation_copy, weeknights_ranges,
 };
+use crate::util::tests::{pump_events, run_on_gtk_thread};
+use adw::prelude::*;
+use deepwork_core::client::ClientError;
 use deepwork_core::model::{
     EXIT_COOLDOWN_GRACE, Settings, WEEK_MINUTES, minute_of_week_in, system_zone,
     validate_freeze_schedule,
 };
-use deepwork_core::protocol::{FreezeBlockGuard, FreezeBlockGuardReason, FreezeGuardStatus};
+use deepwork_core::protocol::{
+    ErrorCode, FreezeBlockGuard, FreezeBlockGuardReason, FreezeGuardStatus, Status,
+};
 
 #[test]
 fn freeze_presets_pass_validation() {
@@ -322,9 +327,7 @@ fn freeze_cooldown_display_tracks_countdown_ready_grace_and_expiry() {
 
 #[test]
 fn hero_section_marks_icon_decorative_and_exposes_level_one_heading() {
-    use adw::prelude::*;
-
-    crate::util::tests::run_on_gtk_thread(|| {
+    run_on_gtk_thread(|| {
         let hero = super::hero::HeroSection::new();
         let icon = hero
             .root
@@ -350,15 +353,8 @@ fn hero_section_marks_icon_decorative_and_exposes_level_one_heading() {
 
 #[test]
 fn schedule_cooldown_banner_exposes_status_role_and_deduplicates_announcements() {
-    use adw::prelude::*;
-    use deepwork_core::client::ClientError;
-    use deepwork_core::protocol::ErrorCode;
-
-    if !crate::util::tests::has_display() {
-        return;
-    }
-    crate::util::tests::run_on_gtk_thread(|| {
-        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+    run_on_gtk_thread(|| {
+        let ctx = crate::window::tests::test_ctx([]);
         let section = super::schedule::ScheduleSection::new(&ctx);
         assert_eq!(
             section.cooldown_box.accessible_role(),
@@ -369,7 +365,7 @@ fn schedule_cooldown_banner_exposes_status_role_and_deduplicates_announcements()
         page.add(&section.root);
         ctx.window.set_content(Some(&page));
         ctx.window.present();
-        crate::util::tests::pump_events();
+        pump_events();
 
         let now = deepwork_core::now();
         // Initial inactive refresh emits no announcement.
@@ -432,20 +428,14 @@ fn schedule_cooldown_banner_exposes_status_role_and_deduplicates_announcements()
         );
 
         ctx.window.close();
-        crate::util::tests::pump_events();
+        pump_events();
     });
 }
 
 #[test]
 fn schedule_section_surfaces_guard_notice_disables_skip_and_shows_restore() {
-    use adw::prelude::*;
-    use deepwork_core::protocol::Status;
-
-    if !crate::util::tests::has_display() {
-        return;
-    }
-    crate::util::tests::run_on_gtk_thread(|| {
-        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+    run_on_gtk_thread(|| {
+        let ctx = crate::window::tests::test_ctx([]);
         let section = super::schedule::ScheduleSection::new(&ctx);
         assert_eq!(
             section.guard_box.accessible_role(),

@@ -1,14 +1,14 @@
+use super::{
+    EditorQueuedSessionsSig, PauseRowDisplay, TimeSpinState, compute_pause_row_display, format_hm,
+    is_overnight_range, make_time_spin, parse_hm, pause_button_labels,
+};
+use crate::a11y;
+use crate::util::FormError;
+use crate::util::tests::{Find, pump_events, run_on_gtk_thread};
 use adw::prelude::*;
 use deepwork_core::format_time;
 use deepwork_core::model::LockKind;
 use deepwork_core::protocol::BlockStatus;
-
-use super::{
-    PauseRowDisplay, TimeSpinState, compute_pause_row_display, format_hm, is_overnight_range,
-    make_time_spin, parse_hm, pause_button_labels,
-};
-use crate::a11y;
-use crate::util::FormError;
 
 #[test]
 fn parse_hm_accepts_valid_times() {
@@ -252,7 +252,7 @@ fn time_spin_state_tracks_invalid_text_and_respects_formatting_guard() {
 
 #[test]
 fn time_spin_exposes_value_text_preserves_invalid_input_and_clears_on_step() {
-    crate::util::tests::run_on_gtk_thread(|| {
+    run_on_gtk_thread(|| {
         let err = FormError::unbound();
         let start = make_time_spin(540, 0, 1439, false, &err);
         let end = make_time_spin(1020, 1, 1440, true, &err);
@@ -325,14 +325,8 @@ fn time_spin_exposes_value_text_preserves_invalid_input_and_clears_on_step() {
 
 #[test]
 fn confirm_clear_schedule_cancel_restores_trigger_focus() {
-    if !crate::util::tests::has_display() {
-        return;
-    }
-    crate::util::tests::run_on_gtk_thread(|| {
-        if let Some(settings) = gtk::Settings::default() {
-            settings.set_gtk_enable_animations(false);
-        }
-        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+    run_on_gtk_thread(|| {
+        let ctx = crate::window::tests::test_ctx([]);
         let mut cfg = make!(
             deepwork_core::model::BlockConfig, name: "Scheduled", schedule_enabled: true, schedule: [[540, 1020]],
         );
@@ -342,38 +336,18 @@ fn confirm_clear_schedule_cancel_restores_trigger_focus() {
         page.add(&group);
         ctx.window.set_content(Some(&page));
         ctx.window.present();
-        crate::util::tests::pump_events();
+        pump_events();
 
-        fn find_button(root: &gtk::Widget, label: &str) -> Option<gtk::Button> {
-            if let Some(btn) = root.downcast_ref::<gtk::Button>()
-                && btn.label().as_deref() == Some(label)
-            {
-                return Some(btn.clone());
-            }
-            let mut child = root.first_child();
-            while let Some(c) = child {
-                if let Some(found) = find_button(&c, label) {
-                    return Some(found);
-                }
-                child = c.next_sibling();
-            }
-            None
-        }
-
-        let clear_btn = find_button(group.upcast_ref(), "Clear")
-            .expect("Clear schedule preset button should exist");
+        let clear_btn = group.button("Clear");
         assert!(clear_btn.grab_focus());
-        crate::util::tests::pump_events();
+        pump_events();
         assert!(crate::util::has_focus_within(&clear_btn));
 
         clear_btn.emit_clicked();
-        crate::util::tests::pump_events();
-        let dialog = ctx
-            .window
-            .visible_dialog()
-            .expect("clear schedule AlertDialog should be visible");
+        pump_events();
+        let dialog = ctx.dialog();
         dialog.force_close();
-        crate::util::tests::pump_events();
+        pump_events();
 
         assert!(
             crate::util::has_focus_within(&clear_btn),
@@ -383,14 +357,12 @@ fn confirm_clear_schedule_cancel_restores_trigger_focus() {
         assert!(!ed.draft.borrow().config.schedule.is_empty());
 
         ctx.window.close();
-        crate::util::tests::pump_events();
+        pump_events();
     });
 }
 
 #[test]
 fn editor_queued_sessions_sig_detects_session_and_lock_changes() {
-    use super::EditorQueuedSessionsSig;
-
     let s1 = 1_800_000_000.0;
     let s2 = s1 + 7200.0;
     let mut b = scheduled_block("Deep Work", LockKind::Password);

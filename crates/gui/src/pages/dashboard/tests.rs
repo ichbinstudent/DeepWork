@@ -1,17 +1,35 @@
-use std::collections::BTreeSet;
-
-use deepwork_core::model::{AppMode, BlockConfig, WebsiteMode};
-use deepwork_core::protocol::{BlockStatus, HardcoreStatus, Status};
-use deepwork_core::{format_clock, format_time};
-
-use crate::widgets::ring::{RingColor, RingMode};
-
+use super::quick_start::quick_start_requires_dialog;
+use super::search::{
+    can_activate_focus_search, filter_blocks, search_empty_description, should_show_search_empty,
+};
 use super::state::{
     DashboardSig, EnforcingCounts, EnforcingCountsCache, HeroAnnouncement, HeroClasses,
-    QuickStartTarget, compute_enforcing_counts, cooldown_phase, count_allowed_apps,
-    count_allowed_sites, derive_hero_state, format_quick_start_duration, select_quick_start_target,
+    QuickStartTarget, ScheduleMenuAction, block_matches_search, compute_enforcing_counts,
+    cooldown_phase, count_allowed_apps, count_allowed_sites, derive_hero_state,
+    derive_readiness_card_state, derive_schedule_controls, format_quick_start_duration,
+    select_quick_start_target,
 };
-use super::{BreakRingTracker, format_focus_subtitle};
+use super::{
+    BreakRingTracker, build_queued_sessions_menu_button, build_schedule_menu_button,
+    format_focus_subtitle,
+};
+use crate::block_actions::UnlockActionState;
+use crate::queued_sessions::derive_queued_sessions_state;
+use crate::util::tests::{Find, assert_accessible_label, pump_events, run_on_gtk_thread};
+use crate::util::{WrappingActionRow, dot, rebuild_listbox, set_row_key};
+use crate::widgets::ring::{RingColor, RingMode};
+use adw::prelude::*;
+use deepwork_core::model::{
+    AppMode, BlockConfig, LockKind, PomodoroDetail, PomodoroPhase, Settings, WebsiteMode,
+};
+use deepwork_core::protocol::{
+    BlockStatus, BrowserEnforcementState, BrowserEntry, BrowserPolicyStatus, Capabilities,
+    ExtensionStatus, HardcoreStatus, Status,
+};
+use deepwork_core::{format_clock, format_time};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::rc::Rc;
 
 fn pomodoro_break_block(break_length_min: u32, remaining_secs: f64) -> BlockStatus {
     make!(
@@ -60,8 +78,6 @@ fn pomodoro_break_ring_drains_proportionally_for_5_10_and_15_min() {
 
 #[test]
 fn pomodoro_break_ring_uses_pomodoro_detail_for_short_long_and_override_breaks() {
-    use deepwork_core::model::{PomodoroDetail, PomodoroPhase};
-
     let now = 1_800_000_000.0;
 
     // Block with 5m short break and 15m long break: long break drains over 15m (900s), not 5m.
@@ -706,8 +722,6 @@ fn select_quick_start_target_prefers_last_block_and_falls_back_to_first_idle() {
 
 #[test]
 fn block_matches_search_matches_name_websites_apps_and_filter_lists() {
-    use super::state::block_matches_search;
-
     let cfg = make!(
         BlockConfig, name: "Video Sites", websites: ["youtube.com", "twitch.tv"],
         apps: ["Discord", "org.videolan.VLC"], lists: ["social", "news"],
@@ -740,8 +754,6 @@ fn block_matches_search_matches_name_websites_apps_and_filter_lists() {
 
 #[test]
 fn unlock_accessible_label_announces_cooldown_pending_state() {
-    use crate::block_actions::UnlockActionState;
-
     assert_eq!(
         super::unlock_accessible_label(UnlockActionState::CooldownPending, "Social Media"),
         "Unlock Social Media (cooldown pending)"
@@ -758,8 +770,6 @@ fn unlock_accessible_label_announces_cooldown_pending_state() {
 
 #[test]
 fn filter_blocks_and_empty_state_helpers_handle_blank_matching_and_miss_queries() {
-    use super::search::{filter_blocks, search_empty_description, should_show_search_empty};
-
     let social = make!(
         BlockStatus, id: "social", active: true,
         config: make!(BlockConfig, name: "Social", websites: ["reddit.com"]),
@@ -815,8 +825,6 @@ fn filter_blocks_and_empty_state_helpers_handle_blank_matching_and_miss_queries(
 
 #[test]
 fn can_activate_focus_search_requires_online_focus_list_page_and_visible_button() {
-    use super::search::can_activate_focus_search;
-
     assert!(can_activate_focus_search(true, "focus", Some("list"), true));
     assert!(!can_activate_focus_search(
         false,
@@ -847,10 +855,6 @@ fn can_activate_focus_search_requires_online_focus_list_page_and_visible_button(
 
 #[test]
 fn quick_start_requires_dialog_for_active_or_locked_blocks_only() {
-    use deepwork_core::model::LockKind;
-
-    use super::quick_start::quick_start_requires_dialog;
-
     let mut block = BlockStatus::default();
     block.config.lock = LockKind::None;
     assert!(!quick_start_requires_dialog(&block));
@@ -865,13 +869,6 @@ fn quick_start_requires_dialog_for_active_or_locked_blocks_only() {
 
 #[test]
 fn derive_readiness_card_state_respects_dismissed_flag_and_browser_warnings() {
-    use deepwork_core::model::Settings;
-    use deepwork_core::protocol::{
-        BrowserEnforcementState, BrowserEntry, BrowserPolicyStatus, Capabilities,
-    };
-
-    use super::state::derive_readiness_card_state;
-
     let caps = make!(Capabilities, os: "Linux", browser_policies: true, https_filter: true);
 
     // Dismissed card stays hidden even when warnings or hints exist.
@@ -904,11 +901,6 @@ fn derive_readiness_card_state_respects_dismissed_flag_and_browser_warnings() {
 
 #[test]
 fn derive_readiness_card_state_gates_https_filter_hint_by_capability_and_setting() {
-    use deepwork_core::model::Settings;
-    use deepwork_core::protocol::Capabilities;
-
-    use super::state::derive_readiness_card_state;
-
     let linux_caps = make!(
         Capabilities, os: "Linux", browser_policies: true, https_filter: true,
     );
@@ -926,10 +918,6 @@ fn derive_readiness_card_state_gates_https_filter_hint_by_capability_and_setting
 
 #[test]
 fn derive_readiness_card_state_auto_hides_with_blocks_or_active_session() {
-    use deepwork_core::protocol::Capabilities;
-
-    use super::state::derive_readiness_card_state;
-
     let caps = make!(Capabilities, os: "Linux", browser_policies: true, https_filter: true);
 
     // First run: no blocks and not dismissed -> visible.
@@ -951,10 +939,6 @@ fn derive_readiness_card_state_auto_hides_with_blocks_or_active_session() {
 
 #[test]
 fn derive_readiness_card_state_maps_companion_extension_status() {
-    use deepwork_core::protocol::{Capabilities, ExtensionStatus};
-
-    use super::state::derive_readiness_card_state;
-
     let caps = make!(Capabilities, os: "Linux", browser_policies: true, https_filter: true);
 
     // Without the extension, the card says what it would add.
@@ -990,8 +974,6 @@ fn scheduled_block(id: &str, name: &str, active: bool) -> BlockStatus {
 
 #[test]
 fn derive_schedule_controls_hides_unscheduled_blocks() {
-    use super::state::derive_schedule_controls;
-
     let now = 1_800_000_000.0;
 
     // Schedule disabled with slots -> None (both idle and active).
@@ -1011,10 +993,6 @@ fn derive_schedule_controls_hides_unscheduled_blocks() {
 
 #[test]
 fn derive_schedule_controls_exposes_skip_and_pause_when_unpaused() {
-    use deepwork_core::model::LockKind;
-
-    use super::state::{ScheduleMenuAction, derive_schedule_controls};
-
     let now = 1_800_000_000.0;
     for active in [false, true] {
         let b = scheduled_block("work", "Deep Work", active);
@@ -1050,8 +1028,6 @@ fn derive_schedule_controls_exposes_skip_and_pause_when_unpaused() {
 
 #[test]
 fn derive_schedule_controls_exposes_paused_pill_change_and_resume_when_paused() {
-    use super::state::{ScheduleMenuAction, derive_schedule_controls};
-
     let now = 1_800_000_000.0;
     for active in [false, true] {
         let mut b = scheduled_block("work", "Deep Work", active);
@@ -1092,16 +1068,6 @@ fn dashboard_sig_ignores_countdown_ticks_and_rebuilds_on_schedule_pause_changes(
 
 #[test]
 fn schedule_menu_button_exposes_labeled_actions_and_dispatches_callbacks() {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    use adw::prelude::*;
-
-    use crate::util::tests::{assert_accessible_label, run_on_gtk_thread};
-
-    use super::build_schedule_menu_button;
-    use super::state::{ScheduleMenuAction, derive_schedule_controls};
-
     run_on_gtk_thread(|| {
         let now = 1_800_000_000.0;
 
@@ -1191,23 +1157,7 @@ fn schedule_menu_button_exposes_labeled_actions_and_dispatches_callbacks() {
 
 #[test]
 fn schedule_menu_focus_survives_rebuild_listbox_when_closed_and_open_gtk() {
-    use adw::prelude::*;
-
-    use crate::util::tests::{pump_events, run_on_gtk_thread};
-    use crate::util::{WrappingActionRow, dot, rebuild_listbox, set_row_key};
-
-    use super::build_schedule_menu_button;
-    use super::state::derive_schedule_controls;
-
-    if !crate::util::tests::has_display() {
-        return;
-    }
-
     run_on_gtk_thread(|| {
-        if let Some(settings) = gtk::Settings::default() {
-            settings.set_gtk_enable_animations(false);
-        }
-
         let now = 1_800_000_000.0;
         let make_row = |id: &str, name: &str| -> (gtk::ListBoxRow, gtk::MenuButton) {
             let block = scheduled_block(id, name, false);
@@ -1266,20 +1216,7 @@ fn schedule_menu_focus_survives_rebuild_listbox_when_closed_and_open_gtk() {
 
         // 2. Focus inside an open schedule menu popover also restores cleanly across rebuild_listbox.
         let rebuilt_row = list.row_at_index(1).expect("social row");
-        fn find_menu_button(w: &gtk::Widget) -> Option<gtk::MenuButton> {
-            if let Ok(btn) = w.clone().downcast::<gtk::MenuButton>() {
-                return Some(btn);
-            }
-            let mut c = w.first_child();
-            while let Some(ch) = c {
-                if let Some(found) = find_menu_button(&ch) {
-                    return Some(found);
-                }
-                c = ch.next_sibling();
-            }
-            None
-        }
-        let open_menu = find_menu_button(rebuilt_row.upcast_ref()).expect("schedule MenuButton");
+        let open_menu = rebuilt_row.get(|_: &gtk::MenuButton| true);
         open_menu.popup();
         pump_events();
 
@@ -1308,12 +1245,7 @@ fn schedule_menu_focus_survives_rebuild_listbox_when_closed_and_open_gtk() {
 
 #[test]
 fn search_empty_exposes_status_role_and_announces_once_per_transition() {
-    use adw::prelude::*;
-
-    if !crate::util::tests::has_display() {
-        return;
-    }
-    crate::util::tests::run_on_gtk_thread(|| {
+    run_on_gtk_thread(|| {
         let search = super::search::SearchController::new();
         assert_eq!(
             search.search_empty.accessible_role(),
@@ -1326,7 +1258,7 @@ fn search_empty_exposes_status_role_and_announces_once_per_transition() {
             .content(&search.search_empty)
             .build();
         win.present();
-        crate::util::tests::pump_events();
+        pump_events();
 
         // Transitioning into empty state records one polite announcement on search_empty.
         let first = crate::announce::capture_announcements(|| {
@@ -1365,53 +1297,13 @@ fn search_empty_exposes_status_role_and_announces_once_per_transition() {
         assert!(again[0].message.contains("other"));
 
         win.close();
-        crate::util::tests::pump_events();
+        pump_events();
     });
 }
 
 #[test]
 fn queued_sessions_popover_lists_all_sessions_and_routes_cancel_by_start_ts_gtk() {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    use adw::prelude::*;
-    use deepwork_core::model::LockKind;
-
-    use crate::queued_sessions::derive_queued_sessions_state;
-    use crate::util::tests::{pump_events, run_on_gtk_thread};
-
-    use super::build_queued_sessions_menu_button;
-
-    if !crate::util::tests::has_display() {
-        return;
-    }
-
     run_on_gtk_thread(|| {
-        fn collect_buttons(w: &gtk::Widget, out: &mut Vec<gtk::Button>) {
-            if let Ok(btn) = w.clone().downcast::<gtk::Button>() {
-                out.push(btn);
-            }
-            let mut c = w.first_child();
-            while let Some(ch) = c {
-                collect_buttons(&ch, out);
-                c = ch.next_sibling();
-            }
-        }
-
-        fn find_scrolled_window(w: &gtk::Widget) -> Option<gtk::ScrolledWindow> {
-            if let Ok(sw) = w.clone().downcast::<gtk::ScrolledWindow>() {
-                return Some(sw);
-            }
-            let mut c = w.first_child();
-            while let Some(ch) = c {
-                if let Some(found) = find_scrolled_window(&ch) {
-                    return Some(found);
-                }
-                c = ch.next_sibling();
-            }
-            None
-        }
-
         let s1 = 1_800_000_000.0;
         let s2 = s1 + 7200.0;
         let mut active_block = make!(
@@ -1428,11 +1320,10 @@ fn queued_sessions_popover_lists_all_sessions_and_routes_cancel_by_start_ts_gtk(
 
         let popover = menu_btn.popover().expect("popover attached");
         let pop_child = popover.child().expect("popover content");
-        let scroller = find_scrolled_window(&pop_child).expect("scrollable popover list");
+        let scroller = pop_child.get(|_: &gtk::ScrolledWindow| true);
         assert!(scroller.max_content_height() > 0);
 
-        let mut buttons = Vec::new();
-        collect_buttons(&pop_child, &mut buttons);
+        let buttons = pop_child.all::<gtk::Button>();
         assert_eq!(buttons.len(), 2, "expected one Cancel button per session");
 
         // Trigger the second session's Cancel button and verify exact start_ts.
@@ -1446,8 +1337,7 @@ fn queued_sessions_popover_lists_all_sessions_and_routes_cancel_by_start_ts_gtk(
         let locked_state = derive_queued_sessions_state(&active_block).expect("locked state");
         let locked_btn = build_queued_sessions_menu_button(&locked_state, |_, _| {});
         let locked_pop = locked_btn.popover().expect("locked popover");
-        let mut locked_buttons = Vec::new();
-        collect_buttons(&locked_pop.child().unwrap(), &mut locked_buttons);
+        let locked_buttons = locked_pop.child().unwrap().all::<gtk::Button>();
         assert!(
             locked_buttons.is_empty(),
             "strict lock should show locked indicator pills instead of Cancel buttons"
@@ -1457,23 +1347,7 @@ fn queued_sessions_popover_lists_all_sessions_and_routes_cancel_by_start_ts_gtk(
 
 #[test]
 fn queued_sessions_menu_focus_survives_rebuild_listbox_when_closed_and_open_gtk() {
-    use adw::prelude::*;
-
-    use crate::queued_sessions::derive_queued_sessions_state;
-    use crate::util::tests::{pump_events, run_on_gtk_thread};
-    use crate::util::{WrappingActionRow, dot, rebuild_listbox, set_row_key};
-
-    use super::build_queued_sessions_menu_button;
-
-    if !crate::util::tests::has_display() {
-        return;
-    }
-
     run_on_gtk_thread(|| {
-        if let Some(settings) = gtk::Settings::default() {
-            settings.set_gtk_enable_animations(false);
-        }
-
         let s1 = 1_800_000_000.0;
         let make_row = |id: &str, name: &str| -> (gtk::ListBoxRow, gtk::MenuButton) {
             let block = make!(
@@ -1535,21 +1409,7 @@ fn queued_sessions_menu_focus_survives_rebuild_listbox_when_closed_and_open_gtk(
 
         // 2. Focus inside an open queued-sessions popover also restores cleanly.
         let rebuilt_row = list.row_at_index(1).expect("social row");
-        fn find_menu_button(w: &gtk::Widget) -> Option<gtk::MenuButton> {
-            if let Ok(btn) = w.clone().downcast::<gtk::MenuButton>() {
-                return Some(btn);
-            }
-            let mut c = w.first_child();
-            while let Some(ch) = c {
-                if let Some(found) = find_menu_button(&ch) {
-                    return Some(found);
-                }
-                c = ch.next_sibling();
-            }
-            None
-        }
-        let open_menu =
-            find_menu_button(rebuilt_row.upcast_ref()).expect("queued-sessions MenuButton");
+        let open_menu = rebuilt_row.get(|_: &gtk::MenuButton| true);
         open_menu.popup();
         pump_events();
 

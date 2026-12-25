@@ -746,7 +746,13 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deepwork_core::protocol::DayStats;
+    use deepwork_core::protocol::{BlockDayStats, DayStats, SessionTrigger};
+    use export::{
+        ExportDataKind, ExportDialogMetadata, ExportFilterContext, ExportFormat, ExportScope,
+        SessionExportParams, csv_escape_field, export_dialog_metadata, format_daily_stats_csv,
+        format_sessions_csv, neutralize_csv_formula, session_export_params,
+    };
+    use std::time::Instant;
 
     // 2026-12-16T12:00:00Z (Wednesday)
     const SAMPLE_NOW: f64 = 1_797_422_400.0;
@@ -1152,8 +1158,6 @@ mod tests {
 
     #[test]
     fn unchanged_tick_access_is_o1_on_60_day_stats() {
-        use std::time::Instant;
-
         // Build a realistic 60-day Stats map with per-day blocked apps and websites.
         let mut stats = Stats::new();
         for i in 0..60 {
@@ -1229,11 +1233,6 @@ mod tests {
 
     #[test]
     fn csv_escaping_and_formula_neutralization() {
-        use deepwork_core::protocol::SessionTrigger;
-        use export::{
-            csv_escape_field, format_daily_stats_csv, format_sessions_csv, neutralize_csv_formula,
-        };
-
         assert_eq!(neutralize_csv_formula("=SUM(A1:A2)"), "'=SUM(A1:A2)");
         assert_eq!(neutralize_csv_formula("+1+2"), "'+1+2");
         assert_eq!(neutralize_csv_formula("-cmd"), "'-cmd");
@@ -1287,8 +1286,6 @@ mod tests {
 
     #[test]
     fn configurable_streak_goal_and_per_block_projection() {
-        use deepwork_core::protocol::BlockDayStats;
-
         let mut stats = Stats::new();
         for i in 0..5 {
             let mut blocks = BTreeMap::new();
@@ -1369,8 +1366,6 @@ mod tests {
 
     #[test]
     fn block_options_include_deleted_block_fallback_names() {
-        use deepwork_core::protocol::BlockDayStats;
-
         let mut stats = Stats::new();
         stats.insert(
             day_key(0, SAMPLE_NOW),
@@ -1458,8 +1453,6 @@ mod tests {
 
     #[test]
     fn export_dialog_metadata_maps_format_and_data_kind() {
-        use export::{ExportDataKind, ExportDialogMetadata, ExportFormat, export_dialog_metadata};
-
         assert_eq!(
             export_dialog_metadata(ExportDataKind::DailyStats, ExportFormat::Csv, "2026-12-16"),
             ExportDialogMetadata {
@@ -1569,10 +1562,6 @@ mod tests {
 
     #[test]
     fn session_export_params_forwards_search_query_for_current_filter_only() {
-        use export::{
-            ExportFilterContext, ExportScope, SessionExportParams, session_export_params,
-        };
-
         let ctx = ExportFilterContext {
             block_id: Some("work".into()),
             start_date: "2026-12-01".into(),

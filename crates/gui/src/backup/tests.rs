@@ -1,8 +1,17 @@
+use super::{
+    BackupLoadError, format_competitor_confirm_body, format_decode_error, format_report_toast,
+    load_import_file_async, save_export_bundle_async,
+};
 use deepwork_core::import::{CompetitorSummary, ImportDecodeError, decode_import_bytes};
 use deepwork_core::lists::CompetitorFormat;
-use deepwork_core::protocol::{ImportReport, MAX_IPC_FRAME};
-
-use super::{format_competitor_confirm_body, format_decode_error, format_report_toast};
+use deepwork_core::model::Settings;
+use deepwork_core::protocol::{
+    DayStats, EXPORT_FORMAT_VERSION, ExportBundle, ImportReport, MAX_IPC_FRAME,
+};
+use gtk::{gio, glib};
+use std::collections::BTreeMap;
+use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[test]
 fn format_report_toast_includes_settings_applied_and_counts() {
@@ -94,13 +103,6 @@ fn format_decode_error_matches_gui_toast_wording() {
 
 #[test]
 fn load_import_file_async_handles_valid_oversized_and_missing_files() {
-    use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    use gtk::{gio, glib};
-
-    use super::{BackupLoadError, load_import_file_async};
-
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let temp = |name: &str| {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -152,16 +154,6 @@ fn load_import_file_async_handles_valid_oversized_and_missing_files() {
 
 #[test]
 fn save_export_bundle_async_writes_pretty_json_with_trailing_newline() {
-    use std::collections::BTreeMap;
-    use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    use deepwork_core::model::Settings;
-    use deepwork_core::protocol::{DayStats, EXPORT_FORMAT_VERSION, ExportBundle};
-    use gtk::{gio, glib};
-
-    use super::save_export_bundle_async;
-
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(

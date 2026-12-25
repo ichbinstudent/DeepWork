@@ -1,8 +1,18 @@
 use super::*;
+use crate::announce::Announcer;
+use crate::dialogs::{
+    EXIT_COOLDOWN_ANNOUNCE_KEY, ExitCooldownPhase, UNDO_GRACE_ANNOUNCE_KEY,
+    UNLOCK_COOLDOWN_ANNOUNCE_KEY, UNLOCK_COOLDOWN_WARNING_SECONDS, UndoGracePhase,
+    UnlockCooldownPhase, describe_exit_cooldown, describe_undo_grace, describe_unlock_cooldown,
+    format_grace_remaining,
+};
+use crate::util::tests::{assert_accessible_label, run_on_gtk_thread};
+use deepwork_core::model::{BlockConfig, COOLDOWN_CLAIM_WINDOW, EXIT_COOLDOWN_GRACE, LockKind};
+use deepwork_core::protocol::{BlockStatus, UnlockScope};
 
 #[test]
 fn semantic_widget_helpers_expose_expected_roles() {
-    crate::util::tests::run_on_gtk_thread(|| {
+    run_on_gtk_thread(|| {
         // heading_label
         let heading = heading_label("Focus time, last 14 days", 2, "heading");
         assert_eq!(heading.accessible_role(), gtk::AccessibleRole::Heading);
@@ -101,7 +111,7 @@ fn semantic_widget_helpers_expose_expected_roles() {
         let radio = radio_toggle(&swatch, "blue");
         assert_eq!(radio.accessible_role(), gtk::AccessibleRole::Radio);
         assert_eq!(radio.tooltip_text().as_deref(), Some("blue"));
-        crate::util::tests::assert_accessible_label(&radio, "blue");
+        assert_accessible_label(&radio, "blue");
         crate::util::tests::assert_checked_state(&radio, gtk::AccessibleTristate::False);
 
         // exit cooldown status region
@@ -120,7 +130,7 @@ fn semantic_widget_helpers_expose_expected_roles() {
 
 #[test]
 fn consolidated_a11y_wrappers_apply_roles_properties_relations_and_states() {
-    crate::util::tests::run_on_gtk_thread(|| {
+    run_on_gtk_thread(|| {
         let chart = drawing_area(gtk::AccessibleRole::Img);
         assert_eq!(chart.accessible_role(), gtk::AccessibleRole::Img);
         assert!(chart.is_focusable());
@@ -151,15 +161,15 @@ fn consolidated_a11y_wrappers_apply_roles_properties_relations_and_states() {
 
 #[test]
 fn radio_toggle_syncs_checked_state_with_active() {
-    crate::util::tests::run_on_gtk_thread(|| {
+    run_on_gtk_thread(|| {
         let swatch1 = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         let swatch2 = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         let radio1 = radio_toggle(&swatch1, "Color: blue");
         let radio2 = radio_toggle(&swatch2, "Color: green");
         radio2.set_group(Some(&radio1));
 
-        crate::util::tests::assert_accessible_label(&radio1, "Color: blue");
-        crate::util::tests::assert_accessible_label(&radio2, "Color: green");
+        assert_accessible_label(&radio1, "Color: blue");
+        assert_accessible_label(&radio2, "Color: green");
         crate::util::tests::assert_checked_state(&radio1, gtk::AccessibleTristate::False);
         crate::util::tests::assert_checked_state(&radio2, gtk::AccessibleTristate::False);
 
@@ -178,13 +188,6 @@ fn radio_toggle_syncs_checked_state_with_active() {
 
 #[test]
 fn exit_cooldown_phase_transitions_announce_once_per_state() {
-    use crate::announce::Announcer;
-    use crate::dialogs::{
-        EXIT_COOLDOWN_ANNOUNCE_KEY, ExitCooldownPhase, describe_exit_cooldown,
-        format_grace_remaining,
-    };
-    use deepwork_core::model::EXIT_COOLDOWN_GRACE;
-
     assert_eq!(format_grace_remaining(270), "4m 30s");
     assert_eq!(format_grace_remaining(300), "5m");
     assert_eq!(format_grace_remaining(45), "45s");
@@ -346,10 +349,6 @@ fn exit_cooldown_phase_transitions_announce_once_per_state() {
 
 #[test]
 fn undo_grace_phase_transitions_announce_once_per_state() {
-    use crate::announce::Announcer;
-    use crate::dialogs::{UNDO_GRACE_ANNOUNCE_KEY, UndoGracePhase, describe_undo_grace};
-    use deepwork_core::model::LockKind;
-
     let mut announcer = Announcer::new();
     let until = 1_800_000_060.0;
 
@@ -390,14 +389,6 @@ fn undo_grace_phase_transitions_announce_once_per_state() {
 
 #[test]
 fn unlock_cooldown_phase_transitions_announce_once_and_clear_on_close() {
-    use crate::announce::Announcer;
-    use crate::dialogs::{
-        UNLOCK_COOLDOWN_ANNOUNCE_KEY, UNLOCK_COOLDOWN_WARNING_SECONDS, UnlockCooldownPhase,
-        describe_unlock_cooldown,
-    };
-    use deepwork_core::model::{BlockConfig, COOLDOWN_CLAIM_WINDOW, LockKind};
-    use deepwork_core::protocol::{BlockStatus, UnlockScope};
-
     let mut block = make!(
         BlockStatus, id: "b1",
         config: make!( BlockConfig, name: "Social Media", lock: LockKind::Cooldown, cooldown_minutes: 5, ),
