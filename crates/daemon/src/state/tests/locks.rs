@@ -2504,7 +2504,7 @@ fn strict_challenge_refusal_preserves_branch_priority() {
     assert_eq!(metering.code, ErrorCode::Locked);
     assert_eq!(
         metering.message,
-        "This block is strict. Its settings stay locked until midnight while today's daily usage limit is active."
+        "This block is strict. Its settings stay locked until its usage limit starts over."
     );
 
     // 3. commitment_start takes precedence over the generic strict fallback.

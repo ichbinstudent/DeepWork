@@ -7,13 +7,13 @@ reporting and no ads, and it never sends anything about you anywhere.
 
 | What | Where | Who can read it |
 | --- | --- | --- |
-| Blocks (names, websites, apps, schedules, locks) and settings | Linux: `/var/lib/deepwork/state.json`; Windows: `C:\ProgramData\DeepWork\state\state.json` | root / administrators only |
-| Statistics: focus time per day, how often each blocked app was closed and each website was blocked | the same file | the same |
+| Blocks (names, websites, apps, schedules, locks) and settings | `config.json` in `/var/lib/deepwork` (Linux) or `C:\ProgramData\DeepWork\state` (Windows) | root / administrators only |
+| Statistics: focus time per day, how often each blocked app was closed and each website was blocked | `runtime.json` next to it | the same |
 | Session history: when each block ran, and the notes you add | `sessions.json` next to it | the same |
-| Lock passwords | the same file, as salted hashes (never the password itself) | the same |
+| Lock passwords | with the blocks, as salted hashes (never the password itself) | the same |
 | Who may control DeepWork (user ids or SIDs) | Linux: `/etc/deepwork/config.json`; Windows: `C:\ProgramData\DeepWork\config.json` | readable by all users |
 | The service's log (starts, errors, closed connections; no browsing history) | Linux: the systemd journal; Windows: `C:\ProgramData\DeepWork\deepwork.log` | administrators (Linux: per journal settings) |
-| The app's own preferences (e.g. whether the top bar shows a timer, automation hooks) | `~/.config/deepwork/` or `%LOCALAPPDATA%\deepwork\` | you |
+| The app's own preferences (e.g. sounds, Do Not Disturb, automation hooks) | `~/.config/deepwork/` or `%LOCALAPPDATA%\deepwork\` | you |
 
 DeepWork doesn't record which websites you visit. The HTTPS filter (Linux, off by default) looks
 at the name of each site a connection goes to, to refuse blocked ones; it doesn't keep it, and it

@@ -152,6 +152,19 @@ pub const COLORS: &[&str] = &[
     "blue", "teal", "green", "yellow", "orange", "red", "pink", "purple",
 ];
 
+/// The colour the fewest blocks use, so that new blocks are easy to tell apart.
+pub fn least_used_color<'a>(used: impl IntoIterator<Item = &'a str>) -> &'static str {
+    let mut counts = [0usize; COLORS.len()];
+    for color in used {
+        if let Some(i) = COLORS.iter().position(|c| *c == color) {
+            counts[i] += 1;
+        }
+    }
+    let fewest = counts.iter().min().copied().unwrap_or(0);
+    let i = counts.iter().position(|&n| n == fewest).unwrap_or(0);
+    COLORS[i]
+}
+
 /// User-editable settings of a block.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -419,6 +432,36 @@ impl BlockConfig {
             .chain(lists.flat_map(|l| l.apps.iter().map(|a| a.rule.to_string())))
             .filter(|a| seen.insert(a.to_lowercase()))
             .collect()
+    }
+
+    /// The apps of [`BlockConfig::effective_apps`] as people count them: an
+    /// app that needs several rules is one app, and apps of filter lists that
+    /// don't exist on `os` are left out.
+    pub fn counted_apps(&self, os: crate::lists::TargetOs) -> BTreeSet<String> {
+        let lists = self.effective_lists();
+        let mut counted: BTreeSet<String> = lists
+            .iter()
+            .flat_map(|l| l.counted_apps(os))
+            .map(str::to_lowercase)
+            .collect();
+        if self.app_mode == AppMode::Block {
+            let in_lists: BTreeSet<String> = lists
+                .iter()
+                .flat_map(|l| l.apps_for(os))
+                .map(|a| a.rule.to_lowercase())
+                .collect();
+            let own = self.apps.iter().map(|a| a.to_lowercase());
+            counted.extend(own.filter(|a| !in_lists.contains(a)));
+        }
+        counted
+    }
+
+    /// How many websites and apps this block covers on this computer.
+    pub fn counts(&self, custom_lists: &[CustomList]) -> (usize, usize) {
+        (
+            self.effective_websites_with(custom_lists).len(),
+            self.counted_apps(crate::lists::TargetOs::current()).len(),
+        )
     }
 
     /// With [`AppMode::Allow`], the rules of the only apps that may run

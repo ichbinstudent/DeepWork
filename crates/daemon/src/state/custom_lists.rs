@@ -243,10 +243,7 @@ impl Daemon {
         }
         for block_id in affected_ids {
             if let Some(b) = self.p.blocks.iter().find(|b| b.id == block_id) {
-                let counts = (
-                    b.config.effective_websites_with(&self.p.custom_lists).len(),
-                    b.config.effective_apps().len(),
-                );
+                let counts = b.config.counts(&self.p.custom_lists);
                 self.block_counts.insert(block_id, counts);
             }
         }
@@ -262,15 +259,7 @@ impl Daemon {
             .blocks
             .iter()
             .filter(|b| b.config.lists.iter().any(|l| l == list_id))
-            .map(|b| {
-                (
-                    b.id.clone(),
-                    (
-                        b.config.effective_websites_with(&self.p.custom_lists).len(),
-                        b.config.effective_apps().len(),
-                    ),
-                )
-            })
+            .map(|b| (b.id.clone(), b.config.counts(&self.p.custom_lists)))
             .collect();
         for (block_id, counts) in updates {
             self.block_counts.insert(block_id, counts);

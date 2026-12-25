@@ -12,6 +12,9 @@ use deepwork_core::protocol::{BlockStatus, ImportMode};
 use deepwork_core::until::{parse_until_spec_in, target_to_minutes};
 use deepwork_core::{format_duration, format_time, now};
 
+use crate::USAGE;
+use crate::format::shell_quote;
+
 /// Parse arguments for `clone <block> [new-name]`.
 pub(crate) fn parse_clone<'a>(rest: &[&'a str]) -> Result<(&'a str, Option<&'a str>), String> {
     match rest {
@@ -86,6 +89,8 @@ pub(crate) fn parse_add(name: &str, rest: &[&str]) -> Result<BlockConfig, String
             cfg.app_mode = mode;
             cfg.apps
                 .push(normalize_app_rule(app, mode).map_err(|e| format!("{a}: {e}"))?);
+        } else if a.starts_with("--") {
+            return Err(format!("unknown add option “{a}”"));
         } else {
             cfg.websites
                 .push(normalize_website_rule(a).map_err(|e| format!("{a}: {e}"))?);
@@ -668,7 +673,7 @@ pub(crate) fn confirm_cancel_scheduled(
 
 /// Build the retry arguments shown by `report_cooldown` for `cancel-scheduled`.
 pub(crate) fn format_cancel_scheduled_retry_args(key: &str, at: Option<&str>, yes: bool) -> String {
-    let mut parts = vec![key.to_string()];
+    let mut parts = vec![shell_quote(key)];
     if let Some(spec) = at {
         parts.push("--at".to_string());
         parts.push(spec.to_string());
@@ -901,15 +906,54 @@ pub(crate) fn parse_events_args(rest: &[&str]) -> Result<EventsArgs, String> {
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UsageOutput {
-    Stdout,
-    Stderr,
+pub(crate) fn is_help_flag(arg: &str) -> bool {
+    matches!(arg, "--help" | "-h")
 }
 
-pub(crate) fn usage_exit(args: &[&str]) -> (i32, UsageOutput) {
-    match args {
-        ["--help"] | ["-h"] | ["help"] => (0, UsageOutput::Stdout),
-        _ => (2, UsageOutput::Stderr),
+/// The part of [`USAGE`] about one command.
+fn command_usage(command: &str) -> Option<String> {
+    let command = match command {
+        "doctor" => "diagnostics",
+        other => other,
+    };
+    let mut lines = vec!["usage:".to_string()];
+    let mut wanted = false;
+    for line in USAGE.lines().skip(1) {
+        let Some(entry) = line.strip_prefix("  ") else {
+            wanted = false;
+            continue;
+        };
+        if entry.starts_with(' ') {
+            if wanted {
+                lines.push(format!("{:12}{line}", ""));
+            }
+        } else {
+            wanted = entry.split_whitespace().next() == Some(command);
+            if wanted {
+                lines.push(format!("  deepworkctl {entry}"));
+            }
+        }
+    }
+    (lines.len() > 1).then(|| lines.join("\n"))
+}
+
+/// The help that `args` ask for, or what is wrong with them.
+pub(crate) fn usage_for(args: &[&str]) -> Result<String, String> {
+    let (command, rest) = match args {
+        [] | ["help"] => return Ok(USAGE.to_string()),
+        [flag, ..] if is_help_flag(flag) => return Ok(USAGE.to_string()),
+        ["help", command, ..] => (*command, None),
+        [command, rest @ ..] => (*command, Some(rest)),
+    };
+    let Some(usage) = command_usage(command) else {
+        return Err(format!(
+            "deepworkctl: unknown command “{command}” (see: deepworkctl --help)"
+        ));
+    };
+    match rest {
+        Some(rest) if !rest.iter().any(|arg| is_help_flag(arg)) => Err(format!(
+            "deepworkctl: wrong arguments for “{command}”\n{usage}"
+        )),
+        _ => Ok(usage),
     }
 }

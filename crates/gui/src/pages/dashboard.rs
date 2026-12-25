@@ -1073,7 +1073,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
 
     let search = SearchController::new();
     let mini_timer_btn = gtk::ToggleButton::builder()
-        .icon_name("preferences-system-time-symbolic")
+        .icon_name("dw-clock-symbolic")
         .tooltip_text("Floating mini-timer")
         .valign(gtk::Align::Center)
         .active(ctx.store.mini_timer_visible())
@@ -1108,6 +1108,9 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     header.pack_end(&mini_timer_btn);
     header.pack_end(&audio_btn);
     header.pack_end(&search.search_btn);
+    // On a phone-sized window, the buttons alone fill the bar.
+    ctx.compact
+        .add_setter(&header, "show-title", Some(&false.to_value()));
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 28);
 
@@ -1135,6 +1138,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .selection_mode(gtk::SelectionMode::None)
         .build();
     running_list.add_css_class("boxed-list");
+    a11y::set_label(&running_list, "Running now");
     {
         let ctx = ctx.clone();
         running_list.connect_row_activated(move |_, row| {
@@ -1158,6 +1162,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .selection_mode(gtk::SelectionMode::None)
         .build();
     others_list.add_css_class("boxed-list");
+    a11y::set_label(&others_list, "Your blocks");
     {
         let ctx = ctx.clone();
         others_list.connect_row_activated(move |_, row| {

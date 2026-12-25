@@ -27,7 +27,7 @@ pub(super) const NAV: &[NavItem] = &[
     NavItem {
         name: "freeze",
         title: "Freeze",
-        icon: "weather-snow-symbolic",
+        icon: "dw-snowflake-symbolic",
         action: "nav-freeze",
     },
     NavItem {
@@ -39,7 +39,7 @@ pub(super) const NAV: &[NavItem] = &[
     NavItem {
         name: "settings",
         title: "Settings",
-        icon: "emblem-system-symbolic",
+        icon: "dw-gear-symbolic",
         action: "nav-settings",
     },
 ];
@@ -52,7 +52,9 @@ fn sidebar_row(item: &NavItem) -> gtk::ListBoxRow {
         .build();
     b.append(&decorative_icon(item.icon));
     b.append(&gtk::Label::builder().label(item.title).xalign(0.0).build());
-    gtk::ListBoxRow::builder().child(&b).name(item.name).build()
+    let row = gtk::ListBoxRow::builder().child(&b).name(item.name).build();
+    a11y::set_label(&row, item.title);
+    row
 }
 
 pub(super) fn page_visible(name: &str, caps: &Capabilities, _status: Option<&Status>) -> bool {
@@ -248,6 +250,7 @@ fn build_sidebar_list() -> gtk::ListBox {
     let list = gtk::ListBox::new();
     list.set_activate_on_single_click(true);
     list.add_css_class("navigation-sidebar");
+    a11y::set_label(&list, "Pages");
     for item in NAV {
         list.append(&sidebar_row(item));
     }

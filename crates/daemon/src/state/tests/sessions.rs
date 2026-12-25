@@ -369,6 +369,83 @@ fn restart_recovery_and_shutdown_finalize_open_sessions() {
 }
 
 #[test]
+fn a_service_restart_does_not_split_a_session() {
+    let events = |d: &Daemon| d.events.iter().map(|e| e.kind.clone()).collect::<Vec<_>>();
+    let restart = |old: &Daemon, now: f64| {
+        Daemon::new_at_with_sessions(
+            old.p.clone(),
+            old.sessions.clone(),
+            "boot-1".into(),
+            Capabilities::all("test"),
+            now,
+        )
+    };
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            allowance_minutes: 10,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+    d.tick(T + 1.0, 1.0, 1.0);
+    d.tick(T + 2.0, 1.0, 1.0);
+    assert_eq!(events(&d), ["block_started"]);
+    assert_eq!(d.sessions.len(), 1);
+
+    // An update: the record goes on, and nothing is announced again.
+    d.finalize_open_sessions(T + 10.0);
+    let mut d = restart(&d, T + 12.0);
+    d.tick(T + 12.0, 1.0, 1.0);
+    assert_eq!(d.sessions.len(), 1);
+    assert_eq!(d.sessions[0].end_ts, None);
+    assert!(events(&d).is_empty(), "{:?}", events(&d));
+
+    // The same during a break.
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 10,
+            },
+            T + 20.0,
+        )
+        .ok
+    );
+    d.tick(T + 20.0, 1.0, 1.0);
+    d.finalize_open_sessions(T + 30.0);
+    let mut d = restart(&d, T + 31.0);
+    d.tick(T + 31.0, 1.0, 1.0);
+    assert_eq!(d.sessions.len(), 1);
+    assert_eq!(d.sessions[0].end_ts, None);
+    assert!(events(&d).is_empty(), "{:?}", events(&d));
+
+    // The computer was off for longer: a new session, also during a break.
+    d.finalize_open_sessions(T + 40.0);
+    let mut d = restart(&d, T + 140.0);
+    d.tick(T + 140.0, 1.0, 1.0);
+    assert_eq!(d.sessions.len(), 2);
+    assert_eq!(d.sessions[0].end_ts, Some(T + 40.0));
+    assert_eq!(d.sessions[1].end_ts, None);
+    assert_eq!(events(&d), ["break_started"]);
+
+    // Stopping and starting again without a restart makes a new session.
+    d.close_session(&id, T + 150.0);
+    d.open_session(id, "Work".into(), SessionTrigger::Manual, T + 151.0);
+    assert_eq!(d.sessions.len(), 3);
+}
+
+#[test]
 fn session_history_enforces_1000_entry_cap_and_export_import_roundtrips() {
     let mut d = Daemon::new(
         Persisted::default(),

@@ -10,8 +10,8 @@ use deepwork_core::{format_duration, format_time};
 
 use crate::a11y;
 use crate::util::{
-    AsyncFocusGuard, MODE_CHOICES, MODE_DURATION, MODE_UNTIL, UntilPicker, WrapToggleGroup,
-    set_visible_with_fallback,
+    AsyncFocusGuard, MODE_CHOICES, MODE_DURATION, MODE_UNTIL, ModeSwitch, UntilPicker,
+    WrapToggleGroup, set_visible_with_fallback,
 };
 use crate::window::Ctx;
 
@@ -21,7 +21,7 @@ use super::state::{CHOICES, ImmediateFreezeState};
 pub(super) struct ImmediateSection {
     pub(super) root: gtk::Box,
     state: Rc<RefCell<ImmediateFreezeState>>,
-    mode_toggles: WrapToggleGroup,
+    mode_switch: ModeSwitch,
     toggles: WrapToggleGroup,
     custom: adw::SpinRow,
     immediate_group: adw::PreferencesGroup,
@@ -36,12 +36,7 @@ impl ImmediateSection {
         let init_target = default_until_target(init_now, 30, None);
         let state = Rc::new(RefCell::new(ImmediateFreezeState::new()));
 
-        let mode_toggles = WrapToggleGroup::new(MODE_CHOICES);
-        a11y::set_label(
-            mode_toggles.widget.upcast_ref::<gtk::Widget>(),
-            "Freeze mode",
-        );
-        mode_toggles.set_active(Some(MODE_DURATION));
+        let mode_switch = ModeSwitch::new("Freeze mode", MODE_CHOICES);
 
         let toggles = WrapToggleGroup::new(CHOICES);
         a11y::set_label(
@@ -50,10 +45,10 @@ impl ImmediateSection {
         );
         toggles.set_active(Some(30));
 
-        let custom = adw::SpinRow::with_range(1.0, f64::from(MAX_FREEZE_MINUTES), 5.0);
+        let custom = crate::util::number_row(1.0, f64::from(MAX_FREEZE_MINUTES), 5.0);
         custom.set_title("Minutes");
         custom.set_value(30.0);
-        let immediate_group = adw::PreferencesGroup::builder().title("Freeze now").build();
+        let immediate_group = adw::PreferencesGroup::new();
         immediate_group.add(&custom);
 
         let until_preview = gtk::Label::builder()
@@ -79,7 +74,7 @@ impl ImmediateSection {
             .orientation(gtk::Orientation::Vertical)
             .spacing(14)
             .build();
-        root.append(&mode_toggles.widget);
+        root.append(&mode_switch.widget);
         root.append(&toggles.widget);
         root.append(&immediate_group);
         root.append(until.widget());
@@ -88,7 +83,7 @@ impl ImmediateSection {
         let section = Self {
             root,
             state,
-            mode_toggles,
+            mode_switch,
             toggles,
             custom,
             immediate_group,
@@ -223,7 +218,7 @@ impl ImmediateSection {
 
     fn connect_signals(&self, ctx: &Rc<Ctx>) {
         let s = self.clone();
-        self.mode_toggles.connect_changed(move |next_mode| {
+        self.mode_switch.connect_changed(move |next_mode| {
             s.on_mode_changed(next_mode);
         });
 

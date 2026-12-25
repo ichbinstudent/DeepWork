@@ -367,6 +367,10 @@ pub struct BlockStatus {
     /// respecting any active schedule pause or skip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_sched_start: Option<f64>,
+    /// Like `next_sched_start`, but only for the weekly schedule: the start that
+    /// skipping or pausing the schedule is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_weekly_start: Option<f64>,
     /// Upcoming one-off scheduled sessions `[start_ts, end_ts]` (`start_ts > now`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upcoming_sessions: Vec<[f64; 2]>,
@@ -740,6 +744,10 @@ pub struct BrowserPolicyStatus {
     /// Whether updated Firefox policies were written while a website block is
     /// active, requiring a Firefox restart to take effect.
     pub firefox_restart_required: bool,
+    /// Whether a Firefox that was started during a website block is still
+    /// running. It keeps the block it read then until it is restarted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub firefox_restart_to_unblock: bool,
     /// Number of blocked domains omitted because the list exceeded Chromium's
     /// 1,000-entry policy limit.
     pub chromium_blocked_truncated: usize,
@@ -1027,6 +1035,7 @@ mod tests {
                 ],
                 firefox_skipped_non_admin: false,
                 firefox_restart_required: true,
+                firefox_restart_to_unblock: true,
                 chromium_blocked_truncated: 25,
                 chromium_allowed_truncated: 3,
                 firefox_blocked_truncated: 24,

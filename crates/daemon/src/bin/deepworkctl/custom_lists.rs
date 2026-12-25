@@ -12,6 +12,7 @@ use deepwork_core::protocol::{BlockStatus, ErrorCode};
 use deepwork_core::{format_duration, format_time, now};
 
 use crate::CliExit;
+use crate::format::{shell_quote, websites_label};
 use crate::parse::{LookupLabels, find_by_id_or_name};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -246,28 +247,6 @@ fn read_domains_from_file(path: &str) -> Result<(Vec<String>, usize), String> {
     Ok(parse_domain_list(&text))
 }
 
-pub(crate) fn print_custom_lists(custom_lists: &[CustomList]) {
-    if custom_lists.is_empty() {
-        return;
-    }
-    println!("\nCustom lists:");
-    for l in custom_lists {
-        let mut extra = String::new();
-        if let Some(url) = &l.source_url {
-            extra.push_str(&format!("  [{url}]"));
-        }
-        if let Some(ts) = l.last_refreshed {
-            extra.push_str(&format!("  (refreshed {})", format_time(ts)));
-        }
-        println!(
-            "list:{:<20} {:<26} {} sites{extra}",
-            l.id,
-            l.name,
-            l.websites.len()
-        );
-    }
-}
-
 pub(crate) fn cmd_list(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
     match parse_list_cmd(rest).map_err(CliExit::fail)? {
         ListCmd::Show => crate::commands::cmd_lists(client),
@@ -353,7 +332,8 @@ fn cmd_list_create(
         String::new()
     };
     println!(
-        "Created custom list “{name}” [{id}] with {count} sites{skip_note}. Attach with: deepworkctl add <block> list:{id}"
+        "Created custom list “{name}” [{id}] with {}{skip_note}. Use it in a new block with: deepworkctl add <name> list:{id}",
+        websites_label(count)
     );
     Ok(())
 }
@@ -410,11 +390,14 @@ fn cmd_list_edit(
     let id = existing.id.clone();
     let display_name = updated.name.clone();
     let count = updated.websites.len();
-    let retry_cmd = format!("deepworkctl list edit {key} ...");
+    let retry_cmd = format!("deepworkctl list edit {} ...", shell_quote(key));
     client
         .update_custom_list(&id, updated, merge_only)
         .map_err(|err| map_list_update_error(client, &id, &retry_cmd, merge_only, err))?;
-    println!("Updated custom list “{display_name}” [{id}] ({count} sites)");
+    println!(
+        "Updated custom list “{display_name}” [{id}] ({})",
+        websites_label(count)
+    );
     Ok(())
 }
 
@@ -430,7 +413,7 @@ fn cmd_list_delete(client: &Client, key: &str) -> Result<(), CliExit> {
             code: Some(ErrorCode::Cooldown),
             message,
         }) => {
-            let retry_cmd = format!("deepworkctl list delete {key}");
+            let retry_cmd = format!("deepworkctl list delete {}", shell_quote(key));
             report_list_cooldown(client, &existing.id, &retry_cmd, &message, false);
             Err(CliExit::silent(1))
         }
@@ -487,7 +470,7 @@ pub(crate) fn submit_list_refresh(
     skipped: usize,
     merge_only: bool,
 ) -> Result<(), CliExit> {
-    let retry_cmd = format!("deepworkctl list refresh {key}");
+    let retry_cmd = format!("deepworkctl list refresh {}", shell_quote(key));
     client
         .update_custom_list(&existing.id, updated, merge_only)
         .map_err(|err| map_list_update_error(client, &existing.id, &retry_cmd, merge_only, err))?;
@@ -498,8 +481,10 @@ pub(crate) fn submit_list_refresh(
     };
     let mode_note = if merge_only { " (merged)" } else { "" };
     println!(
-        "Refreshed “{}” [{}] from {url}: {fetched_count} sites{skip_note}{mode_note}",
-        existing.name, existing.id
+        "Refreshed “{}” [{}] from {url}: {}{skip_note}{mode_note}",
+        existing.name,
+        existing.id,
+        websites_label(fetched_count)
     );
     Ok(())
 }

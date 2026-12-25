@@ -411,18 +411,30 @@ fn apply_isolates_errors_across_targets_and_retries_only_failed_target() {
 fn chromium_and_firefox_allowlist_policy_output() {
     let allowed = vec!["docs.rs".to_string(), "rust-lang.org".to_string()];
 
-    // Chromium allowlist mode blocks "*" and allows listed domains (and subdomains via Chromium's URLAllowlist semantics).
+    // Chromium allowlist mode blocks all websites and allows listed domains (and subdomains via Chromium's URLAllowlist semantics).
     let chrome = chromium_policy(&[], Some(&allowed), &[]);
-    assert_eq!(chrome["URLBlocklist"], json!(["*"]));
-    assert_eq!(chrome["URLAllowlist"], json!(["docs.rs", "rust-lang.org"]));
+    assert_eq!(chrome["URLBlocklist"], json!(["http://*", "https://*"]));
+    assert_eq!(
+        chrome["URLAllowlist"],
+        json!([
+            "docs.rs",
+            "rust-lang.org",
+            "localhost",
+            "127.0.0.1",
+            "[::1]"
+        ])
+    );
     assert_eq!(chrome["DnsOverHttpsMode"], json!("off"));
 
-    // Chromium empty allowlist blocks everything with an empty URLAllowlist.
+    // An empty allowlist blocks all websites, but not this computer.
     let chrome_empty = chromium_policy(&[], Some(&[]), &[]);
-    assert_eq!(chrome_empty["URLBlocklist"], json!(["*"]));
-    assert_eq!(chrome_empty["URLAllowlist"], json!([]));
+    assert_eq!(
+        chrome_empty["URLBlocklist"],
+        json!(["http://*", "https://*"])
+    );
+    assert_eq!(chrome_empty["URLAllowlist"], json!(LOCAL_HOSTS));
 
-    // Firefox allowlist mode blocks "<all_urls>" and places patterns in Exceptions.
+    // Firefox allowlist mode blocks all websites and places patterns in Exceptions.
     let orig = json!({"policies": {"WebsiteFilter": {"Block": ["*://admin.example/*"], "Exceptions": ["*://corp.example/*"]}}});
     let ff = firefox_policy(&orig, &orig, &[], Some(&allowed), &[]);
     let block = ff
@@ -436,12 +448,15 @@ fn chromium_and_firefox_allowlist_policy_output() {
         .as_array()
         .unwrap();
     assert!(block.contains(&json!("*://admin.example/*")));
-    assert!(block.contains(&json!("<all_urls>")));
+    assert!(block.contains(&json!("*://*/*")));
     assert!(exceptions.contains(&json!("*://corp.example/*")));
     assert!(exceptions.contains(&json!("*://docs.rs/*")));
     assert!(exceptions.contains(&json!("*://*.docs.rs/*")));
     assert!(exceptions.contains(&json!("*://rust-lang.org/*")));
     assert!(exceptions.contains(&json!("*://*.rust-lang.org/*")));
+    for local in ["localhost", "*.localhost", "127.0.0.1", "[::1]"] {
+        assert!(exceptions.contains(&json!(format!("*://{local}/*"))));
+    }
 }
 
 #[test]
@@ -473,8 +488,8 @@ fn firefox_allowlist_writes_denied_domains_and_omits_conflicting_wildcards() {
         .as_array()
         .unwrap();
 
-    // Block contains <all_urls> plus every denied domain (apex and subdomain wildcard).
-    assert!(block.contains(&json!("<all_urls>")));
+    // Block contains all websites plus every denied domain (apex and subdomain wildcard).
+    assert!(block.contains(&json!("*://*/*")));
     for d in &denied {
         assert!(block.contains(&json!(format!("*://{d}/*"))));
         assert!(block.contains(&json!(format!("*://*.{d}/*"))));
@@ -681,14 +696,15 @@ fn status_reports_truncation_counts_and_firefox_restart_lifecycle() {
         Some(BrowserEnforcementState::RestartRequired)
     );
 
-    // Allowlist mode reserves 1 slot for "*" in Chromium URLBlocklist (max 999 blocked).
+    // Allowlist mode reserves 2 slots of Chromium's URLBlocklist, and 3 of its
+    // URLAllowlist.
     let allowed: Vec<String> = (0..CHROMIUM_MAX_ENTRIES + 5)
         .map(|i| format!("a{i:04}.example"))
         .collect();
     p.apply(&blocked, Some(&allowed), &[]).unwrap();
     let allow_status = p.status();
-    assert_eq!(allow_status.chromium_blocked_truncated, 13);
-    assert_eq!(allow_status.chromium_allowed_truncated, 5);
+    assert_eq!(allow_status.chromium_blocked_truncated, 14);
+    assert_eq!(allow_status.chromium_allowed_truncated, 8);
     assert_eq!(allow_status.firefox_blocked_truncated, 12);
     assert_eq!(allow_status.firefox_allowed_truncated, 5);
 
@@ -847,15 +863,15 @@ fn policy_slices_at_cap_and_over_cap_in_blocklist_mode() {
 
 #[test]
 fn policy_slices_allowlist_mode_caps_and_wildcard_reservation() {
-    let at_chromium_allow_cap: Vec<String> = (0..CHROMIUM_MAX_ENTRIES - 1)
+    let at_chromium_allow_cap: Vec<String> = (0..CHROMIUM_ALLOW_MODE_CAPS.0)
         .map(|i| format!("d{i:04}.example"))
         .collect();
-    let allowed_at_cap: Vec<String> = (0..CHROMIUM_MAX_ENTRIES)
+    let allowed_at_cap: Vec<String> = (0..CHROMIUM_ALLOW_MODE_CAPS.1)
         .map(|i| format!("a{i:04}.example"))
         .collect();
     let ignored_exceptions = vec!["ignored.example".to_string()];
 
-    // At cap in allowlist mode (999 blocked for Chromium due to "*" wildcard, 1000 allowed).
+    // At cap in allowlist mode.
     let chrome_at = PolicySlices::for_chromium(
         &at_chromium_allow_cap,
         Some(&allowed_at_cap),
@@ -879,15 +895,15 @@ fn policy_slices_allowlist_mode_caps_and_wildcard_reservation() {
         PolicySlices::for_chromium(&over_domains, Some(&over_allowed), &ignored_exceptions);
     assert_eq!(
         chrome_over.domains,
-        &over_domains[..CHROMIUM_MAX_ENTRIES - 1]
+        &over_domains[..CHROMIUM_ALLOW_MODE_CAPS.0]
     );
     assert_eq!(
         chrome_over.allowed,
-        Some(&over_allowed[..CHROMIUM_MAX_ENTRIES])
+        Some(&over_allowed[..CHROMIUM_ALLOW_MODE_CAPS.1])
     );
     assert!(chrome_over.exceptions.is_empty());
-    assert_eq!(chrome_over.blocked_truncated, 5);
-    assert_eq!(chrome_over.allowed_truncated, 6);
+    assert_eq!(chrome_over.blocked_truncated, 6);
+    assert_eq!(chrome_over.allowed_truncated, 9);
 
     // Firefox keeps all denied domains in its allowlist cache slice (for conflict
     // filtering) while still reporting WebsiteFilter.Block truncation against FIREFOX_MAX_ENTRIES.
@@ -1008,9 +1024,9 @@ fn chromium_retains_broader_exceptions_alongside_narrower_path_blocks() {
     );
     assert_eq!(
         chrome_allow["URLBlocklist"],
-        json!(["*", "youtube.com/shorts"])
+        json!(["http://*", "https://*", "youtube.com/shorts"])
     );
-    assert_eq!(chrome_allow["URLAllowlist"], json!(["youtube.com"]));
+    assert_eq!(chrome_allow["URLAllowlist"][0], json!("youtube.com"));
 
     // Block mode: Chromium emits the broader path exception alongside the narrower path block.
     let chrome_block = chromium_policy(
@@ -1208,12 +1224,15 @@ fn policies_apply_with_options_toggles_deferral_and_restores_fallback() {
     assert_eq!(chrome_val["URLBlocklist"], json!(["reddit.com"]));
     let ff_val: Value = serde_json::from_str(&fs::read_to_string(&ff_file).unwrap()).unwrap();
     assert!(ff_val.pointer("/policies/WebsiteFilter/Block").is_none());
+    // The extension blocks new sites without a restart.
+    assert!(!p.status().firefox_restart_required);
 
     // The extension disconnects: Firefox's filter is restored.
     p.apply_with_options(&domains, None, &[], PolicyOptions::default())
         .unwrap();
     let ff_val2: Value = serde_json::from_str(&fs::read_to_string(&ff_file).unwrap()).unwrap();
     assert!(ff_val2.pointer("/policies/WebsiteFilter/Block").is_some());
+    assert!(p.status().firefox_restart_required);
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -1328,7 +1347,7 @@ fn linear_build_firefox_policy(
                 }
             }
             Some(allowed_domains) => {
-                let all_urls = json!("<all_urls>");
+                let all_urls = json!("*://*/*");
                 if !block.contains(&all_urls) {
                     block.push(all_urls);
                 }
@@ -1347,7 +1366,10 @@ fn linear_build_firefox_policy(
                         block.push(sub);
                     }
                 }
-                let (ex_list, suppressed) = linear_exceptions(allowed_domains, domains, true);
+                let (mut ex_list, suppressed) = linear_exceptions(allowed_domains, domains, true);
+                for local in ["localhost", "127.0.0.1", "[::1]", "*.localhost"] {
+                    ex_list.push(json!(format!("*://{local}/*")));
+                }
                 exceptions_suppressed = suppressed;
                 filter.insert("Exceptions".into(), Value::Array(ex_list));
             }
@@ -1405,7 +1427,7 @@ fn firefox_indexed_policy_matches_linear_reference() {
         json!({
             "policies": {
                 "WebsiteFilter": {
-                    "Block": [42, "*://alpha.example/*", "<all_urls>", null],
+                    "Block": [42, "*://alpha.example/*", "*://*/*", null],
                     "Exceptions": [true, "*://beta.org/*", "*://*.alpha.example/watch*", {"custom": 1}]
                 }
             }
@@ -1532,7 +1554,7 @@ fn firefox_policy_large_scale_allowlist_and_block_exceptions() {
             .count(),
         1
     );
-    assert!(allow_block.contains(&json!("<all_urls>")));
+    assert!(allow_block.contains(&json!("*://*/*")));
 
     let allow_ex = allow_out
         .value
@@ -1863,5 +1885,80 @@ fn firefox_restart_required_tracks_process_lifetime_and_clears_on_restart() {
         Some(BrowserEnforcementState::Enforcing)
     );
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn firefox_started_during_a_block_keeps_it_until_restarted() {
+    let root = std::env::temp_dir().join(format!("dw-browser-ff-unblock-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let state_dir = root.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let p = Policies::new(
+        Layout {
+            chromium: &[],
+            chromium_store: None,
+            firefox: Some(("/etc/firefox/policies/policies.json", &[])),
+        },
+        root.clone(),
+        state_dir,
+        true,
+    );
+    let child = |parent: u32, mut p: Proc| {
+        p.ppid = parent;
+        p
+    };
+    let ff = |pid, start| proc_entry(pid, start, "firefox", "/usr/lib/firefox/firefox");
+    let tab = |parent, pid, start| {
+        let exe = "/usr/lib/firefox/firefox-bin";
+        child(parent, proc_entry(pid, start, "Web Content", exe))
+    };
+    let apply_with = |blocked: bool, extension: bool, procs: &MockProcessTable| {
+        let domains = vec!["example.com".to_string(); usize::from(blocked)];
+        let options = PolicyOptions {
+            defer_firefox_url_filter: extension,
+        };
+        p.apply_with_options_and_processes(&domains, None, &[], options, Some(procs))
+            .unwrap();
+        p.waits_for_firefox()
+    };
+    let apply = |blocked, procs: &MockProcessTable| apply_with(blocked, false, procs);
+
+    // Running before the block: it never read the policy, even if it opened
+    // tabs since.
+    let procs = MockProcessTable::new(vec![ff(10, 100)]);
+    assert!(!apply(true, &procs));
+    procs.set(vec![ff(10, 100), tab(10, 11, 200)]);
+    assert!(!apply(false, &procs));
+
+    // Started during the block: told to restart until it did, also when there
+    // was another block in between.
+    procs.set(vec![]);
+    assert!(!apply(true, &procs));
+    procs.set(vec![ff(20, 300), tab(20, 21, 301)]);
+    assert!(!apply(true, &procs));
+    assert!(apply(false, &procs));
+    assert!(apply(false, &procs));
+    assert!(!apply(true, &procs));
+    assert!(apply(false, &procs));
+    procs.set(vec![ff(30, 400)]);
+    assert!(!apply(false, &procs));
+
+    // Nothing to look for any more, so no more looking.
+    let calls = procs.list_calls();
+    assert!(!apply(false, &procs));
+    assert_eq!(procs.list_calls(), calls);
+
+    // Started while the extension did the blocking: there was no filter to
+    // read. The one from before the extension connected still has it.
+    procs.set(vec![]);
+    assert!(!apply(true, &procs));
+    procs.set(vec![ff(40, 500)]);
+    assert!(!apply_with(true, true, &procs));
+    procs.set(vec![ff(40, 500), ff(41, 600)]);
+    assert!(!apply_with(true, true, &procs));
+    assert!(apply(false, &procs));
+    procs.set(vec![ff(41, 600)]);
+    assert!(!apply(false, &procs));
     let _ = fs::remove_dir_all(&root);
 }

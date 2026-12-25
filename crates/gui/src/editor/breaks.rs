@@ -13,7 +13,7 @@ pub(super) fn build_breaks_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
     };
     let breaks = group("Breaks", "");
 
-    let allowance = adw::SpinRow::with_range(0.0, 240.0, 5.0);
+    let allowance = crate::util::number_row(0.0, 240.0, 5.0);
     allowance.set_title("Daily break allowance");
     allowance.set_subtitle("Minutes per day you may pause this block, even when it's locked");
     allowance.set_value(cfg.allowance_minutes as f64);
@@ -32,26 +32,26 @@ pub(super) fn build_breaks_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
         .enable_expansion(pomo_enabled)
         .expanded(pomo_enabled)
         .build();
-    let every = adw::SpinRow::with_range(5.0, 240.0, 5.0);
+    let every = crate::util::number_row(5.0, 240.0, 5.0);
     every.set_title("Focus for (minutes)");
     every.set_value(if cfg.break_every > 0 {
         cfg.break_every
     } else {
         25
     } as f64);
-    let length = adw::SpinRow::with_range(1.0, 60.0, 1.0);
+    let length = crate::util::number_row(1.0, 60.0, 1.0);
     length.set_title("Then take a break of (minutes)");
     length.set_value(if cfg.break_length > 0 {
         cfg.break_length
     } else {
         5
     } as f64);
-    let long_length = adw::SpinRow::with_range(0.0, 240.0, 5.0);
+    let long_length = crate::util::number_row(0.0, 240.0, 5.0);
     long_length.set_title("Long break (minutes)");
     long_length.set_subtitle("Set to 0 to disable long breaks");
     long_length.set_value(cfg.long_break_length as f64);
     let long_every =
-        adw::SpinRow::with_range(0.0, deepwork_core::model::MAX_LONG_BREAK_EVERY as f64, 1.0);
+        crate::util::number_row(0.0, deepwork_core::model::MAX_LONG_BREAK_EVERY as f64, 1.0);
     long_every.set_title("Cycles before long break");
     long_every.set_subtitle("Focus intervals before a long break (0 = off)");
     long_every.set_value(cfg.long_break_every as f64);

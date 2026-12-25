@@ -88,3 +88,28 @@ test("extension UI scripts route runtime messaging through the shared helper wit
     );
   }
 });
+
+test("the packages contain every file of the extension's pages", () => {
+  const read = (relPath) => readFileSync(new URL(relPath, import.meta.url), "utf8");
+  const used = ["popup.html", "block.html"].flatMap((page) => [
+    page,
+    ...[...read(`../${page}`).matchAll(/(?:href|src)="([^"#:]+)"/g)].map((m) => m[1]),
+  ]);
+  assert.ok(used.includes("tokens.css") && used.includes("block.js"));
+
+  for (const script of ["package-windows.ps1", "package-extension.ps1"]) {
+    const line = read(`../../.github/scripts/${script}`)
+      .split("\n")
+      .find((l) => /^\s*Copy-Item .*extension\/icons/.test(l));
+    const copied = [...line.matchAll(/extension\/([\w.*-]+)/g)].map((m) => m[1]);
+    for (const file of used) {
+      assert.ok(existsSync(new URL(`../${file}`, import.meta.url)), `${file} is missing`);
+      const packed = copied.some((pattern) =>
+        pattern.startsWith("*")
+          ? !file.includes("/") && file.endsWith(pattern.slice(1))
+          : file === pattern || file.startsWith(`${pattern}/`),
+      );
+      assert.ok(packed, `${script} leaves out ${file}`);
+    }
+  }
+});

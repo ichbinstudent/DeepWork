@@ -232,7 +232,7 @@ If you have a pre-built Win32 window helper (`windowed.exe` compiled from `.gith
 To capture multiple pages from a single `deepwork` launch (matching `windows-e2e.ps1`), set `DEEPWORK_DEBUG_PAGES` to a comma-separated list of page names and `DEEPWORK_DEBUG_SHOT` to the output directory (`DEEPWORK_DEBUG_PAGE` with a file path in `DEEPWORK_DEBUG_SHOT` remains supported for single-page captures):
 
 ```powershell
-$env:DEEPWORK_DEBUG_PAGES = 'focus,blocks,settings'
+$env:DEEPWORK_DEBUG_PAGES = 'focus,freeze,stats,settings'
 $env:DEEPWORK_DEBUG_SHOT = "$env:TEMP\deepwork-shots"
 $env:DEEPWORK_DEBUG_SIZE = '1000x760'
 & "$env:ProgramFiles\DeepWork\deepwork.exe"

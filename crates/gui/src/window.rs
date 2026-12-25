@@ -5,6 +5,7 @@ mod ctx;
 mod debug;
 mod navigation;
 mod offline;
+pub mod size;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -25,6 +26,7 @@ use crate::store::Store;
 #[cfg(test)]
 pub(crate) use ctx::CustomListRefreshGuard;
 pub use ctx::{ConfirmDiscardFn, Ctx, DiscardAction, EditorReturnTarget, EditorTarget};
+pub use debug::debug_run;
 
 #[cfg(test)]
 use banners::{browser_policy_banner, state_recovery_banner, version_mismatch_banner};
@@ -61,11 +63,12 @@ pub fn build_with_controllers(
     audio: Rc<AudioController>,
     keep_running: Rc<Cell<bool>>,
 ) -> Rc<Ctx> {
+    let (width, height) = size::first();
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("DeepWork")
-        .default_width(1060)
-        .default_height(760)
+        .default_width(width)
+        .default_height(height)
         .width_request(320)
         .height_request(480)
         .build();

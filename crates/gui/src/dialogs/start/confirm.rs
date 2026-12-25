@@ -287,7 +287,7 @@ pub(super) fn build_single_block_lock_group(
     let lock_row = adw::ActionRow::builder()
         .title(lock.label())
         .subtitle(if lock == LockKind::None {
-            "No lock: you can stop this block whenever you want. Pick a lock in the block's settings."
+            "You can stop this block whenever you want. Pick a lock in the block's settings to make that harder."
         } else {
             lock.description()
         })

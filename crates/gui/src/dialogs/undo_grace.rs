@@ -115,7 +115,7 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
     let desc = gtk::Label::builder()
         .label(description)
         .wrap(true)
-        .xalign(0.0)
+        .justify(gtk::Justification::Center)
         .build();
     content.append(&desc);
 
@@ -126,6 +126,7 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
         .build();
     let detail = gtk::Label::builder()
         .wrap(true)
+        .justify(gtk::Justification::Center)
         .css_classes(["muted-text"])
         .build();
     let timer_box = timed_status_region(4, "Undo grace status");

@@ -7,12 +7,11 @@ use std::time::Duration;
 use deepwork_core::client::{Client, ClientError};
 use deepwork_core::diagnostics::{collect_recent_logs, format_diagnostic_report};
 use deepwork_core::import::read_bounded_import;
-use deepwork_core::lists;
 #[cfg(target_os = "linux")]
 use deepwork_core::model::AppMode;
 use deepwork_core::model::{
     CompiledSchedule, LockKind, Settings, current_zone, freeze_restore_window_at,
-    freeze_schedule_weakening,
+    freeze_schedule_weakening, least_used_color,
 };
 use deepwork_core::protocol::{BlockStatus, Capabilities, ErrorCode, UnlockScope};
 use deepwork_core::until::parse_until_spec_in;
@@ -20,20 +19,21 @@ use deepwork_core::{describe_schedule, format_duration, format_time, now};
 
 use crate::format::{
     UnlockPrompt, format_break_message, format_competitor_import_note, format_cooldown_pending,
-    format_cooldown_requested, format_end_break_message, format_import_summary,
-    format_runtime_warnings, format_schedule_message, format_start_message, format_unlock_success,
-    unlock_prompt, write_event, write_status, write_status_json,
+    format_cooldown_requested, format_end_break_message, format_filter_lists,
+    format_import_summary, format_runtime_warnings, format_schedule_message, format_start_message,
+    format_unlock_success, shell_quote, unlock_prompt, write_event, write_status,
+    write_status_json,
 };
 use crate::parse::{
-    DurationArg, EventsArgs, FreezeCmd, UsageOutput, build_clone_config, confirm_cancel_scheduled,
+    DurationArg, EventsArgs, FreezeCmd, build_clone_config, confirm_cancel_scheduled,
     confirm_freeze, confirm_freeze_schedule_action, confirm_strict_schedule, confirm_strict_start,
     find, format_cancel_scheduled_retry_args, parse_add, parse_break, parse_cancel_scheduled,
     parse_clone, parse_events_args, parse_export_args, parse_freeze_cmd, parse_import_args,
     parse_pause_schedule, parse_start, parse_status_args, resolve_freeze_minutes,
-    resolve_scheduled_window, resolve_start_minutes, usage_exit,
+    resolve_scheduled_window, resolve_start_minutes, usage_for,
 };
 use crate::tty::{read_password_tty, read_random_tty};
-use crate::{CliExit, USAGE, locked_exit_code};
+use crate::{CliExit, locked_exit_code};
 
 pub(crate) fn cmd_status(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
     let args = parse_status_args(rest).map_err(CliExit::fail)?;
@@ -283,6 +283,12 @@ pub(crate) fn cmd_cancel_scheduled(client: &Client, rest: &[&str]) -> Result<(),
 }
 
 pub(crate) fn cmd_stop(client: &Client, key: &str) -> Result<(), CliExit> {
+    let s = client.status().map_err(CliExit::fail)?;
+    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
+    if !b.active {
+        println!("“{}” isn't on", b.config.name);
+        return Ok(());
+    }
     run_cooldown_action(client, key, "stop", "Stopped", |id| client.stop_block(id))
 }
 
@@ -296,7 +302,8 @@ pub(crate) fn cmd_break(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
             code: Some(ErrorCode::Cooldown),
             message,
         }) => {
-            report_cooldown(client, &b.id, &format!("{key} {m}"), "break", &message);
+            let args = format!("{} {m}", shell_quote(key));
+            report_cooldown(client, &b.id, &args, "break", &message);
             return Err(CliExit::silent(1));
         }
         Err(e) => return Err(CliExit::fail(e)),
@@ -347,7 +354,7 @@ pub(crate) fn cmd_pause_schedule(client: &Client, rest: &[&str]) -> Result<(), C
             report_cooldown(
                 client,
                 &b.id,
-                &format!("{key} {spec}"),
+                &format!("{} {spec}", shell_quote(key)),
                 "pause-schedule",
                 &message,
             );
@@ -379,7 +386,7 @@ pub(crate) fn cmd_skip_next(client: &Client, key: &str) -> Result<(), CliExit> {
             code: Some(ErrorCode::Cooldown),
             message,
         }) => {
-            report_cooldown(client, &b.id, key, "skip-next", &message);
+            report_cooldown(client, &b.id, &shell_quote(key), "skip-next", &message);
             return Err(CliExit::silent(1));
         }
         Err(ClientError::Refused {
@@ -401,7 +408,7 @@ pub(crate) fn cmd_skip_next(client: &Client, key: &str) -> Result<(), CliExit> {
     if let Some(a) = after
         && a.schedule_paused_until > t
     {
-        if let Some(next) = a.next_sched_start {
+        if let Some(next) = a.next_weekly_start {
             println!(
                 "Skipped next scheduled window for “{}” (paused until {}, next at {})",
                 b.config.name,
@@ -509,23 +516,16 @@ pub(crate) fn cmd_cancel_unlock(client: &Client, key: &str) -> Result<(), CliExi
 }
 
 pub(crate) fn cmd_lists(client: &Client) -> Result<(), CliExit> {
-    for l in lists::LISTS {
-        println!(
-            "list:{:<12} {:<26} {} sites, {} apps",
-            l.id,
-            l.name,
-            l.websites.len(),
-            l.apps.len()
-        );
-    }
-    if let Ok(s) = client.status() {
-        crate::custom_lists::print_custom_lists(&s.custom_lists);
+    // The built-in lists are known even while the service isn't running.
+    let custom = client.status().map(|s| s.custom_lists).unwrap_or_default();
+    for line in format_filter_lists(&custom) {
+        println!("{line}");
     }
     Ok(())
 }
 
 pub(crate) fn cmd_add(client: &Client, name: &str, rest: &[&str]) -> Result<(), CliExit> {
-    let cfg = parse_add(name, rest).map_err(CliExit::fail)?;
+    let mut cfg = parse_add(name, rest).map_err(CliExit::fail)?;
     #[cfg(target_os = "linux")]
     if cfg.app_mode == AppMode::Allow {
         for app in &cfg.apps {
@@ -534,22 +534,22 @@ pub(crate) fn cmd_add(client: &Client, name: &str, rest: &[&str]) -> Result<(), 
             }
         }
     }
+    let before = client.status().map_err(CliExit::fail)?;
+    cfg.color = least_used_color(before.blocks.iter().map(|b| b.config.color.as_str())).into();
     let id = client.create_block(cfg, None).map_err(CliExit::fail)?;
-    // Refer to it by name when that is unambiguous and easy to type.
-    let same = client
-        .status()
-        .map_err(CliExit::fail)?
-        .blocks
+    let after = client.status().map_err(CliExit::fail)?;
+    let key = block_key(&after.blocks, name, &id);
+    println!("Created “{name}” [{id}]. Start it with: deepworkctl start {key} <minutes>");
+    Ok(())
+}
+
+/// How to name a block in a command: by its name if no other block has it.
+pub(crate) fn block_key(blocks: &[BlockStatus], name: &str, id: &str) -> String {
+    let same = blocks
         .iter()
         .filter(|b| b.config.name.eq_ignore_ascii_case(name))
         .count();
-    let key = if same == 1 && !name.contains(char::is_whitespace) {
-        name.to_string()
-    } else {
-        id.clone()
-    };
-    println!("Created “{name}” [{id}]. Start it with: deepworkctl start {key} <minutes>");
-    Ok(())
+    shell_quote(if same == 1 { name } else { id })
 }
 
 pub(crate) fn cmd_clone(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
@@ -583,16 +583,7 @@ pub(crate) fn cmd_clone(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
         .find(|b| b.id == id)
         .map(|b| b.config.name.as_str())
         .unwrap_or(&fallback_name);
-    let same = after
-        .blocks
-        .iter()
-        .filter(|b| b.config.name.eq_ignore_ascii_case(created_name))
-        .count();
-    let start_key = if same == 1 && !created_name.contains(char::is_whitespace) {
-        created_name.to_string()
-    } else {
-        id.clone()
-    };
+    let start_key = block_key(&after.blocks, created_name, &id);
     println!(
         "Cloned “{source_name}” as “{created_name}” [{id}]. Start it with: deepworkctl start {start_key} <minutes>"
     );
@@ -908,15 +899,12 @@ pub(crate) fn cmd_locked(client: &Client) -> Result<(), CliExit> {
 }
 
 pub(crate) fn cmd_usage(argv: &[&str]) -> Result<(), CliExit> {
-    let (code, output) = usage_exit(argv);
-    match output {
-        UsageOutput::Stdout => println!("{USAGE}"),
-        UsageOutput::Stderr => eprintln!("{USAGE}"),
-    }
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(CliExit::silent(code))
+    match usage_for(argv) {
+        Ok(help) => {
+            println!("{help}");
+            Ok(())
+        }
+        Err(message) => Err(CliExit::raw(2, message)),
     }
 }
 
@@ -930,7 +918,7 @@ fn run_cooldown_action(
     let s = client.status().map_err(CliExit::fail)?;
     let b = find(&s.blocks, key).map_err(CliExit::fail)?;
     handle_cooldown_result(action(&b.id), past_tense, &b.config.name, |message| {
-        report_cooldown(client, &b.id, key, cmd, message);
+        report_cooldown(client, &b.id, &shell_quote(key), cmd, message);
     })
 }
 
@@ -962,11 +950,15 @@ fn report_schedule_locked(b: &BlockStatus, key: &str, message: &str) {
         b.config.lock,
         LockKind::Random | LockKind::Password | LockKind::Cooldown
     ) {
-        eprintln!("Run `deepworkctl unlock {key} settings` first, then try again.");
+        eprintln!(
+            "Run `deepworkctl unlock {} settings` first, then try again.",
+            shell_quote(key)
+        );
     }
 }
 
-fn report_cooldown(client: &Client, id: &str, key: &str, cmd: &str, message: &str) {
+/// `args` go into the command as they are, so quote the block's name in them.
+fn report_cooldown(client: &Client, id: &str, args: &str, cmd: &str, message: &str) {
     eprintln!("deepworkctl: {message}");
     if let Ok(s) = client.status()
         && let Some(b) = s.blocks.iter().find(|b| b.id == id)
@@ -974,7 +966,7 @@ fn report_cooldown(client: &Client, id: &str, key: &str, cmd: &str, message: &st
     {
         let remaining = (b.exit_cooldown_until - now()).max(0.0);
         eprintln!(
-            "Exit ready at {} ({} remaining). Run `deepworkctl {cmd} {key}` again then to confirm.",
+            "Exit ready at {} ({} remaining). Run `deepworkctl {cmd} {args}` again then to confirm.",
             format_time(b.exit_cooldown_until),
             format_duration(remaining)
         );

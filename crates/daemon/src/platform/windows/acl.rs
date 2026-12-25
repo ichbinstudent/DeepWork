@@ -63,6 +63,11 @@ impl Sd {
         Ok(Sd(sd))
     }
 
+    /// Valid as long as `self` is.
+    pub(super) fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
+        self.0
+    }
+
     /// Build a `SECURITY_ATTRIBUTES` pointing to this security descriptor.
     ///
     /// The caller must keep `self` alive for as long as the returned

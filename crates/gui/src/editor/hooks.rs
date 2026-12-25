@@ -10,9 +10,8 @@ use super::{Editor, group};
 pub(super) fn build_hooks_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
     let hooks_group = group(
         "Automation hooks",
-        "Optional per-block commands stored in your local user settings (never executed by the \
-         privileged daemon). Runs alongside global hooks while DeepWork is open or running in \
-         --background tray mode; for headless automation use “deepworkctl events --json --follow”.",
+        "Your own commands for this block, in addition to the hooks in Settings. They run as you \
+         while DeepWork is open or in the background.",
     );
 
     let initial = ed.hooks.borrow().clone();

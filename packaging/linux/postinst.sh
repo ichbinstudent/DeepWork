@@ -11,7 +11,7 @@ if [ -z "$user" ] && [ -n "${DOAS_USER:-}" ]; then
 fi
 if [ -n "$user" ] && [ "$user" != 0 ]; then
     deepwork-daemon --allow-user "$user" >/dev/null || true
-elif ! cat /etc/deepwork/config.json 2>/dev/null | tr -d ' \n' | grep -q '"allowed_users":\[[0-9]'; then
+elif ! tr -d ' \n' 2>/dev/null </etc/deepwork/config.json | grep -q '"allowed_users":\[[0-9]'; then
     echo "DeepWork: only root may control it. To let a user in, run" >&2
     echo "  deepwork-daemon --allow-user <uid> && systemctl restart deepwork" >&2
 fi

@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use deepwork_core::lists::TargetOs;
 use deepwork_core::model::BlockConfig;
 use deepwork_core::protocol::{BlockStatus, Capabilities, CooldownPhase, Status};
 use deepwork_core::{format_clock, format_time};
@@ -149,6 +150,7 @@ pub(crate) struct DashboardBlockKey {
     pub protected: bool,
     pub schedule_paused_until_sec: i64,
     pub next_sched_start_sec: Option<i64>,
+    pub next_weekly_start_sec: Option<i64>,
     pub upcoming_sessions_sec: Vec<(i64, i64)>,
     pub usage_metering: bool,
     pub usage_exhausted: bool,
@@ -187,6 +189,7 @@ impl DashboardBlockKey {
             protected: b.protected,
             schedule_paused_until_sec: active_deadline_sec(b.schedule_paused_until, now),
             next_sched_start_sec: b.next_sched_start.map(|t| t.round() as i64),
+            next_weekly_start_sec: b.next_weekly_start.map(|t| t.round() as i64),
             upcoming_sessions_sec: upcoming_sessions_key(b),
             usage_metering: b.usage_metering,
             usage_exhausted: b.usage_exhausted,
@@ -209,6 +212,7 @@ impl DashboardBlockKey {
             && self.protected == b.protected
             && self.schedule_paused_until_sec == active_deadline_sec(b.schedule_paused_until, now)
             && self.next_sched_start_sec == b.next_sched_start.map(|t| t.round() as i64)
+            && self.next_weekly_start_sec == b.next_weekly_start.map(|t| t.round() as i64)
             && self.upcoming_sessions_sec == upcoming_sessions_key(b)
             && self.usage_metering == b.usage_metering
             && self.usage_exhausted == b.usage_exhausted
@@ -311,13 +315,17 @@ pub(crate) fn compute_enforcing_counts(
 
     let apps: BTreeSet<String> = enforcing
         .iter()
-        .flat_map(|b| b.config.effective_apps())
+        .flat_map(|b| b.config.counted_apps(TargetOs::current()))
         .collect();
     let allow_app_lists: Vec<&[String]> = enforcing
         .iter()
         .filter_map(|b| b.config.allowed_apps())
         .collect();
-    let allowed_count = count_allowed_apps(&apps, &allow_app_lists);
+    let blocked_rules: BTreeSet<String> = enforcing
+        .iter()
+        .flat_map(|b| b.config.effective_apps())
+        .collect();
+    let allowed_count = count_allowed_apps(&blocked_rules, &allow_app_lists);
 
     EnforcingCounts {
         site_count: sites.len(),

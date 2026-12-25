@@ -102,7 +102,10 @@ fn starter_summaries_and_availability_respect_capabilities() {
         "expected website count in '{d_summary}'"
     );
     assert!(
-        d_summary.contains(&format!("{} app", d_cfg.effective_apps().len())),
+        d_summary.contains(&format!(
+            "· {} app",
+            d_cfg.counted_apps(TargetOs::current()).len()
+        )),
         "expected app count in '{d_summary}'"
     );
 

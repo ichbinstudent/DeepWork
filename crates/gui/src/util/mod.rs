@@ -5,6 +5,7 @@ mod focus;
 mod format;
 mod forms;
 mod lists;
+mod resize_edges;
 mod until;
 mod widgets;
 
@@ -14,8 +15,8 @@ pub use focus::{
     set_banner_revealed_with_fallback, set_sensitive_with_fallback, set_visible_with_fallback,
 };
 pub use format::{
-    all_apps_but, all_websites_but, badge, glib_escape, idle_block_summary, list_summary,
-    live_line, log_and_format_client_error, log_and_format_export_dialog_error,
+    all_apps_but, all_websites_but, badge, focus_total, glib_escape, idle_block_summary,
+    list_summary, live_line, log_and_format_client_error, log_and_format_export_dialog_error,
     log_and_format_file_read_error, log_and_format_file_save_error,
     log_and_format_json_serialize_error, plural, schedule_paused_pill_text, short_duration,
     usage_quota_label,
@@ -26,9 +27,10 @@ pub use lists::{
 };
 pub use until::{MODE_CHOICES, MODE_DURATION, MODE_UNTIL, UntilPicker, UntilPickerConfig};
 pub use widgets::{
-    WrapToggleGroup, WrappingActionRow, action_button_row, color_rgba, decorative_gicon,
-    decorative_icon, decorative_image, decorative_lock_icon, dot, icon_button, icon_button_labeled,
-    pill, remove_window_shadow, text_button, text_button_labeled,
+    ModeSwitch, WrapToggleGroup, WrappingActionRow, action_button_row, color_rgba,
+    decorative_gicon, decorative_icon, decorative_image, decorative_lock_icon, dot, icon_button,
+    icon_button_labeled, ignore_wheel, number_row, pass_on_vertical_scroll, pill,
+    remove_window_shadow, text_button, text_button_labeled, text_px, wire_search_escape,
 };
 
 /// Groups of the current user that give root-equivalent access (e.g.

@@ -354,7 +354,7 @@ fn hero_section_marks_icon_decorative_and_exposes_level_one_heading() {
             .first_child()
             .and_downcast::<gtk::Image>()
             .expect("hero icon child");
-        assert_eq!(icon.icon_name().as_deref(), Some("weather-snow-symbolic"));
+        assert_eq!(icon.icon_name().as_deref(), Some("dw-snowflake-symbolic"));
         assert_eq!(icon.pixel_size(), 64);
         assert_eq!(icon.halign(), gtk::Align::Center);
         assert_eq!(icon.accessible_role(), gtk::AccessibleRole::Presentation);

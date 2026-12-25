@@ -10,8 +10,8 @@ import { formatEnd } from "./rules.js";
 /**
  * Create a pauseable 1-second interval controller for the block page countdown.
  *
- * When `prefersReducedMotion` is true, the controller starts paused so the page
- * displays the static unblock timestamp without ticking every second.
+ * While paused, the page hides the countdown and shows only when the block ends.
+ * When `prefersReducedMotion` is true, the controller starts paused.
  */
 export function createCountdownController({
   setIntervalFn = globalThis.setInterval,

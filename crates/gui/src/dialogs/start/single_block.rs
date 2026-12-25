@@ -13,10 +13,10 @@ use deepwork_core::{format_duration, format_time};
 use crate::a11y;
 use crate::announce::format_duration_announcement;
 use crate::dialogs::timers::DebounceTimer;
-use crate::dialogs::{DEBOUNCE, big_button, bind_spin_activate, dialog_shell, vbox};
+use crate::dialogs::{DEBOUNCE, big_button, bind_spin_activate, dialog_shell_with_footer, vbox};
 use crate::util::{
-    AsyncFocusGuard, FormError, MODE_DURATION, MODE_UNTIL, UntilPicker, UntilPickerConfig,
-    WrapToggleGroup, present_dialog_with_focus,
+    AsyncFocusGuard, FormError, MODE_DURATION, MODE_UNTIL, ModeSwitch, UntilPicker,
+    UntilPickerConfig, present_dialog_with_focus,
 };
 use crate::window::Ctx;
 
@@ -462,7 +462,7 @@ impl SingleBlockDialog {
     }
 }
 
-fn build_later_controls(init_now: f64) -> (UntilPicker, WrapToggleGroup) {
+fn build_later_controls(init_now: f64) -> (UntilPicker, ModeSwitch) {
     let init_later_start = default_until_target(init_now, 60, None);
     let later_picker = UntilPicker::with_config(
         UntilPickerConfig {
@@ -477,17 +477,13 @@ fn build_later_controls(init_now: f64) -> (UntilPicker, WrapToggleGroup) {
         init_now,
         init_later_start,
     );
-    let later_end_toggles = WrapToggleGroup::new(LATER_END_CHOICES);
-    a11y::set_label(
-        later_end_toggles.widget.upcast_ref::<gtk::Widget>(),
-        "Scheduled session length mode",
-    );
-    later_end_toggles.set_active(Some(LATER_END_DURATION));
-    later_picker.widget().append(&later_end_toggles.widget);
-    (later_picker, later_end_toggles)
+    let later_end_switch = ModeSwitch::new("Scheduled session length mode", LATER_END_CHOICES);
+    later_end_switch.widget.set_margin_top(12);
+    later_picker.widget().append(&later_end_switch.widget);
+    (later_picker, later_end_switch)
 }
 
-fn connect_signals(ctrl: &Rc<SingleBlockDialog>, later_end_toggles: &WrapToggleGroup) {
+fn connect_signals(ctrl: &Rc<SingleBlockDialog>, later_end_switch: &ModeSwitch) {
     let on_refresh: Rc<dyn Fn(bool)> = {
         let ctrl = ctrl.clone();
         Rc::new(move |announce| ctrl.refresh(announce))
@@ -505,7 +501,7 @@ fn connect_signals(ctrl: &Rc<SingleBlockDialog>, later_end_toggles: &WrapToggleG
     }
     {
         let c = ctrl.clone();
-        later_end_toggles
+        later_end_switch
             .connect_changed(move |next_end_mode| c.on_later_end_mode_changed(next_end_mode));
     }
     {
@@ -553,7 +549,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     heading.set_wrap(true);
     content.append(&heading);
 
-    let (later_picker, later_end_toggles) = build_later_controls(init_now);
+    let (later_picker, later_end_switch) = build_later_controls(init_now);
     let timer = TimerControls::new(
         START_MODE_CHOICES,
         initial,
@@ -567,8 +563,6 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     content.append(&build_single_block_lock_group(block, extending));
 
     let submit_error = FormError::unbound();
-    content.append(submit_error.widget());
-
     let go = big_button(
         if extending {
             "Add time"
@@ -577,9 +571,13 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
         },
         "suggested-action",
     );
-    content.append(&go);
 
-    let dialog = dialog_shell(title, 460, &content);
+    let dialog = dialog_shell_with_footer(
+        title,
+        460,
+        &content,
+        &[submit_error.widget().upcast_ref(), go.upcast_ref()],
+    );
     let debounce = DebounceTimer::new(&dialog, DEBOUNCE);
 
     let ctrl = Rc::new(SingleBlockDialog {
@@ -597,7 +595,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
         in_flight: Cell::new(false),
     });
 
-    connect_signals(&ctrl, &later_end_toggles);
+    connect_signals(&ctrl, &later_end_switch);
     ctrl.timer.set_total(initial, false);
     ctrl.refresh(false);
 

@@ -27,7 +27,11 @@ mod widgets;
 mod window;
 
 use std::cell::{Cell, RefCell};
+#[cfg(not(windows))]
+use std::collections::HashMap;
 use std::rc::Rc;
+#[cfg(any(not(windows), test))]
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use deepwork_core::client::ClientError;
@@ -51,13 +55,43 @@ pub const TROUBLESHOOTING_URL: &str =
 const RESOURCE_PREFIX: &str = "/io/github/ichbinstudent/DeepWork";
 
 /// GTK and libadwaita draw CSD window shadows from the `window.csd` CSS node.
-/// Load this above their application-priority styles on every platform.
-const NO_WINDOW_SHADOW_CSS: &str = "window.csd { box-shadow: none; }";
+/// Load this above their application-priority styles on every platform. A thin
+/// line marks the edge instead: light windows would run into each other.
+const WINDOW_EDGE_CSS: &str = "window.csd { box-shadow: none; } \
+    window.csd:not(.maximized):not(.fullscreen):not(.tiled):not(.tiled-top):not(.tiled-right)\
+:not(.tiled-bottom):not(.tiled-left) \
+    { outline: 1px solid alpha(currentColor, 0.16); outline-offset: -1px; }";
+
+/// The system font of Windows in the size that current Windows apps use for text, 14 px instead of
+/// the 12 px of classic dialogs that GTK takes over. Small text would be under 10 px otherwise.
+/// Relative, so that a text size chosen in the Windows settings still counts.
+#[cfg(any(windows, test))]
+fn readable_font(system: &str) -> Option<String> {
+    let mut font = gtk::pango::FontDescription::from_string(system);
+    if font.size() <= 0 || font.is_size_absolute() {
+        return None;
+    }
+    font.set_size(font.size() * 7 / 6);
+    Some(font.to_string())
+}
+
+#[cfg(windows)]
+fn use_readable_font() {
+    let Some(settings) = gtk::Settings::default() else {
+        return;
+    };
+    let font = settings.gtk_font_name().and_then(|f| readable_font(&f));
+    if font.is_some() {
+        settings.set_gtk_font_name(font.as_deref());
+    }
+}
 
 fn load_style() {
     let Some(display) = gdk::Display::default() else {
         return;
     };
+    #[cfg(windows)]
+    use_readable_font();
     let provider = gtk::CssProvider::new();
     provider.load_from_resource(&format!("{RESOURCE_PREFIX}/style.css"));
     gtk::style_context_add_provider_for_display(
@@ -66,11 +100,11 @@ fn load_style() {
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
 
-    let no_shadow = gtk::CssProvider::new();
-    no_shadow.load_from_string(NO_WINDOW_SHADOW_CSS);
+    let edge = gtk::CssProvider::new();
+    edge.load_from_string(WINDOW_EDGE_CSS);
     gtk::style_context_add_provider_for_display(
         &display,
-        &no_shadow,
+        &edge,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
     );
 
@@ -106,18 +140,25 @@ fn event_urgency(kind: &str) -> Option<NotificationUrgency> {
     }
 }
 
+/// A notification replaces an earlier one with the same id.
 fn notification_id(ev: &deepwork_core::protocol::Event) -> String {
-    match ev.kind.as_str() {
-        // Shared id per kind so repeated "app blocked" / "site blocked" / "window blocked" messages replace each other.
-        "app_blocked" => "deepwork-app_blocked".to_string(),
-        "site_blocked" => "deepwork-site_blocked".to_string(),
-        "window_blocked" => "deepwork-window_blocked".to_string(),
-        // Distinct id per warning event so simultaneous warnings for different
-        // blocks or scheduled freezes do not overwrite each other.
-        "block_warning" => format!("deepwork-block-warning-{}", ev.seq),
-        "freeze_warning" => format!("deepwork-freeze-warning-{}", ev.seq),
-        "usage_warning" => format!("deepwork-usage-warning-{}", ev.seq),
-        "usage_limit_reached" => format!("deepwork-usage-limit-reached-{}", ev.seq),
+    match (ev.kind.as_str(), &ev.block_id) {
+        // Only the last of these counts.
+        ("app_blocked" | "site_blocked" | "window_blocked", _) => format!("deepwork-{}", ev.kind),
+        // One for each block, and one for the freeze: what's new makes the
+        // warning before it outdated, and some desktops show warnings until
+        // they're closed.
+        (
+            "block_warning"
+            | "block_started"
+            | "block_ended"
+            | "break_started"
+            | "break_ended"
+            | "usage_warning"
+            | "usage_limit_reached",
+            Some(block),
+        ) => format!("deepwork-block-{block}"),
+        ("freeze_warning" | "frozen" | "thawed", _) => "deepwork-freeze".to_string(),
         _ => format!("deepwork-{}-{}", ev.kind, ev.seq),
     }
 }
@@ -190,6 +231,14 @@ fn toast_message(title: &str, body: &str) -> String {
     } else {
         format!("{title} — {body}")
     }
+}
+
+/// Whether a notification sent at `last` may still be on the screen. KDE Plasma
+/// takes a new one with the same id as a correction of the old one, and doesn't
+/// show it once the old one is gone. The old one has to be withdrawn first then.
+#[cfg(any(not(windows), test))]
+fn still_on_screen(last: Instant, now: Instant) -> bool {
+    now.duration_since(last) < Duration::from_secs(5)
 }
 
 #[cfg(any(not(windows), test))]
@@ -286,6 +335,9 @@ struct App {
     keep_running: Rc<Cell<bool>>,
     /// Unprivileged background runner for user-configured lifecycle hooks.
     hook_runner: hooks::HookRunner,
+    /// When each notification that may still be on the screen was sent.
+    #[cfg(not(windows))]
+    sent: RefCell<HashMap<String, Instant>>,
 }
 
 impl App {
@@ -311,6 +363,13 @@ impl App {
                     self.audio.clone(),
                     self.keep_running.clone(),
                 );
+                // Tests and development aids shouldn't change how the user's window opens.
+                if !cfg!(test) && !window::debug_run() {
+                    if let Some(saved) = prefs::load_window() {
+                        window::size::restore(&ctx.window, saved);
+                    }
+                    window::size::watch(&ctx.window, prefs::save_window);
+                }
                 let weak = Rc::downgrade(self);
                 ctx.set_toggle_mini_timer(Rc::new(move || {
                     if let Some(app) = weak.upgrade() {
@@ -454,6 +513,12 @@ impl App {
         }
         #[cfg(not(windows))]
         {
+            let now = Instant::now();
+            let mut sent = self.sent.borrow_mut();
+            sent.retain(|_, last| still_on_screen(*last, now));
+            if sent.insert(id.to_string(), now).is_none() {
+                self.app.withdraw_notification(id);
+            }
             let n = build_notification(title, body, urgency, default_action);
             self.app.send_notification(Some(id), &n);
         }
@@ -866,6 +931,16 @@ fn start_background_services(gapp: &adw::Application, app: &Rc<App>) {
     // Native OS Do Not Disturb controller synced to active focus blocks.
     app.dnd.start(gapp, &store);
 
+    // Signing out or Ctrl+C: quit properly, which turns notifications back on.
+    #[cfg(unix)]
+    for signal in [1, 2, 15] {
+        let gapp = gapp.clone();
+        glib_unix::unix_signal_add_local(signal, move || {
+            gapp.quit();
+            glib::ControlFlow::Break
+        });
+    }
+
     let weak_app = Rc::downgrade(app);
     store.poll_in_background(move |events| {
         if let Some(app) = weak_app.upgrade() {
@@ -902,18 +977,62 @@ fn start_background_services(gapp: &adw::Application, app: &Rc<App>) {
     }
 }
 
+const USAGE: &str = "usage: deepwork [--background]
+
+Opens DeepWork, or shows its window if it is already running.
+
+  --background   start without a window, for the tray icon and notifications
+  --version      show the version
+  --help         show this help
+
+To control blocks from a terminal, use deepworkctl.";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Launch {
+    Run { background: bool },
+    Print(String),
+    Wrong(String),
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Launch {
+    let mut background = false;
+    for arg in args {
+        match arg.as_str() {
+            "--background" => background = true,
+            "--version" => return Launch::Print(format!("deepwork {}", deepwork_core::VERSION)),
+            "--help" | "-h" => return Launch::Print(USAGE.to_string()),
+            // Without a console nobody would see the message, so open anyway.
+            _ if cfg!(windows) => {}
+            other => return Launch::Wrong(format!("deepwork: unknown option “{other}”\n{USAGE}")),
+        }
+    }
+    Launch::Run { background }
+}
+
 fn main() -> glib::ExitCode {
+    // KDE Plasma and others show this above notifications.
+    glib::set_application_name("DeepWork");
     #[cfg(windows)]
     use_bundled_image_loaders();
     #[cfg(all(windows, target_arch = "aarch64"))]
     platform::windows::gpu::turn_on();
     gio::resources_register_include!("deepwork.gresource").expect("embedded resources");
 
-    if std::env::args().any(|a| a == "--version") {
-        println!("deepwork {}", deepwork_core::VERSION);
-        return glib::ExitCode::SUCCESS;
-    }
-    let background = std::env::args().any(|a| a == "--background");
+    let background = match parse_args(
+        std::env::args_os()
+            .skip(1)
+            .map(|a| a.to_string_lossy().into()),
+    ) {
+        Launch::Run { background } => background,
+        Launch::Print(text) => {
+            println!("{text}");
+            return glib::ExitCode::SUCCESS;
+        }
+        Launch::Wrong(message) => {
+            eprintln!("{message}");
+            return glib::ExitCode::from(2);
+        }
+    };
     #[cfg(windows)]
     platform::windows::set_app_id();
     #[cfg(windows)]
@@ -960,6 +1079,8 @@ fn main() -> glib::ExitCode {
         mini_timer: RefCell::new(None),
         keep_running: Rc::new(Cell::new(background)),
         hook_runner: hooks::HookRunner::new(),
+        #[cfg(not(windows))]
+        sent: RefCell::default(),
     });
     let skip_first_window = Rc::new(Cell::new(background));
 

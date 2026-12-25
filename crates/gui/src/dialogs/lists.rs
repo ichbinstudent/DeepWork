@@ -499,6 +499,7 @@ pub(super) fn build_website_editor(
         .child(&text_view)
         .min_content_height(220)
         .vexpand(true)
+        .overflow(gtk::Overflow::Hidden)
         .css_classes(["card"])
         .build();
 
@@ -771,7 +772,7 @@ pub fn edit_custom_list(
         .text(existing.as_ref().map_or("", |l| l.name.as_str()))
         .build();
     let url_entry = adw::EntryRow::builder()
-        .title("Optional HTTPS list URL (hosts, adblock, or plain domains)")
+        .title("HTTPS address of a list (optional)")
         .text(
             existing
                 .as_ref()
@@ -781,7 +782,7 @@ pub fn edit_custom_list(
         .build();
 
     let fetch_btn = gtk::Button::builder()
-        .label("Fetch URL")
+        .label("Fetch")
         .valign(gtk::Align::Center)
         .css_classes(["flat"])
         .build();
@@ -833,7 +834,7 @@ pub fn edit_custom_list(
         560,
         &content,
     );
-    dialog.set_content_height(560);
+    dialog.set_content_height(crate::util::text_px(560));
 
     connect_fetch_url_button(
         ctx,
@@ -1049,13 +1050,13 @@ impl ListPickerState {
             .valign(gtk::Align::Center)
             .build();
         set_control_name(&check, "toggle");
-        a11y::set_label(&check, &format!("Select custom list {}", cl.name));
         if is_fixed {
             check.set_sensitive(false);
             row.set_tooltip_text(Some("The block is locked, so this list can't be removed"));
         }
         row.add_suffix(&check);
         row.set_activatable_widget(Some(&check));
+        a11y::set_label(&check, &format!("Select custom list {}", cl.name));
 
         let state = self.clone();
         let id_t = cl.id.clone();
@@ -1159,13 +1160,13 @@ impl ListPickerState {
             .active(self.is_selected(list.id))
             .valign(gtk::Align::Center)
             .build();
-        a11y::set_label(&check, &format!("Select filter list {}", list.name));
         if self.is_fixed(list.id) {
             check.set_sensitive(false);
             row.set_tooltip_text(Some("The block is locked, so this list can't be removed"));
         }
         row.add_suffix(&check);
         row.set_activatable_widget(Some(&check));
+        a11y::set_label(&check, &format!("Select filter list {}", list.name));
         let state = self.clone();
         let id = list.id;
         check.connect_toggled(move |c| {
@@ -1188,6 +1189,7 @@ pub fn choose_lists(
         .valign(gtk::Align::Start)
         .build();
     custom_box.add_css_class("boxed-list");
+    a11y::set_label(&custom_box, "Custom lists");
 
     let new_custom_btn = gtk::Button::builder()
         .child(
@@ -1204,6 +1206,7 @@ pub fn choose_lists(
         .valign(gtk::Align::Start)
         .build();
     builtin_list.add_css_class("boxed-list");
+    a11y::set_label(&builtin_list, "Built-in lists");
 
     let state = ListPickerState {
         ctx: ctx.clone(),
@@ -1268,7 +1271,7 @@ pub fn choose_lists(
         .hscrollbar_policy(gtk::PolicyType::Never)
         .build();
     let dialog = dialog_shell("Filter lists", 580, &scroller);
-    dialog.set_content_height(680);
+    dialog.set_content_height(crate::util::text_px(680));
     let first_row = builtin_list.row_at_index(0);
     present_dialog_with_focus(&dialog, &ctx.window, first_row.as_ref());
 }

@@ -21,7 +21,9 @@ use windows::Win32::System::Registry::{
 use windows::core::PCWSTR;
 
 use super::wide;
-use crate::platform::dnd_model::{DndAction, DndBackendKind, DndStateMachine, DndStatus};
+use crate::platform::dnd_model::{
+    DndAction, DndBackendKind, DndStateMachine, DndStatus, dnd_left_on, note_dnd_held,
+};
 
 const NOTIFICATIONS_SETTINGS_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings";
@@ -183,6 +185,10 @@ impl SystemDnd {
         let shutdown_ref = this.clone();
         app.connect_shutdown(move |_| shutdown_ref.shutdown());
 
+        let left_on = dnd_left_on(DndBackendKind::Windows);
+        let action = this.state.borrow_mut().start(left_on);
+        this.execute_action(action);
+
         this
     }
 
@@ -232,6 +238,9 @@ impl SystemDnd {
     fn handle_reply(&self, reply: WorkerReply) {
         let (next, error) = match reply {
             WorkerReply::Acquire(Ok(prior)) => {
+                if !prior {
+                    note_dnd_held(DndBackendKind::Windows, true);
+                }
                 (self.state.borrow_mut().on_acquire_complete(Ok(prior)), None)
             }
             WorkerReply::Acquire(Err(err)) => (
@@ -239,6 +248,7 @@ impl SystemDnd {
                 Some(err),
             ),
             WorkerReply::Restore(Ok(())) => {
+                note_dnd_held(DndBackendKind::Windows, false);
                 (self.state.borrow_mut().on_restore_complete(Ok(())), None)
             }
             WorkerReply::Restore(Err(err)) => (
@@ -253,8 +263,9 @@ impl SystemDnd {
     }
 
     fn shutdown(&self) {
-        if let Some(target) = self.state.borrow_mut().shutdown_restore_target() {
-            let _ = write_os_dnd(target);
+        let target = self.state.borrow_mut().shutdown_restore_target();
+        if target.is_some_and(|dnd| write_os_dnd(dnd).is_ok()) {
+            note_dnd_held(DndBackendKind::Windows, false);
         }
     }
 }

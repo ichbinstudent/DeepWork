@@ -43,9 +43,9 @@ fn period_options_for(initial_period: u32) -> (Vec<u32>, Vec<String>, u32) {
 
 fn limit_minutes_subtitle(period_minutes: u32) -> &'static str {
     if period_minutes == DEFAULT_USAGE_LIMIT_PERIOD_MINUTES {
-        "Blocks until midnight once active usage reaches this limit"
+        "After that, it blocks until midnight"
     } else {
-        "Blocks for the rest of the current period once active usage reaches this limit"
+        "After that, it blocks for the rest of the period"
     }
 }
 
@@ -67,32 +67,25 @@ impl UsageLimitControls {
         let initial_period = cfg.effective_usage_limit_period_minutes();
         let (period_values, period_labels, selected_period) = period_options_for(initial_period);
         let usage_subtitle = if can_apps && can_websites {
-            "Automatically block this list after this many minutes of app or website use"
-                .to_string()
+            "Start blocking once you've used these apps and websites for a set time".to_string()
         } else if can_apps {
-            format!(
-                "Automatically block this list after this many minutes of app use on {}",
-                caps.os
-            )
+            "Start blocking once you've used these apps for a set time".to_string()
         } else if can_websites {
-            format!(
-                "Automatically block this list after this many minutes of website use on {}",
-                caps.os
-            )
+            "Start blocking once you've used these websites for a set time".to_string()
         } else {
-            format!("Automatic usage limits aren't available on {} yet", caps.os)
+            format!("Usage limits aren't available on {} yet", caps.os)
         };
 
         let usage_switch = adw::SwitchRow::builder()
-            .title("Daily usage limit")
+            .title("Block after a usage limit")
             .subtitle(&usage_subtitle)
             .use_markup(false)
             .active(usage_active)
             .sensitive(can_apps || can_websites || usage_active)
             .build();
 
-        let usage_minutes = adw::SpinRow::with_range(1.0, initial_period as f64, 5.0);
-        usage_minutes.set_title("Daily limit (minutes)");
+        let usage_minutes = crate::util::number_row(1.0, initial_period as f64, 5.0);
+        usage_minutes.set_title("Allowed time (minutes)");
         usage_minutes.set_subtitle(limit_minutes_subtitle(initial_period));
         usage_minutes.set_value(if cfg.usage_limit_minutes > 0 {
             cfg.usage_limit_minutes.min(initial_period)
@@ -104,7 +97,7 @@ impl UsageLimitControls {
         let label_refs: Vec<&str> = period_labels.iter().map(String::as_str).collect();
         let usage_period = adw::ComboRow::builder()
             .title("Reset period")
-            .subtitle("Fixed local-time window after which the usage quota resets")
+            .subtitle("How often the allowed time starts over")
             .model(&gtk::StringList::new(&label_refs))
             .selected(selected_period)
             .visible(usage_active)
@@ -118,11 +111,11 @@ impl UsageLimitControls {
             .build();
         usage_notice.add_prefix(&notice_icon);
 
-        let grp = group("Daily usage limit", "");
+        let grp = group("Usage limit", "");
         grp.add(&usage_switch);
         grp.add(&usage_minutes);
-        grp.add(&usage_notice);
         grp.add(&usage_period);
+        grp.add(&usage_notice);
 
         Self {
             group: grp,
@@ -188,8 +181,11 @@ pub(super) fn build_usage_limit_group(ed: &Rc<Editor>) -> adw::PreferencesGroup 
         }
     };
     {
-        let f = sync_usage.clone();
-        usage_switch.connect_active_notify(move |_| f());
+        let (ed, f) = (ed.clone(), sync_usage.clone());
+        usage_switch.connect_active_notify(move |_| {
+            f();
+            refresh_usage_limit(&ed);
+        });
     }
     {
         let f = sync_usage.clone();
@@ -241,7 +237,7 @@ pub(super) fn refresh_usage_limit(ed: &Editor) {
     if let Some(reason) = meterability.unsupported_reason(&caps.os) {
         let (title, icon_name, is_warning) = if !meterability.platform_supported() {
             (
-                "Daily usage limit unavailable",
+                "Usage limit unavailable",
                 "dialog-information-symbolic",
                 false,
             )
@@ -253,7 +249,7 @@ pub(super) fn refresh_usage_limit(ed: &Editor) {
             )
         } else {
             (
-                "Add a rule to track daily usage",
+                "Add a rule to track usage",
                 "dialog-information-symbolic",
                 false,
             )
@@ -267,8 +263,8 @@ pub(super) fn refresh_usage_limit(ed: &Editor) {
             notice.remove_css_class("warning");
         }
         notice.set_visible(true);
-    } else if let Some(mixed) = meterability.mixed_notice(&caps.os) {
-        notice.set_title("Only some rules count toward the daily limit");
+    } else if let Some(mixed) = meterability.mixed_notice(&caps.os).filter(|_| active) {
+        notice.set_title("Only some rules count toward the limit");
         notice.set_subtitle(&mixed);
         icon.set_icon_name(Some("dialog-information-symbolic"));
         notice.remove_css_class("warning");

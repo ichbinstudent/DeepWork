@@ -83,8 +83,20 @@ circle {
   animation: breathe 8s ease-in-out infinite;
 }
 
+/* "Hide countdown": only the end stays, and nothing moves. */
 .dial-group.is-paused .halo {
-  animation-play-state: paused;
+  animation: none;
+}
+
+.dial-group.is-paused .left,
+.dial-group.is-paused .remaining {
+  display: none;
+}
+
+.dial-group.is-paused .until {
+  color: var(--block-fg);
+  font-size: clamp(1.25rem, 3.4vw, 2rem);
+  font-weight: 600;
 }
 
 @keyframes breathe {
@@ -120,10 +132,10 @@ circle {
 .countdown-toggle {
   min-height: 2.75rem;
   padding: 0.5rem 1.125rem;
+  border: 0;
   border-radius: 999px;
-  border: 1px solid var(--block-toggle-border);
-  background: var(--block-toggle-bg);
-  color: var(--block-fg);
+  background: none;
+  color: var(--block-muted);
   font: 600 0.875rem/1.2 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   cursor: pointer;
   max-width: 100%;
@@ -131,17 +143,8 @@ circle {
 }
 
 .countdown-toggle:hover {
-  background: var(--block-toggle-hover-bg);
-}
-
-.countdown-toggle[aria-pressed="true"] {
-  background: var(--block-button-bg);
-  color: var(--block-button-fg);
-  border-color: var(--block-button-bg);
-}
-
-.countdown-toggle[aria-pressed="true"]:hover {
-  background: var(--block-button-hover-bg);
+  background: var(--block-toggle-bg);
+  color: var(--block-fg);
 }
 
 .countdown-toggle:focus-visible {

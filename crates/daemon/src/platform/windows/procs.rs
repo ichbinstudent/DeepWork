@@ -767,12 +767,17 @@ fn hosts(window: HWND, pids: &HashSet<u32>) -> bool {
 /// Termination handle for a spawned Windows `--session-guard` helper process.
 struct WindowsHelperControl {
     process: Mutex<Option<OwnedHandle>>,
+    /// Windows ends the helper when this is closed, also when the service is
+    /// killed. Each helper has its own: a job only takes processes of one
+    /// session.
+    _job: Option<OwnedHandle>,
 }
 
 impl WindowsHelperControl {
-    fn new(process: OwnedHandle) -> Self {
+    fn new(process: OwnedHandle, job: Option<OwnedHandle>) -> Self {
         Self {
             process: Mutex::new(Some(process)),
+            _job: job,
         }
     }
 }
@@ -789,8 +794,8 @@ impl HelperControl for WindowsHelperControl {
 }
 
 /// Create an anonymous Windows Job Object configured with
-/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so all assigned session helpers exit
-/// automatically if the Session 0 service stops or crashes.
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so the session helper assigned to it
+/// exits automatically if the Session 0 service stops or crashes.
 fn create_kill_on_close_job() -> Option<OwnedHandle> {
     // SAFETY: valid pointers and struct size; handle is wrapped in OwnedHandle.
     unsafe {
@@ -909,10 +914,7 @@ fn preferred_session_token(session: u32) -> Result<OwnedHandle, String> {
 
 /// Spawn a persistent `--session-guard` helper inside `session` wired to two
 /// private anonymous pipes (stdin and stdout) on `winsta0\default`.
-fn spawn_persistent_session_helper(
-    session: u32,
-    job: Option<&OwnedHandle>,
-) -> Result<SpawnedHelper, String> {
+fn spawn_persistent_session_helper(session: u32) -> Result<SpawnedHelper, String> {
     let me = std::env::current_exe().map_err(|e| format!("cannot locate current_exe: {e}"))?;
     let exe = encode_wide(&me.to_string_lossy());
     let mut line = encode_wide(&format_helper_command_line(&me, &[SESSION_GUARD]));
@@ -1011,7 +1013,8 @@ fn spawn_persistent_session_helper(
         drop(OwnedHandle::from_raw_handle(info.hThread as RawHandle));
         let process = OwnedHandle::from_raw_handle(info.hProcess as RawHandle);
 
-        if let Some(job) = job
+        let job = create_kill_on_close_job();
+        if let Some(job) = &job
             && AssignProcessToJobObject(
                 job.as_raw_handle() as HANDLE,
                 process.as_raw_handle() as HANDLE,
@@ -1026,22 +1029,12 @@ fn spawn_persistent_session_helper(
         Ok(SpawnedHelper {
             stdin: Box::new(File::from(stdin_write)),
             stdout: Box::new(BufReader::new(File::from(stdout_read))),
-            control: Arc::new(WindowsHelperControl::new(process)),
+            control: Arc::new(WindowsHelperControl::new(process, job)),
         })
     }
 }
 
-struct WindowsGuardBackend {
-    job: Option<OwnedHandle>,
-}
-
-impl WindowsGuardBackend {
-    fn new() -> Self {
-        Self {
-            job: create_kill_on_close_job(),
-        }
-    }
-}
+struct WindowsGuardBackend;
 
 impl SessionGuardBackend for WindowsGuardBackend {
     fn current_session_id(&self) -> Option<u32> {
@@ -1062,7 +1055,7 @@ impl SessionGuardBackend for WindowsGuardBackend {
     }
 
     fn spawn_helper(&self, session_id: u32) -> Result<SpawnedHelper, String> {
-        spawn_persistent_session_helper(session_id, self.job.as_ref())
+        spawn_persistent_session_helper(session_id)
     }
 
     fn close_titles_fallback(
@@ -1090,7 +1083,7 @@ pub struct WindowsWindowGuard {
 impl WindowsWindowGuard {
     pub fn new() -> Self {
         Self {
-            manager: SessionGuardManager::new(WindowsGuardBackend::new()),
+            manager: SessionGuardManager::new(WindowsGuardBackend),
         }
     }
 }

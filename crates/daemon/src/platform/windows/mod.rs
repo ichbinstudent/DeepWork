@@ -1,29 +1,33 @@
 //! Windows: website blocking through the hosts file and
 //! browser policies (Chrome, Edge, Brave and Chromium in the registry,
-//! Firefox's `policies.json`), closing open connections to blocked sites,
+//! Firefox's `policies.json`), refusing lookups that go around the hosts
+//! file ([`net`]), closing open connections to blocked sites ([`tcp`], [`http3`]),
 //! closing apps ([`procs`]), Freeze screen locking and boot tracking ([`session`]),
 //! and the named pipe the app and `deepworkctl` talk to. It runs as the
 //! `DeepWork` Windows service ([`service`]), installed by `windows/deepwork.iss`.
 //!
 //! Still to do, roughly in order:
-//! - network ([`NetGuard`](super::NetGuard)): Windows Filtering Platform for
-//!   encrypted DNS and tunnels; the web filter can drop connections by SNI
-//!   with the WinDivert driver.
+//! - network ([`NetGuard`](super::NetGuard)): tunnels; the web filter can
+//!   drop connections by SNI with the WinDivert driver.
 //! - hardcore ([`AdminLockout`](super::AdminLockout)): removing users from
 //!   Administrators only takes effect at the next sign-in, so it is weak.
 
 use std::path::{Path, PathBuf};
 
-use super::{Options, Paths, Platform, System, spawn_quiet};
+use super::{NetGuard, Options, Paths, Platform, System, spawn_quiet};
 use crate::browser::{Layout, PolicyStore};
 
 mod acl;
 mod chromium;
+mod http3;
+mod names;
+mod net;
 mod pipe;
 pub mod procs;
 pub mod service;
 mod session;
 mod tcp;
+mod wfp;
 pub use pipe::serve;
 pub use session::{LOCK_SCREEN, lock_screen_command};
 
@@ -65,9 +69,9 @@ pub fn platform(opts: &Options) -> Platform {
             chromium_store: (!opts.sandbox).then(|| {
                 Box::new(chromium::RegistryPolicies::new(
                     chromium::Hive::Machine,
-                    chromium::BROWSER_KEYS
+                    chromium::BROWSERS
                         .iter()
-                        .map(|k| k.to_string())
+                        .map(|b| b.key.to_string())
                         .collect(),
                     opts.state_dir.join("chromium-registry.orig.json"),
                 )) as Box<dyn PolicyStore>
@@ -79,7 +83,7 @@ pub fn platform(opts: &Options) -> Platform {
         }),
         processes: Some(Box::new(procs::Processes::default())),
         windows: Some(Box::new(procs::WindowsWindowGuard::new())),
-        net: None,
+        net: (!opts.sandbox).then(|| Box::<net::WindowsNet>::default() as Box<dyn NetGuard>),
         admin: None,
     }
 }
@@ -101,7 +105,13 @@ impl System for WindowsSystem {
     }
 
     fn cut_connections(&self, ips: &[std::net::IpAddr]) {
-        if self.run {
+        if !self.run {
+            return;
+        }
+        if ips.is_empty() {
+            http3::allow();
+        } else {
+            http3::refuse(ips);
             tcp::cut(ips);
         }
     }
@@ -118,7 +128,12 @@ impl System for WindowsSystem {
     }
 
     fn boot_id(&self) -> Option<String> {
-        session::boot_id().or_else(|| (!self.run).then(|| "win-sandbox-boot".to_string()))
+        // The sandbox leaves the registry alone.
+        if self.run {
+            session::boot_id()
+        } else {
+            Some("win-sandbox-boot".to_string())
+        }
     }
 }
 
@@ -153,10 +168,9 @@ fn log_to_file(path: &Path) {
     let _ = acl::make_private(path);
     // SAFETY: the handle is handed over to the process for good.
     unsafe { SetStdHandle(STD_ERROR_HANDLE, file.into_raw_handle()) };
-    eprintln!(
-        "--- service started (Unix time {:.0})",
-        deepwork_core::now()
-    );
+    let started =
+        deepwork_core::model::format_local_timestamp(deepwork_core::now(), "%Y-%m-%d %H:%M:%S %z");
+    eprintln!("--- service started {started}");
 }
 
 #[cfg(test)]

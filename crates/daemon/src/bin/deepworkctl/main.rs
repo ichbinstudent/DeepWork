@@ -16,6 +16,7 @@ use crate::commands::{
     cmd_start, cmd_status, cmd_stop, cmd_unlock, cmd_usage,
 };
 use crate::custom_lists::cmd_list;
+use crate::parse::is_help_flag;
 
 pub(crate) const USAGE: &str = "usage: deepworkctl <command>
 
@@ -144,6 +145,7 @@ fn main() {
 fn run(client: &Client, argv: &[&str]) -> Result<(), CliExit> {
     match argv {
         [] => cmd_status(client, &[]),
+        [_, rest @ ..] if rest.iter().any(|arg| is_help_flag(arg)) => cmd_usage(argv),
         ["status", rest @ ..] => cmd_status(client, rest),
         ["diagnostics"] | ["doctor"] => cmd_diagnostics(client),
         ["events", rest @ ..] => cmd_events(client, rest),

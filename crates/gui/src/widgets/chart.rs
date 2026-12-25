@@ -11,7 +11,7 @@ use crate::theme::{
     BAR_HIGHLIGHT_BORDER_ALPHA, BASELINE_ALPHA, CAIRO_LABEL_ALPHA, CAIRO_LABEL_HIGHLIGHT_ALPHA,
     FOCUS_RING_WIDTH, GRIDLINE_ALPHA,
 };
-use crate::util::{plural, short_duration};
+use crate::util::{focus_total, plural};
 
 use super::{
     CalloutRect, CalloutState, accent, clamp_callout_rect, connect_escape_dismiss,
@@ -95,8 +95,8 @@ pub fn summarize_bars(bars: &[Bar]) -> String {
     };
     format!(
         "{} total across {days}. Peak: {} on {}. Expand the daily focus table below for daily values.",
-        short_duration(total_secs),
-        short_duration(peak_secs),
+        focus_total(total_secs),
+        focus_total(peak_secs),
         peak.label,
     )
 }
@@ -183,7 +183,7 @@ pub(crate) fn format_bar_callout(bar: &Bar) -> String {
     } else {
         0.0
     };
-    format!("{date} · {}", short_duration(secs))
+    format!("{date} · {}", focus_total(secs))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -719,7 +719,7 @@ mod tests {
         let s = summarize_bars(&bars);
         assert_eq!(
             s,
-            "2h 00m total across 3 days. Peak: 1h 30m on Tue. Expand the daily focus table below for daily values."
+            "2h total across 3 days. Peak: 1h 30m on Tue. Expand the daily focus table below for daily values."
         );
     }
 
@@ -736,7 +736,7 @@ mod tests {
         let s = summarize_bars(&bars);
         assert_eq!(
             s,
-            "17h 00m total across 14 days. Peak: 3h 15m on Thu. Expand the daily focus table below for daily values."
+            "17h total across 14 days. Peak: 3h 15m on Thu. Expand the daily focus table below for daily values."
         );
     }
 

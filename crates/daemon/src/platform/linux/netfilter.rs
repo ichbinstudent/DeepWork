@@ -1,11 +1,16 @@
-//! nftables rules for encrypted-DNS blocking and HTTPS filtering.
+//! nftables rules for encrypted-DNS blocking and HTTPS filtering, for
+//! refusing lookups of blocked names, and for ending open HTTP/3 connections.
 //!
-//! Everything lives in one table, `inet deepwork`, which is replaced
-//! atomically and deleted when nothing needs it. Only processes of regular
-//! users (uid >= `uid_min`) are affected, so system services such as
-//! systemd-resolved (including DNS over TLS configured there) keep working.
+//! Protections live in one table, `inet deepwork`, which is replaced
+//! atomically and deleted when nothing needs it. So is
+//! `inet deepwork_names`, which refuses lookups ([`hide_names`]).
+//! `inet deepwork_cut` only exists for a moment after a block started
+//! ([`refuse_http3`]). Only processes of regular users (uid >= `uid_min`) are
+//! affected, so system services such as systemd-resolved (including DNS over
+//! TLS configured there) keep working.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::IpAddr;
 use std::time::Duration;
 
 use deepwork_core::doh::{DOH_IPV4, DOH_IPV6};
@@ -20,10 +25,22 @@ const NFT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub const TABLE: &str = "deepwork";
 
+const CUT_TABLE: &str = "deepwork_cut";
+
+const NAMES_TABLE: &str = "deepwork_names";
+
+/// The most bytes nft compares at once.
+const LONGEST_NAME: usize = 64;
+
+/// How long [`refuse_http3`] lasts: longer than the time between two rounds
+/// of cutting connections, each of which starts it again.
+const HTTP3_REFUSED: Duration = Duration::from_secs(45);
+
 /// Interface types of VPN and tunnel devices: `none` (0xfffe) covers tun
 /// devices (OpenVPN, Tailscale, most VPN apps) and WireGuard; the others are
-/// IP-in-IP and GRE tunnels. Ethernet, Wi-Fi, PPP and loopback stay open.
-const TUNNEL_TYPES: &str = "0xfffe, ipip, ipip6, ipgre, sit";
+/// IP-in-IP and GRE tunnels. nft has no name for GRE over IPv6 (0x337,
+/// `ARPHRD_IP6GRE`). Ethernet, Wi-Fi, PPP and loopback stay open.
+const TUNNEL_TYPES: &str = "0xfffe, ipip, ipip6, ipgre, 0x337, sit";
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -163,6 +180,115 @@ pub fn apply(cfg: &Config, want: NetWant) -> Result<(), String> {
 
 pub fn remove() {
     let _ = nft(None, &["delete", "table", "inet", TABLE]);
+}
+
+/// `name` the way DNS queries write it: the length of each part before it,
+/// and a zero at the end.
+fn dns_name(name: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(name.len() + 2);
+    for part in name.split('.') {
+        out.push(part.len() as u8);
+        out.extend(part.as_bytes());
+    }
+    out.push(0);
+    out
+}
+
+pub fn names_ruleset(names: &[String], uid_min: u32) -> String {
+    let mut by_length: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for name in names {
+        let name = dns_name(name);
+        if name.len() <= LONGEST_NAME {
+            let hex = name.iter().map(|byte| format!("{byte:02x}")).collect();
+            by_length.entry(name.len()).or_default().push(hex);
+        }
+    }
+    let mut s = format!(
+        "table inet {NAMES_TABLE} {{}}\ndelete table inet {NAMES_TABLE}\ntable inet {NAMES_TABLE} {{\n"
+    );
+    // The name comes after the headers of UDP (8 bytes) and DNS (12 bytes).
+    let field = |length: usize| format!("@th,160,{}", length * 8);
+    for (length, names) in &by_length {
+        s.push_str(&format!(
+            "    set names{length} {{\n        typeof {}\n        elements = {{ 0x{} }}\n    }}\n",
+            field(*length),
+            names.join(", 0x")
+        ));
+    }
+    s.push_str("    chain lookups {\n        type filter hook output priority -150; policy accept;\n        udp dport != 53 return\n");
+    if uid_min > 0 {
+        s.push_str(&format!("        meta skuid < {uid_min} return\n"));
+    }
+    for length in by_length.keys() {
+        s.push_str(&format!(
+            "        {} @names{length} reject\n",
+            field(*length)
+        ));
+    }
+    s.push_str("    }\n}\n");
+    s
+}
+
+/// Refuse people's DNS queries for exactly these names, whichever server
+/// they go to.
+pub fn hide_names(names: &[String], uid_min: u32) -> Result<(), String> {
+    if names.is_empty() {
+        let _ = nft(None, &["delete", "table", "inet", NAMES_TABLE]);
+        Ok(())
+    } else {
+        nft(Some(&names_ruleset(names, uid_min)), &["-f", "-"])
+    }
+}
+
+/// Whether the rules of [`hide_names`] are (still) there.
+pub fn hides_names() -> bool {
+    nft_output(None, &["list", "chain", "inet", NAMES_TABLE, "lookups"])
+        .is_ok_and(|rules| rules.contains(" @names"))
+}
+
+pub fn http3_ruleset(ips: &HashSet<IpAddr>, uid_min: u32) -> String {
+    let set = |name: &str, kind: &str, mut addresses: Vec<String>| {
+        if addresses.is_empty() {
+            return String::new();
+        }
+        addresses.sort_unstable();
+        format!(
+            "    set {name} {{\n        type {kind}; timeout {}s\n        elements = {{ {} }}\n    }}\n",
+            HTTP3_REFUSED.as_secs(),
+            addresses.join(", ")
+        )
+    };
+    let v4 = ips.iter().filter(|ip| ip.is_ipv4());
+    let v6 = ips.iter().filter(|ip| ip.is_ipv6());
+    let v4 = set("v4", "ipv4_addr", v4.map(IpAddr::to_string).collect());
+    let v6 = set("v6", "ipv6_addr", v6.map(IpAddr::to_string).collect());
+    let mut s = format!(
+        "table inet {CUT_TABLE} {{}}\ndelete table inet {CUT_TABLE}\ntable inet {CUT_TABLE} {{\n{v4}{v6}    chain cut {{\n        type filter hook output priority -150; policy accept;\n"
+    );
+    if uid_min > 0 {
+        s.push_str(&format!("        meta skuid < {uid_min} return\n"));
+    }
+    if !v4.is_empty() {
+        s.push_str("        ip daddr @v4 udp dport 443 reject\n");
+    }
+    if !v6.is_empty() {
+        s.push_str("        ip6 daddr @v6 udp dport 443 reject\n");
+    }
+    s.push_str("    }\n}\n");
+    s
+}
+
+/// End people's open HTTP/3 connections to these addresses by refusing them
+/// for a moment ([`HTTP3_REFUSED`]). Unlike TCP connections they can't be
+/// closed: Firefox's aren't even bound to an address. Browsers go back to
+/// HTTPS over TCP then.
+pub fn refuse_http3(ips: &HashSet<IpAddr>, uid_min: u32) -> Result<(), String> {
+    nft(Some(&http3_ruleset(ips, uid_min)), &["-f", "-"])
+}
+
+/// Take back [`refuse_http3`] before its time is up.
+pub fn allow_http3() {
+    let _ = nft(None, &["delete", "table", "inet", CUT_TABLE]);
 }
 
 /// Whether the live `inet deepwork` table structurally matches `cfg` and `want`.
