@@ -2,7 +2,7 @@
 
 use adw::prelude::*;
 
-use super::lists::focus_row_default;
+use super::lists::{focus_row_default, list_rows};
 
 /// Returns true if `widget` or any of its descendants currently holds root keyboard focus.
 pub fn has_focus_within(widget: &impl IsA<gtk::Widget>) -> bool {
@@ -11,6 +11,11 @@ pub fn has_focus_within(widget: &impl IsA<gtk::Widget>) -> bool {
         return false;
     };
     focused == *target || focused.is_ancestor(target)
+}
+
+/// Whether `widget` is shown and can take keyboard focus now.
+pub fn can_focus(widget: &gtk::Widget) -> bool {
+    widget.is_visible() && widget.is_sensitive() && widget.is_mapped()
 }
 
 /// Captures whether keyboard focus sits inside a widget (or set of widgets) before
@@ -113,14 +118,7 @@ pub(super) fn focus_fallback(w: &gtk::Widget) -> bool {
         return false;
     }
     if let Some(list) = w.downcast_ref::<gtk::ListBox>() {
-        let mut i = 0;
-        while let Some(row) = list.row_at_index(i) {
-            if focus_row_default(&row) {
-                return true;
-            }
-            i += 1;
-        }
-        return false;
+        return list_rows(list).any(|row| focus_row_default(&row));
     }
     if focus_widget(w) {
         return true;
@@ -238,16 +236,12 @@ pub fn present_alert_dialog_with_focus(
                     .upgrade()
                     .and_then(|p| p.root())
                     .and_then(|r| r.focus());
-                let has_valid_focus = root_focus
-                    .as_ref()
-                    .is_some_and(|w| w.is_visible() && w.is_sensitive() && w.is_mapped());
+                let has_valid_focus = root_focus.as_ref().is_some_and(can_focus);
                 if has_valid_focus {
                     return;
                 }
                 if let Some(trigger) = trigger_weak.and_then(|w| w.upgrade())
-                    && trigger.is_visible()
-                    && trigger.is_sensitive()
-                    && trigger.is_mapped()
+                    && can_focus(&trigger)
                     && trigger.grab_focus()
                 {
                     return;
@@ -289,9 +283,7 @@ pub fn present_dialog_with_focus(
         dialog.connect_closed(move |_| {
             gtk::glib::idle_add_local_once(with!([trigger_weak], move || {
                 if let Some(trigger) = trigger_weak.upgrade()
-                    && trigger.is_visible()
-                    && trigger.is_sensitive()
-                    && trigger.is_mapped()
+                    && can_focus(&trigger)
                 {
                     let can_restore = match trigger.root().and_then(|r| r.focus()) {
                         None => true,
@@ -312,9 +304,7 @@ pub fn present_dialog_with_focus(
         let _ = target.grab_focus();
         gtk::glib::idle_add_local_once(move || {
             if let Some(target) = target_weak.upgrade()
-                && target.is_visible()
-                && target.is_sensitive()
-                && target.is_mapped()
+                && can_focus(&target)
                 && !has_focus_within(&target)
             {
                 let _ = target.grab_focus();

@@ -1,45 +1,27 @@
-//! Search bar, empty-search state, and `win.focus-search` wiring for the Focus page.
+//! The search for blocks on the Focus page.
 
-use gtk::{AccessibleRole, Align};
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::protocol::BlockStatus;
+use gtk::AccessibleAnnouncementPriority::Medium;
+use gtk::{AccessibleRole, Align, Justification};
 
 use crate::a11y;
 use crate::announce::{Announcer, announce_widget};
 use crate::util::{
-    Margins, focus_listbox, has_focus_within, set_control_name, set_visible_with_fallback,
-    text_button,
+    Margins, decorative_icon, has_focus_within, set_control_name, set_visible_with_fallback,
+    text_button, vbox,
 };
 use crate::window::Ctx;
 
+use super::focus::Landmarks;
 use super::state::block_matches_search;
 
 pub(super) fn filter_blocks<'a>(blocks: &[&'a BlockStatus], query: &str) -> Vec<&'a BlockStatus> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        blocks.to_vec()
-    } else {
-        blocks
-            .iter()
-            .copied()
-            .filter(|b| block_matches_search(&b.config, trimmed))
-            .collect()
-    }
-}
-
-pub(super) fn should_show_search_empty(
-    has_blocks: bool,
-    query: &str,
-    filtered_count: usize,
-) -> bool {
-    has_blocks && !query.trim().is_empty() && filtered_count == 0
-}
-
-pub(super) fn search_empty_description(trimmed_query: &str) -> String {
-    format!("No blocks match “{trimmed_query}”. Try another name, website, app, or filter list.")
+    let matches = |b: &&BlockStatus| block_matches_search(&b.config, query);
+    blocks.iter().copied().filter(matches).collect()
 }
 
 pub(super) fn can_activate_focus_search(
@@ -53,240 +35,149 @@ pub(super) fn can_activate_focus_search(
 
 #[derive(Clone)]
 pub(super) struct SearchController {
-    pub(super) search_btn: gtk::ToggleButton,
-    pub(super) search_bar: gtk::SearchBar,
-    pub(super) search_entry: gtk::SearchEntry,
-    pub(super) search_empty: gtk::Box,
-    search_empty_desc: gtk::Label,
-    clear_search_btn: gtk::Button,
+    pub(super) button: gtk::ToggleButton,
+    pub(super) bar: gtk::SearchBar,
+    pub(super) entry: gtk::SearchEntry,
+    /// Shown when no block matches.
+    pub(super) empty: gtk::Box,
+    empty_text: gtk::Label,
+    clear: gtk::Button,
     announcer: Rc<RefCell<Announcer>>,
 }
 
 impl SearchController {
     pub(super) fn new() -> Self {
-        let search_btn = gtk::ToggleButton::builder()
+        let button = gtk::ToggleButton::builder()
             .icon_name("system-search-symbolic")
             .tooltip_text("Search blocks (Ctrl+F)")
             .valign(Align::Center)
             .visible(false)
             .build();
-        search_btn.add_css_class("flat");
-        a11y::set_label(&search_btn, "Search blocks");
-        set_control_name(&search_btn, "search-blocks");
+        button.add_css_class("flat");
+        a11y::set_label(&button, "Search blocks");
+        set_control_name(&button, "search-blocks");
 
-        let search_entry = gtk::SearchEntry::builder()
+        let entry = gtk::SearchEntry::builder()
             .placeholder_text("Search blocks by name, website, app, or list…")
             .hexpand(true)
             .search_delay(0)
             .build();
-        a11y::set_label(&search_entry, "Search blocks");
-        set_control_name(&search_entry, "focus-search-entry");
+        a11y::set_label(&entry, "Search blocks");
+        set_control_name(&entry, "focus-search-entry");
 
-        let search_bar = gtk::SearchBar::builder()
-            .child(&search_entry)
+        let bar = gtk::SearchBar::builder()
+            .child(&entry)
             .show_close_button(false)
             .build();
-        search_bar.connect_entry(&search_entry);
-        search_btn
-            .bind_property("active", &search_bar, "search-mode-enabled")
-            .bidirectional()
-            .sync_create()
-            .build();
-        search_btn
-            .bind_property("active", &search_bar, "visible")
-            .sync_create()
-            .build();
+        bar.connect_entry(&entry);
+        let bind = |property| button.bind_property("active", &bar, property).sync_create();
+        bind("search-mode-enabled").bidirectional().build();
+        bind("visible").build();
 
-        let search_empty = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(8)
+        let empty = vbox(8)
             .halign(Align::Center)
             .margins(24, 16)
             .visible(false)
             .accessible_role(AccessibleRole::Status)
             .build();
-        let empty_icon = gtk::Image::builder()
-            .icon_name("edit-find-symbolic")
-            .accessible_role(AccessibleRole::Presentation)
-            .pixel_size(32)
-            .build();
-        empty_icon.add_css_class("dimmed");
-        let empty_title = gtk::Label::builder()
+        let icon = decorative_icon("edit-find-symbolic");
+        icon.set_pixel_size(32);
+        icon.add_css_class("dimmed");
+        let title = gtk::Label::builder()
             .label("No matching blocks")
-            .css_classes(["title-4"])
-            .build();
-        let search_empty_desc = gtk::Label::builder()
-            .label("Try another name, website, app, or filter list.")
+            .css_classes(["title-4"]);
+        let empty_text = gtk::Label::builder()
             .wrap(true)
-            .justify(gtk::Justification::Center)
+            .justify(Justification::Center)
             .css_classes(["muted-text"])
             .build();
-        let clear_search_btn = text_button("Clear search", &["pill"]);
-        clear_search_btn.set_halign(Align::Center);
-        clear_search_btn.set_margin_top(6);
-        set_control_name(&clear_search_btn, "clear-search");
-        append!(search_empty; empty_icon, empty_title, search_empty_desc, clear_search_btn);
+        let clear = text_button("Clear search", &["pill"]);
+        clear.set_halign(Align::Center);
+        clear.set_margin_top(6);
+        set_control_name(&clear, "clear-search");
+        append!(empty; icon, title.build(), empty_text, clear);
 
+        let announcer = Rc::default();
         Self {
-            search_btn,
-            search_bar,
-            search_entry,
-            search_empty,
-            search_empty_desc,
-            clear_search_btn,
-            announcer: Rc::new(RefCell::new(Announcer::new())),
+            button,
+            bar,
+            entry,
+            empty,
+            empty_text,
+            clear,
+            announcer,
         }
-    }
-
-    pub(super) fn query(&self) -> gtk::glib::GString {
-        self.search_entry.text()
     }
 
     pub(super) fn sync_availability(&self, has_blocks: bool, fallbacks: &[&gtk::Widget]) {
-        set_visible_with_fallback(&self.search_btn, has_blocks, fallbacks);
-        if !has_blocks && self.search_bar.is_search_mode() {
-            self.search_bar.set_search_mode(false);
+        set_visible_with_fallback(&self.button, has_blocks, fallbacks);
+        if !has_blocks && self.bar.is_search_mode() {
+            self.bar.set_search_mode(false);
         }
     }
 
+    /// Show that none of some blocks matches the search; `matches` counts them.
     pub(super) fn sync_empty_state(
         &self,
-        show_empty: bool,
-        trimmed_query: &str,
+        has_blocks: bool,
+        matches: usize,
         fallbacks: &[&gtk::Widget],
     ) {
-        let desc = if show_empty {
-            let desc = search_empty_description(trimmed_query);
-            self.search_empty_desc.set_label(&desc);
-            Some(desc)
-        } else {
-            None
-        };
-        set_visible_with_fallback(&self.search_empty, show_empty, fallbacks);
-        let state = if show_empty { "empty" } else { "non_empty" };
-        if self
+        let query = self.entry.text();
+        let empty = has_blocks && matches == 0 && !query.trim().is_empty();
+        let text = format!(
+            "No blocks match “{}”. Try another name, website, app, or filter list.",
+            query.trim()
+        );
+        if empty {
+            self.empty_text.set_label(&text);
+        }
+        set_visible_with_fallback(&self.empty, empty, fallbacks);
+        let state = if empty { "empty" } else { "non_empty" };
+        let changed = self
             .announcer
             .borrow_mut()
-            .check_change("search_empty", state, show_empty)
-            && let Some(desc) = desc
-        {
-            announce_widget(
-                &self.search_empty,
-                &desc,
-                gtk::AccessibleAnnouncementPriority::Medium,
-            );
+            .check_change("search_empty", state, empty);
+        if changed && empty {
+            announce_widget(&self.empty, &text, Medium);
         }
     }
 
-    pub(super) fn connect_signals<F>(
-        &self,
-        ctx: &Rc<Ctx>,
-        others_list: &gtk::ListBox,
-        running_list: &gtk::ListBox,
-        create_btn: &gtk::Button,
-        new_btn: &gtk::Button,
-        on_query_changed: F,
-    ) where
-        F: Fn(&Rc<Ctx>, &[&BlockStatus], &[&BlockStatus], f64) + 'static,
-    {
-        self.connect_entry_changed(ctx, on_query_changed);
-        self.connect_search_mode_notify(others_list, running_list, create_btn, new_btn);
-        self.connect_clear_button(others_list, running_list, create_btn, new_btn);
-        self.register_focus_search_action(ctx);
-    }
-
-    fn connect_entry_changed<F>(&self, ctx: &Rc<Ctx>, on_query_changed: F)
-    where
-        F: Fn(&Rc<Ctx>, &[&BlockStatus], &[&BlockStatus], f64) + 'static,
-    {
-        self.search_entry.connect_changed(with!([ctx], move |_| {
-            let Some(s) = ctx.store.status() else {
-                return;
-            };
-            let now = deepwork_core::now();
-            let active: Vec<&BlockStatus> = s.blocks.iter().filter(|b| b.active).collect();
-            let idle: Vec<&BlockStatus> = s.blocks.iter().filter(|b| !b.active).collect();
-            on_query_changed(&ctx, &active, &idle, now);
-        }));
-    }
-
-    fn connect_search_mode_notify(
-        &self,
-        others_list: &gtk::ListBox,
-        running_list: &gtk::ListBox,
-        create_btn: &gtk::Button,
-        new_btn: &gtk::Button,
-    ) {
-        self.search_bar.connect_search_mode_enabled_notify(with!(
-            [
-                search = self,
-                others_list,
-                running_list,
-                create_btn,
-                new_btn
-            ],
-            move |bar| {
+    pub(super) fn connect(&self, ctx: &Rc<Ctx>, page: &Landmarks, on_change: impl Fn() + 'static) {
+        self.entry.connect_changed(move |_| on_change());
+        self.bar
+            .connect_search_mode_enabled_notify(with!([this = self, page], move |bar| {
                 if bar.is_search_mode() {
-                    search.search_entry.grab_focus();
-                } else {
-                    let focus_in_search = has_focus_within(&search.search_bar)
-                        || has_focus_within(&search.search_empty);
-                    if !search.search_entry.text().is_empty() {
-                        search.search_entry.set_text("");
-                    }
-                    if focus_in_search {
-                        let fallbacks =
-                            widgets![running_list, search.search_btn, create_btn, new_btn];
-                        focus_listbox(&others_list, None, 0, &fallbacks);
-                    }
-                }
-            }
-        ));
-    }
-
-    fn connect_clear_button(
-        &self,
-        others_list: &gtk::ListBox,
-        running_list: &gtk::ListBox,
-        create_btn: &gtk::Button,
-        new_btn: &gtk::Button,
-    ) {
-        self.clear_search_btn.connect_clicked(with!(
-            [
-                search = self,
-                others_list,
-                running_list,
-                create_btn,
-                new_btn
-            ],
-            move |_| {
-                search.search_entry.set_text("");
-                search.search_bar.set_search_mode(false);
-                let fallbacks = widgets![running_list, search.search_btn, create_btn, new_btn];
-                focus_listbox(&others_list, None, 0, &fallbacks);
-            }
-        ));
-    }
-
-    fn register_focus_search_action(&self, ctx: &Rc<Ctx>) {
-        let search = self.clone();
-        let focus_search = gtk::gio::ActionEntry::builder("focus-search")
-            .activate(with!([ctx], move |_, _, _| {
-                let nav_page = ctx.blocks_nav.visible_page();
-                let nav_tag = nav_page.as_ref().and_then(|p| p.tag());
-                if !can_activate_focus_search(
-                    ctx.store.online(),
-                    &ctx.current_page(),
-                    nav_tag.as_deref(),
-                    search.search_btn.get_visible(),
-                ) {
+                    this.entry.grab_focus();
                     return;
                 }
-                search.search_bar.set_search_mode(true);
-                search.search_entry.grab_focus();
-                search.search_entry.select_region(0, -1);
-            }))
+                let had_focus = has_focus_within(&this.bar) || has_focus_within(&this.empty);
+                if !this.entry.text().is_empty() {
+                    this.entry.set_text("");
+                }
+                if had_focus {
+                    page.focus_others();
+                }
+            }));
+        self.clear
+            .connect_clicked(with!([this = self, page], move |_| {
+                this.entry.set_text("");
+                this.bar.set_search_mode(false);
+                page.focus_others();
+            }));
+        let activate = with!([this = self, ctx], move |_: &_, _: &_, _: Option<&_>| {
+            let tag = ctx.blocks_nav.visible_page().and_then(|p| p.tag());
+            let visible = this.button.get_visible();
+            let page = ctx.current_page();
+            if can_activate_focus_search(ctx.store.online(), &page, tag.as_deref(), visible) {
+                this.bar.set_search_mode(true);
+                this.entry.grab_focus();
+                this.entry.select_region(0, -1);
+            }
+        });
+        let action = gtk::gio::ActionEntry::builder("focus-search")
+            .activate(activate)
             .build();
-        ctx.window.add_action_entries([focus_search]);
+        ctx.window.add_action_entries([action]);
     }
 }

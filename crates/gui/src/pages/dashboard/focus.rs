@@ -1,101 +1,69 @@
-//! Navigation-pop focus restoration for the Focus page.
+//! Where keyboard focus goes on the Focus page when its widget disappears, or
+//! when the block editor closes.
 
 use std::rc::Rc;
 
 use adw::prelude::*;
 
-use crate::util::{focus_listbox, row_key};
+use crate::util::{can_focus, focus_listbox, list_rows, row_key};
 use crate::window::Ctx;
 
-pub(super) struct ReturnFocusTargets {
-    pub(super) running_list: gtk::ListBox,
-    pub(super) others_list: gtk::ListBox,
-    pub(super) quick_start_btn: gtk::Button,
-    pub(super) create_btn: gtk::Button,
-    pub(super) new_btn: gtk::Button,
+#[derive(Clone)]
+pub(super) struct Landmarks {
+    pub running: gtk::ListBox,
+    pub others: gtk::ListBox,
+    pub quick_start: gtk::Button,
+    pub create: gtk::Button,
+    pub new: gtk::Button,
 }
 
-pub(super) fn attach_return_focus_handler(ctx: &Rc<Ctx>, targets: ReturnFocusTargets) {
-    let ctx_pop = Rc::downgrade(ctx);
-    let running_weak = targets.running_list.downgrade();
-    let others_weak = targets.others_list.downgrade();
-    let quick_weak = targets.quick_start_btn.downgrade();
-    let create_weak = targets.create_btn.downgrade();
-    let new_weak = targets.new_btn.downgrade();
-
-    ctx.blocks_nav.connect_popped(move |nav, _| {
-        if nav.visible_page().and_then(|p| p.tag()).as_deref() != Some("list") {
-            return;
-        }
-        let nav_weak = nav.downgrade();
-        let (ctx_pop, running_weak, others_weak, quick_weak, create_weak, new_weak) = (
-            ctx_pop.clone(),
-            running_weak.clone(),
-            others_weak.clone(),
-            quick_weak.clone(),
-            create_weak.clone(),
-            new_weak.clone(),
-        );
-        gtk::glib::idle_add_local_once(move || {
-            let (
-                Some(nav),
-                Some(ctx),
-                Some(running_list),
-                Some(others_list),
-                Some(quick_start_btn),
-                Some(create_btn),
-                Some(new_btn),
-            ) = (
-                nav_weak.upgrade(),
-                ctx_pop.upgrade(),
-                running_weak.upgrade(),
-                others_weak.upgrade(),
-                quick_weak.upgrade(),
-                create_weak.upgrade(),
-                new_weak.upgrade(),
-            )
-            else {
-                return;
-            };
-            if nav.visible_page().and_then(|p| p.tag()).as_deref() != Some("list")
-                || ctx.current_page() != "focus"
-            {
-                return;
-            }
-            let target = ctx.take_editor_return_target();
-            let (block_id, row_index, trigger) = target
-                .map(|t| (t.block_id, t.row_index, t.trigger))
-                .unwrap_or((None, 0, None));
-            let fallbacks_from_running =
-                widgets![others_list, quick_start_btn, create_btn, new_btn];
-            let fallbacks_from_others =
-                widgets![running_list, quick_start_btn, create_btn, new_btn];
-            if let Some(id) = block_id.as_deref() {
-                if listbox_has_key(&running_list, id) {
-                    focus_listbox(&running_list, Some(id), row_index, &fallbacks_from_running);
-                } else {
-                    focus_listbox(&others_list, Some(id), row_index, &fallbacks_from_others);
-                }
-            } else if let Some(trigger) = trigger.and_then(|w| w.upgrade())
-                && trigger.is_visible()
-                && trigger.is_sensitive()
-                && trigger.is_mapped()
-            {
-                let _ = trigger.grab_focus();
-            } else {
-                focus_listbox(&others_list, None, row_index, &fallbacks_from_others);
-            }
-        });
-    });
-}
-
-fn listbox_has_key(list: &gtk::ListBox, key: &str) -> bool {
-    let mut i = 0;
-    while let Some(row) = list.row_at_index(i) {
-        if row_key(&row).as_deref() == Some(key) {
-            return true;
-        }
-        i += 1;
+impl Landmarks {
+    pub fn all(&self) -> [&gtk::Widget; 4] {
+        widgets![self.running, self.others, self.create, self.new]
     }
-    false
+
+    pub fn focus_others(&self) {
+        focus_listbox(&self.others, None, 0, &self.all());
+    }
+
+    /// Back to the block or the button that the editor was opened with.
+    pub fn restore_after_editor(self, ctx: &Rc<Ctx>) {
+        let shown = |nav: &adw::NavigationView| {
+            nav.visible_page().and_then(|p| p.tag()).as_deref() == Some("list")
+        };
+        let ctx_weak = Rc::downgrade(ctx);
+        ctx.blocks_nav.connect_popped(move |nav, _| {
+            if !shown(nav) {
+                return;
+            }
+            gtk::glib::idle_add_local_once(with!([ctx_weak, page = self, nav], move || {
+                let Some(ctx) = ctx_weak.upgrade() else {
+                    return;
+                };
+                if !shown(&nav) || ctx.current_page() != "focus" {
+                    return;
+                }
+                let target = ctx.take_editor_return_target();
+                let index = target.as_ref().map_or(0, |t| t.row_index);
+                let id = target.as_ref().and_then(|t| t.block_id.as_deref());
+                let trigger = target.as_ref().and_then(|t| t.trigger.as_ref()?.upgrade());
+                let runs = |id| list_rows(&page.running).any(|r| row_key(&r).as_deref() == id);
+                let (list, other) = match id {
+                    Some(_) if runs(id) => (&page.running, &page.others),
+                    _ => (&page.others, &page.running),
+                };
+                match trigger.filter(|t| id.is_none() && can_focus(t)) {
+                    Some(trigger) => {
+                        trigger.grab_focus();
+                    }
+                    None => focus_listbox(
+                        list,
+                        id,
+                        index,
+                        &widgets![other, page.quick_start, page.create, page.new],
+                    ),
+                }
+            }));
+        });
+    }
 }

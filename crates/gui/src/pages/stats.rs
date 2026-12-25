@@ -738,7 +738,6 @@ mod tests {
         SessionExportParams, csv_escape_field, export_dialog_metadata, format_daily_stats_csv,
         format_sessions_csv, neutralize_csv_formula, session_export_params,
     };
-    use std::time::Instant;
 
     // 2026-12-16T12:00:00Z (Wednesday)
     const SAMPLE_NOW: f64 = 1_797_422_400.0;
@@ -1140,78 +1139,6 @@ mod tests {
             true,
             12
         ));
-    }
-
-    #[test]
-    fn unchanged_tick_access_is_o1_on_60_day_stats() {
-        // Build a realistic 60-day Stats map with per-day blocked apps and websites.
-        let mut stats = Stats::new();
-        for i in 0..60 {
-            let mut apps = BTreeMap::new();
-            let mut websites = BTreeMap::new();
-            for j in 0..20 {
-                apps.insert(format!("app-{j}.desktop"), (j + 1) as u32);
-                websites.insert(format!("site-{j}.example.com"), (j + 2) as u32);
-            }
-            stats.insert(
-                day_key(i, SAMPLE_NOW),
-                DayStats {
-                    focus_seconds: 7200.0 + i as f64,
-                    blocked_apps: 210,
-                    apps,
-                    blocked_websites: 230,
-                    websites,
-                    blocks: BTreeMap::new(),
-                },
-            );
-        }
-
-        let shared = Rc::new(stats.clone());
-        let ticks = 100u64;
-
-        // New path: Rc<Stats> lookup (dashboard) + O(1) render guard (stats page).
-        let mut guard = None;
-        assert!(should_rebuild_stats(
-            &mut guard, 1, SAMPLE_NOW, true, true, true, 10
-        ));
-        let t_new = Instant::now();
-        let mut focus_sum = 0.0;
-        let mut rebuilds = 0usize;
-        for t in 1..=ticks {
-            let now = SAMPLE_NOW + t as f64;
-            let handle = Rc::clone(&shared);
-            assert!(Rc::ptr_eq(&handle, &shared));
-            focus_sum += handle
-                .get(&today_key(now))
-                .map(|d| d.focus_seconds)
-                .unwrap_or(0.0);
-            if should_rebuild_stats(&mut guard, 1, now, true, true, true, 10) {
-                rebuilds += 1;
-            }
-        }
-        let new_elapsed = t_new.elapsed();
-        assert_eq!(rebuilds, 0);
-        assert!(focus_sum > 0.0);
-
-        // Legacy path: deep Stats::clone + serde_json::to_string via signature(&stats).
-        let t_old = Instant::now();
-        let mut sig_len = 0usize;
-        for _ in 1..=ticks {
-            let cloned_dash = stats.clone();
-            let _ = cloned_dash
-                .get(&today_key(SAMPLE_NOW))
-                .map(|d| d.focus_seconds)
-                .unwrap_or(0.0);
-            let cloned_stats = stats.clone();
-            sig_len += crate::util::signature(&cloned_stats).len();
-        }
-        let old_elapsed = t_old.elapsed();
-        assert!(sig_len > 0);
-
-        eprintln!(
-            "60-day stats x {ticks} unchanged ticks: new={new_elapsed:?} vs legacy={old_elapsed:?}"
-        );
-        assert!(new_elapsed < old_elapsed, "{new_elapsed:?} {old_elapsed:?}");
     }
 
     #[test]

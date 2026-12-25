@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::client;
+use deepwork_core::protocol::BlockStatus;
 
 use crate::announce::Announcer;
 use crate::audio::AudioController;
@@ -281,6 +282,21 @@ impl Ctx {
     #[cfg(test)]
     pub fn has_announcement_state(&self, key: &str) -> bool {
         self.announcer.borrow().has_key(key)
+    }
+
+    /// A handler that calls `f` with block `id` as it is at that time, unless
+    /// it's gone.
+    pub fn on_block<W>(
+        self: &Rc<Self>,
+        id: &str,
+        f: impl Fn(&Rc<Self>, &BlockStatus) + 'static,
+    ) -> impl Fn(&W) + 'static {
+        let (ctx, id) = (self.clone(), id.to_owned());
+        move |_| {
+            if let Some(block) = ctx.store.block(&id) {
+                f(&ctx, &block);
+            }
+        }
     }
 
     /// Run a daemon request on the background worker, refresh state, show any

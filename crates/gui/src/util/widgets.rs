@@ -89,11 +89,8 @@ pub fn pill(text: &str, class: &str) -> gtk::Label {
 
 /// Decorative lock indicator paired with visible lock text in the row subtitle.
 pub fn decorative_lock_icon(lock: LockKind) -> gtk::Image {
-    let img = gtk::Image::builder()
-        .icon_name("changes-prevent-symbolic")
-        .accessible_role(AccessibleRole::Presentation)
-        .tooltip_text(format!("Lock: {}", lock.label()))
-        .build();
+    let img = decorative_icon("changes-prevent-symbolic");
+    img.set_tooltip_text(Some(&format!("Lock: {}", lock.label())));
     img.add_css_class("dimmed");
     img
 }
@@ -149,6 +146,27 @@ pub fn text_button(label: &str, classes: &[&str]) -> gtk::Button {
         b.add_css_class(c);
     }
     b
+}
+
+/// A button with text that wraps, for narrow windows, at the start of its line.
+pub fn wrapping_button(label: &str, classes: &[&str]) -> gtk::Button {
+    let button = text_button(label, classes);
+    if let Some(label) = button.child().and_downcast::<gtk::Label>() {
+        label.set_wrap(true);
+        label.set_wrap_mode(WrapMode::WordChar);
+        label.set_justify(gtk::Justification::Center);
+    }
+    button.set_halign(gtk::Align::Start);
+    button
+}
+
+/// A list inside a frame, called `label` by screen readers, without selection.
+pub fn boxed_list(label: &str) -> gtk::ListBox {
+    let list = gtk::ListBox::new();
+    list.set_selection_mode(gtk::SelectionMode::None);
+    list.add_css_class("boxed-list");
+    crate::a11y::set_label(&list, label);
+    list
 }
 
 pub fn text_button_labeled(label: &str, classes: &[&str], accessible_name: &str) -> gtk::Button {
