@@ -5,14 +5,15 @@ use super::locks::{
 };
 use super::plan::visit_effective_websites;
 use super::*;
+use ErrorCode::{Cooldown, InvalidInput, Locked, NotFound, Unsupported};
 
 use crate::webfilter::{BlockMeta, SiteBlockEvent};
 use deepwork_core::format_time;
 use deepwork_core::model::{
-    AppMode, BlockConfig, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_SECONDS,
-    ExitCooldownAction, HARDCORE_BREAK, HARDCORE_LIST, LockKind, SESSION_UNLOCK_GRACE,
-    SETTINGS_UNLOCK_GRACE as UNLOCK_GRACE, STRICT_UNDO_GRACE, UnlockScope, WEEK_MINUTES,
-    WebsiteMode, minute_of_week_in, random_text, system_zone, today_key,
+    AppMode, BlockConfig, BlockRuntime, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE,
+    EXIT_COOLDOWN_SECONDS, ExitCooldownAction, HARDCORE_BREAK, HARDCORE_LIST, LockKind,
+    SESSION_UNLOCK_GRACE, SETTINGS_UNLOCK_GRACE as UNLOCK_GRACE, STRICT_UNDO_GRACE, UnlockScope,
+    WEEK_MINUTES, WebsiteMode, minute_of_week_in, random_text, system_zone, today_key,
 };
 use deepwork_core::protocol::{
     EXPORT_FORMAT_VERSION, ExportBlock, ExportBundle, ImportMode, ImportReport, Request, Status,
@@ -35,6 +36,38 @@ mod usage_limits;
 mod warnings;
 
 const T: f64 = 1_800_000_000.0;
+
+/// The ID of the block of [`one`].
+const ID: &str = "the-block";
+
+/// A service with one block.
+fn one(config: BlockConfig) -> Daemon {
+    let (mut d, _) = daemon(config);
+    d.p.blocks[0].id = ID.into();
+    d
+}
+
+/// The same for a block with a password, which is returned with a wrong one.
+fn one_with_password(config: BlockConfig) -> (Daemon, String, String) {
+    let (password, wrong) = test_password();
+    let config = make!(BlockConfig, ..config, lock: LockKind::Password);
+    let (mut d, _) = daemon_with(config, Some(&password));
+    d.p.blocks[0].id = ID.into();
+    (d, password, wrong)
+}
+
+/// The start of [`weekly`]'s window: 2026-11-11 12:00 UTC, far from any change
+/// between summer and winter time.
+const START: f64 = 1_794_398_400.0;
+
+/// A block that is planned for an hour each week.
+fn weekly(lock: LockKind) -> BlockConfig {
+    let minute = deepwork_core::model::minute_of_week(START) as u32;
+    make!(
+        BlockConfig, ..sites(), schedule: [[minute, minute + 60]], schedule_enabled: true,
+        lock: lock, random_length: 24, cooldown_minutes: 5,
+    )
+}
 
 impl Daemon {
     /// A service that can do everything, after a start of the computer.
@@ -70,6 +103,45 @@ impl Daemon {
         let error = r.error.unwrap_or_default();
         reason.check(r.error_code, &error);
         error
+    }
+
+    /// The answer in the time zone of the test instead of the computer's.
+    fn in_zone(&mut self, req: Request, now: f64) -> deepwork_core::protocol::Response {
+        serde_json::from_slice(&self.handle_prehashed_to_wire_synced(req, None, now)).unwrap()
+    }
+
+    /// The settings of the first block.
+    fn cfg(&self) -> &BlockConfig {
+        &self.p.blocks[0].config
+    }
+
+    /// The state of the first block.
+    fn rt(&mut self) -> &mut BlockRuntime {
+        &mut self.p.blocks[0].rt
+    }
+
+    /// A request to change the first block.
+    fn edit(&self, change: impl FnOnce(&mut BlockConfig)) -> Request {
+        let mut config = self.cfg().clone();
+        change(&mut config);
+        Request::update(&self.p.blocks[0].id, config)
+    }
+
+    /// A request to change the settings of the app.
+    fn set(&self, change: impl FnOnce(&mut Settings)) -> Request {
+        let mut settings = self.p.settings.clone();
+        change(&mut settings);
+        Request::set_settings(settings)
+    }
+
+    /// Unlocks the first block by typing its random text; returns the time then.
+    #[track_caller]
+    fn type_text(&mut self, scope: UnlockScope, now: f64) -> f64 {
+        let id = self.p.blocks[0].id.clone();
+        let text = self.id(Request::challenge(&id, scope), now);
+        let done = now + min_typing_seconds(text.chars().count()) + 1.0;
+        self.ok(Request::unlock(id, text, scope), done);
+        done
     }
 
     pub(crate) fn step(&mut self, now: f64) -> Arc<Plan> {
