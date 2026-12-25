@@ -4,7 +4,7 @@ name: CodeQL
 # (see .github/codeql/codeql-config.yml).
 on:
   push:
-    branches: [main]
+    branches: [main, claude/wonderful-volta-ow5lzz]
   pull_request:
   schedule:
     - cron: "17 3 * * 1"
