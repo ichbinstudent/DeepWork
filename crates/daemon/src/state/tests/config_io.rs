@@ -1,1351 +1,336 @@
 use super::*;
-use deepwork_core::model::ExitCooldown;
-use deepwork_core::protocol::{
-    BlockDayStats, FREEZE_SESSION_BLOCK_ID, SessionRecord, SessionTrigger,
-};
+use deepwork_core::model::{ExitCooldown, today_key_in};
+use deepwork_core::protocol::{BlockDayStats, FREEZE_SESSION_BLOCK_ID, SessionRecord};
+
+fn named(name: &str, websites: &[&str]) -> BlockConfig {
+    let websites: Vec<_> = websites.iter().map(|site| site.to_string()).collect();
+    make!(BlockConfig, name: name, websites: websites, lock: LockKind::None)
+}
+
+/// A backup with statistics for a day.
+fn with_day(day: &str, stats: DayStats) -> ExportBundle {
+    let stats = Some(BTreeMap::from([(day.into(), stats)]));
+    make!(ExportBundle, format_version: EXPORT_FORMAT_VERSION, stats: stats)
+}
+
+fn counted<const N: usize>(counts: [(&str, u32); N]) -> BTreeMap<String, u32> {
+    counts.map(|(name, n)| (name.into(), n)).into()
+}
+
+/// How many blocks an import added, changed and left as they were.
+fn counts(report: &ImportReport) -> [usize; 3] {
+    [
+        report.blocks_added,
+        report.blocks_updated,
+        report.blocks_skipped,
+    ]
+}
+
+impl Daemon {
+    #[track_caller]
+    fn import(&mut self, req: Request, now: f64) -> ImportReport {
+        serde_json::from_value(self.ok(req, now)).unwrap()
+    }
+
+    /// Checks that an import is refused and changes nothing.
+    #[track_caller]
+    fn reject(&mut self, req: Request, now: f64, reason: impl Reason) {
+        let state = |d: &Self| {
+            let blocks = d.p.blocks.iter();
+            let blocks =
+                blocks.map(|b| (&b.id, &*b.config, &b.password_hash, &b.rt.exit_cooldowns));
+            let blocks = blocks.collect::<Vec<_>>();
+            let state = (
+                blocks,
+                &d.p.custom_lists,
+                &d.p.settings,
+                &d.p.stats,
+                &d.sessions,
+            );
+            (serde_json::to_string(&state).unwrap(), d.config_version)
+        };
+        let before = state(self);
+        self.refuse(req, now, reason);
+        assert_eq!(state(self), before);
+    }
+}
 
 #[test]
-fn export_redacts_password_hash_and_runtime_and_serves_under_read_lock() {
-    let (password, _) = test_password();
-    let (mut d, id) = daemon_with(
-        make!(BlockConfig, name: "Secret", websites: ["reddit.com"], lock: LockKind::Password),
-        Some(&password),
-    );
-    d.ok(Request::start(&id, 30), T);
-    d.p.stats.insert(
-        "2026-01-01".into(),
-        make!(
-            DayStats, focus_seconds: 1200.0, blocked_apps: 3,
-            apps: BTreeMap::from([("steam".into(), 3)]),
-        ),
-    );
-
-    // Export without stats via handle_read_to_wire (shared read-lock path).
-    let wire = d
-        .handle_read_to_wire(
-            &Request::ExportConfig {
-                include_stats: false,
-            },
-            T + 5.0,
-        )
-        .unwrap();
-    let raw = std::str::from_utf8(&wire).unwrap();
-    assert!(!raw.contains("password_hash"));
-    assert!(!raw.contains("session_until"));
-    assert!(!raw.contains("lock_boot_id"));
-    assert!(!raw.contains(&d.p.blocks[0].password_hash));
-
-    let resp: Response<ExportBundle> = serde_json::from_slice(&wire).unwrap();
-    assert!(resp.ok);
-    let bundle = resp.data;
+fn backups_hold_everything_but_passwords_and_the_state() {
+    let (mut d, ..) = one_with_password(sites());
+    d.ok(Request::start(ID, 30), T);
+    let day =
+        make!(DayStats, focus_seconds: 1200.0, blocked_apps: 3, apps: counted([("steam", 3)]));
+    d.p.stats.insert("2026-01-01".into(), day);
+    let export = |include_stats| {
+        let wire = d.handle_read_to_wire(&Request::ExportConfig { include_stats }, T + 5.0);
+        let text = String::from_utf8(wire.unwrap().to_vec()).unwrap();
+        for secret in [
+            "password_hash",
+            "session_until",
+            "lock_boot_id",
+            &d.p.blocks[0].password_hash,
+        ] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        serde_json::from_str::<Response<ExportBundle>>(&text)
+            .unwrap()
+            .data
+    };
+    let bundle = export(false);
     assert_eq!(bundle.format_version, EXPORT_FORMAT_VERSION);
     assert_eq!(bundle.blocks.len(), 1);
     assert!(bundle.blocks[0].had_password);
-    assert_eq!(bundle.blocks[0].config.name, "Secret");
-    assert_eq!(bundle.blocks[0].config.lock, LockKind::Password);
+    assert_eq!(&bundle.blocks[0].config, d.cfg());
     assert!(bundle.stats.is_none());
-
-    // Export with stats includes full stats history.
-    let wire_stats = d
-        .handle_read_to_wire(
-            &Request::ExportConfig {
-                include_stats: true,
-            },
-            T + 5.0,
-        )
-        .unwrap();
-    let resp_stats: Response<ExportBundle> = serde_json::from_slice(&wire_stats).unwrap();
-    assert!(resp_stats.ok);
-    let stats = resp_stats.data.stats.unwrap();
-    assert_eq!(stats.get("2026-01-01").unwrap().focus_seconds, 1200.0);
+    assert_eq!(export(true).stats.unwrap(), d.p.stats);
 }
 
 #[test]
-fn import_into_empty_daemon_restores_blocks_settings_and_stats() {
-    let mut src = Daemon::fresh();
-    src.ok(
-        Request::create(make!(
-            BlockConfig, name: "Work", websites: ["youtube.com"], lists: ["social"],
-            schedule: [[540, 1020]], schedule_enabled: true, lock: LockKind::Random,
-        )),
+fn a_backup_restores_blocks_settings_and_statistics() {
+    let mut from = one(make!(
+        BlockConfig, ..sites(), lists: ["social"], schedule: [[540, 1020]], schedule_enabled: true,
+        lock: LockKind::Random,
+    ));
+    from.ok(
+        from.set(|s| (s.block_doh, s.https_filter) = (true, true)),
         T,
     );
-    src.ok(
-        Request::set_settings(make!(Settings, block_doh: true, https_filter: true)),
-        T,
-    );
-    src.p.stats.insert(
-        "2026-02-10".into(),
-        make!(
-            DayStats, focus_seconds: 3600.0, blocked_apps: 2,
-            apps: BTreeMap::from([("discord".into(), 2)]),
-        ),
-    );
-
-    let wire = src
-        .handle_read_to_wire(
-            &Request::ExportConfig {
-                include_stats: true,
-            },
-            T + 1.0,
-        )
+    from.p.stats = with_day("2026-02-10", make!(DayStats, focus_seconds: 3600.0))
+        .stats
         .unwrap();
-    let bundle: ExportBundle = serde_json::from_slice::<Response<ExportBundle>>(&wire)
+    let export = Request::ExportConfig {
+        include_stats: true,
+    };
+    let wire = from.handle_read_to_wire(&export, T + 1.0).unwrap();
+    let bundle = serde_json::from_slice::<Response<ExportBundle>>(&wire)
         .unwrap()
         .data;
 
-    let mut dst = Daemon::booted("boot-2", Default::default());
-    let v_before = dst.config_version;
-    let resp = dst.ok(Request::import(bundle, ImportMode::Replace, true), T + 2.0);
-    let report: ImportReport = serde_json::from_value(resp).unwrap();
-    assert_eq!(report.blocks_added, 1);
-    assert_eq!(report.blocks_updated, 0);
-    assert_eq!(report.blocks_skipped, 0);
-    assert!(report.settings_applied);
+    let mut d = Daemon::booted("boot-2", Default::default());
+    let version = d.config_version;
+    let report = d.import(replace(bundle), T + 2.0);
+    assert_eq!(counts(&report), [1, 0, 0]);
+    assert!(report.settings_applied && report.warnings.is_empty());
     assert_eq!(report.stats_days_merged, 1);
-    assert!(report.warnings.is_empty());
-
-    assert!(dst.config_version > v_before);
-    assert!(dst.config_dirty);
-    assert!(dst.runtime_dirty);
-    assert_eq!(dst.p.blocks.len(), 1);
-    assert_eq!(dst.p.blocks[0].config.name, "Work");
-    assert_eq!(dst.p.blocks[0].config.websites, ["youtube.com"]);
-    assert_eq!(dst.p.blocks[0].config.lists, ["social"]);
-    assert_eq!(dst.p.blocks[0].config.schedule, vec![[540, 1020]]);
-    assert!(dst.p.settings.https_filter);
-    assert_eq!(dst.p.stats.get("2026-02-10").unwrap().focus_seconds, 3600.0);
+    assert!(d.config_version > version && d.config_dirty && d.runtime_dirty);
+    assert_eq!(d.cfg(), from.cfg());
+    assert_eq!(
+        (&d.p.settings, &d.p.stats),
+        (&from.p.settings, &from.p.stats)
+    );
 }
 
 #[test]
-fn import_merge_and_stats_keep_higher_daily_totals() {
-    let (mut d, existing_id) = daemon(make!(BlockConfig, name: "Social", websites: ["reddit.com"]));
+fn merging_keeps_other_blocks_and_the_higher_counts() {
+    let mut d = one(sites());
     d.ok(
-        Request::create(make!(
-            BlockConfig, name: "Untouched", websites: ["news.ycombinator.com"],
-        )),
+        Request::create(named("Untouched", &["news.ycombinator.com"])),
         T,
     );
-    d.p.stats.insert(
-        "2026-03-01".into(),
-        DayStats {
-            focus_seconds: 1800.0,
-            blocked_apps: 5,
-            apps: BTreeMap::from([("steam".into(), 5)]),
-            blocked_websites: 4,
-            websites: BTreeMap::from([("reddit.com".into(), 4)]),
-            blocks: BTreeMap::new(),
-        },
-    );
-
-    let bundle = ExportBundle {
-        format_version: EXPORT_FORMAT_VERSION,
-        exported_at: Some(T),
-        deepwork_version: Some(deepwork_core::VERSION.into()),
-        blocks: vec![
-            exported(
-                &existing_id,
-                make!(BlockConfig, name: "Social", websites: ["reddit.com", "x.com"]),
-            ),
-            ExportBlock {
-                id: None,
-                config: make!(
-                    BlockConfig, name: "Untouched", websites: ["news.ycombinator.com"],
-                ),
-                had_password: false,
-            },
-            ExportBlock {
-                id: None,
-                config: make!(BlockConfig, name: "Games", lists: ["games"]),
-                had_password: false,
-            },
-        ],
-        custom_lists: vec![],
-        settings: Settings::default(),
-        stats: Some(BTreeMap::from([
-            (
-                "2026-03-01".into(),
-                DayStats {
-                    focus_seconds: 2400.0,
-                    blocked_apps: 2,
-                    apps: BTreeMap::from([("steam".into(), 2), ("discord".into(), 1)]),
-                    blocked_websites: 7,
-                    websites: BTreeMap::from([("reddit.com".into(), 2), ("x.com".into(), 5)]),
-                    blocks: BTreeMap::new(),
-                },
-            ),
-            (
-                "2026-03-02".into(),
-                make!(
-                    DayStats, focus_seconds: 600.0, blocked_apps: 1,
-                    apps: BTreeMap::from([("discord".into(), 1)]),
-                ),
-            ),
-        ])),
-        sessions: None,
+    let day = |focus, [apps, websites]: [u32; 2], app_counts, website_counts| {
+        make!(
+            DayStats, focus_seconds: focus, blocked_apps: apps, apps: app_counts,
+            blocked_websites: websites, websites: website_counts,
+        )
     };
+    let had = day(
+        1800.0,
+        [5, 4],
+        counted([("steam", 5)]),
+        counted([("reddit.com", 4)]),
+    );
+    d.p.stats.insert("2026-03-01".into(), had);
 
-    let resp = d.ok(Request::import(bundle, ImportMode::Merge, true), T + 1.0);
-    let report: ImportReport = serde_json::from_value(resp).unwrap();
-    assert_eq!(report.blocks_added, 1);
-    assert_eq!(report.blocks_updated, 1);
-    assert_eq!(report.blocks_skipped, 1);
+    let apps = counted([("steam", 2), ("discord", 1)]);
+    let websites = counted([("reddit.com", 2), ("x.com", 5)]);
+    let new_day = day(600.0, [1, 0], counted([("discord", 1)]), counted([]));
+    let mut bundle = d.backup(|c| c.websites.push("x.com".into()));
+    bundle
+        .blocks
+        .push(unknown(named("Untouched", &["news.ycombinator.com"])));
+    bundle
+        .blocks
+        .push(unknown(make!(BlockConfig, name: "Games", lists: ["games"])));
+    bundle.stats = Some(BTreeMap::from([
+        ("2026-03-01".into(), day(2400.0, [2, 7], apps, websites)),
+        ("2026-03-02".into(), new_day.clone()),
+    ]));
+    let report = d.import(merge(bundle), T + 1.0);
+    assert_eq!(counts(&report), [1, 1, 1]);
     assert_eq!(report.stats_days_merged, 2);
-
     assert_eq!(d.p.blocks.len(), 3);
-    let social = d.p.blocks.iter().find(|b| b.id == existing_id).unwrap();
-    assert_eq!(social.config.websites, ["reddit.com", "x.com"]);
-    let day1 = d.p.stats.get("2026-03-01").unwrap();
-    assert_eq!(day1.focus_seconds, 2400.0);
-    assert_eq!(day1.blocked_apps, 5);
-    assert_eq!(day1.apps.get("steam"), Some(&5));
-    assert_eq!(day1.apps.get("discord"), Some(&1));
-    assert_eq!(day1.blocked_websites, 7);
-    assert_eq!(day1.websites.get("reddit.com"), Some(&4));
-    assert_eq!(day1.websites.get("x.com"), Some(&5));
-    assert_eq!(d.p.stats.get("2026-03-02").unwrap().focus_seconds, 600.0);
+    assert_eq!((&*d.p.blocks[0].id, d.cfg().websites.len()), (ID, 2));
+    let apps = counted([("steam", 5), ("discord", 1)]);
+    let websites = counted([("reddit.com", 4), ("x.com", 5)]);
+    let expected = [
+        ("2026-03-01", day(2400.0, [5, 7], apps, websites)),
+        ("2026-03-02", new_day),
+    ];
+    assert_eq!(
+        d.p.stats,
+        expected.map(|(date, day)| (date.into(), day)).into()
+    );
 }
 
 #[test]
-fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
-    let (mut d, id) = daemon(make!(
-        BlockConfig, name: "Locked", websites: ["reddit.com", "x.com"],
-        lock: LockKind::Strict,
-    ));
+fn an_import_cannot_weaken_what_is_locked() {
+    let now = T + STRICT_UNDO_GRACE + 1.0;
+    let both = named("Locked", &["reddit.com", "x.com"]);
+    let mut d = one(make!(BlockConfig, ..both, lock: LockKind::Strict));
+    d.ok(d.set(|s| (s.block_doh, s.https_filter) = (true, true)), T);
+    d.ok(Request::start(ID, 30), T);
+    d.reject(replace(d.backup_of([])), now, Locked);
+    let mut weak = d.backup_of([]);
+    (weak.settings.block_doh, weak.settings.https_filter) = (false, false);
+    d.reject(merge(weak), now, Locked);
+    d.reject(merge(d.backup(|c| c.websites.truncate(1))), now, Locked);
     d.ok(
-        Request::set_settings(make!(Settings, block_doh: true, https_filter: true)),
-        T,
+        merge(d.backup(|c| c.websites.push("tiktok.com".into()))),
+        now,
     );
-    d.ok(Request::start(&id, 30), T);
+    assert_eq!(d.cfg().websites.len(), 3);
 
-    let snapshot_blocks = d.p.blocks.clone();
-    let snapshot_settings = d.p.settings.clone();
-    let ver_before = d.config_version;
-    let after_grace = T + STRICT_UNDO_GRACE + 1.0;
-
-    // 1. Replace mode while a block is locked -> ErrorCode::Locked, zero state changes.
-    let replace_bundle = ExportBundle {
-        format_version: EXPORT_FORMAT_VERSION,
-        exported_at: None,
-        deepwork_version: None,
-        blocks: vec![],
-        custom_lists: vec![],
-        settings: d.p.settings.clone(),
-        stats: None,
-        sessions: None,
-    };
-    d.refuse(
-        Request::import(replace_bundle.clone(), ImportMode::Replace, false),
-        after_grace,
-        ErrorCode::Locked,
+    // Shortly before it starts, and while it runs without a lock.
+    let mut d = one(weekly(LockKind::Strict));
+    d.reject(
+        merge(d.backup(|c| c.websites = vec!["x.com".into()])),
+        START - 300.0,
+        (Locked, "committed"),
     );
-    assert_eq!(d.p.blocks, snapshot_blocks);
-    assert_eq!(d.config_version, ver_before);
+    let mut d = one(named("Active", &["reddit.com"]));
+    d.ok(Request::start(ID, 30), T);
+    d.reject(replace(d.backup_of([])), T + 1.0, Locked);
 
-    // 2. Weakening global Settings while locked -> ErrorCode::Locked, zero state changes.
-    let weak_settings_bundle = ExportBundle {
-        format_version: EXPORT_FORMAT_VERSION,
-        exported_at: None,
-        deepwork_version: None,
-        blocks: vec![],
-        custom_lists: vec![],
-        settings: make!(Settings, block_doh: false, https_filter: false),
-        stats: None,
-        sessions: None,
-    };
-    d.refuse(
-        Request::import(weak_settings_bundle, ImportMode::Merge, false),
-        after_grace,
-        ErrorCode::Locked,
-    );
-    assert_eq!(d.p.settings, snapshot_settings);
-    assert_eq!(d.config_version, ver_before);
-
-    // 3. Weakening a locked block in Merge mode -> ErrorCode::Locked, zero state changes.
-    let weak_block_bundle = ExportBundle {
-        format_version: EXPORT_FORMAT_VERSION,
-        exported_at: None,
-        deepwork_version: None,
-        blocks: vec![ExportBlock {
-            id: Some(id.clone()),
-            config: BlockConfig {
-                name: "Locked".into(),
-                websites: vec!["reddit.com".into()], // removed x.com!
-                lock: LockKind::Strict,
-                ..Default::default()
-            },
-            had_password: false,
-        }],
-        custom_lists: vec![],
-        settings: d.p.settings.clone(),
-        stats: None,
-        sessions: None,
-    };
-    d.refuse(
-        Request::import(weak_block_bundle, ImportMode::Merge, false),
-        after_grace,
-        ErrorCode::Locked,
-    );
-    assert_eq!(d.p.blocks, snapshot_blocks);
-
-    // 4. Non-weakening Merge update to locked block (adding a site) succeeds.
-    let stronger_bundle = ExportBundle {
-        format_version: EXPORT_FORMAT_VERSION,
-        exported_at: None,
-        deepwork_version: None,
-        blocks: vec![exported(
-            &id,
-            make!(
-                BlockConfig, name: "Locked", websites: ["reddit.com", "x.com", "tiktok.com"],
-                lock: LockKind::Strict,
-            ),
-        )],
-        custom_lists: vec![],
-        settings: d.p.settings.clone(),
-        stats: None,
-        sessions: None,
-    };
-    d.ok(
-        Request::import(stronger_bundle, ImportMode::Merge, false),
-        after_grace,
-    );
-    assert_eq!(d.p.blocks[0].config.websites.len(), 3);
-
-    // 5. Replace mode during an active freeze -> ErrorCode::Locked.
-    let mut frozen_d = Daemon::fresh();
-    frozen_d.ok(Request::Freeze { minutes: 10 }, T);
-    frozen_d.refuse(
-        Request::import(replace_bundle, ImportMode::Replace, false),
-        T + 1.0,
-        ErrorCode::Locked,
-    );
-}
-
-#[test]
-fn import_downgrades_password_lock_and_warns() {
-    let mut d = Daemon::fresh();
-    let bundle = ExportBundle {
-        format_version: EXPORT_FORMAT_VERSION,
-        exported_at: Some(T),
-        deepwork_version: None,
-        blocks: vec![ExportBlock {
-            id: None,
-            config: make!(
-                BlockConfig, name: "Guarded", websites: ["reddit.com"], lock: LockKind::Password,
-                protect_until: T + 3600.0,
-            ),
-            had_password: true,
-        }],
-        custom_lists: vec![],
-        settings: Settings::default(),
-        stats: None,
-        sessions: None,
-    };
-    let r = d.ok(Request::import(bundle, ImportMode::Merge, false), T);
-    let report: ImportReport = serde_json::from_value(r).unwrap();
-    assert_eq!(report.blocks_added, 1);
-    assert_eq!(report.warnings.len(), 1);
-    assert!(report.warnings[0].contains("password"));
-    assert_eq!(d.p.blocks[0].config.lock, LockKind::None);
-    assert_eq!(d.p.blocks[0].config.protect_until, 0.0);
-    assert!(d.p.blocks[0].password_hash.is_empty());
-}
-
-#[test]
-fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
-    let (mut d, _id) = daemon(sites());
-    let orig_blocks = d.p.blocks.clone();
-    let orig_settings = d.p.settings.clone();
-    let orig_ver = d.config_version;
-
-    // Future format_version
-    let future = ExportBundle {
-        format_version: EXPORT_FORMAT_VERSION + 1,
-        exported_at: None,
-        deepwork_version: None,
-        blocks: vec![],
-        custom_lists: vec![],
-        settings: Settings::default(),
-        stats: None,
-        sessions: None,
-    };
-    d.refuse(
-        Request::import(future, ImportMode::Merge, false),
-        T,
-        ErrorCode::InvalidInput,
-    );
-    assert_eq!(d.p.blocks, orig_blocks);
-    assert_eq!(d.config_version, orig_ver);
-
-    // Atomic rollback: block 1 valid, block 2 invalid (bad website) -> neither applied.
-    let partial = ExportBundle {
-        format_version: EXPORT_FORMAT_VERSION,
-        exported_at: None,
-        deepwork_version: None,
-        blocks: vec![
-            ExportBlock {
-                id: None,
-                config: make!(BlockConfig, name: "GoodBlock", websites: ["example.com"]),
-                had_password: false,
-            },
-            ExportBlock {
-                id: None,
-                config: make!(
-                    BlockConfig, name: "BadBlock", websites: ["not a valid domain!!!"],
-                ),
-                had_password: false,
-            },
-        ],
-        custom_lists: vec![],
-        settings: make!(Settings, block_doh: false, https_filter: true),
-        stats: None,
-        sessions: None,
-    };
-    d.refuse(Request::import(partial, ImportMode::Merge, false), T, ());
-    assert_eq!(d.p.blocks, orig_blocks);
-    assert_eq!(d.p.settings, orig_settings);
-    assert_eq!(d.config_version, orig_ver);
-
-    // Exceeding MAX_BLOCKS
-    let too_many = ExportBundle {
-        format_version: EXPORT_FORMAT_VERSION,
-        exported_at: None,
-        deepwork_version: None,
-        blocks: (0..MAX_BLOCKS)
-            .map(|i| ExportBlock {
-                id: None,
-                config: make!(BlockConfig, name: format!("B{i}")),
-                had_password: false,
-            })
-            .collect(),
-        custom_lists: vec![],
-        settings: Settings::default(),
-        stats: None,
-        sessions: None,
-    };
-    d.refuse(Request::import(too_many, ImportMode::Merge, false), T, ());
-    assert_eq!(d.p.blocks, orig_blocks);
-
-    // Exceeding MAX_TOTAL_WEBSITES across 3 blocks of 20_000 sites each (60_000 > 50_000)
-    let big_sites: Vec<String> = (0..20_000)
-        .map(|i| format!("site{i}.example.com"))
-        .collect();
-    let too_many_sites = ExportBundle {
-        format_version: EXPORT_FORMAT_VERSION,
-        exported_at: None,
-        deepwork_version: None,
-        blocks: (0..3)
-            .map(|i| ExportBlock {
-                id: None,
-                config: make!(BlockConfig, name: format!("Big{i}"), websites: big_sites.clone()),
-                had_password: false,
-            })
-            .collect(),
-        custom_lists: vec![],
-        settings: Settings::default(),
-        stats: None,
-        sessions: None,
-    };
-    d.refuse(
-        Request::import(too_many_sites, ImportMode::Replace, false),
-        T,
-        (),
-    );
-    assert_eq!(d.p.blocks, orig_blocks);
-
-    // Full-week hardcore schedule rejected atomically
-    let full_week_hardcore = ExportBundle {
-        format_version: EXPORT_FORMAT_VERSION,
-        exported_at: None,
-        deepwork_version: None,
-        blocks: vec![
-            ExportBlock {
-                id: None,
-                config: make!(
-                    BlockConfig, name: "HC1", websites: ["reddit.com"], lock: LockKind::Hardcore,
-                    schedule_enabled: true, schedule: [[0, 5000]],
-                ),
-                had_password: false,
-            },
-            ExportBlock {
-                id: None,
-                config: make!(
-                    BlockConfig, name: "HC2", websites: ["x.com"], lock: LockKind::Hardcore,
-                    schedule_enabled: true, schedule: [[5000, WEEK_MINUTES]],
-                ),
-                had_password: false,
-            },
-        ],
-        custom_lists: vec![],
-        settings: Settings::default(),
-        stats: None,
-        sessions: None,
-    };
-    d.refuse(
-        Request::import(full_week_hardcore, ImportMode::Merge, false),
-        T,
-        (),
-    );
-    assert_eq!(d.p.blocks, orig_blocks);
-
-    // Unsupported OS capability rejected atomically
-    let mut limited_caps = Capabilities::all("Windows");
-    limited_caps.hardcore = false;
-    let mut limited = Daemon::new(Persisted::default(), "boot-1".into(), limited_caps);
-    let unsupported = ExportBundle {
-        format_version: EXPORT_FORMAT_VERSION,
-        exported_at: None,
-        deepwork_version: None,
-        blocks: vec![ExportBlock {
-            id: None,
-            config: make!(
-                BlockConfig, name: "HC", websites: ["reddit.com"], lock: LockKind::Hardcore,
-            ),
-            had_password: false,
-        }],
-        custom_lists: vec![],
-        settings: Settings::default(),
-        stats: None,
-        sessions: None,
-    };
-    limited.refuse(
-        Request::import(unsupported, ImportMode::Merge, false),
-        T,
-        ErrorCode::Unsupported,
-    );
-    assert!(limited.p.blocks.is_empty());
-}
-
-#[test]
-fn import_merge_refuses_block_edits_during_manual_freeze_but_allows_add_skip_and_tighter_settings()
-{
-    let (mut d, id) = daemon(make!(BlockConfig, name: "Social", websites: ["reddit.com"]));
+    // During a freeze blocks can't be changed at all.
+    let mut d = one(sites());
     d.ok(Request::Freeze { minutes: 10 }, T);
-    let frozen_now = T + 1.0;
-    let snapshot_blocks = d.p.blocks.clone();
-    let ver_before = d.config_version;
-
-    // Editing an existing block via Merge during a manual freeze is refused (even if strengthening).
-    let edit_bundle = ExportBundle {
-        format_version: EXPORT_FORMAT_VERSION,
-        exported_at: None,
-        deepwork_version: None,
-        blocks: vec![exported(
-            &id,
-            make!(BlockConfig, name: "Social", websites: ["reddit.com", "x.com"]),
-        )],
-        custom_lists: vec![],
-        settings: d.p.settings.clone(),
-        stats: None,
-        sessions: None,
-    };
-    d.refuse(
-        Request::import(edit_bundle, ImportMode::Merge, false),
-        frozen_now,
-        ErrorCode::Locked,
+    d.reject(replace(d.backup_of([])), T + 1.0, Locked);
+    d.reject(
+        merge(d.backup(|c| c.websites.push("x.com".into()))),
+        T + 1.0,
+        Locked,
     );
-    assert_eq!(d.p.blocks, snapshot_blocks);
-    assert_eq!(d.config_version, ver_before);
-
-    // Skipping unchanged blocks, adding new blocks, and tightening settings still succeed.
-    let add_skip_bundle = ExportBundle {
-        format_version: EXPORT_FORMAT_VERSION,
-        exported_at: None,
-        deepwork_version: None,
-        blocks: vec![
-            exported(
-                id,
-                make!(BlockConfig, name: "Social", websites: ["reddit.com"]),
-            ),
-            ExportBlock {
-                id: None,
-                config: make!(BlockConfig, name: "News", websites: ["news.ycombinator.com"]),
-                had_password: false,
-            },
-        ],
-        custom_lists: vec![],
-        settings: make!(Settings, ..d.p.settings.clone(), https_filter: true),
-        stats: None,
-        sessions: None,
-    };
-    let r = d.ok(
-        Request::import(add_skip_bundle, ImportMode::Merge, false),
-        frozen_now,
-    );
-    let report: ImportReport = serde_json::from_value(r).unwrap();
-    assert_eq!(report.blocks_added, 1);
-    assert_eq!(report.blocks_skipped, 1);
-    assert_eq!(report.blocks_updated, 0);
+    let mut more = d.backup(|_| {});
+    more.blocks
+        .push(unknown(named("News", &["news.ycombinator.com"])));
+    more.settings.https_filter = true;
+    assert_eq!(counts(&d.import(merge(more), T + 1.0)), [1, 0, 1]);
     assert!(d.p.settings.https_filter);
     assert_eq!(d.p.blocks.len(), 2);
 }
 
 #[test]
-fn import_replace_refuses_active_unlocked_block() {
-    let (mut d, id) = daemon(make!(
-        BlockConfig, name: "UnlockedActive", websites: ["reddit.com"], lock: LockKind::None,
-    ));
-    d.ok(Request::start(id, 30), T);
-    let snapshot_blocks = d.p.blocks.clone();
-    let ver_before = d.config_version;
-
-    let replace_bundle = ExportBundle {
-        format_version: EXPORT_FORMAT_VERSION,
-        exported_at: None,
-        deepwork_version: None,
-        blocks: vec![],
-        custom_lists: vec![],
-        settings: d.p.settings.clone(),
-        stats: None,
-        sessions: None,
-    };
-    d.refuse(
-        Request::import(replace_bundle, ImportMode::Replace, false),
-        T + 1.0,
-        ErrorCode::Locked,
+fn an_import_cannot_change_block_pages_or_metering_of_what_is_locked() {
+    let settings = make!(
+        Settings, idle_timeout_minutes: 5, foreground_app_metering: false,
+        block_message: "Keep going", block_quotes: ["Focus"], redirect_url: "https://a.example",
     );
-    assert_eq!(d.p.blocks, snapshot_blocks);
-    assert_eq!(d.config_version, ver_before);
-}
-
-#[test]
-fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
-    let (mut d, id) = daemon(make!(
-        BlockConfig, name: "Social", websites: ["reddit.com", "x.com"], lock: LockKind::None,
-    ));
-    d.ok(Request::start(&id, 30), T);
-
-    // Non-weakening merge update (adding a site) succeeds immediately without cooldown.
-    let strengthen_bundle = ExportBundle {
-        format_version: EXPORT_FORMAT_VERSION,
-        exported_at: None,
-        deepwork_version: None,
-        blocks: vec![exported(
-            &id,
-            make!(
-                BlockConfig, name: "Social", websites: ["reddit.com", "x.com", "tiktok.com"],
-                lock: LockKind::None,
-            ),
-        )],
-        custom_lists: vec![],
-        settings: d.p.settings.clone(),
-        stats: None,
-        sessions: None,
-    };
-    d.ok(
-        Request::import(strengthen_bundle, ImportMode::Merge, false),
-        T + 1.0,
+    let metered = make!(BlockConfig, usage_limit_enabled: true, usage_limit_minutes: 30);
+    let mut d = one(
+        make!(BlockConfig, ..metered, name: "Metered", websites: ["reddit.com"], lock: LockKind::None),
     );
-    assert_eq!(d.p.blocks[0].config.websites.len(), 3);
+    d.p.settings = settings.clone();
+    d.rt().usage_used.insert(today_key(T), 30.0);
+    let mut frozen = Daemon::booted("boot-1", make!(Persisted, settings: settings));
+    frozen.ok(Request::Freeze { minutes: 10 }, T);
+    let changes: [fn(&mut Settings); 5] = [
+        |s| s.idle_timeout_minutes = 2,
+        |s| s.foreground_app_metering = true,
+        |s| s.block_message = "Changed".into(),
+        |s| s.block_quotes = vec!["Changed".into()],
+        |s| s.redirect_url = "https://b.example".into(),
+    ];
+    for change in changes {
+        let mut bundle = d.backup_of([]);
+        change(&mut bundle.settings);
+        d.reject(merge(bundle.clone()), T, Locked);
+        frozen.reject(merge(bundle), T + 1.0, Locked);
+    }
+    let mut stricter = d.backup_of([]);
+    stricter.settings.idle_timeout_minutes = 0;
+    d.ok(merge(stricter), T);
+    assert_eq!(d.p.settings.idle_timeout_minutes, 0);
 
-    // Invalid bundle (bad stats) that also weakens the active unlocked block must not start cooldown.
-    d.runtime_dirty = false;
-    let invalid_weak_bundle = ExportBundle {
-        format_version: EXPORT_FORMAT_VERSION,
-        exported_at: None,
-        deepwork_version: None,
-        blocks: vec![exported(
-            &id,
-            make!(
-                BlockConfig, name: "Social", websites: ["reddit.com"], lock: LockKind::None,
-            ),
-        )],
-        custom_lists: vec![],
-        settings: d.p.settings.clone(),
-        stats: Some(BTreeMap::from([(
-            "2026-03-01".into(),
-            make!(DayStats, focus_seconds: -5.0),
-        )])),
-        sessions: None,
+    let page = |config| make!(BlockConfig, ..config, block_message: "Own", redirect_url: "https://a.example");
+    let locked = make!(BlockConfig, ..sites(), lock: LockKind::Strict, protect_until: T + DAY);
+    for (config, now) in [(locked, T), (weekly(LockKind::Strict), START - 300.0)] {
+        let mut d = one(page(config));
+        let message = d.backup(|c| c.block_message = "Changed".into());
+        d.reject(merge(message), now, (Locked, "change the block message"));
+        let link = d.backup(|c| c.redirect_url = "https://b.example".into());
+        d.reject(merge(link), now, (Locked, "change the redirect URL"));
+    }
+    // An active block without a lock allows it, as in the editor.
+    let mut d = one(page(named("Active", &["reddit.com"])));
+    d.ok(Request::start(ID, 30), T);
+    let change = |c: &mut BlockConfig| {
+        (c.block_message, c.redirect_url) = ("After".into(), "https://b.example".into());
     };
-    d.refuse(
-        Request::import(invalid_weak_bundle, ImportMode::Merge, true),
-        T + 2.0,
-        ErrorCode::InvalidInput,
-    );
-    assert!(d.p.blocks[0].rt.exit_cooldowns.is_empty());
-    assert!(!d.runtime_dirty);
-
-    // Valid weakening merge starts the 30-second exit cooldown.
-    let weak_bundle = ExportBundle {
-        format_version: EXPORT_FORMAT_VERSION,
-        exported_at: None,
-        deepwork_version: None,
-        blocks: vec![exported(
-            &id,
-            make!(
-                BlockConfig, name: "Social", websites: ["reddit.com", "x.com"],
-                lock: LockKind::None,
-            ),
-        )],
-        custom_lists: vec![],
-        settings: d.p.settings.clone(),
-        stats: None,
-        sessions: None,
-    };
-    let t_arm = T + 5.0;
-    d.refuse(
-        Request::import(weak_bundle.clone(), ImportMode::Merge, false),
-        t_arm,
-        ErrorCode::Cooldown,
-    );
+    d.ok(merge(d.backup(change)), T + 1.0);
     assert_eq!(
-        d.p.blocks[0]
-            .rt
-            .exit_cooldowns
-            .get(&ExitCooldownAction::Update)
-            .copied(),
-        Some(ExitCooldown::new(t_arm + EXIT_COOLDOWN_SECONDS))
+        (&*d.cfg().block_message, &*d.cfg().redirect_url),
+        ("After", "https://b.example")
     );
-    assert_eq!(d.p.blocks[0].config.websites.len(), 3);
+}
 
-    // Retrying before 30 seconds stays refused with Cooldown.
-    d.refuse(
-        Request::import(weak_bundle.clone(), ImportMode::Merge, false),
-        t_arm + 10.0,
-        ErrorCode::Cooldown,
-    );
-    assert_eq!(d.p.blocks[0].config.websites.len(), 3);
+#[test]
+fn an_import_with_a_mistake_changes_nothing() {
+    let mut d = one(sites());
+    let mut newer = d.backup_of([]);
+    newer.format_version += 1;
+    d.reject(merge(newer), T, InvalidInput);
 
-    // Retrying at 30 seconds succeeds and consumes the cooldown window.
-    let t_ready = t_arm + EXIT_COOLDOWN_SECONDS;
-    d.ok(
-        Request::import(weak_bundle, ImportMode::Merge, false),
-        t_ready,
-    );
-    assert_eq!(d.p.blocks[0].config.websites, ["reddit.com", "x.com"]);
-    assert!(
-        !d.p.blocks[0]
-            .rt
-            .exit_cooldowns
-            .contains_key(&ExitCooldownAction::Update)
-    );
-
-    // A subsequent weakening immediately afterward must start a new cooldown.
-    let weaker_bundle = ExportBundle {
-        format_version: EXPORT_FORMAT_VERSION,
-        exported_at: None,
-        deepwork_version: None,
-        blocks: vec![exported(
-            id,
-            make!(
-                BlockConfig, name: "Social", websites: ["reddit.com"], lock: LockKind::None,
-            ),
-        )],
-        custom_lists: vec![],
-        settings: d.p.settings.clone(),
-        stats: None,
-        sessions: None,
+    let hardcore = |schedule: [u32; 2]| {
+        unknown(make!(
+            BlockConfig, ..sites(), name: format!("{schedule:?}"), lock: LockKind::Hardcore,
+            schedule_enabled: true, schedule: [schedule],
+        ))
     };
-    d.refuse(
-        Request::import(weaker_bundle, ImportMode::Merge, false),
-        t_ready + 1.0,
-        ErrorCode::Cooldown,
-    );
-    assert_eq!(d.p.blocks[0].config.websites, ["reddit.com", "x.com"]);
-}
+    let many: Vec<_> = (0..20_000)
+        .map(|i| format!("site{i}.example.com"))
+        .collect();
+    let with_many =
+        |i| unknown(make!(BlockConfig, name: format!("Big{i}"), websites: many.clone()));
+    let one_more = |i| unknown(named(&format!("B{i}"), &[]));
+    let blocks: [Vec<_>; 4] = [
+        [
+            named("Good", &["example.com"]),
+            named("Bad", &["not a valid domain!!!"]),
+        ]
+        .map(unknown)
+        .into(),
+        (0..MAX_BLOCKS).map(one_more).collect(),
+        // Hardcore blocks can't last the whole week.
+        vec![hardcore([0, 5000]), hardcore([5000, WEEK_MINUTES])],
+        (0..3).map(with_many).collect(),
+    ];
+    for (i, blocks) in blocks.into_iter().enumerate() {
+        let mut bundle = d.backup_of(blocks);
+        bundle.settings.https_filter = true;
+        let request = if i == 3 {
+            replace(bundle)
+        } else {
+            merge(bundle)
+        };
+        d.reject(request, T, ());
+    }
 
-#[test]
-fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
-    let (mut d, id1) = daemon(
-        make!(BlockConfig, name: "First", websites: ["a.com", "b.com"], lock: LockKind::None),
-    );
-    let r2 = d.ok(
-        Request::create(make!(
-            BlockConfig, name: "Second", websites: ["c.com", "d.com"], lock: LockKind::None,
-        )),
+    let mut limited = Capabilities::all("Windows");
+    limited.hardcore = false;
+    let mut limited = Daemon::new(Persisted::default(), "boot-1".into(), limited);
+    let hardcore = make!(BlockConfig, ..sites(), lock: LockKind::Hardcore);
+    limited.reject(
+        merge(limited.backup_of([unknown(hardcore)])),
         T,
-    );
-    let id2 = r2.as_str().unwrap().to_string();
-
-    d.ok(Request::start(&id1, 30), T);
-    d.ok(Request::start(&id2, 30), T);
-
-    // Arm only First's Update cooldown at t1.
-    let t1 = T + 5.0;
-    d.refuse(
-        Request::import(
-            ExportBundle {
-                format_version: EXPORT_FORMAT_VERSION,
-                exported_at: None,
-                deepwork_version: None,
-                blocks: vec![exported(
-                    &id1,
-                    make!(
-                        BlockConfig, name: "First", websites: ["a.com"], lock: LockKind::None,
-                    ),
-                )],
-                custom_lists: vec![],
-                settings: d.p.settings.clone(),
-                stats: None,
-                sessions: None,
-            },
-            ImportMode::Merge,
-            false,
-        ),
-        t1,
-        ErrorCode::Cooldown,
+        Unsupported,
     );
 
-    // At t2 = t1 + 30s, First is ready while Second has no cooldown yet.
-    // A combined weakening merge must fail for Second WITHOUT consuming First's ready window.
-    let t2 = t1 + EXIT_COOLDOWN_SECONDS;
-    let combined_bundle = ExportBundle {
-        format_version: EXPORT_FORMAT_VERSION,
-        exported_at: None,
-        deepwork_version: None,
-        blocks: vec![
-            exported(
-                &id1,
-                make!(
-                    BlockConfig, name: "First", websites: ["a.com"], lock: LockKind::None,
-                ),
-            ),
-            exported(
-                &id2,
-                make!(
-                    BlockConfig, name: "Second", websites: ["c.com"], lock: LockKind::None,
-                ),
-            ),
-        ],
-        custom_lists: vec![],
-        settings: d.p.settings.clone(),
-        stats: None,
-        sessions: None,
-    };
-    d.refuse(
-        Request::import(combined_bundle.clone(), ImportMode::Merge, false),
-        t2,
-        ErrorCode::Cooldown,
-    );
-    let b1 = d.p.blocks.iter().find(|b| b.id == id1).unwrap();
-    let b2 = d.p.blocks.iter().find(|b| b.id == id2).unwrap();
-    assert_eq!(
-        b1.rt
-            .exit_cooldowns
-            .get(&ExitCooldownAction::Update)
-            .copied(),
-        Some(ExitCooldown::new(t2))
-    );
-    assert_eq!(
-        b2.rt
-            .exit_cooldowns
-            .get(&ExitCooldownAction::Update)
-            .copied(),
-        Some(ExitCooldown::new(t2 + EXIT_COOLDOWN_SECONDS))
-    );
-
-    // At t3 = t2 + 30s (still inside First's 60s grace window, and Second is now ready),
-    // retrying the combined merge succeeds and consumes both windows.
-    let t3 = t2 + EXIT_COOLDOWN_SECONDS;
-    d.ok(
-        Request::import(combined_bundle, ImportMode::Merge, false),
-        t3,
-    );
-    let b1 = d.p.blocks.iter().find(|b| b.id == id1).unwrap();
-    let b2 = d.p.blocks.iter().find(|b| b.id == id2).unwrap();
-    assert_eq!(b1.config.websites, ["a.com"]);
-    assert_eq!(b2.config.websites, ["c.com"]);
-    assert!(b1.rt.exit_cooldowns.is_empty());
-    assert!(b2.rt.exit_cooldowns.is_empty());
-}
-
-#[test]
-fn import_clears_stale_lock_and_challenge_runtime_state() {
-    // 1. Merge increasing random_length invalidates stale challenge while preserving backoff.
-    let (mut d, rand_id) = daemon(make!(
-        BlockConfig, name: "RandomBlock", websites: ["reddit.com"], lock: LockKind::Random,
-        random_length: 20,
-    ));
-    d.ok(Request::start(&rand_id, 30), T);
-    let after_grace = T + STRICT_UNDO_GRACE + 1.0;
-    d.ok(
-        Request::challenge(&rand_id, UnlockScope::Session),
-        after_grace,
-    );
-    d.random_backoff
-        .insert(rand_id.clone(), (2, after_grace + 10.0));
-    assert!(d.challenges.contains_key(&rand_id));
-    assert!(d.challenge_requests.contains_key(&rand_id));
-
-    let longer_random_bundle = ExportBundle {
-        format_version: EXPORT_FORMAT_VERSION,
-        exported_at: None,
-        deepwork_version: None,
-        blocks: vec![exported(
-            &rand_id,
-            make!(
-                BlockConfig, name: "RandomBlock", websites: ["reddit.com"],
-                lock: LockKind::Random, random_length: 40,
-            ),
-        )],
-        custom_lists: vec![],
-        settings: d.p.settings.clone(),
-        stats: None,
-        sessions: None,
-    };
-    d.ok(
-        Request::import(longer_random_bundle, ImportMode::Merge, false),
-        after_grace + 1.0,
-    );
-    assert!(!d.challenges.contains_key(&rand_id));
-    assert!(d.random_backoff.contains_key(&rand_id));
-    assert!(d.challenge_requests.contains_key(&rand_id));
-
-    // 2. Merge changing lock away from Random, Cooldown, and None clears all stale lock state.
-    let (mut d2, rand_id2) = daemon(make!(
-        BlockConfig, name: "Rand", websites: ["reddit.com"], lock: LockKind::Random,
-        random_length: 20,
-    ));
-    let cool_id = d2.id(
-        Request::create(make!(
-            BlockConfig, name: "Cool", websites: ["x.com"], lock: LockKind::Cooldown,
-            cooldown_minutes: 5,
-        )),
-        T,
-    );
-    let none_id = d2.id(
-        Request::create(make!(
-            BlockConfig, name: "NoneBlock", websites: ["youtube.com"], lock: LockKind::None,
-        )),
-        T,
-    );
-
-    // Start Rand briefly to issue a real RandomChallenge, then let the session end.
-    d2.ok(Request::start(&rand_id2, 10), T);
-    d2.ok(
-        Request::challenge(&rand_id2, UnlockScope::Session),
-        after_grace,
-    );
-    d2.random_backoff
-        .insert(rand_id2.clone(), (1, after_grace + 30.0));
-    d2.p.blocks
-        .iter_mut()
-        .find(|b| b.id == cool_id)
-        .unwrap()
-        .rt
-        .cooldown_unlock_at = T + 300.0;
-    d2.announced_cooldowns
-        .insert(cool_id.clone(), (T + 300.0) as i64);
-    d2.p.blocks
-        .iter_mut()
-        .find(|b| b.id == none_id)
-        .unwrap()
-        .rt
-        .exit_cooldowns
-        .insert(
-            ExitCooldownAction::Stop,
-            ExitCooldown::new(T + EXIT_COOLDOWN_SECONDS),
-        );
-
-    let after_session = T + 700.0;
-    let switch_locks_bundle = ExportBundle {
-        format_version: EXPORT_FORMAT_VERSION,
-        exported_at: None,
-        deepwork_version: None,
-        blocks: vec![
-            exported(
-                &rand_id2,
-                make!(
-                    BlockConfig, name: "Rand", websites: ["reddit.com"], lock: LockKind::Strict,
-                ),
-            ),
-            exported(
-                &cool_id,
-                make!(
-                    BlockConfig, name: "Cool", websites: ["x.com"], lock: LockKind::Strict,
-                ),
-            ),
-            exported(
-                &none_id,
-                make!(
-                    BlockConfig, name: "NoneBlock", websites: ["youtube.com"],
-                    lock: LockKind::Strict,
-                ),
-            ),
-        ],
-        custom_lists: vec![],
-        settings: d2.p.settings.clone(),
-        stats: None,
-        sessions: None,
-    };
-    d2.ok(
-        Request::import(switch_locks_bundle, ImportMode::Merge, false),
-        after_session,
-    );
-    assert!(!d2.challenges.contains_key(&rand_id2));
-    assert!(!d2.random_backoff.contains_key(&rand_id2));
-    assert!(!d2.challenge_requests.contains_key(&rand_id2));
-    assert!(!d2.announced_cooldowns.contains_key(&cool_id));
-    assert_eq!(
-        d2.p.blocks
-            .iter()
-            .find(|b| b.id == cool_id)
-            .unwrap()
-            .rt
-            .cooldown_unlock_at,
-        0.0
-    );
-    assert!(
-        d2.p.blocks
-            .iter()
-            .find(|b| b.id == none_id)
-            .unwrap()
-            .rt
-            .exit_cooldowns
-            .is_empty()
-    );
-
-    // 3. ImportMode::Replace clears all four runtime maps.
-    let (mut d3, replace_rand_id) = daemon(make!(
-        BlockConfig, name: "ReplaceRand", websites: ["reddit.com"], lock: LockKind::Random,
-        random_length: 20,
-    ));
-    d3.ok(Request::start(&replace_rand_id, 10), T);
-    d3.ok(
-        Request::challenge(&replace_rand_id, UnlockScope::Session),
-        after_grace,
-    );
-    d3.random_backoff
-        .insert(replace_rand_id.clone(), (1, after_grace + 30.0));
-    d3.announced_cooldowns.insert("stale".into(), T as i64);
-    assert!(!d3.challenges.is_empty());
-    assert!(!d3.random_backoff.is_empty());
-    assert!(!d3.challenge_requests.is_empty());
-    assert!(!d3.announced_cooldowns.is_empty());
-
-    d3.ok(
-        Request::import(
-            make!(ExportBundle, format_version: EXPORT_FORMAT_VERSION),
-            ImportMode::Replace,
-            false,
-        ),
-        after_session,
-    );
-    assert!(d3.challenges.is_empty());
-    assert!(d3.random_backoff.is_empty());
-    assert!(d3.challenge_requests.is_empty());
-    assert!(d3.announced_cooldowns.is_empty());
-}
-
-#[test]
-fn import_password_preserve_on_merge_and_downgrade_on_replace_and_expired_protect_until() {
-    let (password, _) = test_password();
-    let (mut d, id) = daemon_with(
-        make!(BlockConfig, name: "Vault", websites: ["reddit.com"], lock: LockKind::Password),
-        Some(&password),
-    );
-    let original_hash = d.p.blocks[0].password_hash.clone();
-    assert!(!original_hash.is_empty());
-
-    // 1. Merge matching by case-insensitive name keeps existing password hash without warning.
-    let merge_keep_pw = make!(
-        ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-        blocks: [ExportBlock { id: None, config: make!( BlockConfig, name: "vault", websites: ["reddit.com", "x.com"], lock: LockKind::Password, ), had_password: true, }],
-        settings: d.p.settings.clone(),
-    );
-    let r = d.handle(
-        Request::import(merge_keep_pw, ImportMode::Merge, false),
-        T + 1.0,
-    );
-    assert!(r.ok, "{:?}", r.error);
-    let report: ImportReport = serde_json::from_value(r.data).unwrap();
-    assert_eq!(report.blocks_updated, 1);
-    assert!(report.warnings.is_empty());
-    assert_eq!(d.p.blocks[0].id, id);
-    assert_eq!(d.p.blocks[0].config.lock, LockKind::Password);
-    assert_eq!(d.p.blocks[0].password_hash, original_hash);
-    assert_eq!(d.p.blocks[0].config.websites, ["reddit.com", "x.com"]);
-
-    // 2. Merge changing lock away from Password clears password_hash and stale guesses,
-    // and expired protect_until is normalized to 0.0.
-    d.p.guesses.insert(id.clone(), (3, T + 60.0));
-    let merge_leave_pw = make!(
-        ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-        blocks: [exported(&id, make!( BlockConfig, name: "Vault", websites: ["reddit.com", "x.com"], lock: LockKind::Strict, protect_until: T - 10.0, ))],
-        settings: d.p.settings.clone(),
-    );
-    d.ok(
-        Request::import(merge_leave_pw, ImportMode::Merge, false),
-        T + 2.0,
-    );
-    assert_eq!(d.p.blocks[0].config.lock, LockKind::Strict);
-    assert_eq!(d.p.blocks[0].config.protect_until, 0.0);
-    assert!(d.p.blocks[0].password_hash.is_empty());
-    assert!(!d.p.guesses.contains_key(&id));
-
-    // 3. Replace with a Password block downgrades to None, clears protect_until, and warns.
-    let replace_pw = make!(
-        ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-        blocks: [ExportBlock { id: Some(id), config: make!( BlockConfig, name: "Vault", websites: ["reddit.com"], lock: LockKind::Password, protect_until: T + DAY, ), had_password: true, }],
-        settings: d.p.settings.clone(),
-    );
-    let r = d.ok(
-        Request::import(replace_pw, ImportMode::Replace, false),
-        T + 3.0,
-    );
-    let report: ImportReport = serde_json::from_value(r).unwrap();
-    assert_eq!(report.blocks_added, 1);
-    assert_eq!(report.warnings.len(), 1);
-    assert!(report.warnings[0].contains("Vault"));
-    assert_eq!(d.p.blocks[0].config.lock, LockKind::None);
-    assert_eq!(d.p.blocks[0].config.protect_until, 0.0);
-    assert!(d.p.blocks[0].password_hash.is_empty());
-}
-
-#[test]
-fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
-    // 1. Merge: protect_boot_id refreshes only when protect_until changes to a future timestamp.
-    let mut d = Daemon::booted("boot-new", Default::default());
-    let prot_id = d.id(
-        Request::create(make!(
-            BlockConfig, name: "Protected", websites: ["reddit.com"], lock: LockKind::Restart,
-            protect_until: T + DAY,
-        )),
-        T,
-    );
-    d.p.blocks[0].rt.protect_boot_id = "boot-old".into();
-
-    let same_protect = make!(
-        ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-        blocks: [exported(&prot_id, make!( BlockConfig, name: "Protected", websites: ["reddit.com", "x.com"], lock: LockKind::Restart, protect_until: T + DAY, ))],
-        settings: d.p.settings.clone(),
-    );
-    d.ok(
-        Request::import(same_protect, ImportMode::Merge, false),
-        T + 5.0,
-    );
-    assert_eq!(d.p.blocks[0].rt.protect_boot_id, "boot-old");
-
-    let extended_protect = make!(
-        ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-        blocks: [exported(prot_id, make!( BlockConfig, name: "Protected", websites: ["reddit.com", "x.com"], lock: LockKind::Restart, protect_until: T + 2.0 * DAY, ))],
-        settings: d.p.settings.clone(),
-    );
-    d.ok(
-        Request::import(extended_protect, ImportMode::Merge, false),
-        T + 10.0,
-    );
-    assert_eq!(d.p.blocks[0].rt.protect_boot_id, "boot-new");
-
-    // 2. Merge: Pomodoro cycle_start is preserved when config is unchanged and reset when changed.
-    let (mut dp, pomo_id) = daemon(make!(
-        BlockConfig, name: "Focus", websites: ["reddit.com"], lock: LockKind::None,
-        break_every: 25, break_length: 5,
-    ));
-    dp.ok(Request::start(&pomo_id, 60), T);
-    let initial_cycle_start = dp.p.blocks[0].rt.cycle_start;
-    assert_eq!(initial_cycle_start, T);
-
-    let same_pomo = make!(
-        ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-        blocks: [exported(&pomo_id, make!( BlockConfig, name: "Focus", websites: ["reddit.com", "x.com"], lock: LockKind::None, break_every: 25, break_length: 5, ))],
-        settings: dp.p.settings.clone(),
-    );
-    dp.ok(
-        Request::import(same_pomo, ImportMode::Merge, false),
-        T + 120.0,
-    );
-    assert_eq!(dp.p.blocks[0].rt.cycle_start, initial_cycle_start);
-
-    let changed_pomo = make!(
-        ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-        blocks: [exported(pomo_id, make!( BlockConfig, name: "Focus", websites: ["reddit.com", "x.com"], lock: LockKind::None, break_every: 30, break_length: 5, ))],
-        settings: dp.p.settings.clone(),
-    );
-    dp.ok(
-        Request::import(changed_pomo, ImportMode::Merge, false),
-        T + 180.0,
-    );
-    assert_eq!(dp.p.blocks[0].rt.cycle_start, T + 180.0);
-
-    // 3. Replace sets protect_boot_id for newly added protected blocks.
-    let mut dr = Daemon::booted("boot-replace", Default::default());
-    dr.ok(Request::import(
-            make!(
-                ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-                blocks: [ExportBlock { id: None, config: make!( BlockConfig, name: "Replaced", websites: ["reddit.com"], lock: LockKind::Restart, protect_until: T + DAY, ), had_password: false, }],
-            ),
-            ImportMode::Replace,
-            false,
-        ), T);
-    assert_eq!(dr.p.blocks[0].rt.protect_boot_id, "boot-replace");
-}
-
-#[test]
-fn import_merge_skips_unlocked_weakening_for_same_bundle_duplicates_and_refuses_commitment_weakening()
- {
-    // 1. Newly staged active unlocked block updated again in the same Merge bundle skips cooldown.
-    let mut d = Daemon::fresh();
-    let dup_bundle = make!(
-        ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-        blocks: [ExportBlock { id: None, config: make!( BlockConfig, name: "Fresh", websites: ["a.com", "b.com"], lock: LockKind::None, schedule_enabled: true, schedule: [[0, WEEK_MINUTES]], ), had_password: false, }, ExportBlock { id: None, config: make!( BlockConfig, name: "fresh", websites: ["a.com"], lock: LockKind::None, schedule_enabled: true, schedule: [[0, WEEK_MINUTES]], ), had_password: false, }],
-    );
-    let r = d.handle(Request::import(dup_bundle, ImportMode::Merge, false), T);
-    assert!(r.ok, "{:?}", r.error);
-    let report: ImportReport = serde_json::from_value(r.data).unwrap();
-    assert_eq!(report.blocks_added, 1);
-    assert_eq!(report.blocks_updated, 1);
-    assert_eq!(d.p.blocks.len(), 1);
-    assert_eq!(d.p.blocks[0].config.websites, ["a.com"]);
-
-    // 2. Commitment-locked block refuses weakening during Merge import.
-    let now_mow = deepwork_core::model::minute_of_week(T) as u32;
-    let start_mow = (now_mow + 5) % WEEK_MINUTES;
-    let end_mow = (start_mow + 60) % WEEK_MINUTES;
-    let committed_schedule = if start_mow < end_mow {
-        vec![[start_mow, end_mow]]
-    } else {
-        vec![[start_mow, WEEK_MINUTES], [0, end_mow]]
-    };
-    let (mut dc, cid) = daemon(make!(
-        BlockConfig, name: "Committed", websites: ["reddit.com", "x.com"],
-        lock: LockKind::Strict, schedule_enabled: true, schedule: committed_schedule.clone(),
-    ));
-    let weak_committed = make!(
-        ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-        blocks: [exported(cid, make!( BlockConfig, name: "Committed", websites: ["reddit.com"], lock: LockKind::Strict, schedule_enabled: true, schedule: committed_schedule, ))],
-        settings: dc.p.settings.clone(),
-    );
-    dc.refuse(
-        Request::import(weak_committed, ImportMode::Merge, false),
-        T,
-        (ErrorCode::Locked, "committed"),
-    );
-}
-
-#[test]
-fn import_replace_and_merge_protect_usage_metering_unlocked_blocks() {
-    let mut d = Daemon::fresh();
-    let list_r = d.ok(
-        Request::create_list(CustomList {
-            id: String::new(),
-            name: "Distractions".into(),
-            websites: vec!["reddit.com".into(), "x.com".into()],
-            source_url: None,
-            last_refreshed: None,
-        }),
-        T,
-    );
-    let list_id = list_r.as_str().unwrap().to_string();
-
-    let b_r = d.ok(
-        Request::create(make!(
-            BlockConfig, name: "Metered", websites: ["youtube.com"], lists: [list_id.clone()],
-            lock: LockKind::None, usage_limit_enabled: true, usage_limit_minutes: 30,
-        )),
-        T,
-    );
-    let b_id = b_r.as_str().unwrap().to_string();
-
-    let zone = d.effective_zone();
-    d.p.blocks[0]
-        .rt
-        .usage_used
-        .insert(deepwork_core::model::today_key_in(T, &zone), 120.0);
-    assert!(!d.p.blocks[0].in_window(T));
-    assert!(d.p.blocks[0].usage_metering_protected_in(T, &zone));
-
-    // 1. Replace mode must refuse while the unlocked block is actively metering usage.
-    let replace_bundle = make!(
-        ExportBundle, format_version: EXPORT_FORMAT_VERSION, settings: d.p.settings.clone(),
-    );
-    d.refuse(
-        Request::import(replace_bundle, ImportMode::Replace, false),
-        T + 5.0,
-        ErrorCode::Locked,
-    );
-
-    // 2. Merge mode weakening the custom list must require an exit cooldown.
-    let weak_list_bundle = make!(
-        ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-        custom_lists: vec![CustomList { id: list_id.clone(), name: "Distractions".into(), websites: vec!["reddit.com".into()], source_url: None, last_refreshed: None, }],
-        settings: d.p.settings.clone(),
-    );
-    d.refuse(
-        Request::import(weak_list_bundle.clone(), ImportMode::Merge, false),
-        T + 10.0,
-        ErrorCode::Cooldown,
-    );
-
-    d.ok(
-        Request::import(weak_list_bundle, ImportMode::Merge, false),
-        T + 10.0 + EXIT_COOLDOWN_SECONDS,
-    );
-
-    // 3. Merge mode weakening the block's own websites must also require an exit cooldown.
-    let weak_block_bundle = make!(
-        ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-        blocks: [exported(b_id, make!( BlockConfig, name: "Metered", websites: vec![], lists: [list_id], lock: LockKind::None, usage_limit_enabled: true, usage_limit_minutes: 30, ))],
-        settings: d.p.settings.clone(),
-    );
-    let t_blk = T + 100.0;
-    d.refuse(
-        Request::import(weak_block_bundle.clone(), ImportMode::Merge, false),
-        t_blk,
-        ErrorCode::Cooldown,
-    );
-
-    d.ok(
-        Request::import(weak_block_bundle, ImportMode::Merge, false),
-        t_blk + EXIT_COOLDOWN_SECONDS,
-    );
-}
-
-#[test]
-fn import_replace_and_merge_honor_pinned_timezone() {
-    let east = fixed_zone(utc_offset(&system_zone(), T) + 5 * 3600);
-    let m = deepwork_core::model::minute_of_week_in(T, &east) as u32;
-    assert!(m >= 60 && m + 60 <= WEEK_MINUTES);
-
-    let (mut d, id) = daemon(make!(
-        BlockConfig, name: "PinnedSched", websites: ["reddit.com", "x.com"],
-        schedule: [[m - 60, m + 60]], schedule_enabled: true, lock: LockKind::None,
-    ));
-    assert!(d.p.blocks[0].sched_window_in(T, &east).is_some());
-    assert!(d.p.blocks[0].sched_window(T).is_none());
-    d.zone = Some(east);
-
-    // Replace mode must refuse while active in the pinned zone.
-    d.refuse(
-        Request::import(
-            make!(
-                ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-                settings: d.p.settings.clone(),
-            ),
-            ImportMode::Replace,
-            false,
-        ),
-        T + 1.0,
-        ErrorCode::Locked,
-    );
-
-    // Merge mode weakening the block must require an exit cooldown in the pinned zone.
-    let weak_bundle = make!(
-        ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-        blocks: [exported(id, make!( BlockConfig, name: "PinnedSched", websites: ["reddit.com"], schedule: [[m - 60, m + 60]], schedule_enabled: true, lock: LockKind::None, ))],
-        settings: d.p.settings.clone(),
-    );
-    d.refuse(
-        Request::import(weak_bundle.clone(), ImportMode::Merge, false),
-        T + 2.0,
-        ErrorCode::Cooldown,
-    );
-
-    d.ok(
-        Request::import(weak_bundle, ImportMode::Merge, false),
-        T + 2.0 + EXIT_COOLDOWN_SECONDS,
-    );
-}
-
-#[test]
-fn import_rejects_invalid_stats_date_keys_and_block_ids() {
-    let mut d = Daemon::fresh();
+    // Days and IDs that a spreadsheet could take for a formula.
     d.p.stats
         .insert("2026-01-10".into(), make!(DayStats, focus_seconds: 120.0));
-    let orig_stats = d.p.stats.clone();
-
-    for bad_date in [
+    let day = make!(DayStats, focus_seconds: 60.0);
+    for date in [
         "=1+1",
         "+2026-01-01",
         "-0001-01-01",
@@ -1353,307 +338,280 @@ fn import_rejects_invalid_stats_date_keys_and_block_ids() {
         "2026-1-1",
         " 2026-01-01",
     ] {
-        let bundle = make!(
-            ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-            stats: Some(BTreeMap::from([(bad_date.into(), make!(DayStats, focus_seconds: 60.0))])),
-        );
-        d.refuse(
-            Request::import(bundle, ImportMode::Replace, true),
-            T,
-            ErrorCode::InvalidInput,
-        );
-        assert_eq!(d.p.stats, orig_stats);
+        d.reject(replace(with_day(date, day.clone())), T, InvalidInput);
     }
-
-    // Invalid per-block stats key (formula-prefixed) is also rejected atomically.
-    let bad_block_stats = make!(
-        ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-        stats: Some(BTreeMap::from([( "2026-01-11".into(), make!( DayStats, focus_seconds: 60.0, blocks: BTreeMap::from([( "=1+1".into(), BlockDayStats { focus_seconds: 60.0, ..Default::default() }, )]), ), )])),
-    );
-    d.refuse(
-        Request::import(bad_block_stats, ImportMode::Replace, true),
-        T,
-        ErrorCode::InvalidInput,
-    );
-    assert_eq!(d.p.stats, orig_stats);
-}
-
-#[test]
-fn import_rejects_invalid_session_ids_and_allows_safe_ids() {
-    let mut d = Daemon::fresh();
-
-    let make_rec = |id: &str, block_id: &str| SessionRecord {
-        id: id.into(),
-        block_id: block_id.into(),
-        block_name: "Work".into(),
-        trigger: SessionTrigger::Manual,
-        start_ts: T - 600.0,
-        end_ts: Some(T - 60.0),
-        focus_seconds: 540.0,
-        blocked_count: 1,
-        note: String::new(),
+    let blocks = BTreeMap::from([("=1+1".into(), make!(BlockDayStats, focus_seconds: 60.0))]);
+    let day = make!(DayStats, focus_seconds: 60.0, blocks: blocks);
+    d.reject(replace(with_day("2026-01-11", day)), T, InvalidInput);
+    let with_sessions = |ids: &[(&str, &str)]| {
+        let session = |&(id, block): &(&str, &str)| {
+            make!(
+                SessionRecord, id: id, block_id: block, block_name: "Work", start_ts: T - 600.0,
+                end_ts: Some(T - 60.0), focus_seconds: 540.0, blocked_count: 1,
+            )
+        };
+        let sessions = Some(ids.iter().map(session).collect());
+        let bundle = with_day("2026-01-12", make!(DayStats, focus_seconds: 540.0));
+        replace(make!(ExportBundle, ..bundle, sessions: sessions))
     };
-
-    let long_id = "a".repeat(129);
-    for (bad_id, bad_block_id) in [
-        ("=1+1", "b1"),
-        ("+1+1", "b1"),
-        ("-1+1", "b1"),
-        ("@cmd", "b1"),
-        ("bad id", "b1"),
-        ("", "b1"),
-        (long_id.as_str(), "b1"),
-        ("000019c5a1b20-000001", "=1+1"),
-        ("000019c5a1b20-000001", "+1+1"),
-        ("000019c5a1b20-000001", "-1+1"),
-        ("000019c5a1b20-000001", ""),
-        ("000019c5a1b20-000001", "bad/block"),
+    const SESSION: &str = "000019c5a1b20-000001";
+    for id in [
+        "=1+1",
+        "+1+1",
+        "-1+1",
+        "@cmd",
+        "bad id",
+        "",
+        &"a".repeat(129),
     ] {
-        let bundle = make!(
-            ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-            sessions: Some(vec![make_rec(bad_id, bad_block_id)]),
-        );
-        d.refuse(
-            Request::import(bundle, ImportMode::Replace, true),
-            T,
-            ErrorCode::InvalidInput,
-        );
-        assert!(d.sessions.is_empty());
+        d.reject(with_sessions(&[(id, "b1")]), T, InvalidInput);
     }
-
-    // Valid daemon-generated session IDs, UUID/slug block IDs, and FREEZE_SESSION_BLOCK_ID succeed.
-    let valid_bundle = make!(
-        ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-        stats: Some(BTreeMap::from([( "2026-01-12".into(), make!(DayStats, focus_seconds: 540.0), )])),
-        sessions: Some(vec![ make_rec("000019c5a1b20-000001", "ab12cd34ef56"), make_rec("000019c5a1b20-000002", FREEZE_SESSION_BLOCK_ID), make_rec("sess_3", "__freeze__"), ]),
-    );
-    d.ok(Request::import(valid_bundle, ImportMode::Replace, true), T);
+    for block in ["=1+1", "+1+1", "-1+1", "", "bad/block"] {
+        d.reject(with_sessions(&[(SESSION, block)]), T, InvalidInput);
+    }
+    let fine = [
+        (SESSION, "ab12cd34ef56"),
+        ("a-2", FREEZE_SESSION_BLOCK_ID),
+        ("sess_3", "__freeze__"),
+    ];
+    d.ok(with_sessions(&fine), T);
     assert_eq!(d.sessions.len(), 3);
     assert!(d.p.stats.contains_key("2026-01-12"));
 }
 
 #[test]
-fn import_merge_guards_metering_and_block_page_settings_and_locked_block_pages() {
-    let base_settings = make!(
-        Settings, idle_timeout_minutes: 5, foreground_app_metering: false,
-        block_message: "Keep going", block_quotes: ["Focus"],
-        redirect_url: "https://tasks.example.com",
+fn weakening_an_active_block_by_an_import_takes_a_while() {
+    let mut d = one(named("Social", &["reddit.com", "x.com"]));
+    let ends = |d: &Daemon, i: usize| {
+        let ends = &d.p.blocks[i].rt.exit_cooldowns;
+        ends.get(&ExitCooldownAction::Update).copied()
+    };
+    d.ok(Request::start(ID, 30), T);
+    d.ok(
+        merge(d.backup(|c| c.websites.push("tiktok.com".into()))),
+        T + 1.0,
     );
+    assert_eq!(d.cfg().websites.len(), 3);
 
-    // 1. Usage-metering-protected unlocked block rejects weakening global
-    // settings via ImportConfig, while allowing stricter metering settings.
-    let (mut dm, _) = daemon(make!(
-        BlockConfig, name: "Metered", websites: ["reddit.com"], lock: LockKind::None,
-        usage_limit_enabled: true, usage_limit_minutes: 30,
-    ));
-    dm.p.settings = base_settings.clone();
-    let today = deepwork_core::model::today_key_in(T, &dm.effective_zone());
-    dm.p.blocks[0].rt.usage_used.insert(today, 30.0);
+    // One with a mistake doesn't start the wait.
+    d.runtime_dirty = false;
+    let mut wrong = d.backup(|c| c.websites.truncate(1));
+    wrong.stats = with_day("2026-03-01", make!(DayStats, focus_seconds: -5.0)).stats;
+    d.reject(merge(wrong), T + 2.0, InvalidInput);
+    assert!(!d.runtime_dirty);
 
-    for (label, weak_settings) in [
-        (
-            "shorter idle timeout",
-            make!(Settings, ..base_settings.clone(), idle_timeout_minutes: 2),
-        ),
-        (
-            "enable foreground app metering",
-            make!(Settings, ..base_settings.clone(), foreground_app_metering: true),
-        ),
-        (
-            "global block message",
-            make!(Settings, ..base_settings.clone(), block_message: "Changed"),
-        ),
-        (
-            "global block quotes",
-            make!(Settings, ..base_settings.clone(), block_quotes: ["Changed"]),
-        ),
-        (
-            "global redirect URL",
-            make!(Settings, ..base_settings.clone(), redirect_url: "https://other.example.com"),
-        ),
-    ] {
-        let r = dm.handle(
-            Request::import(
-                make!(
-                    ExportBundle, format_version: EXPORT_FORMAT_VERSION, settings: weak_settings,
-                ),
-                ImportMode::Merge,
-                false,
-            ),
-            T,
-        );
-        assert!(
-            !r.ok && r.error_code == Some(ErrorCode::Locked),
-            "{label} {r:?}"
-        );
+    let weaker = merge(d.backup(|c| c.websites.truncate(2)));
+    let ready = T + 5.0 + EXIT_COOLDOWN_SECONDS;
+    for now in [T + 5.0, T + 15.0] {
+        d.refuse(weaker.clone(), now, Cooldown);
+        assert_eq!(ends(&d, 0), Some(ExitCooldown::new(ready)));
+        assert_eq!(d.cfg().websites.len(), 3);
+    }
+    d.ok(weaker, ready);
+    assert_eq!(d.cfg().websites, ["reddit.com", "x.com"]);
+    assert_eq!(ends(&d, 0), None);
+    // The next one waits again.
+    d.refuse(
+        merge(d.backup(|c| c.websites.truncate(1))),
+        ready + 1.0,
+        Cooldown,
+    );
+    assert_eq!(d.cfg().websites.len(), 2);
+
+    // Two blocks can be ready at different times.
+    let mut d = one(named("First", &["a.com", "b.com"]));
+    let second = d.id(Request::create(named("Second", &["c.com", "d.com"])), T);
+    for id in [ID, &second] {
+        d.ok(Request::start(id, 30), T);
+    }
+    let mut bundle = d.backup(|c| c.websites.truncate(1));
+    d.refuse(merge(bundle.clone()), T + 5.0, Cooldown);
+    bundle
+        .blocks
+        .push(exported(second, named("Second", &["c.com"])));
+    d.refuse(merge(bundle.clone()), ready, Cooldown);
+    let later = ready + EXIT_COOLDOWN_SECONDS;
+    assert_eq!(ends(&d, 0), Some(ExitCooldown::new(ready)));
+    assert_eq!(ends(&d, 1), Some(ExitCooldown::new(later)));
+    d.ok(merge(bundle), later);
+    for (block, site) in d.p.blocks.iter().zip(["a.com", "c.com"]) {
+        assert_eq!(block.config.websites, [site]);
+        assert!(block.rt.exit_cooldowns.is_empty());
     }
 
-    // Strengthening idle_timeout_minutes to 0 during merge succeeds.
-    dm.ok(
-        Request::import(
-            make!(
-                ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-                settings: make!(Settings, ..base_settings.clone(), idle_timeout_minutes: 0),
-            ),
-            ImportMode::Merge,
-            false,
-        ),
-        T,
-    );
-    assert_eq!(dm.p.settings.idle_timeout_minutes, 0);
-
-    // 2. Frozen daemon rejects weakening metering/block-page settings via import.
-    let mut df = Daemon::booted("boot-1", make!(Persisted, settings: base_settings.clone()));
-    df.ok(Request::Freeze { minutes: 10 }, T);
-    let r_frozen = df.handle(
-        Request::import(
-            make!(
-                ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-                settings: make!(Settings, ..base_settings.clone(), block_message: "Bypassed"),
-            ),
-            ImportMode::Merge,
-            false,
-        ),
-        T + 1.0,
-    );
-    assert!(!r_frozen.ok && r_frozen.error_code == Some(ErrorCode::Locked));
-
-    // 3. Locked block rejects per-block block_message and redirect_url edits
-    // during ImportMode::Merge.
-    let locked_cfg = make!(
-        BlockConfig, name: "Locked", websites: ["reddit.com"], lock: LockKind::Strict,
-        protect_until: T + DAY, block_message: "Original",
-        redirect_url: "https://original.example.com",
-    );
-    let (mut dl, lid) = daemon(locked_cfg.clone());
-    let r_msg = dl.handle(
-        Request::import(
-            make!(
-                ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-                blocks: [exported(&lid, make!(BlockConfig, ..locked_cfg.clone(), block_message: "Tampered"))],
-                settings: dl.p.settings.clone(),
-            ),
-            ImportMode::Merge,
-            false,
-        ),
-        T,
-    );
-    assert!(!r_msg.ok && r_msg.error_code == Some(ErrorCode::Locked));
-    assert!(
-        r_msg
-            .error
-            .as_deref()
-            .unwrap_or("")
-            .contains("change the block message"),
-        "{:?}",
-        r_msg.error
-    );
-
-    let r_redir = dl.handle(
-        Request::ImportConfig {
-            bundle: make!(
-                ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-                blocks: [ExportBlock {
-                    id: Some(lid),
-                    config: make!(
-                        BlockConfig, ..locked_cfg, redirect_url: "https://tampered.example.com",
-                    ),
-                    had_password: false,
-                }],
-                settings: dl.p.settings.clone(),
-            ),
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
-        T,
-    );
-    assert!(!r_redir.ok && r_redir.error_code == Some(ErrorCode::Locked));
-    assert!(
-        r_redir
-            .error
-            .as_deref()
-            .unwrap_or("")
-            .contains("change the redirect URL"),
-        "{:?}",
-        r_redir.error
-    );
-
-    // 4. Commitment-locked block also rejects per-block block_message and
-    // redirect_url edits during ImportMode::Merge.
-    let now_mow = deepwork_core::model::minute_of_week(T) as u32;
-    let start_mow = (now_mow + 5) % WEEK_MINUTES;
-    let end_mow = (start_mow + 60) % WEEK_MINUTES;
-    let committed_schedule = if start_mow < end_mow {
-        vec![[start_mow, end_mow]]
-    } else {
-        vec![[start_mow, WEEK_MINUTES], [0, end_mow]]
+    // A block that comes twice in a backup isn't one that was active before.
+    let mut d = Daemon::fresh();
+    let always = |websites: &[&str]| {
+        let schedule = [[0, WEEK_MINUTES]];
+        unknown(make!(
+            BlockConfig, ..named("Fresh", websites), schedule_enabled: true, schedule: schedule,
+        ))
     };
-    let committed_cfg = make!(
-        BlockConfig, name: "CommittedPage", websites: ["reddit.com"], lock: LockKind::Strict,
-        schedule_enabled: true, schedule: committed_schedule, block_message: "Committed",
-        redirect_url: "https://committed.example.com",
-    );
-    let (mut dc, cid) = daemon(committed_cfg.clone());
-    let r_comm = dc.handle(
-        Request::ImportConfig {
-            bundle: make!(
-                ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-                blocks: [ExportBlock {
-                    id: Some(cid),
-                    config: make!(
-                        BlockConfig, ..committed_cfg, block_message: "Changed",
-                        redirect_url: "https://changed.example.com",
-                    ),
-                    had_password: false,
-                }],
-                settings: dc.p.settings.clone(),
-            ),
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
-        T,
-    );
-    assert!(!r_comm.ok && r_comm.error_code == Some(ErrorCode::Locked));
-    assert!(
-        r_comm
-            .error
-            .as_deref()
-            .unwrap_or("")
-            .contains("change the block message"),
-        "{:?}",
-        r_comm.error
-    );
+    let twice = d.backup_of([always(&["a.com", "b.com"]), always(&["a.com"])]);
+    assert_eq!(counts(&d.import(merge(twice), T)), [1, 1, 0]);
+    assert_eq!(d.p.blocks.len(), 1);
+    assert_eq!(d.cfg().websites, ["a.com"]);
+}
 
-    // 5. Unlocked active block allows per-block block_message and redirect_url
-    // edits during ImportMode::Merge (matching Daemon::update).
-    let unlocked_cfg = make!(
-        BlockConfig, name: "UnlockedActive", websites: ["reddit.com"], lock: LockKind::None,
-        block_message: "Before", redirect_url: "https://before.example.com",
+/// A block that counts the time on websites can't be weakened either, nor the
+/// lists that it uses, nor one that runs only in the chosen time zone.
+#[test]
+fn an_import_protects_metering_blocks_and_uses_the_time_zone() {
+    #[track_caller]
+    fn waits(d: &mut Daemon, weaker: ExportBundle, now: f64) {
+        d.refuse(merge(weaker.clone()), now, Cooldown);
+        d.ok(merge(weaker), now + EXIT_COOLDOWN_SECONDS);
+    }
+    let mut d = Daemon::fresh();
+    let list = make!(CustomList, name: "Distractions", websites: ["reddit.com", "x.com"]);
+    let list_id = d.id(Request::create_list(list.clone()), T);
+    let metered = make!(
+        BlockConfig, ..named("Metered", &["youtube.com"]), lists: [list_id.clone()],
+        usage_limit_enabled: true, usage_limit_minutes: 30,
     );
-    let (mut du, uid) = daemon(unlocked_cfg.clone());
-    du.ok(Request::start(&uid, 30), T);
-    du.ok(
-        Request::ImportConfig {
-            bundle: make!(
-                ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-                blocks: [ExportBlock {
-                    id: Some(uid),
-                    config: make!(
-                        BlockConfig, ..unlocked_cfg, block_message: "After",
-                        redirect_url: "https://after.example.com",
-                    ),
-                    had_password: false,
-                }],
-                settings: du.p.settings.clone(),
-            ),
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
-        T + 1.0,
-    );
-    assert_eq!(du.p.blocks[0].config.block_message, "After");
+    d.ok(Request::create(metered), T);
+    let zone = d.effective_zone();
+    d.rt().usage_used.insert(today_key_in(T, &zone), 120.0);
+    assert!(!d.p.blocks[0].in_window(T));
+    assert!(d.p.blocks[0].usage_metering_protected_in(T, &zone));
+    d.reject(replace(d.backup_of([])), T + 5.0, Locked);
+    let mut weaker = d.backup_of([]);
+    weaker.custom_lists = vec![make!(CustomList, ..list, id: list_id, websites: ["reddit.com"])];
+    waits(&mut d, weaker, T + 10.0);
+    let weaker = d.backup(|c| c.websites.clear());
+    waits(&mut d, weaker, T + 100.0);
+
+    let east = fixed_zone(utc_offset(&system_zone(), T) + 5 * 3600);
+    let m = minute_of_week_in(T, &east) as u32;
+    let mut d = one(make!(
+        BlockConfig, ..named("Pinned", &["reddit.com", "x.com"]), schedule: [[m - 60, m + 60]],
+        schedule_enabled: true,
+    ));
+    assert!(d.p.blocks[0].sched_window_in(T, &east).is_some());
+    assert!(d.p.blocks[0].sched_window(T).is_none());
+    d.zone = Some(east);
+    d.reject(replace(d.backup_of([])), T + 1.0, Locked);
+    let weaker = d.backup(|c| c.websites.truncate(1));
+    waits(&mut d, weaker, T + 2.0);
+}
+
+#[test]
+fn an_import_ends_what_belongs_to_the_old_lock() {
+    let now = T + STRICT_UNDO_GRACE + 1.0;
+    let kept = |d: &Daemon| {
+        let ids = [
+            &d.challenges.len(),
+            &d.random_backoff.len(),
+            &d.challenge_requests.len(),
+        ];
+        ids.map(|n| *n)
+    };
+    let random = || {
+        let mut d = one(make!(BlockConfig, ..sites(), lock: LockKind::Random, random_length: 20));
+        d.ok(Request::start(ID, 10), T);
+        d.ok(Request::challenge(ID, InSession), now);
+        d.random_backoff.insert(ID.into(), (2, now + 10.0));
+        assert_eq!(kept(&d), [1, 1, 1]);
+        d
+    };
+    let strict = |c: &mut BlockConfig| c.lock = LockKind::Strict;
+    let after = T + 700.0;
+
+    // A longer text needs a new one, but guesses still count.
+    let mut d = random();
+    d.ok(merge(d.backup(|c| c.random_length = 40)), now + 1.0);
+    assert_eq!(kept(&d), [0, 1, 1]);
+    let mut d = random();
+    d.ok(merge(d.backup(strict)), after);
+    assert_eq!(kept(&d), [0, 0, 0]);
+    let mut d = random();
+    d.announced_cooldowns.insert("stale".into(), T as i64);
+    d.ok(replace(d.backup_of([])), after);
+    assert_eq!(kept(&d), [0, 0, 0]);
+    assert!(d.announced_cooldowns.is_empty());
+
+    let mut d = one(make!(BlockConfig, ..sites(), lock: LockKind::Cooldown, cooldown_minutes: 5));
+    d.rt().cooldown_unlock_at = T + 300.0;
+    d.announced_cooldowns.insert(ID.into(), T as i64 + 300);
+    d.ok(merge(d.backup(strict)), after);
+    assert!(d.announced_cooldowns.is_empty());
+    assert_eq!(d.rt().cooldown_unlock_at, 0.0);
+    let mut d = one(named("Open", &["reddit.com"]));
+    let ends = ExitCooldown::new(T + EXIT_COOLDOWN_SECONDS);
+    d.rt().exit_cooldowns.insert(ExitCooldownAction::Stop, ends);
+    d.ok(merge(d.backup(strict)), after);
+    assert!(d.rt().exit_cooldowns.is_empty());
+}
+
+#[test]
+fn passwords_are_kept_only_by_the_same_block() {
+    let (mut d, ..) = one_with_password(sites());
+    let hash = d.p.blocks[0].password_hash.clone();
+    assert!(!hash.is_empty());
+    let config = named("SOCIAL", &["reddit.com", "x.com"]);
+    let config = make!(BlockConfig, ..config, lock: LockKind::Password);
+    let report = d.import(merge(d.backup_of([unknown(config)])), T + 1.0);
+    assert_eq!(counts(&report), [0, 1, 0]);
+    assert!(report.warnings.is_empty());
+    let block = &d.p.blocks[0];
     assert_eq!(
-        du.p.blocks[0].config.redirect_url,
-        "https://after.example.com"
+        (&*block.id, block.config.lock, &block.password_hash),
+        (ID, LockKind::Password, &hash)
     );
+    assert_eq!(d.cfg().websites, ["reddit.com", "x.com"]);
+
+    // Another lock ends it, and a date in the past isn't kept.
+    d.p.guesses.insert(ID.into(), (3, T + 60.0));
+    let change = |c: &mut BlockConfig| (c.lock, c.protect_until) = (LockKind::Strict, T - 10.0);
+    d.ok(merge(d.backup(change)), T + 2.0);
+    assert_eq!(
+        (d.cfg().lock, d.cfg().protect_until),
+        (LockKind::Strict, 0.0)
+    );
+    assert!(d.p.blocks[0].password_hash.is_empty() && d.p.guesses.is_empty());
+
+    // A new block has no password and thus no lock.
+    let guarded = make!(
+        BlockConfig, ..sites(), name: "Vault", lock: LockKind::Password, protect_until: T + DAY,
+    );
+    let bundle = d.backup_of([exported("vault", guarded.clone()), unknown(guarded)]);
+    for (req, blocks) in [(merge as fn(_) -> _, 1), (replace, 2)] {
+        let mut d = Daemon::fresh();
+        let mut bundle = bundle.clone();
+        bundle.blocks.truncate(blocks);
+        let report = d.import(req(bundle), T + 3.0);
+        assert_eq!(counts(&report), [blocks, 0, 0]);
+        assert_eq!(report.warnings.len(), blocks);
+        assert!(report.warnings[0].contains("“Vault” used a password lock"));
+        assert_eq!((d.cfg().lock, d.cfg().protect_until), (LockKind::None, 0.0));
+        assert!(d.p.blocks[0].password_hash.is_empty());
+    }
+}
+
+#[test]
+fn an_import_knows_when_protection_and_pomodoro_cycles_start() {
+    let config = make!(BlockConfig, ..sites(), lock: LockKind::Restart, protect_until: T + DAY);
+    let mut d = Daemon::booted("boot-new", Default::default());
+    d.ok(replace(d.backup_of([unknown(config)])), T);
+    assert_eq!(d.rt().protect_boot_id, "boot-new");
+    d.rt().protect_boot_id = "boot-old".into();
+    d.ok(
+        merge(d.backup(|c| c.websites.push("x.com".into()))),
+        T + 5.0,
+    );
+    assert_eq!(d.rt().protect_boot_id, "boot-old");
+    d.ok(merge(d.backup(|c| c.protect_until += DAY)), T + 10.0);
+    assert_eq!(d.rt().protect_boot_id, "boot-new");
+
+    let focus = named("Focus", &["reddit.com"]);
+    let mut d = one(make!(BlockConfig, ..focus, break_every: 25, break_length: 5));
+    d.ok(Request::start(ID, 60), T);
+    assert_eq!(d.rt().cycle_start, T);
+    d.ok(
+        merge(d.backup(|c| c.websites.push("x.com".into()))),
+        T + 120.0,
+    );
+    assert_eq!(d.rt().cycle_start, T);
+    d.ok(merge(d.backup(|c| c.break_every = 30)), T + 180.0);
+    assert_eq!(d.rt().cycle_start, T + 180.0);
 }

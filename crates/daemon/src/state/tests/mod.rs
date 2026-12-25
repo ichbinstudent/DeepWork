@@ -181,6 +181,21 @@ impl Daemon {
         done
     }
 
+    /// A backup with the settings of the service and these blocks.
+    fn backup_of(&self, blocks: impl Into<Vec<ExportBlock>>) -> ExportBundle {
+        make!(
+            ExportBundle, format_version: EXPORT_FORMAT_VERSION, blocks: blocks.into(),
+            settings: self.p.settings.clone(),
+        )
+    }
+
+    /// The same with the first block after a change.
+    fn backup(&self, change: impl FnOnce(&mut BlockConfig)) -> ExportBundle {
+        let mut config = self.cfg().clone();
+        change(&mut config);
+        self.backup_of([exported(&self.p.blocks[0].id, config)])
+    }
+
     pub(crate) fn step(&mut self, now: f64) -> Arc<Plan> {
         self.tick(now, 1.0, 1.0)
     }
@@ -244,6 +259,26 @@ fn exported(id: impl Into<String>, config: BlockConfig) -> ExportBlock {
         config,
         had_password: false,
     }
+}
+
+/// A block in a backup without its ID.
+fn unknown(config: BlockConfig) -> ExportBlock {
+    let had_password = config.lock == LockKind::Password;
+    ExportBlock {
+        id: None,
+        config,
+        had_password,
+    }
+}
+
+/// Adds a backup to what the service has.
+fn merge(bundle: ExportBundle) -> Request {
+    Request::import(bundle, ImportMode::Merge, true)
+}
+
+/// Replaces everything with a backup.
+fn replace(bundle: ExportBundle) -> Request {
+    Request::import(bundle, ImportMode::Replace, true)
 }
 
 /// A password and a wrong guess, generated so that no password is
