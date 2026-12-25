@@ -1,4 +1,5 @@
 use super::*;
+use std::os::unix::fs::PermissionsExt;
 
 const SUDOERS_MAIN: &str = "root ALL=(ALL:ALL) ALL\n@includedir /etc/sudoers.d\n";
 
@@ -6,13 +7,8 @@ fn paths_sudoers_d(dir: &Path) -> PathBuf {
     dir.join("etc/sudoers.d")
 }
 
-fn sandbox() -> (PathBuf, Paths) {
-    let dir = std::env::temp_dir().join(format!(
-        "deepwork-hardcore-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
+fn sandbox() -> (deepwork_core::testing::TempDir, Paths) {
+    let dir = deepwork_core::testing::temp_dir();
     fs::create_dir_all(dir.join("etc/sudoers.d")).unwrap();
     fs::create_dir_all(dir.join("etc/polkit-1/rules.d")).unwrap();
     fs::create_dir_all(dir.join("state")).unwrap();
@@ -206,7 +202,6 @@ fn release_script_validates_sudoers_with_visudo_and_replaces_atomically() {
     ] {
         let p = bin_ok.join(name);
         fs::write(&p, body).unwrap();
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
@@ -222,7 +217,7 @@ fn release_script_validates_sudoers_with_visudo_and_replaces_atomically() {
         .unwrap();
     assert!(
         out.status.success(),
-        "stderr: {}",
+        "{}",
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(fs::read_to_string(&sudoers).unwrap(), SUDOERS_MAIN);
@@ -234,10 +229,8 @@ fn release_script_validates_sudoers_with_visudo_and_replaces_atomically() {
     assert!(!dir.join("etc/doas.conf.deepwork-release").exists());
 
     // Now test visudo rejection: /etc/sudoers must remain intact and failure logged.
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&sudoers, fs::Permissions::from_mode(0o644)).unwrap();
-    }
+    fs::set_permissions(&sudoers, fs::Permissions::from_mode(0o644)).unwrap();
+
     fs::write(&sudoers, &locked_sudoers).unwrap();
     let bin_fail = dir.join("bin_fail");
     fs::create_dir_all(&bin_fail).unwrap();
@@ -248,7 +241,6 @@ fn release_script_validates_sudoers_with_visudo_and_replaces_atomically() {
     ] {
         let p = bin_fail.join(name);
         fs::write(&p, body).unwrap();
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let path_env_fail = format!(
@@ -320,10 +312,7 @@ fn apply_is_non_blocking_coalesces_deadlines_and_publishes_warnings() {
 
     let start = Instant::now();
     h.apply(1000.0);
-    assert!(
-        start.elapsed() < Duration::from_millis(50),
-        "Hardcore::apply must return immediately"
-    );
+    assert!(start.elapsed() < Duration::from_millis(50));
 
     // Wait until worker is blocked inside the first subprocess call.
     {
@@ -356,14 +345,11 @@ fn apply_is_non_blocking_coalesces_deadlines_and_publishes_warnings() {
 
     // Final coalesced deadline (4000 + 60 = 4060) must be written in the safety net script.
     let script = fs::read_to_string(dir.join("state/hardcore-release.sh")).unwrap();
-    assert!(
-        script.contains("-ge 4060 ]"),
-        "expected coalesced final deadline 4060, got:\n{script}"
-    );
+    assert!(script.contains("-ge 4060 ]"), "{script}");
     let warnings = h.warnings();
     assert!(
         warnings.iter().any(|w| w.contains("systemctl timed out")),
-        "expected timeout warning, got {warnings:?}"
+        "{warnings:?}"
     );
 
     // Synchronous release clears warnings and removes hardcore files.

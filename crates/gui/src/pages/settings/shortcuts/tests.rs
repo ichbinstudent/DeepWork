@@ -1,6 +1,7 @@
 use deepwork_core::model::BlockConfig;
 use deepwork_core::protocol::{BlockStatus, Status};
-use gtk::gdk;
+use gdk::{Key, ModifierType};
+use gtk::{AccessibleAnnouncementPriority, gdk};
 
 use crate::announce::Announcer;
 use crate::platform::hotkey_model::{HotkeyBackendKind, HotkeyStatus, parse_accelerator};
@@ -25,14 +26,7 @@ fn status_for(backend: HotkeyBackendKind) -> HotkeyStatus {
 }
 
 fn block_status(id: &str, name: &str) -> BlockStatus {
-    BlockStatus {
-        id: id.to_string(),
-        config: BlockConfig {
-            name: name.to_string(),
-            ..Default::default()
-        },
-        ..Default::default()
-    }
+    make!(BlockStatus, id: id.to_string(), config: make!(BlockConfig, name: name.to_string()))
 }
 
 #[test]
@@ -41,10 +35,10 @@ fn build_status_view_portal_assigned_and_unassigned() {
         enabled: true,
         ..Default::default()
     };
-    let assigned = HotkeyStatus {
+    let assigned = make!(
+        HotkeyStatus, ..status_for(HotkeyBackendKind::Portal),
         trigger_description: Some("Ctrl+Alt+D".into()),
-        ..status_for(HotkeyBackendKind::Portal)
-    };
+    );
     assert_eq!(
         build_status_view(&assigned, &enabled_prefs),
         ShortcutsStatusView {
@@ -93,10 +87,10 @@ fn build_status_view_in_app_recorder_uses_trigger_or_accelerator_fallback() {
         ..Default::default()
     };
 
-    let with_trigger = HotkeyStatus {
+    let with_trigger = make!(
+        HotkeyStatus, ..status_for(HotkeyBackendKind::InAppRecorder),
         trigger_description: Some("Custom Trigger".into()),
-        ..status_for(HotkeyBackendKind::InAppRecorder)
-    };
+    );
     assert_eq!(
         build_status_view(&with_trigger, &prefs),
         ShortcutsStatusView {
@@ -167,12 +161,10 @@ fn build_status_view_status_row_states_and_precedence() {
     };
 
     // Unavailable without detail uses fallback message and takes precedence over is_error.
-    let unavailable = HotkeyStatus {
-        available: false,
-        is_error: true,
+    let unavailable = make!(
+        HotkeyStatus, ..status_for(HotkeyBackendKind::Portal), available: false, is_error: true,
         detail: None,
-        ..status_for(HotkeyBackendKind::Portal)
-    };
+    );
     let unavailable_view = build_status_view(&unavailable, &prefs);
     assert!(!unavailable_view.enable_sensitive);
     assert!(!unavailable_view.binding.visible);
@@ -188,11 +180,10 @@ fn build_status_view_status_row_states_and_precedence() {
     );
 
     // Error state with and without custom detail.
-    let error_default = HotkeyStatus {
-        is_error: true,
+    let error_default = make!(
+        HotkeyStatus, ..status_for(HotkeyBackendKind::InAppRecorder), is_error: true,
         detail: None,
-        ..status_for(HotkeyBackendKind::InAppRecorder)
-    };
+    );
     assert_eq!(
         build_status_view(&error_default, &prefs).status_row,
         Some(StatusRowView {
@@ -203,11 +194,10 @@ fn build_status_view_status_row_states_and_precedence() {
         })
     );
 
-    let error_custom = HotkeyStatus {
-        is_error: true,
+    let error_custom = make!(
+        HotkeyStatus, ..status_for(HotkeyBackendKind::InAppRecorder), is_error: true,
         detail: Some("Already registered by another app.".into()),
-        ..status_for(HotkeyBackendKind::InAppRecorder)
-    };
+    );
     assert_eq!(
         build_status_view(&error_custom, &prefs).status_row,
         Some(StatusRowView {
@@ -219,10 +209,10 @@ fn build_status_view_status_row_states_and_precedence() {
     );
 
     // Informational detail when available and not an error.
-    let detail_status = HotkeyStatus {
+    let detail_status = make!(
+        HotkeyStatus, ..status_for(HotkeyBackendKind::Portal),
         detail: Some("Press Configure to change the system shortcut.".into()),
-        ..status_for(HotkeyBackendKind::Portal)
-    };
+    );
     assert_eq!(
         build_status_view(&detail_status, &prefs).status_row,
         Some(StatusRowView {
@@ -260,18 +250,14 @@ fn build_target_options_handles_offline_matching_and_deleted_blocks() {
             TargetBlockOption {
                 id: Some("gone-id".into()),
                 label: "Missing block (deleted)".into(),
-            },
+            }
         ]
     );
 
     // Online with matching configured block selects its index.
-    let status = Status {
-        blocks: vec![
-            block_status("work", "Deep Work"),
-            block_status("study", "Study"),
-        ],
-        ..Default::default()
-    };
+    let status = make!(
+        Status, blocks: [block_status("work", "Deep Work"), block_status("study", "Study")],
+    );
     let (options, selected) = build_target_options(Some(&status), Some("study"));
     assert_eq!(selected, 2);
     assert_eq!(
@@ -288,7 +274,7 @@ fn build_target_options_handles_offline_matching_and_deleted_blocks() {
             TargetBlockOption {
                 id: Some("study".into()),
                 label: "Study".into(),
-            },
+            }
         ]
     );
 
@@ -315,57 +301,54 @@ fn display_accelerator_formats_valid_and_falls_back_on_invalid() {
 fn classify_recorder_key_handles_navigation_modifiers_escape_and_combos() {
     // Bare Tab and Shift+Tab pass through to GTK focus navigation.
     assert_eq!(
-        classify_recorder_key(gdk::Key::Tab, gdk::ModifierType::empty()),
+        classify_recorder_key(Key::Tab, ModifierType::empty()),
         RecorderKeyAction::PassThrough
     );
     assert_eq!(
-        classify_recorder_key(gdk::Key::Tab, gdk::ModifierType::SHIFT_MASK),
+        classify_recorder_key(Key::Tab, ModifierType::SHIFT_MASK),
         RecorderKeyAction::PassThrough
     );
     assert_eq!(
-        classify_recorder_key(gdk::Key::ISO_Left_Tab, gdk::ModifierType::SHIFT_MASK),
+        classify_recorder_key(Key::ISO_Left_Tab, ModifierType::SHIFT_MASK),
         RecorderKeyAction::PassThrough
     );
     assert_eq!(
-        classify_recorder_key(gdk::Key::Tab, gdk::ModifierType::LOCK_MASK),
+        classify_recorder_key(Key::Tab, ModifierType::LOCK_MASK),
         RecorderKeyAction::PassThrough
     );
 
     // Bare Escape closes the dialog (including when CapsLock is active).
     assert_eq!(
-        classify_recorder_key(gdk::Key::Escape, gdk::ModifierType::empty()),
+        classify_recorder_key(Key::Escape, ModifierType::empty()),
         RecorderKeyAction::Close
     );
     assert_eq!(
-        classify_recorder_key(gdk::Key::Escape, gdk::ModifierType::LOCK_MASK),
+        classify_recorder_key(Key::Escape, ModifierType::LOCK_MASK),
         RecorderKeyAction::Close
     );
 
     // Lone modifier key presses are ignored without flashing an error.
     for (key, mods) in [
-        (gdk::Key::Control_L, gdk::ModifierType::empty()),
-        (gdk::Key::Control_R, gdk::ModifierType::CONTROL_MASK),
-        (gdk::Key::Alt_L, gdk::ModifierType::ALT_MASK),
-        (gdk::Key::Shift_L, gdk::ModifierType::SHIFT_MASK),
-        (gdk::Key::Super_L, gdk::ModifierType::SUPER_MASK),
-        (gdk::Key::Caps_Lock, gdk::ModifierType::LOCK_MASK),
+        (Key::Control_L, ModifierType::empty()),
+        (Key::Control_R, ModifierType::CONTROL_MASK),
+        (Key::Alt_L, ModifierType::ALT_MASK),
+        (Key::Shift_L, ModifierType::SHIFT_MASK),
+        (Key::Super_L, ModifierType::SUPER_MASK),
+        (Key::Caps_Lock, ModifierType::LOCK_MASK),
     ] {
         assert_eq!(classify_recorder_key(key, mods), RecorderKeyAction::Ignore);
     }
 
     // Valid modifier + key combination returns Apply with the parsed hotkey.
-    let expected = parse_accelerator("<Control><Alt>d").expect("valid accelerator");
+    let expected = parse_accelerator("<Control><Alt>d").unwrap();
     assert_eq!(
-        classify_recorder_key(
-            gdk::Key::d,
-            gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK
-        ),
+        classify_recorder_key(Key::d, ModifierType::CONTROL_MASK | ModifierType::ALT_MASK),
         RecorderKeyAction::Apply(expected)
     );
 
     // Non-navigation key without a primary modifier returns a user-facing error.
     assert!(matches!(
-        classify_recorder_key(gdk::Key::d, gdk::ModifierType::empty()),
+        classify_recorder_key(Key::d, ModifierType::empty()),
         RecorderKeyAction::Error(msg) if !msg.is_empty()
     ));
 }
@@ -441,7 +424,7 @@ fn shortcut_status_announcement_deduplicates_and_prioritizes_errors() {
             state_key: "ok".into(),
             message: None,
             alert: false,
-            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            priority: AccessibleAnnouncementPriority::Medium,
         }
     );
 
@@ -453,7 +436,7 @@ fn shortcut_status_announcement_deduplicates_and_prioritizes_errors() {
     };
     let info = shortcut_status_announcement(Some(&info_row));
     assert!(!info.alert);
-    assert_eq!(info.priority, gtk::AccessibleAnnouncementPriority::Medium);
+    assert_eq!(info.priority, AccessibleAnnouncementPriority::Medium);
     assert_eq!(
         info.state_key,
         "info:Shortcut status:Press Configure to change the system shortcut."
@@ -471,7 +454,7 @@ fn shortcut_status_announcement_deduplicates_and_prioritizes_errors() {
     };
     let error = shortcut_status_announcement(Some(&error_row));
     assert!(error.alert);
-    assert_eq!(error.priority, gtk::AccessibleAnnouncementPriority::High);
+    assert_eq!(error.priority, AccessibleAnnouncementPriority::High);
     assert_eq!(
         error.state_key,
         "error:Shortcut registration failed:Already registered by another app."

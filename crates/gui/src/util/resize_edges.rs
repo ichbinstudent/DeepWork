@@ -4,8 +4,8 @@
 //! DeepWork's windows have neither, so this gives them grips along the inside
 //! of their edges instead.
 
-use gtk::gdk;
 use gtk::prelude::*;
+use gtk::{PropagationPhase, gdk};
 
 /// How far from the edge a grip reaches, in pixels.
 const GRIP: f64 = 5.0;
@@ -61,7 +61,7 @@ fn window_edge_at(window: &gtk::Window, x: f64, y: f64) -> Option<gdk::SurfaceEd
 /// Let the user resize `window` by dragging its edges and corners.
 pub(super) fn add_resize_edges(window: &gtk::Window) {
     let motion = gtk::EventControllerMotion::new();
-    motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+    motion.set_propagation_phase(PropagationPhase::Capture);
     let win = window.downgrade();
     motion.connect_motion(move |_, x, y| {
         if let Some(win) = win.upgrade() {
@@ -78,7 +78,7 @@ pub(super) fn add_resize_edges(window: &gtk::Window) {
 
     let press = gtk::GestureClick::builder()
         .button(gdk::BUTTON_PRIMARY)
-        .propagation_phase(gtk::PropagationPhase::Capture)
+        .propagation_phase(PropagationPhase::Capture)
         .build();
     let win = window.downgrade();
     press.connect_pressed(move |gesture, _, x, y| {

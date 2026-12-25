@@ -1,9 +1,10 @@
+use gtk::glib;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::util::tests::{has_display, run_on_gtk_thread};
+use crate::util::tests::run_on_gtk_thread;
 
 #[test]
 fn first_size_follows_the_text_and_leaves_room_on_the_screen() {
@@ -22,9 +23,6 @@ fn first_size_follows_the_text_and_leaves_room_on_the_screen() {
 
 #[test]
 fn window_opens_in_the_saved_size() {
-    if !has_display() {
-        return;
-    }
     run_on_gtk_thread(|| {
         let window = gtk::Window::new();
         window.set_default_size(1060, 760);
@@ -52,20 +50,19 @@ fn window_opens_in_the_saved_size() {
 
 #[test]
 fn only_the_last_size_of_a_resize_is_saved() {
-    if !has_display() {
-        return;
-    }
     run_on_gtk_thread(|| {
         let window = gtk::Window::new();
         let saves: Rc<RefCell<Vec<WindowPrefs>>> = Rc::default();
-        let log = saves.clone();
-        watch(&window, move |size| log.borrow_mut().push(size));
+        watch(
+            &window,
+            with!([log = saves], move |size| log.borrow_mut().push(size)),
+        );
         for width in [800, 820, 840] {
             window.set_default_size(width, 600);
         }
         assert!(saves.borrow().is_empty());
 
-        let end = Instant::now() + SAVE_DELAY + Duration::from_millis(300);
+        let end = Instant::now() + Duration::from_millis(SAVE_DELAY + 300);
         while Instant::now() < end {
             glib::MainContext::default().iteration(false);
             std::thread::sleep(Duration::from_millis(5));

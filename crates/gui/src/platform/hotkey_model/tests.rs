@@ -1,5 +1,6 @@
 use deepwork_core::model::BlockConfig;
 use deepwork_core::protocol::{BlockStatus, Status};
+use gdk::{Key, ModifierType};
 use gtk::gdk;
 
 use super::{
@@ -9,20 +10,10 @@ use super::{
 use crate::prefs::{DEFAULT_DURATION_MINUTES, GlobalShortcutPrefs, GuiPrefs, MIN_DURATION_MINUTES};
 
 fn status_with_blocks(ids: &[&str]) -> Status {
-    Status {
-        blocks: ids
-            .iter()
-            .map(|id| BlockStatus {
-                id: (*id).to_string(),
-                config: BlockConfig {
-                    name: format!("Block {id}"),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .collect(),
-        ..Default::default()
-    }
+    make!(
+        Status,
+        blocks: ids .iter() .map(|id| make!( BlockStatus, id: (*id).to_string(), config: make!(BlockConfig, name: format!("Block {id}")), )) .collect::<Vec<_>>(),
+    )
 }
 
 #[test]
@@ -178,18 +169,15 @@ fn parse_trigger_description_rejects_invalid_localized_and_unsupported_tokens() 
 #[test]
 fn hotkey_from_gdk_validates_live_key_presses() {
     assert_eq!(
-        hotkey_from_gdk(gdk::Key::Control_L, gdk::ModifierType::CONTROL_MASK),
+        hotkey_from_gdk(Key::Control_L, ModifierType::CONTROL_MASK),
         Err(HotkeyParseError::MissingKey)
     );
     assert_eq!(
-        hotkey_from_gdk(gdk::Key::d, gdk::ModifierType::SHIFT_MASK),
+        hotkey_from_gdk(Key::d, ModifierType::SHIFT_MASK),
         Err(HotkeyParseError::MissingModifier)
     );
-    let parsed = hotkey_from_gdk(
-        gdk::Key::D,
-        gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK,
-    )
-    .unwrap();
+    let parsed =
+        hotkey_from_gdk(Key::D, ModifierType::CONTROL_MASK | ModifierType::ALT_MASK).unwrap();
     assert_eq!(parsed.to_gtk_accel(), "<Control><Alt>d");
 }
 

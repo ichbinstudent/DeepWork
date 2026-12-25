@@ -2,38 +2,28 @@ use super::*;
 
 #[test]
 fn rule_matching() {
-    let p = Proc {
-        pid: 42,
-        comm: "Discord".into(),
-        exe: "/opt/discord/Discord".into(),
-        argv0: "/opt/discord/Discord".into(),
-        app_id: Some("com.discordapp.Discord".into()),
-        ..Default::default()
-    };
+    let p = make!(
+        Proc, pid: 42, comm: "Discord", exe: "/opt/discord/Discord",
+        argv0: "/opt/discord/Discord", app_id: Some("com.discordapp.Discord".into()),
+    );
     assert!(matches("discord", &p));
     assert!(matches("com.discordapp.discord", &p));
     assert!(matches("/opt/discord/Discord", &p));
     assert!(!matches("disc", &p));
-    let java = Proc {
-        comm: "java".into(),
-        cmdline: "/usr/bin/java -Xmx4G -cp a.jar net.minecraft.client.main.Main --username x"
-            .into(),
-        ..Default::default()
-    };
+    let java = make!(
+        Proc, comm: "java",
+        cmdline: "/usr/bin/java -Xmx4G -cp a.jar net.minecraft.client.main.Main --username x" ,
+    );
     assert!(matches("cmd:net.minecraft.client.main.Main", &java));
     assert!(matches("cmd:NET.MINECRAFT.client", &java));
     assert!(!matches("cmd:net.fabricmc.loader", &java));
     assert!(!matches("java.minecraft", &java));
-    let long = Proc {
-        comm: "steamwebhelper_".into(),
-        ..Default::default()
-    };
+    let long = make!(Proc, comm: "steamwebhelper_");
     assert!(matches("steamwebhelper_long", &long));
-    let win = Proc {
-        comm: "Discord.exe".into(),
-        exe: r"C:\Users\a\AppData\Local\Discord\app-1.0\Discord.exe".into(),
-        ..Default::default()
-    };
+    let win = make!(
+        Proc, comm: "Discord.exe",
+        exe: r"C:\Users\a\AppData\Local\Discord\app-1.0\Discord.exe",
+    );
     assert!(matches("discord", &win));
     assert!(matches(
         r"C:\Users\a\AppData\Local\Discord\app-1.0\Discord.exe",
@@ -72,14 +62,11 @@ fn fake_killer(table: Fake) -> Killer {
 
 #[test]
 fn killer_spares_privileged_and_protected() {
-    let p = |pid, comm: &str, privileged| Proc {
-        pid,
-        comm: comm.into(),
-        exe: format!("/usr/bin/{comm}"),
-        system_exe: true,
-        privileged,
-        start_time: 1,
-        ..Default::default()
+    let p = |pid, comm: &str, privileged| {
+        make!(
+            Proc, pid: pid, comm: comm, exe: format!("/usr/bin/{comm}"), system_exe: true,
+            privileged: privileged, start_time: 1,
+        )
     };
     let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
     let table = Fake(
@@ -91,13 +78,10 @@ fn killer_spares_privileged_and_protected() {
         log.clone(),
     );
     let mut k = fake_killer(table);
-    let rules = AppRules {
-        block: vec![
-            ("steam".to_string(), "Games".to_string()),
-            ("deepwork".to_string(), "X".to_string()),
-        ],
-        ..Default::default()
-    };
+    let rules = make!(
+        AppRules,
+        block: [("steam".to_string(), "Games".to_string()), ("deepwork".to_string(), "X".to_string())],
+    );
     let reported = k.enforce(&rules);
     assert_eq!(reported, vec![("steam".to_string(), "Games".to_string())]);
     assert_eq!(*log.lock().unwrap(), vec![(10, false)]);
@@ -109,14 +93,11 @@ fn killer_spares_privileged_and_protected() {
 #[test]
 fn protected_names_cant_be_borrowed() {
     const SHELL: &str = if cfg!(windows) { "cmd" } else { "bash" };
-    let p = |pid, comm: &str, exe: &str, system_exe| Proc {
-        pid,
-        comm: comm.into(),
-        exe: exe.into(),
-        system_exe,
-        cmdline: format!("{exe} net.minecraft.client.main.Main"),
-        start_time: 1,
-        ..Default::default()
+    let p = |pid, comm: &str, exe: &str, system_exe| {
+        make!(
+            Proc, pid: pid, comm: comm, exe: exe, system_exe: system_exe,
+            cmdline: format!("{exe} net.minecraft.client.main.Main"), start_time: 1,
+        )
     };
     let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
     let table = Fake(
@@ -126,23 +107,20 @@ fn protected_names_cant_be_borrowed() {
             // a copy of the game named like a shell
             p(21, SHELL, &format!("/home/a/.local/bin/{SHELL}"), false),
             // an installed game started under the app id "bash"
-            Proc {
+            make!(
+                Proc, ..p(23, "game", "/usr/bin/game", true),
                 app_id: Some(if cfg!(windows) { "x" } else { SHELL }.into()),
-                ..p(23, "game", "/usr/bin/game", true)
-            },
+            ),
             // a real shell whose command line happens to match
             p(22, SHELL, &format!("/usr/bin/{SHELL}"), true),
         ],
         log.clone(),
     );
     let mut k = fake_killer(table);
-    let rules = AppRules {
-        block: vec![(
-            "cmd:net.minecraft.client.main.Main".to_string(),
-            "Games".to_string(),
-        )],
-        ..Default::default()
-    };
+    let rules = make!(
+        AppRules,
+        block: [( "cmd:net.minecraft.client.main.Main".to_string(), "Games".to_string(), )],
+    );
     k.enforce(&rules);
     assert_eq!(
         *log.lock().unwrap(),
@@ -155,16 +133,12 @@ fn protected_names_cant_be_borrowed() {
 /// it starts may run.
 #[test]
 fn allow_only_closes_every_other_app() {
-    let p = |pid, ppid, comm: &str, unit: Option<&str>| Proc {
-        pid,
-        ppid,
-        comm: comm.into(),
-        exe: format!("/usr/bin/{comm}"),
-        system_exe: true,
-        app_id: unit.map(|u| u.split('-').nth(2).unwrap_or(u).to_string()),
-        app_unit: unit.map(str::to_string),
-        start_time: 1,
-        ..Default::default()
+    let p = |pid, ppid, comm: &str, unit: Option<&str>| {
+        make!(
+            Proc, pid: pid, ppid: ppid, comm: comm, exe: format!("/usr/bin/{comm}"),
+            system_exe: true, app_id: unit.map(|u| u.split('-').nth(2).unwrap_or(u).to_string()),
+            app_unit: unit.map(str::to_string), start_time: 1,
+        )
     };
     const SHELL: &str = if cfg!(windows) { "cmd" } else { "bash" };
     let processes = vec![
@@ -215,25 +189,25 @@ fn allow_only_closes_every_other_app() {
         }
     };
     let (closed, reported) = run(&[&allow_rule("project-meta")]);
-    assert_eq!(closed, vec![20, 21, 30, 40]);
+    assert_eq!(closed, [20, 21, 30, 40]);
     assert_eq!(
         reported,
         vec![
             ("firefox".to_string(), "Heptabase only".to_string()),
             ("Alacritty".to_string(), "Heptabase only".to_string()),
-            ("steam".to_string(), "Games".to_string()),
+            ("steam".to_string(), "Games".to_string())
         ]
     );
     // The desktop starts every app, but allowing it allows none of them.
     let (closed, _) = run(&[&allow_rule("project-meta"), &allow_rule("gnome-shell")]);
-    assert_eq!(closed, vec![20, 21, 30, 40]);
+    assert_eq!(closed, [20, 21, 30, 40]);
     // An allowed terminal keeps what runs in it; a blocked name stays blocked.
     let (closed, _) = run(&[
         &allow_rule("project-meta"),
         &allow_rule("alacritty"),
         &allow_rule("steam"),
     ]);
-    assert_eq!(closed, vec![20, 21, 40]);
+    assert_eq!(closed, [20, 21, 40]);
 
     // Spoofing comm or argv0 must not spare a disallowed app.
     let mut spoof = p(50, 2, "project-meta", Some("app-gnome-firefox-50.scope"));
@@ -241,10 +215,9 @@ fn allow_only_closes_every_other_app() {
     spoof.argv0 = "project-meta".into();
     let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
     let mut k = fake_killer(Fake(vec![spoof], log.clone()));
-    let rules = AppRules {
-        allow_only: vec![(vec![allow_rule("project-meta")], "Focus".to_string())],
-        ..Default::default()
-    };
+    let rules = make!(
+        AppRules, allow_only: [(vec![allow_rule("project-meta")], "Focus".to_string())],
+    );
     k.enforce(&rules);
     assert_eq!(*log.lock().unwrap(), vec![(50, false)]);
 }
@@ -255,18 +228,12 @@ fn allow_only_closes_every_other_app() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_allow_only_rejects_spoofing_vectors() {
-    let mk = |pid, ppid, exe: &str, system_exe, app_id: &str, unit: &str, cmdline: &str| Proc {
-        pid,
-        ppid,
-        comm: basename(exe).into(),
-        exe: exe.into(),
-        system_exe,
-        argv0: exe.into(),
-        cmdline: cmdline.into(),
-        app_id: Some(app_id.into()),
-        app_unit: Some(unit.into()),
-        start_time: 1,
-        ..Default::default()
+    let mk = |pid, ppid, exe: &str, system_exe, app_id: &str, unit: &str, cmdline: &str| {
+        make!(
+            Proc, pid: pid, ppid: ppid, comm: basename(exe), exe: exe,
+            system_exe: system_exe, argv0: exe, cmdline: cmdline,
+            app_id: Some(app_id.into()), app_unit: Some(unit.into()), start_time: 1,
+        )
     };
 
     let processes = vec![
@@ -360,7 +327,7 @@ fn linux_allow_only_rejects_spoofing_vectors() {
     };
     k.enforce(&rules);
     let closed: Vec<u32> = log.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
-    assert_eq!(closed, vec![10, 20, 30, 31, 40]);
+    assert_eq!(closed, [10, 20, 30, 31, 40]);
 
     // Verify block-list matching (AppMode::Block) still retains broad matching on comm,
     // argv0, cmdline, basename, and app_id.
@@ -388,13 +355,10 @@ fn linux_allow_only_rejects_spoofing_vectors() {
         ],
         block_log.clone(),
     ));
-    let block_rules = AppRules {
-        block: vec![
-            ("com.discordapp.Discord".to_string(), "Chat".to_string()),
-            ("cmd:--game-arg".to_string(), "Games".to_string()),
-        ],
-        ..Default::default()
-    };
+    let block_rules = make!(
+        AppRules,
+        block: [("com.discordapp.Discord".to_string(), "Chat".to_string()), ("cmd:--game-arg".to_string(), "Games".to_string())],
+    );
     k.enforce(&block_rules);
     let blocked: Vec<u32> = block_log
         .lock()
@@ -402,123 +366,58 @@ fn linux_allow_only_rejects_spoofing_vectors() {
         .iter()
         .map(|(pid, _)| *pid)
         .collect();
-    assert_eq!(blocked, vec![60, 61]);
+    assert_eq!(blocked, [60, 61]);
 }
 
 #[test]
 fn compiled_block_rules_match_all_rule_kinds() {
     let processes = vec![
         // Name + .exe stripping via comm
-        Proc {
-            pid: 10,
-            comm: "Discord.exe".into(),
-            exe: "/opt/other/bin".into(),
-            start_time: 1,
-            ..Default::default()
-        },
+        make!(Proc, pid: 10, comm: "Discord.exe", exe: "/opt/other/bin", start_time: 1),
         // Name matched via argv0 basename only
-        Proc {
-            pid: 11,
-            comm: "wrapper".into(),
-            exe: "/usr/bin/wrapper".into(),
-            argv0: "/opt/apps/Spotify.EXE".into(),
-            start_time: 1,
-            ..Default::default()
-        },
+        make!(
+            Proc, pid: 11, comm: "wrapper", exe: "/usr/bin/wrapper",
+            argv0: "/opt/apps/Spotify.EXE", start_time: 1,
+        ),
         // app_id match (exact lowercase, no .exe stripping)
-        Proc {
-            pid: 12,
-            comm: "electron".into(),
-            exe: "/usr/lib/electron/electron".into(),
-            app_id: Some("com.slack.Slack".into()),
-            start_time: 1,
-            ..Default::default()
-        },
+        make!(
+            Proc, pid: 12, comm: "electron", exe: "/usr/lib/electron/electron",
+            app_id: Some("com.slack.Slack".into()), start_time: 1,
+        ),
         // app_id must NOT match if .exe would need to be stripped
-        Proc {
-            pid: 13,
-            comm: "other".into(),
-            exe: "/usr/bin/other".into(),
-            app_id: Some("notepad.exe".into()),
-            start_time: 1,
-            ..Default::default()
-        },
+        make!(
+            Proc, pid: 13, comm: "other", exe: "/usr/bin/other",
+            app_id: Some("notepad.exe".into()), start_time: 1,
+        ),
         // 15-byte truncated Linux comm
-        Proc {
-            pid: 14,
-            comm: "steamwebhelper_".into(),
-            exe: "/usr/bin/helper".into(),
-            start_time: 1,
-            ..Default::default()
-        },
+        make!(Proc, pid: 14, comm: "steamwebhelper_", exe: "/usr/bin/helper", start_time: 1),
         // Multi-byte UTF-8 rule name where byte 15 is inside a char (must not panic)
-        Proc {
-            pid: 15,
-            comm: "aaaaaaaaaaaaaaé".into(),
-            exe: "/usr/bin/utf8app".into(),
-            start_time: 1,
-            ..Default::default()
-        },
+        make!(Proc, pid: 15, comm: "aaaaaaaaaaaaaaé", exe: "/usr/bin/utf8app", start_time: 1),
         // Case-sensitive POSIX path (matches exe)
-        Proc {
-            pid: 16,
-            comm: "bin".into(),
-            exe: "/opt/Games/Launcher".into(),
-            start_time: 1,
-            ..Default::default()
-        },
+        make!(Proc, pid: 16, comm: "bin", exe: "/opt/Games/Launcher", start_time: 1),
         // Wrong case for POSIX path on non-macOS
-        Proc {
-            pid: 17,
-            comm: "bin".into(),
-            exe: "/opt/games/launcher".into(),
-            start_time: 1,
-            ..Default::default()
-        },
+        make!(Proc, pid: 17, comm: "bin", exe: "/opt/games/launcher", start_time: 1),
         // Case-insensitive Windows path (matches argv0)
-        Proc {
-            pid: 18,
-            comm: "bin".into(),
-            exe: "/usr/bin/wine".into(),
-            argv0: r"c:\Program Files\Game\Play.EXE".into(),
-            start_time: 1,
-            ..Default::default()
-        },
+        make!(
+            Proc, pid: 18, comm: "bin", exe: "/usr/bin/wine",
+            argv0: r"c:\Program Files\Game\Play.EXE", start_time: 1,
+        ),
         // cmd: needle match
-        Proc {
-            pid: 19,
-            comm: "java".into(),
-            exe: "/usr/bin/java".into(),
-            cmdline: "/usr/bin/java -jar Net.Minecraft.Client.jar".into(),
-            start_time: 1,
-            ..Default::default()
-        },
+        make!(
+            Proc, pid: 19, comm: "java", exe: "/usr/bin/java",
+            cmdline: "/usr/bin/java -jar Net.Minecraft.Client.jar", start_time: 1,
+        ),
         // Unmatched process (empty cmd: must not match)
-        Proc {
-            pid: 20,
-            comm: "editor".into(),
-            exe: "/usr/bin/editor".into(),
-            cmdline: "/usr/bin/editor notes.txt".into(),
-            start_time: 1,
-            ..Default::default()
-        },
+        make!(
+            Proc, pid: 20, comm: "editor", exe: "/usr/bin/editor",
+            cmdline: "/usr/bin/editor notes.txt", start_time: 1,
+        ),
     ];
 
-    let rules = AppRules {
-        block: vec![
-            ("discord".into(), "Chat".into()),
-            ("spotify".into(), "Music".into()),
-            ("COM.SLACK.SLACK".into(), "Work".into()),
-            ("notepad".into(), "Notes".into()),
-            ("steamwebhelper_long".into(), "Games".into()),
-            ("aaaaaaaaaaaaaaé".into(), "Utf8".into()),
-            ("/opt/Games/Launcher".into(), "PosixPath".into()),
-            (r"C:\Program Files\Game\play.exe".into(), "WinPath".into()),
-            ("cmd:".into(), "EmptyCmd".into()),
-            ("cmd:net.minecraft.client".into(), "Minecraft".into()),
-        ],
-        ..Default::default()
-    };
+    let rules = make!(
+        AppRules,
+        block: vec![("discord".into(), "Chat".into()), ("spotify".into(), "Music".into()), ("COM.SLACK.SLACK".into(), "Work".into()), ("notepad".into(), "Notes".into()), ("steamwebhelper_long".into(), "Games".into()), ("aaaaaaaaaaaaaaé".into(), "Utf8".into()), ("/opt/Games/Launcher".into(), "PosixPath".into()), (r"C:\Program Files\Game\play.exe".into(), "WinPath".into()), ("cmd:".into(), "EmptyCmd".into()), ("cmd:net.minecraft.client".into(), "Minecraft".into())],
+    );
 
     // Verify compiled matching matches linear matches() for every process.
     let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
@@ -533,9 +432,9 @@ fn compiled_block_rules_match_all_rule_kinds() {
         .collect();
     assert_eq!(closed, expected_closed);
     if cfg!(target_os = "macos") {
-        assert_eq!(closed, vec![10, 11, 12, 14, 15, 16, 17, 18, 19]);
+        assert_eq!(closed, [10, 11, 12, 14, 15, 16, 17, 18, 19]);
     } else {
-        assert_eq!(closed, vec![10, 11, 12, 14, 15, 16, 18, 19]);
+        assert_eq!(closed, [10, 11, 12, 14, 15, 16, 18, 19]);
     }
     assert!(reported.contains(&("discord".into(), "Chat".into())));
     assert!(reported.contains(&("SLACK".into(), "Work".into())));
@@ -548,26 +447,15 @@ fn compiled_block_rules_match_all_rule_kinds() {
 fn overlapping_block_rules_preserve_first_match_precedence() {
     // Process matches: cmd: rule (idx 0), name rule (idx 1), truncated comm (idx 2),
     // app_id (idx 3), path (idx 4).
-    let p_cmd_first = Proc {
-        pid: 100,
-        comm: "steamwebhelper_".into(),
-        exe: "/opt/steam/steamwebhelper".into(),
-        argv0: "/opt/steam/steamwebhelper".into(),
-        cmdline: "/opt/steam/steamwebhelper --special-flag".into(),
-        app_id: Some("com.valvesoftware.Steam".into()),
-        start_time: 1,
-        ..Default::default()
-    };
-    let rules_cmd_first = AppRules {
-        block: vec![
-            ("cmd:special-flag".into(), "FirstCmd".into()),
-            ("steamwebhelper".into(), "SecondName".into()),
-            ("steamwebhelper_long".into(), "ThirdTrunc".into()),
-            ("com.valvesoftware.steam".into(), "FourthAppId".into()),
-            ("/opt/steam/steamwebhelper".into(), "FifthPath".into()),
-        ],
-        ..Default::default()
-    };
+    let p_cmd_first = make!(
+        Proc, pid: 100, comm: "steamwebhelper_", exe: "/opt/steam/steamwebhelper",
+        argv0: "/opt/steam/steamwebhelper", cmdline: "/opt/steam/steamwebhelper --special-flag",
+        app_id: Some("com.valvesoftware.Steam".into()), start_time: 1,
+    );
+    let rules_cmd_first = make!(
+        AppRules,
+        block: vec![("cmd:special-flag".into(), "FirstCmd".into()), ("steamwebhelper".into(), "SecondName".into()), ("steamwebhelper_long".into(), "ThirdTrunc".into()), ("com.valvesoftware.steam".into(), "FourthAppId".into()), ("/opt/steam/steamwebhelper".into(), "FifthPath".into())],
+    );
     let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
     let mut k = fake_killer(Fake(vec![p_cmd_first.clone()], log));
     assert_eq!(
@@ -577,17 +465,10 @@ fn overlapping_block_rules_preserve_first_match_precedence() {
 
     // Reverse order: path (idx 0) beats app_id (idx 1), truncated comm (idx 2),
     // duplicate name (idx 3 & 4), and cmd: (idx 5).
-    let rules_path_first = AppRules {
-        block: vec![
-            ("/opt/steam/steamwebhelper".into(), "FirstPath".into()),
-            ("com.valvesoftware.steam".into(), "SecondAppId".into()),
-            ("steamwebhelper_long".into(), "ThirdTrunc".into()),
-            ("steamwebhelper.exe".into(), "FourthExe".into()),
-            ("steamwebhelper".into(), "FifthName".into()),
-            ("cmd:special-flag".into(), "SixthCmd".into()),
-        ],
-        ..Default::default()
-    };
+    let rules_path_first = make!(
+        AppRules,
+        block: vec![("/opt/steam/steamwebhelper".into(), "FirstPath".into()), ("com.valvesoftware.steam".into(), "SecondAppId".into()), ("steamwebhelper_long".into(), "ThirdTrunc".into()), ("steamwebhelper.exe".into(), "FourthExe".into()), ("steamwebhelper".into(), "FifthName".into()), ("cmd:special-flag".into(), "SixthCmd".into())],
+    );
     let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
     let mut k = fake_killer(Fake(vec![p_cmd_first], log));
     assert_eq!(
@@ -596,20 +477,11 @@ fn overlapping_block_rules_preserve_first_match_precedence() {
     );
 
     // Duplicate normalized name rules keep the first entry's block and display name.
-    let p_dup = Proc {
-        pid: 101,
-        comm: "steam".into(),
-        exe: "/usr/bin/steam".into(),
-        start_time: 1,
-        ..Default::default()
-    };
-    let rules_dup = AppRules {
-        block: vec![
-            ("Steam.exe".into(), "FirstBlock".into()),
-            ("steam".into(), "SecondBlock".into()),
-        ],
-        ..Default::default()
-    };
+    let p_dup = make!(Proc, pid: 101, comm: "steam", exe: "/usr/bin/steam", start_time: 1);
+    let rules_dup = make!(
+        AppRules,
+        block: vec![("Steam.exe".into(), "FirstBlock".into()), ("steam".into(), "SecondBlock".into())],
+    );
     let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
     let mut k = fake_killer(Fake(vec![p_dup], log));
     assert_eq!(
@@ -623,138 +495,69 @@ fn compiled_allow_only_rules_and_spoofing_protection() {
     let unit = |name: &str, pid: u32| Some(format!("app-gnome-{name}-{pid}.scope"));
     let processes = vec![
         // Allowed via exe basename (.exe stripped) on non-Linux
-        Proc {
-            pid: 10,
-            ppid: 1,
-            comm: "renamed".into(),
-            exe: "/opt/notes/Notes.exe".into(),
-            system_exe: true,
-            app_unit: unit("notes", 10),
-            start_time: 1,
-            ..Default::default()
-        },
+        make!(
+            Proc, pid: 10, ppid: 1, comm: "renamed", exe: "/opt/notes/Notes.exe",
+            system_exe: true, app_unit: unit("notes", 10), start_time: 1,
+        ),
         // Allowed via app_id on non-Linux
-        Proc {
-            pid: 11,
-            ppid: 1,
-            comm: "electron".into(),
-            exe: "/usr/lib/electron/electron".into(),
-            system_exe: true,
-            app_id: Some("md.obsidian.Obsidian".into()),
-            app_unit: unit("obsidian", 11),
-            start_time: 1,
-            ..Default::default()
-        },
+        make!(
+            Proc, pid: 11, ppid: 1, comm: "electron", exe: "/usr/lib/electron/electron",
+            system_exe: true, app_id: Some("md.obsidian.Obsidian".into()),
+            app_unit: unit("obsidian", 11), start_time: 1,
+        ),
         // Allowed via exact POSIX exe path (root-owned on Linux)
-        Proc {
-            pid: 12,
-            ppid: 1,
-            comm: "tool".into(),
-            exe: "/opt/work/CustomTool".into(),
-            system_exe: true,
-            app_unit: unit("tool", 12),
-            start_time: 1,
-            ..Default::default()
-        },
+        make!(
+            Proc, pid: 12, ppid: 1, comm: "tool", exe: "/opt/work/CustomTool", system_exe: true,
+            app_unit: unit("tool", 12), start_time: 1,
+        ),
         // Allowed via case-insensitive Windows exe path on non-Linux
-        Proc {
-            pid: 13,
-            ppid: 1,
-            comm: "winapp".into(),
-            exe: r"c:\Work\Allowed.exe".into(),
-            system_exe: true,
-            app_unit: unit("winapp", 13),
-            start_time: 1,
-            ..Default::default()
-        },
+        make!(
+            Proc, pid: 13, ppid: 1, comm: "winapp", exe: r"c:\Work\Allowed.exe",
+            system_exe: true, app_unit: unit("winapp", 13), start_time: 1,
+        ),
         // Allowed via cmd: needle on non-Linux
-        Proc {
-            pid: 14,
-            ppid: 1,
-            comm: "python3".into(),
-            exe: "/usr/bin/python3".into(),
-            system_exe: true,
-            cmdline: "/usr/bin/python3 /opt/work/StudyApp.py".into(),
-            app_unit: unit("study", 14),
+        make!(
+            Proc, pid: 14, ppid: 1, comm: "python3", exe: "/usr/bin/python3", system_exe: true,
+            cmdline: "/usr/bin/python3 /opt/work/StudyApp.py", app_unit: unit("study", 14),
             start_time: 1,
-            ..Default::default()
-        },
+        ),
         // Spoofed comm + argv0 path must NOT be spared
-        Proc {
-            pid: 15,
-            ppid: 1,
-            comm: "notes".into(),
-            exe: "/usr/bin/game".into(),
-            system_exe: true,
-            argv0: "/opt/work/CustomTool".into(),
-            app_unit: unit("game", 15),
-            start_time: 1,
-            ..Default::default()
-        },
+        make!(
+            Proc, pid: 15, ppid: 1, comm: "notes", exe: "/usr/bin/game", system_exe: true,
+            argv0: "/opt/work/CustomTool", app_unit: unit("game", 15), start_time: 1,
+        ),
         // Spoofed argv0 basename must NOT be spared
-        Proc {
-            pid: 16,
-            ppid: 1,
-            comm: "game2".into(),
-            exe: "/usr/bin/game2".into(),
-            system_exe: true,
-            argv0: "/opt/notes/Notes.exe".into(),
-            app_unit: unit("game2", 16),
-            start_time: 1,
-            ..Default::default()
-        },
+        make!(
+            Proc, pid: 16, ppid: 1, comm: "game2", exe: "/usr/bin/game2", system_exe: true,
+            argv0: "/opt/notes/Notes.exe", app_unit: unit("game2", 16), start_time: 1,
+        ),
     ];
 
     let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
     let mut k = fake_killer(Fake(processes, log.clone()));
-    let rules = AppRules {
-        allow_only: vec![(
-            vec![
-                "notes".into(),
-                "MD.OBSIDIAN.OBSIDIAN".into(),
-                "/opt/work/CustomTool".into(),
-                r"C:\WORK\ALLOWED.EXE".into(),
-                "cmd:studyapp.py".into(),
-                "cmd:".into(),
-            ],
-            "Focus".into(),
-        )],
-        ..Default::default()
-    };
+    let rules = make!(
+        AppRules,
+        allow_only: vec![( vec![ "notes".into(), "MD.OBSIDIAN.OBSIDIAN".into(), "/opt/work/CustomTool".into(), r"C:\WORK\ALLOWED.EXE".into(), "cmd:studyapp.py".into(), "cmd:".into(), ], "Focus".into(), )],
+    );
     k.enforce(&rules);
     let closed: Vec<u32> = log.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
     if cfg!(target_os = "linux") {
-        assert_eq!(closed, vec![10, 11, 13, 14, 15, 16]);
+        assert_eq!(closed, [10, 11, 13, 14, 15, 16]);
     } else {
-        assert_eq!(closed, vec![15, 16]);
+        assert_eq!(closed, [15, 16]);
     }
 }
 
 #[test]
 fn killer_caches_recompiles_and_clears_compiled_rules() {
     let processes = vec![
-        Proc {
-            pid: 10,
-            comm: "steam".into(),
-            exe: "/usr/bin/steam".into(),
-            start_time: 1,
-            ..Default::default()
-        },
-        Proc {
-            pid: 11,
-            comm: "discord".into(),
-            exe: "/usr/bin/discord".into(),
-            start_time: 1,
-            ..Default::default()
-        },
+        make!(Proc, pid: 10, comm: "steam", exe: "/usr/bin/steam", start_time: 1),
+        make!(Proc, pid: 11, comm: "discord", exe: "/usr/bin/discord", start_time: 1),
     ];
     let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
     let mut k = fake_killer(Fake(processes, log.clone()));
 
-    let rules_a = AppRules {
-        block: vec![("steam".into(), "Games".into())],
-        ..Default::default()
-    };
+    let rules_a = make!(AppRules, block: vec![("steam".into(), "Games".into())]);
     assert!(k.cached_rules.is_none());
     let r1 = k.enforce(&rules_a);
     assert_eq!(r1, vec![("steam".into(), "Games".into())]);
@@ -768,10 +571,7 @@ fn killer_caches_recompiles_and_clears_compiled_rules() {
     assert_eq!(ptr_before, ptr_after);
 
     // Changing rules recompiles and blocks the newly targeted app.
-    let rules_b = AppRules {
-        block: vec![("discord".into(), "Chat".into())],
-        ..Default::default()
-    };
+    let rules_b = make!(AppRules, block: vec![("discord".into(), "Chat".into())]);
     let r3 = k.enforce(&rules_b);
     assert_eq!(r3, vec![("discord".into(), "Chat".into())]);
     assert_eq!(k.cached_rules.as_ref().unwrap().0, rules_b);
@@ -787,19 +587,10 @@ fn killer_caches_recompiles_and_clears_compiled_rules() {
 fn killer_spares_own_pid() {
     let own = std::process::id();
     let other = own.checked_add(1).unwrap_or(own - 1);
-    let mk = |pid| Proc {
-        pid,
-        comm: "steam".into(),
-        exe: "/usr/bin/steam".into(),
-        start_time: 1,
-        ..Default::default()
-    };
+    let mk = |pid| make!(Proc, pid: pid, comm: "steam", exe: "/usr/bin/steam", start_time: 1);
     let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
     let mut k = Killer::new(Box::new(Fake(vec![mk(own), mk(other)], log.clone())));
-    let rules = AppRules {
-        block: vec![("steam".into(), "Games".into())],
-        ..Default::default()
-    };
+    let rules = make!(AppRules, block: vec![("steam".into(), "Games".into())]);
     k.enforce(&rules);
     assert_eq!(*log.lock().unwrap(), vec![(other, false)]);
 }
@@ -807,28 +598,13 @@ fn killer_spares_own_pid() {
 #[test]
 fn enforce_and_meter_reports_all_metered_blocks_without_terminating() {
     let processes = vec![
-        Proc {
-            pid: 10,
-            comm: "discord".into(),
-            exe: "/usr/bin/discord".into(),
-            start_time: 1,
-            ..Default::default()
-        },
-        Proc {
-            pid: 11,
-            comm: "steam".into(),
-            exe: "/usr/bin/steam".into(),
-            start_time: 1,
-            ..Default::default()
-        },
+        make!(Proc, pid: 10, comm: "discord", exe: "/usr/bin/discord", start_time: 1),
+        make!(Proc, pid: 11, comm: "steam", exe: "/usr/bin/steam", start_time: 1),
     ];
     let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
     let mut k = fake_killer(Fake(processes, log.clone()));
 
-    let enforce = AppRules {
-        block: vec![("steam".into(), "BlockedGames".into())],
-        ..Default::default()
-    };
+    let enforce = make!(AppRules, block: vec![("steam".into(), "BlockedGames".into())]);
     let meter = MeterAppRules {
         block: vec![
             ("b1".into(), vec!["discord".into()]),
@@ -859,46 +635,27 @@ fn enforce_and_meter_reports_all_metered_blocks_without_terminating() {
 #[test]
 fn enforce_and_meter_filters_by_foreground_pid_and_app_unit_while_blocking_background_apps() {
     let processes = vec![
-        Proc {
-            pid: 10,
-            comm: "discord".into(),
-            exe: "/usr/bin/discord".into(),
-            app_unit: Some("app-discord.scope".into()),
-            start_time: 1,
-            ..Default::default()
-        },
-        Proc {
-            pid: 11,
-            comm: "discord-gpu".into(),
-            exe: "/usr/bin/discord-gpu".into(),
-            app_unit: Some("app-discord.scope".into()),
-            start_time: 1,
-            ..Default::default()
-        },
-        Proc {
-            pid: 20,
-            comm: "spotify".into(),
-            exe: "/usr/bin/spotify".into(),
-            app_unit: Some("app-spotify.scope".into()),
-            start_time: 1,
-            ..Default::default()
-        },
-        Proc {
-            pid: 30,
-            comm: "steam".into(),
-            exe: "/usr/bin/steam".into(),
-            app_unit: Some("app-steam.scope".into()),
-            start_time: 1,
-            ..Default::default()
-        },
+        make!(
+            Proc, pid: 10, comm: "discord", exe: "/usr/bin/discord",
+            app_unit: Some("app-discord.scope".into()), start_time: 1,
+        ),
+        make!(
+            Proc, pid: 11, comm: "discord-gpu", exe: "/usr/bin/discord-gpu",
+            app_unit: Some("app-discord.scope".into()), start_time: 1,
+        ),
+        make!(
+            Proc, pid: 20, comm: "spotify", exe: "/usr/bin/spotify",
+            app_unit: Some("app-spotify.scope".into()), start_time: 1,
+        ),
+        make!(
+            Proc, pid: 30, comm: "steam", exe: "/usr/bin/steam",
+            app_unit: Some("app-steam.scope".into()), start_time: 1,
+        ),
     ];
     let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
     let mut k = fake_killer(Fake(processes, log.clone()));
 
-    let enforce = AppRules {
-        block: vec![("steam".into(), "BlockedGames".into())],
-        ..Default::default()
-    };
+    let enforce = make!(AppRules, block: vec![("steam".into(), "BlockedGames".into())]);
     let meter = MeterAppRules {
         block: vec![
             ("b_discord".into(), vec!["discord".into()]),
@@ -947,20 +704,14 @@ fn linux_allow_only_verified_flatpak_and_snap_rules() {
               app_id: &str,
               unit: &str,
               verified: Option<&str>,
-              mnt_ns: Option<u64>| Proc {
-        pid,
-        ppid,
-        comm: basename(exe).into(),
-        exe: exe.into(),
-        system_exe,
-        argv0: exe.into(),
-        cmdline: exe.into(),
-        app_id: Some(app_id.into()),
-        app_unit: Some(unit.into()),
-        verified_sandbox_id: verified.map(str::to_string),
-        mnt_ns,
-        start_time: 1,
-        ..Default::default()
+              mnt_ns: Option<u64>| {
+        make!(
+            Proc, pid: pid, ppid: ppid, comm: basename(exe), exe: exe,
+            system_exe: system_exe, argv0: exe, cmdline: exe,
+            app_id: Some(app_id.into()), app_unit: Some(unit.into()),
+            verified_sandbox_id: verified.map(str::to_string), mnt_ns: mnt_ns,
+            start_time: 1,
+        )
     };
 
     const FP_NS: u64 = 4026532001;
@@ -1058,20 +809,13 @@ fn linux_allow_only_verified_flatpak_and_snap_rules() {
 
     let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
     let mut k = fake_killer(Fake(processes, log.clone()));
-    let rules = AppRules {
-        allow_only: vec![(
-            vec![
-                "/usr/bin/alacritty".to_string(),
-                "flatpak:org.mozilla.firefox".to_string(),
-                "snap:obsidian_obsidian".to_string(),
-            ],
-            "Focus".to_string(),
-        )],
-        ..Default::default()
-    };
+    let rules = make!(
+        AppRules,
+        allow_only: [( vec![ "/usr/bin/alacritty".to_string(), "flatpak:org.mozilla.firefox".to_string(), "snap:obsidian_obsidian".to_string(), ], "Focus".to_string(), )],
+    );
     k.enforce(&rules);
     let closed: Vec<u32> = log.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
-    assert_eq!(closed, vec![300, 301, 302]);
+    assert_eq!(closed, [300, 301, 302]);
 }
 
 #[cfg(target_os = "linux")]
@@ -1084,20 +828,14 @@ fn linux_sandbox_scope_rejects_unverified_siblings_and_mnt_ns_escapes() {
               app_id: &str,
               unit: &str,
               verified: Option<&str>,
-              mnt_ns: Option<u64>| Proc {
-        pid,
-        ppid,
-        comm: basename(exe).into(),
-        exe: exe.into(),
-        system_exe,
-        argv0: exe.into(),
-        cmdline: exe.into(),
-        app_id: Some(app_id.into()),
-        app_unit: Some(unit.into()),
-        verified_sandbox_id: verified.map(str::to_string),
-        mnt_ns,
-        start_time: 1,
-        ..Default::default()
+              mnt_ns: Option<u64>| {
+        make!(
+            Proc, pid: pid, ppid: ppid, comm: basename(exe), exe: exe,
+            system_exe: system_exe, argv0: exe, cmdline: exe,
+            app_id: Some(app_id.into()), app_unit: Some(unit.into()),
+            verified_sandbox_id: verified.map(str::to_string), mnt_ns: mnt_ns,
+            start_time: 1,
+        )
     };
 
     const FP_NS: u64 = 4026532100;
@@ -1217,19 +955,13 @@ fn linux_sandbox_scope_rejects_unverified_siblings_and_mnt_ns_escapes() {
 
     let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
     let mut k = fake_killer(Fake(processes, log.clone()));
-    let rules = AppRules {
-        allow_only: vec![(
-            vec![
-                "flatpak:org.mozilla.firefox".to_string(),
-                "snap:obsidian_obsidian".to_string(),
-            ],
-            "Focus".to_string(),
-        )],
-        ..Default::default()
-    };
+    let rules = make!(
+        AppRules,
+        allow_only: [( vec![ "flatpak:org.mozilla.firefox".to_string(), "snap:obsidian_obsidian".to_string(), ], "Focus".to_string(), )],
+    );
     k.enforce(&rules);
     let closed: Vec<u32> = log.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
-    assert_eq!(closed, vec![5001, 5002, 5003, 6001, 6002]);
+    assert_eq!(closed, [5001, 5002, 5003, 6001, 6002]);
 }
 
 #[test]
@@ -1239,95 +971,54 @@ fn is_exempt_process_covers_safety_rules() {
 
     // PID 0 and PID 1 are always exempt.
     assert!(is_exempt_process(
-        &Proc {
-            pid: 0,
-            exe: "/usr/bin/game".into(),
-            ..Default::default()
-        },
+        &make!(Proc, pid: 0, exe: "/usr/bin/game"),
         OWN_PID
     ));
     assert!(is_exempt_process(
-        &Proc {
-            pid: 1,
-            exe: "/usr/bin/game".into(),
-            ..Default::default()
-        },
+        &make!(Proc, pid: 1, exe: "/usr/bin/game"),
         OWN_PID
     ));
 
     // Own daemon PID and privileged processes are always exempt.
     assert!(is_exempt_process(
-        &Proc {
-            pid: OWN_PID,
-            exe: "/usr/bin/game".into(),
-            ..Default::default()
-        },
+        &make!(Proc, pid: OWN_PID, exe: "/usr/bin/game"),
         OWN_PID
     ));
     assert!(is_exempt_process(
-        &Proc {
-            pid: 100,
-            privileged: true,
-            exe: "/usr/bin/game".into(),
-            ..Default::default()
-        },
+        &make!(Proc, pid: 100, privileged: true, exe: "/usr/bin/game"),
         OWN_PID
     ));
 
     // Protected executable is exempt only when system_exe is true.
     assert!(is_exempt_process(
-        &Proc {
-            pid: 101,
-            exe: format!("/usr/bin/{SHELL}"),
-            system_exe: true,
-            ..Default::default()
-        },
+        &make!(Proc, pid: 101, exe: format!("/usr/bin/{SHELL}"), system_exe: true),
         OWN_PID
     ));
     assert!(!is_exempt_process(
-        &Proc {
-            pid: 102,
-            exe: format!("/home/user/{SHELL}"),
-            system_exe: false,
-            ..Default::default()
-        },
+        &make!(Proc, pid: 102, exe: format!("/home/user/{SHELL}"), system_exe: false),
         OWN_PID
     ));
 
     // Protected app_id spares a system_exe process only on Windows.
-    let app_id_proc = Proc {
-        pid: 103,
-        exe: "/usr/bin/game".into(),
-        system_exe: true,
-        app_id: Some(SHELL.into()),
-        ..Default::default()
-    };
+    let app_id_proc = make!(
+        Proc, pid: 103, exe: "/usr/bin/game", system_exe: true, app_id: Some(SHELL.into()),
+    );
     assert_eq!(is_exempt_process(&app_id_proc, OWN_PID), cfg!(windows));
 
     // Regular unprivileged user process is not exempt.
     assert!(!is_exempt_process(
-        &Proc {
-            pid: 104,
-            comm: SHELL.into(),
-            exe: "/usr/bin/game".into(),
-            system_exe: true,
-            ..Default::default()
-        },
+        &make!(Proc, pid: 104, comm: SHELL, exe: "/usr/bin/game", system_exe: true),
         OWN_PID
     ));
 }
 
 #[test]
 fn lazy_normalized_reuses_precomputed_and_caches_owned() {
-    let p = Proc {
-        pid: 50,
-        comm: "Discord.EXE".into(),
-        exe: r"C:\Apps\Discord\Discord.exe".into(),
-        argv0: r"C:\Apps\Discord\Launcher.EXE".into(),
-        cmdline: "Discord.exe --Start-Minimized".into(),
+    let p = make!(
+        Proc, pid: 50, comm: "Discord.EXE", exe: r"C:\Apps\Discord\Discord.exe",
+        argv0: r"C:\Apps\Discord\Launcher.EXE", cmdline: "Discord.exe --Start-Minimized",
         app_id: Some("com.discordapp.Discord".into()),
-        ..Default::default()
-    };
+    );
 
     // Precomputed reference is returned directly without allocating owned.
     let pre = NormalizedProc::new(&p, true, true);

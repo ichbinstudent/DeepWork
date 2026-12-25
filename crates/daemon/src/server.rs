@@ -1,20 +1,21 @@
-//! Request handling for one client connection. The transport (Unix socket,
-//! named pipe) comes from the platform, see [`crate::platform::serve`].
+//! Answers the app and `deepworkctl`. How they connect is up to
+//! [`crate::platform::serve`].
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use deepwork_core::model::{TimeZone, hash_password, pin_zone, system_zone, verify_password};
+use deepwork_core::model::{TimeZone, hash_password, system_zone, verify_password};
 use deepwork_core::protocol::{ErrorCode, MAX_IPC_FRAME, Request, Response};
+use deepwork_core::{Held, VERSION, now};
 use serde::Deserialize;
 
 use crate::persist::Saver;
-use crate::state::{Daemon, UnlockStep, encode_ok_wire, take_non_empty_password};
+use crate::state::{Daemon, UnlockStep, encode_ok_wire, take_non_empty_password, wire};
 
-/// An entry of `allowed_users` in config.json: a Unix user id, or on
-/// Windows a full SID ("S-1-5-21-...").
+/// An entry of `allowed_users` in config.json: a user ID, or the SID of a user on
+/// Windows ("S-1-5-21-...").
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 pub enum UserId {
@@ -22,8 +23,7 @@ pub enum UserId {
     Sid(String),
 }
 
-/// Who is connecting, as the operating system reports it (never taken from
-/// anything the client sends).
+/// Who is connected, as the operating system says.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Caller {
     /// root, SYSTEM or an elevated administrator.
@@ -34,389 +34,207 @@ pub enum Caller {
     Sid(String),
 }
 
-/// Whether `caller` may control the service. Administrators always may;
-/// `allowed = None` lets everyone in (only for a sandbox without a config
-/// file; a missing config file on a real system leaves only administrators
-/// in).
-pub fn permitted(caller: Option<&Caller>, allowed: Option<&[UserId]>) -> bool {
-    match (caller, allowed) {
-        (None, _) => false,
-        (Some(Caller::Admin), _) => true,
-        (Some(_), None) => true,
-        (Some(Caller::Uid(uid)), Some(list)) => list.contains(&UserId::Uid(*uid)),
-        (Some(Caller::Sid(sid)), Some(list)) => list
-            .iter()
-            .any(|a| matches!(a, UserId::Sid(s) if s.eq_ignore_ascii_case(sid))),
-    }
+/// How many may be connected at the same time.
+const MAX_CONNECTIONS: usize = 64;
+/// How often one user may be, so that nobody can keep others out. The app needs a
+/// few.
+const MAX_PER_USER: usize = 16;
+/// How many places are kept for administrators, however many users there are.
+const KEPT_FOR_ADMINS: usize = 8;
+/// Every user can change this many passwords at once, then one per interval: it
+/// takes a lot of computing.
+const PASSWORDS: u32 = 5;
+const PASSWORD_INTERVAL: Duration = Duration::from_secs(2);
+
+pub struct Server {
+    daemon: Arc<RwLock<Daemon>>,
+    saver: Arc<Saver>,
+    /// Who may control the service besides administrators: everyone if it's `None`.
+    allowed: Option<Vec<UserId>>,
+    connected: Mutex<Vec<Caller>>,
+    /// Until when the password changes of each user use up their share.
+    passwords: Mutex<HashMap<Caller, Instant>>,
 }
 
-/// Requests longer than this are refused (blocks with thousands of sites
-/// stay far below it).
-const MAX_REQUEST: usize = MAX_IPC_FRAME;
-/// Connections served at the same time; more are closed right away.
-const MAX_CONNECTIONS: usize = 64;
-/// How many of them one user may have (the app needs a few), so that a user
-/// can't keep the others out.
-const MAX_PER_USER: usize = 16;
-/// How many are kept for administrators, however many users there are.
-const KEPT_FOR_ADMINS: usize = 8;
-
-/// The connections being served, by caller.
-pub struct Slots(Mutex<Vec<Caller>>);
-
-static SLOTS: Slots = Slots::new();
-
-/// A place among the [`MAX_CONNECTIONS`]; freed when dropped.
-pub struct Slot {
-    slots: &'static Slots,
+/// One who is connected, and leaves when it's dropped.
+pub struct Client {
+    server: Arc<Server>,
     caller: Caller,
 }
 
-impl Slot {
-    pub fn take(caller: &Caller) -> Option<Slot> {
-        SLOTS.take(caller)
+impl Drop for Client {
+    fn drop(&mut self) {
+        let mut connected = self.server.connected.lock().held();
+        if let Some(i) = connected.iter().position(|c| *c == self.caller) {
+            connected.swap_remove(i);
+        }
     }
 }
 
-impl Slots {
-    const fn new() -> Slots {
-        Slots(Mutex::new(Vec::new()))
+impl Server {
+    pub fn new(
+        daemon: Arc<RwLock<Daemon>>,
+        saver: Arc<Saver>,
+        allowed: Option<Vec<UserId>>,
+    ) -> Arc<Self> {
+        let (connected, passwords) = Default::default();
+        Arc::new(Self {
+            daemon,
+            saver,
+            allowed,
+            connected,
+            passwords,
+        })
     }
 
-    fn take(&'static self, caller: &Caller) -> Option<Slot> {
-        let mut taken = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let mut free = taken.len() < MAX_CONNECTIONS;
-        if *caller != Caller::Admin {
-            let users = taken.iter().filter(|c| **c != Caller::Admin).count();
-            let mine = taken.iter().filter(|c| *c == caller).count();
+    pub fn permits(&self, caller: &Caller) -> bool {
+        let Some(allowed) = &self.allowed else {
+            return true;
+        };
+        *caller == Caller::Admin
+            || allowed.iter().any(|user| match (user, caller) {
+                (UserId::Uid(user), Caller::Uid(caller)) => user == caller,
+                (UserId::Sid(user), Caller::Sid(caller)) => user.eq_ignore_ascii_case(caller),
+                _ => false,
+            })
+    }
+
+    /// Lets `caller` in if there is room.
+    pub fn connect(self: &Arc<Self>, caller: Caller) -> Option<Client> {
+        let mut connected = self.connected.lock().held();
+        let mut free = connected.len() < MAX_CONNECTIONS;
+        if caller != Caller::Admin {
+            let users = connected.iter().filter(|c| **c != Caller::Admin).count();
+            let mine = connected.iter().filter(|c| **c == caller).count();
             free &= mine < MAX_PER_USER && users < MAX_CONNECTIONS - KEPT_FOR_ADMINS;
         }
         if !free {
             eprintln!("deepwork: too many connections, refusing one");
             return None;
         }
-        taken.push(caller.clone());
-        Some(Slot {
-            slots: self,
-            caller: caller.clone(),
+        connected.push(caller.clone());
+        Some(Client {
+            server: Arc::clone(self),
+            caller,
         })
     }
-}
 
-impl Drop for Slot {
-    fn drop(&mut self) {
-        let mut taken = self.slots.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = taken.iter().position(|c| *c == self.caller) {
-            taken.swap_remove(i);
+    fn may_change_password(&self, caller: &Caller, now: Instant) -> bool {
+        let mut passwords = self.passwords.lock().held();
+        passwords.retain(|_, until| *until > now);
+        let until = *passwords.get(caller).unwrap_or(&now) + PASSWORD_INTERVAL;
+        let may = until <= now + PASSWORDS * PASSWORD_INTERVAL;
+        if may {
+            passwords.insert(caller.clone(), until);
         }
+        may
     }
-}
 
-fn encode_wire(resp: &Response) -> Vec<u8> {
-    let mut out = serde_json::to_vec(resp).unwrap_or_default();
-    out.push(b'\n');
-    out
-}
-
-fn send(writer: &mut impl Write, resp: &Response) -> bool {
-    writer.write_all(&encode_wire(resp)).is_ok()
-}
-
-/// How many password-hashing requests one caller may burst before throttling.
-const HASH_BURST: u32 = 5;
-/// Refill interval per password-hashing token for a caller.
-const HASH_REFILL_INTERVAL: Duration = Duration::from_secs(2);
-/// Maximum tracked caller buckets before pruning idle full entries.
-const MAX_HASH_BUCKETS: usize = 256;
-
-struct HashBucket {
-    tokens: f64,
-    last: Instant,
-}
-
-/// Per-caller token bucket limiting how fast a single caller can trigger
-/// expensive PBKDF2 password hashing on `CreateBlock` / `UpdateBlock`.
-pub struct HashRateLimiter {
-    burst: f64,
-    refill_per_sec: f64,
-    buckets: Mutex<HashMap<Caller, HashBucket>>,
-}
-
-impl HashRateLimiter {
-    pub fn new(burst: u32, refill_interval: Duration) -> Self {
-        Self {
-            burst: burst as f64,
-            refill_per_sec: 1.0 / refill_interval.as_secs_f64(),
-            buckets: Mutex::new(HashMap::new()),
+    /// The answer to a request, once what it changed is saved. Others are not kept
+    /// waiting while it computes the hash of a password.
+    fn answer(
+        &self,
+        mut request: Request,
+        caller: &Caller,
+        clock: impl Fn() -> (f64, f64, TimeZone),
+    ) -> Vec<u8> {
+        if matches!(request, Request::Ping) {
+            return encode_ok_wire(VERSION);
         }
-    }
+        // Finds out first whether the clock or the time zone was changed.
+        let in_sync = || {
+            let (now, mono, zone) = clock();
+            let mut d = self.daemon.write().held();
+            d.sync_clock_and_zone(now, mono, zone);
+            (d, now)
+        };
 
-    pub fn check(&self, caller: &Caller) -> bool {
-        self.check_at(caller, Instant::now())
-    }
-
-    pub fn check_at(&self, caller: &Caller, now: Instant) -> bool {
-        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        if buckets.len() >= MAX_HASH_BUCKETS {
-            let burst = self.burst;
-            let rate = self.refill_per_sec;
-            buckets.retain(|_, b| {
-                let elapsed = now.saturating_duration_since(b.last).as_secs_f64();
-                (b.tokens + elapsed * rate) < burst
-            });
-        }
-        let bucket = buckets.entry(caller.clone()).or_insert(HashBucket {
-            tokens: self.burst,
-            last: now,
-        });
-        let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
-        bucket.tokens = (bucket.tokens + elapsed * self.refill_per_sec).min(self.burst);
-        bucket.last = now;
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-static LIMITER: LazyLock<HashRateLimiter> =
-    LazyLock::new(|| HashRateLimiter::new(HASH_BURST, HASH_REFILL_INTERVAL));
-
-struct VerifyGuard<'a> {
-    daemon: &'a RwLock<Daemon>,
-    id: String,
-    active: bool,
-}
-
-impl<'a> VerifyGuard<'a> {
-    fn new(daemon: &'a RwLock<Daemon>, id: String) -> Self {
-        Self {
-            daemon,
-            id,
-            active: true,
-        }
-    }
-
-    fn defuse(&mut self) {
-        self.active = false;
-    }
-}
-
-impl Drop for VerifyGuard<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            self.daemon
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .cancel_password_unlock(&self.id);
-        }
-    }
-}
-
-fn dispatch_request(
-    req: Request,
-    daemon: &RwLock<Daemon>,
-    saver: Option<&Saver>,
-    caller: Option<&Caller>,
-    limiter: &HashRateLimiter,
-) -> Vec<u8> {
-    dispatch_request_with_clock(req, daemon, saver, caller, limiter, || {
-        (deepwork_core::now(), crate::steady_seconds(), system_zone())
-    })
-}
-
-fn dispatch_request_with_clock(
-    req: Request,
-    daemon: &RwLock<Daemon>,
-    saver: Option<&Saver>,
-    caller: Option<&Caller>,
-    limiter: &HashRateLimiter,
-    clock: impl Fn() -> (f64, f64, TimeZone),
-) -> Vec<u8> {
-    if matches!(req, Request::Ping) {
-        return encode_ok_wire(deepwork_core::VERSION);
-    }
-
-    if matches!(
-        req,
-        Request::Status { .. }
-            | Request::Events { .. }
-            | Request::Stats { .. }
-            | Request::SessionHistory { .. }
-            | Request::ExportConfig { .. }
-            | Request::ExtensionState { .. }
-            | Request::ExtensionBlockRendered { .. }
-    ) {
         let (now, mono, zone) = clock();
-        pin_zone(zone.clone());
-        {
-            let d = daemon.read().unwrap_or_else(|e| e.into_inner());
-            if !d.needs_clock_sync(now, mono) && !d.needs_zone_update(&zone, now) {
-                return d
-                    .handle_read_to_wire(&req, now)
-                    .expect("read-only request handled under read lock");
-            }
+        let mut d = self.daemon.read().held();
+        if d.needs_clock_sync(now, mono) || d.needs_zone_update(&zone, now) {
+            drop(d);
+            drop(in_sync());
+            d = self.daemon.read().held();
         }
-        let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
-        d.sync_clock_and_zone(now, mono, zone);
-        return d
-            .handle_read_to_wire(&req, now)
-            .expect("read-only request handled under write lock");
-    }
+        if let Some(answer) = d.handle_read_to_wire(&request, now) {
+            return answer;
+        }
+        drop(d);
 
-    let wire = match req {
-        Request::Unlock {
+        let answer = if let Request::Unlock {
             id,
             response,
             scope,
-        } => {
-            let (now, mono, zone) = clock();
-            let step = {
-                let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
-                d.sync_clock_and_zone(now, mono, zone);
-                d.begin_unlock_synced(&id, &response, scope, now)
-            };
-            let resp = match step {
-                UnlockStep::Done(resp) => resp,
-                UnlockStep::VerifyPassword { hash } => {
-                    let mut guard = VerifyGuard::new(daemon, id.clone());
-                    let matched = verify_password(&response, &hash);
-                    guard.defuse();
-                    let (now2, mono2, zone2) = clock();
-                    let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
-                    d.sync_clock_and_zone(now2, mono2, zone2);
-                    d.finish_password_unlock_synced(&id, &hash, matched, scope, now2)
-                }
-            };
-            encode_wire(&resp)
-        }
-        mut other => {
-            let prehashed = match take_non_empty_password(&mut other) {
-                Some(p) => {
-                    if let Some(c) = caller
-                        && !limiter.check(c)
-                    {
-                        return encode_wire(&Response::err(
-                            "Too many password changes. Try again in a moment.",
-                        ));
-                    }
-                    Some(hash_password(&p))
-                }
-                None => None,
-            };
-            let (now, mono, zone) = clock();
-            let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
-            d.sync_clock_and_zone(now, mono, zone);
-            d.handle_prehashed_to_wire_synced(other, prehashed, now)
-        }
-    };
-
-    if let Some(saver) = saver
-        && let Err(e) = saver.save_sync(daemon)
-    {
-        return encode_wire(&Response::err(format!("Could not save state: {e}")));
-    }
-
-    wire
-}
-
-/// Answer newline-delimited JSON requests until the client disconnects,
-/// flushing critical mutations synchronously via `saver` before replying.
-/// Callers that aren't permitted get one refusal and are disconnected.
-pub fn handle_conn_with_saver(
-    reader: impl Read,
-    writer: impl Write,
-    daemon: Arc<RwLock<Daemon>>,
-    saver: Arc<Saver>,
-    caller: Option<Caller>,
-    permitted: bool,
-) {
-    handle_conn_inner(
-        reader,
-        writer,
-        daemon,
-        Some(saver.as_ref()),
-        caller,
-        permitted,
-        &LIMITER,
-    );
-}
-
-#[cfg(test)]
-pub fn handle_conn(
-    reader: impl Read,
-    writer: impl Write,
-    daemon: Arc<RwLock<Daemon>>,
-    caller: Option<Caller>,
-    permitted: bool,
-) {
-    handle_conn_inner(reader, writer, daemon, None, caller, permitted, &LIMITER);
-}
-
-#[cfg(test)]
-fn handle_conn_with_limiter(
-    reader: impl Read,
-    writer: impl Write,
-    daemon: Arc<RwLock<Daemon>>,
-    caller: Option<Caller>,
-    permitted: bool,
-    limiter: &HashRateLimiter,
-) {
-    handle_conn_inner(reader, writer, daemon, None, caller, permitted, limiter);
-}
-
-fn handle_conn_inner(
-    reader: impl Read,
-    mut writer: impl Write,
-    daemon: Arc<RwLock<Daemon>>,
-    saver: Option<&Saver>,
-    caller: Option<Caller>,
-    permitted: bool,
-    limiter: &HashRateLimiter,
-) {
-    if !permitted {
-        send(
-            &mut writer,
-            &Response::refusal(
-                ErrorCode::Unauthorized,
-                "You are not allowed to control DeepWork on this computer",
-            ),
-        );
-        return;
-    }
-    let mut reader = BufReader::new(reader);
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        match (&mut reader)
-            .take(MAX_REQUEST as u64 + 1)
-            .read_until(b'\n', &mut line)
+        } = request
         {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        if line.len() > MAX_REQUEST {
-            send(&mut writer, &Response::err("Request too large"));
-            break;
-        }
-        let Ok(text) = std::str::from_utf8(&line) else {
-            send(&mut writer, &Response::err("Bad request: not UTF-8"));
-            break;
+            let step = {
+                let (mut d, now) = in_sync();
+                d.begin_unlock(&id, &response, scope, now)
+            };
+            wire(&match step {
+                UnlockStep::Done(answer) => answer,
+                UnlockStep::VerifyPassword { hash } => {
+                    let matched = verify_password(&response, &hash);
+                    let (mut d, now) = in_sync();
+                    d.finish_password_unlock(&id, &hash, matched, scope, now)
+                }
+            })
+        } else {
+            let password = take_non_empty_password(&mut request);
+            if password.is_some() && !self.may_change_password(caller, Instant::now()) {
+                let error = "Too many password changes. Try again in a moment.";
+                return wire(&Response::err(error));
+            }
+            let hash = password.map(|password| hash_password(&password));
+            let (mut d, now) = in_sync();
+            d.handle_prehashed(request, hash, now)
         };
-        if text.trim().is_empty() {
-            continue;
+        match self.saver.save_sync() {
+            Ok(()) => answer,
+            Err(e) => wire(&Response::err(format!("Could not save state: {e}"))),
         }
-        let out = match serde_json::from_str::<Request>(text) {
-            Ok(req) => dispatch_request(req, &daemon, saver, caller.as_ref(), limiter),
-            Err(e) => encode_wire(&Response::err(format!("Bad request: {e}"))),
-        };
-        if writer.write_all(&out).is_err() {
-            break;
+    }
+}
+
+/// Tells someone who isn't permitted.
+pub fn refuse(mut writer: impl Write) {
+    let error = "You are not allowed to control DeepWork on this computer";
+    let _ = writer.write_all(&wire(&Response::refusal(ErrorCode::Unauthorized, error)));
+}
+
+impl Client {
+    /// Answers requests, one JSON object per line, until there are no more.
+    pub fn serve(&self, reader: impl Read, mut writer: impl Write) {
+        if !self.server.permits(&self.caller) {
+            return refuse(writer);
+        }
+        let clock = || (now(), crate::steady_seconds(), system_zone());
+        let mut reader = BufReader::new(reader);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = (&mut reader)
+                .take(MAX_IPC_FRAME as u64 + 1)
+                .read_until(b'\n', &mut line);
+            if !matches!(read, Ok(1..)) {
+                return;
+            }
+            let (answer, go_on) = match std::str::from_utf8(&line) {
+                _ if line.len() > MAX_IPC_FRAME => (Err("Request too large".into()), false),
+                Err(_) => (Err("Bad request: not UTF-8".into()), false),
+                Ok(text) if text.trim().is_empty() => continue,
+                Ok(text) => match serde_json::from_str(text) {
+                    Ok(request) => (Ok(self.server.answer(request, &self.caller, clock)), true),
+                    Err(e) => (Err(format!("Bad request: {e}")), true),
+                },
+            };
+            let answer = answer.unwrap_or_else(|e: String| wire(&Response::err(e)));
+            if writer.write_all(&answer).is_err() || !go_on {
+                return;
+            }
         }
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

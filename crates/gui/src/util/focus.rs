@@ -1,8 +1,11 @@
 //! Keyboard focus tracking, restoration, and dialog focus helpers.
 
 use adw::prelude::*;
+use gtk::glib;
+use std::cell::RefCell;
+use std::rc::Rc;
 
-use super::lists::focus_row_default;
+use super::lists::{focus_row_default, list_rows};
 
 /// Returns true if `widget` or any of its descendants currently holds root keyboard focus.
 pub fn has_focus_within(widget: &impl IsA<gtk::Widget>) -> bool {
@@ -10,7 +13,12 @@ pub fn has_focus_within(widget: &impl IsA<gtk::Widget>) -> bool {
     let Some(focused) = target.root().and_then(|r| r.focus()) else {
         return false;
     };
-    focused == *target || focused.is_ancestor(target)
+    is_within(&focused, target)
+}
+
+/// Whether `widget` is shown and can take keyboard focus now.
+pub fn can_focus(widget: &gtk::Widget) -> bool {
+    widget.is_visible() && widget.is_sensitive() && widget.is_mapped()
 }
 
 /// Captures whether keyboard focus sits inside a widget (or set of widgets) before
@@ -23,85 +31,44 @@ pub struct AsyncFocusGuard {
 }
 
 impl AsyncFocusGuard {
-    /// Capture focus state for `target` before calling `set_sensitive(false)`.
+    /// Call this before `set_sensitive(false)`.
     pub fn capture(target: &impl IsA<gtk::Widget>) -> Self {
-        let widget = target.upcast_ref::<gtk::Widget>();
-        Self {
-            target: widget.downgrade(),
-            had_focus: has_focus_within(widget),
-        }
+        let target = target.upcast_ref::<gtk::Widget>();
+        Self::capture_any(&[target], target)
     }
 
-    /// Capture whether focus sits inside any widget in `watched`, restoring to
-    /// `restore_target` when re-enabled.
-    pub fn capture_any(watched: &[&gtk::Widget], restore_target: &impl IsA<gtk::Widget>) -> Self {
+    /// Give the focus to `target` later if any of `watched` has it now.
+    pub fn capture_any(watched: &[&gtk::Widget], target: &impl IsA<gtk::Widget>) -> Self {
         Self {
-            target: restore_target.upcast_ref::<gtk::Widget>().downgrade(),
+            target: target.upcast_ref::<gtk::Widget>().downgrade(),
             had_focus: watched.iter().any(|w| has_focus_within(*w)),
         }
     }
 
-    /// Returns true if focus sat within the guarded widget(s) when captured.
-    #[cfg(test)]
-    pub(crate) fn had_focus(&self) -> bool {
-        self.had_focus
-    }
-
-    /// Restore focus to `target` if it originally held focus and root focus is
-    /// currently absent (or remains on `target` itself).
-    pub fn restore_to(&self, target: &impl IsA<gtk::Widget>) -> bool {
-        if !self.had_focus {
-            return false;
-        }
-        let target = target.upcast_ref::<gtk::Widget>();
-        let can_restore = match target.root().and_then(|r| r.focus()) {
-            None => true,
-            Some(focused) => focused == *target || focused.is_ancestor(target),
-        };
-        can_restore && focus_widget(target)
-    }
-
-    /// Restore focus to the captured target widget if it originally held focus
-    /// and root focus is currently absent (or remains on the target itself).
+    /// Give the focus back, unless it has gone to another widget meanwhile.
     pub fn restore(&self) -> bool {
-        let Some(target) = self.target.upgrade() else {
-            return false;
-        };
-        self.restore_to(&target)
+        self.restore_or_fallback(&[])
     }
 
-    /// Restore focus to the captured target widget, or move focus to the first
-    /// visible, sensitive fallback when the target is no longer focusable
-    /// (disabled, hidden, or destroyed). Never steals focus if the user already
-    /// moved keyboard focus to another widget.
+    /// Give it to the first of `fallbacks` that can have it if the widget that
+    /// had it can't any more.
     pub fn restore_or_fallback(&self, fallbacks: &[&gtk::Widget]) -> bool {
-        if !self.had_focus {
-            return false;
-        }
-        if self.restore() {
-            return true;
-        }
         let target = self.target.upgrade();
-        let root_focus = target
-            .as_ref()
-            .and_then(|t| t.root())
-            .or_else(|| fallbacks.iter().find_map(|fb| fb.root()))
-            .and_then(|r| r.focus());
-        let can_restore = match (root_focus, target.as_ref()) {
-            (None, _) => true,
-            (Some(focused), Some(t)) => focused == *t || focused.is_ancestor(t),
-            (Some(_), None) => false,
-        };
-        if !can_restore {
-            return false;
-        }
-        for fb in fallbacks {
-            if focus_fallback(fb) {
-                return true;
-            }
-        }
-        false
+        let mut widgets = target.iter().chain(fallbacks.iter().copied());
+        let focus = widgets.find_map(|w| w.root()).and_then(|root| root.focus());
+        let is_free = focus.is_none_or(|f| target.as_ref().is_some_and(|t| is_within(&f, t)));
+        self.had_focus
+            && is_free
+            && (target.is_some_and(|t| focus_widget(&t)) || focus_first(fallbacks))
     }
+}
+
+fn is_within(widget: &gtk::Widget, parent: &gtk::Widget) -> bool {
+    widget == parent || widget.is_ancestor(parent)
+}
+
+fn focus_first(widgets: &[&gtk::Widget]) -> bool {
+    widgets.iter().any(|w| focus_fallback(w))
 }
 
 pub(super) fn focus_widget(w: &gtk::Widget) -> bool {
@@ -113,14 +80,7 @@ pub(super) fn focus_fallback(w: &gtk::Widget) -> bool {
         return false;
     }
     if let Some(list) = w.downcast_ref::<gtk::ListBox>() {
-        let mut i = 0;
-        while let Some(row) = list.row_at_index(i) {
-            if focus_row_default(&row) {
-                return true;
-            }
-            i += 1;
-        }
-        return false;
+        return list_rows(list).any(|row| focus_row_default(&row));
     }
     if focus_widget(w) {
         return true;
@@ -134,21 +94,9 @@ fn apply_state_with_fallback(
     fallbacks: &[&gtk::Widget],
     apply: impl FnOnce(bool),
 ) -> bool {
-    if active {
-        apply(true);
-        return false;
-    }
-    let had_focus = has_focus_within(target);
-    apply(false);
-    if !had_focus {
-        return false;
-    }
-    for fb in fallbacks {
-        if focus_fallback(fb) {
-            return true;
-        }
-    }
-    false
+    let loses_focus = !active && has_focus_within(target);
+    apply(active);
+    loses_focus && focus_first(fallbacks)
 }
 
 /// Set `widget`'s visibility, moving focus to the first visible, sensitive fallback
@@ -185,136 +133,98 @@ pub fn set_banner_revealed_with_fallback(
     })
 }
 
-/// Present an `adw::AlertDialog` and defer its response handler and focus restoration
-/// until after the dialog's `closed` signal via `idle_add_local_once` so modal teardown
-/// finishes and releases root focus first.
-///
-/// After `on_response` runs, if root focus is still absent, restores focus to the
-/// widget that held focus in `parent` before the dialog opened (when still visible,
-/// sensitive, and mapped) or to the first focusable widget in `fallbacks`.
-pub fn present_alert_dialog_with_focus(
+/// Shows `dialog` and waits for its answer. When the caller has reacted to it,
+/// the focus goes back to the widget in `parent` that had it before, or to one
+/// of `fallbacks`, unless it is somewhere already.
+pub fn answer(
     dialog: &adw::AlertDialog,
-    parent: &impl IsA<gtk::Widget>,
+    parent: &adw::ApplicationWindow,
     fallbacks: &[&gtk::Widget],
-    on_response: impl Fn(&str) + 'static,
-) {
-    let parent_widget = parent.upcast_ref::<gtk::Widget>();
-    let parent_weak = parent_widget.downgrade();
-    let trigger_weak = parent_widget
-        .root()
-        .and_then(|r| r.focus())
-        .map(|w| w.downgrade());
-    let fallback_weaks: Vec<gtk::glib::WeakRef<gtk::Widget>> =
-        fallbacks.iter().map(|w| w.downgrade()).collect();
-    let on_response = std::rc::Rc::new(on_response);
-    let pending_resp: std::rc::Rc<std::cell::RefCell<Option<String>>> =
-        std::rc::Rc::new(std::cell::RefCell::new(None));
-
-    {
-        let pending_resp = pending_resp.clone();
-        dialog.connect_response(None, move |_, resp| {
-            *pending_resp.borrow_mut() = Some(resp.to_string());
-        });
-    }
-
-    dialog.connect_closed(move |d| {
-        let close_response = d.close_response().to_string();
-        let pending_resp = pending_resp.clone();
-        let parent_weak = parent_weak.clone();
-        let trigger_weak = trigger_weak.clone();
-        let fallback_weaks = fallback_weaks.clone();
-        let on_response = on_response.clone();
-        gtk::glib::idle_add_local_once(move || {
+) -> impl Future<Output = String> + use<> {
+    let before = gtk::prelude::GtkWindowExt::focus(parent);
+    let after: Vec<_> = before.iter().chain(fallbacks.iter().copied()).collect();
+    let after: Vec<_> = after.iter().map(|w| w.downgrade()).collect();
+    let (tx, rx) = async_channel::bounded(1);
+    let answer = Rc::new(RefCell::new(None));
+    dialog.connect_response(
+        None,
+        with!([answer], move |_, id| {
+            answer.replace(Some(id.to_string()));
+        }),
+    );
+    dialog.connect_closed(with!([parent = parent.downgrade()], move |dialog| {
+        let close = dialog.close_response().to_string();
+        glib::idle_add_local_once(with!([answer, tx, parent, after], move || {
             // libadwaita closes the dialog before it emits `response`. When
             // animations are off (GTK follows the Windows setting), `closed`
             // runs right away, so only now is the response sure to be known.
-            let resp = pending_resp.borrow_mut().take().unwrap_or(close_response);
-            on_response(&resp);
-
-            let root_focus = parent_weak
-                .upgrade()
-                .and_then(|p| p.root())
-                .and_then(|r| r.focus());
-            let has_valid_focus = root_focus
-                .as_ref()
-                .is_some_and(|w| w.is_visible() && w.is_sensitive() && w.is_mapped());
-            if has_valid_focus {
-                return;
-            }
-            if let Some(trigger) = trigger_weak.and_then(|w| w.upgrade())
-                && trigger.is_visible()
-                && trigger.is_sensitive()
-                && trigger.is_mapped()
-                && trigger.grab_focus()
-            {
-                return;
-            }
-            for fb_weak in fallback_weaks {
-                if let Some(fb) = fb_weak.upgrade()
-                    && fb.is_mapped()
-                    && focus_fallback(&fb)
-                {
-                    return;
+            let _ = tx.try_send(answer.take().unwrap_or(close));
+            // The waiting task goes first.
+            glib::idle_add_local_once(move || {
+                let focus = parent
+                    .upgrade()
+                    .and_then(|p| gtk::prelude::GtkWindowExt::focus(&p));
+                if !focus.is_some_and(|w| can_focus(&w)) {
+                    let mut after = after.iter().filter_map(|w| w.upgrade());
+                    after.any(|w| w.is_mapped() && focus_fallback(&w));
                 }
-            }
-        });
-    });
-
-    dialog.present(Some(parent_widget));
+            });
+        }));
+    }));
+    dialog.present(Some(parent));
+    async move { rx.recv().await.unwrap_or_default() }
 }
 
-/// Present an `adw::Dialog` with explicit initial focus on `initial`, and restore
-/// focus to whichever widget was focused in `parent` when the dialog closes (if it
-/// remains visible and sensitive).
+/// Asks before something that can't be undone. `answers`: "no" and "yes".
+pub fn ask(
+    parent: &adw::ApplicationWindow,
+    heading: &str,
+    body: &str,
+    answers: [&str; 2],
+    fallbacks: &[&gtk::Widget],
+) -> impl Future<Output = bool> + use<> {
+    let dialog = adw::AlertDialog::new(Some(heading), Some(body));
+    dialog.add_responses(&[("no", answers[0]), ("yes", answers[1])]);
+    dialog.set_response_appearance("yes", adw::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("no"));
+    dialog.set_close_response("no");
+    let answer = answer(&dialog, parent, fallbacks);
+    async move { answer.await == "yes" }
+}
+
+/// Shows `dialog` with the focus on `initial`. When it closes, the focus goes
+/// back to the widget in `parent` that had it before.
 pub fn present_dialog_with_focus(
     dialog: &adw::Dialog,
     parent: &impl IsA<gtk::Widget>,
     initial: Option<&impl IsA<gtk::Widget>>,
 ) {
-    let parent_widget = parent.upcast_ref::<gtk::Widget>();
-    let trigger_weak = parent_widget
-        .root()
-        .and_then(|r| r.focus())
-        .map(|w| w.downgrade());
-
-    if let Some(target) = initial {
-        dialog.set_focus(Some(target));
-    }
-
-    if let Some(trigger_weak) = trigger_weak {
+    let parent = parent.upcast_ref::<gtk::Widget>();
+    let before = parent.root().and_then(|r| r.focus());
+    if let Some(before) = before.map(|w| w.downgrade()) {
         dialog.connect_closed(move |_| {
-            let trigger_weak = trigger_weak.clone();
-            gtk::glib::idle_add_local_once(move || {
-                if let Some(trigger) = trigger_weak.upgrade()
-                    && trigger.is_visible()
-                    && trigger.is_sensitive()
-                    && trigger.is_mapped()
+            glib::idle_add_local_once(with!([before], move || {
+                if let Some(before) = before.upgrade().filter(can_focus)
+                    && before
+                        .root()
+                        .and_then(|r| r.focus())
+                        .is_none_or(|f| is_within(&f, &before))
                 {
-                    let can_restore = match trigger.root().and_then(|r| r.focus()) {
-                        None => true,
-                        Some(focused) => focused == trigger || focused.is_ancestor(&trigger),
-                    };
-                    if can_restore {
-                        let _ = trigger.grab_focus();
-                    }
+                    before.grab_focus();
                 }
-            });
+            }));
         });
     }
-
-    dialog.present(Some(parent_widget));
-
-    if let Some(target) = initial {
-        let target_weak = target.upcast_ref::<gtk::Widget>().downgrade();
-        let _ = target.grab_focus();
-        gtk::glib::idle_add_local_once(move || {
-            if let Some(target) = target_weak.upgrade()
-                && target.is_visible()
-                && target.is_sensitive()
-                && target.is_mapped()
-                && !has_focus_within(&target)
+    dialog.set_focus(initial);
+    dialog.present(Some(parent));
+    if let Some(initial) = initial.map(|w| w.upcast_ref::<gtk::Widget>()) {
+        initial.grab_focus();
+        let initial = initial.downgrade();
+        glib::idle_add_local_once(move || {
+            if let Some(initial) = initial.upgrade().filter(can_focus)
+                && !has_focus_within(&initial)
             {
-                let _ = target.grab_focus();
+                initial.grab_focus();
             }
         });
     }

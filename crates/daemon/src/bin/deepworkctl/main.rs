@@ -1,22 +1,21 @@
 //! Command-line control for DeepWork.
 
+#[cfg(test)]
+#[macro_use]
+extern crate deepwork_core;
+
+mod args;
 mod commands;
 mod custom_lists;
 mod format;
-mod parse;
 mod tty;
 
-use deepwork_core::client::Client;
-use deepwork_core::protocol::UnlockScope;
+use std::fmt::Display;
+use std::io::{self, IsTerminal};
 
-use crate::commands::{
-    cmd_add, cmd_break, cmd_cancel_scheduled, cmd_cancel_unlock, cmd_clone, cmd_delete,
-    cmd_diagnostics, cmd_dismiss_recovery, cmd_end_break, cmd_events, cmd_export, cmd_freeze,
-    cmd_import, cmd_lists, cmd_locked, cmd_pause_schedule, cmd_resume_schedule, cmd_skip_next,
-    cmd_start, cmd_status, cmd_stop, cmd_unlock, cmd_usage,
-};
-use crate::custom_lists::cmd_list;
-use crate::parse::is_help_flag;
+use deepwork_core::client::Client;
+
+use crate::commands::Cli;
 
 pub(crate) const USAGE: &str = "usage: deepworkctl <command>
 
@@ -85,22 +84,7 @@ pub(crate) const USAGE: &str = "usage: deepworkctl <command>
 
 <block> is a block's name or id.";
 
-pub(crate) fn locked_exit_code(
-    status: deepwork_core::client::Result<deepwork_core::protocol::Status>,
-    now: f64,
-) -> i32 {
-    match status {
-        Ok(s) => {
-            let locked = s.frozen_until > now || s.blocks.iter().any(|b| b.locked);
-            if locked { 0 } else { 1 }
-        }
-        Err(e) => {
-            eprintln!("deepworkctl: {e}");
-            2
-        }
-    }
-}
-
+/// The end of a command that doesn't just succeed.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CliExit {
     pub(crate) code: i32,
@@ -108,18 +92,9 @@ pub(crate) struct CliExit {
 }
 
 impl CliExit {
-    pub(crate) fn fail(e: impl std::fmt::Display) -> Self {
-        Self {
-            code: 1,
-            message: Some(format!("deepworkctl: {e}")),
-        }
-    }
-
-    pub(crate) fn raw(code: i32, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: Some(message.into()),
-        }
+    pub(crate) fn new(code: i32, message: impl Into<String>) -> Self {
+        let message = Some(message.into());
+        Self { code, message }
     }
 
     pub(crate) fn silent(code: i32) -> Self {
@@ -130,74 +105,30 @@ impl CliExit {
     }
 }
 
+/// Whatever goes wrong ends the command with its message.
+impl<E: Display> From<E> for CliExit {
+    fn from(error: E) -> Self {
+        Self::new(1, format!("deepworkctl: {error}"))
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    let client = Client::default();
-    if let Err(exit) = run(&client, &argv) {
-        if let Some(msg) = exit.message {
-            eprintln!("{msg}");
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut cli = Cli {
+        client: Client::default(),
+        interactive: io::stdin().is_terminal(),
+        input: &mut io::stdin().lock(),
+        out: &mut io::stdout().lock(),
+        err: &mut io::stderr(),
+    };
+    if let Err(exit) = cli.run(&args) {
+        if let Some(message) = exit.message {
+            eprintln!("{message}");
         }
         std::process::exit(exit.code);
     }
 }
-
-fn run(client: &Client, argv: &[&str]) -> Result<(), CliExit> {
-    match argv {
-        [] => cmd_status(client, &[]),
-        [_, rest @ ..] if rest.iter().any(|arg| is_help_flag(arg)) => cmd_usage(argv),
-        ["status", rest @ ..] => cmd_status(client, rest),
-        ["diagnostics"] | ["doctor"] => cmd_diagnostics(client),
-        ["events", rest @ ..] => cmd_events(client, rest),
-        ["dismiss-recovery"] => cmd_dismiss_recovery(client),
-        ["start", rest @ ..] => cmd_start(client, rest),
-        ["cancel-scheduled", rest @ ..] => cmd_cancel_scheduled(client, rest),
-        ["stop", key] => cmd_stop(client, key),
-        ["break", rest @ ..] => cmd_break(client, rest),
-        ["end-break", key] => cmd_end_break(client, key),
-        ["pause-schedule", rest @ ..] => cmd_pause_schedule(client, rest),
-        ["skip-next", key] => cmd_skip_next(client, key),
-        ["resume-schedule", key] => cmd_resume_schedule(client, key),
-        ["unlock", key] | ["unlock", key, "session"] => {
-            cmd_unlock(client, key, UnlockScope::Session)
-        }
-        ["unlock", key, "settings"] => cmd_unlock(client, key, UnlockScope::Settings),
-        ["cancel-unlock", key] => cmd_cancel_unlock(client, key),
-        ["lists"] => cmd_lists(client),
-        ["list", rest @ ..] => cmd_list(client, rest),
-        ["add", name, rest @ ..] => cmd_add(client, name, rest),
-        ["clone", rest @ ..] => cmd_clone(client, rest),
-        ["delete", key] => cmd_delete(client, key),
-        ["freeze", rest @ ..] => cmd_freeze(client, rest),
-        ["export", rest @ ..] => cmd_export(client, rest),
-        ["import", rest @ ..] => cmd_import(client, rest),
-        ["--version"] | ["version"] => {
-            println!("deepworkctl {}", deepwork_core::VERSION);
-            Ok(())
-        }
-        ["locked"] => cmd_locked(client),
-        _ => cmd_usage(argv),
-    }
-}
-
-#[cfg(test)]
-use crate::{commands::*, format::*, parse::*, tty::*};
-#[cfg(all(test, unix))]
-use deepwork_core::now;
-#[cfg(test)]
-use deepwork_core::{
-    client::ClientError,
-    format_duration, lists,
-    model::{AppMode, BlockConfig, LockKind},
-    protocol::{
-        BlockStatus, ErrorCode, ImportMode, MAX_IPC_FRAME, StateRecoveryOutcome,
-        StateRecoveryStatus, Status,
-    },
-};
-#[cfg(all(test, unix))]
-use std::io::{self, BufRead};
-#[cfg(test)]
-use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod tests;

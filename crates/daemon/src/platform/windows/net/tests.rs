@@ -7,10 +7,7 @@ fn every_server_is_covered() {
 
 #[test]
 fn servers_are_refused_while_asked_for() {
-    let doh = NetWant {
-        doh: true,
-        ..NetWant::default()
-    };
+    let doh = make!(NetWant, doh: true);
     let mut net = WindowsNet::default();
     assert_eq!(net.supported(), doh);
     net.apply(NetWant::default());

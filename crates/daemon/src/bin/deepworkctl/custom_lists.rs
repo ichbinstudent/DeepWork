@@ -1,564 +1,246 @@
-//! Custom list CLI parsing and command handlers (`deepworkctl list ...`).
+//! Lists of one's own (`deepworkctl list ...`).
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 
-use deepwork_core::client::{Client, ClientError};
 use deepwork_core::lists::{
-    MAX_REMOTE_LIST_BYTES, fetch_remote_domain_list, parse_domain_list, read_bounded,
-    validate_remote_list_url,
+    MAX_REMOTE_LIST_BYTES, RemoteListFetch, fetch_remote_domain_list, parse_domain_list,
+    read_bounded, validate_remote_list_url,
 };
-use deepwork_core::model::{CustomList, ExitCooldownAction, normalize_website_rule};
-use deepwork_core::protocol::{BlockStatus, ErrorCode};
-use deepwork_core::{format_duration, format_time, now};
+use deepwork_core::model::{CustomList, ExitCooldownAction};
+use deepwork_core::now;
+use deepwork_core::protocol::ErrorCode;
 
 use crate::CliExit;
-use crate::format::{shell_quote, websites_label};
-use crate::parse::{LookupLabels, find_by_id_or_name};
+use crate::args::{Args, website_rule, wrong_arguments};
+use crate::commands::{Cli, Done, say};
+use crate::format::{find, shell_quote, websites};
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ListCmd<'a> {
-    Show,
-    Create {
-        name: &'a str,
-        url: Option<&'a str>,
-        file: Option<&'a str>,
-        domains: Vec<&'a str>,
-    },
-    Edit {
-        key: &'a str,
-        name: Option<&'a str>,
-        url: Option<&'a str>,
-        clear_url: bool,
-        file: Option<&'a str>,
-        add: Vec<&'a str>,
-        remove: Vec<&'a str>,
-        merge_only: bool,
-    },
-    Delete {
-        key: &'a str,
-    },
-    Refresh {
-        key: &'a str,
-        url: Option<&'a str>,
-        merge_only: bool,
-    },
+const URL: (&str, &str) = ("--url", "an https:// URL");
+const FILE: (&str, &str) = ("--file", "a file path (or - for stdin)");
+const MERGE: (&str, &str) = ("--merge", "");
+
+fn url<'a>(args: &Args<'a>) -> Result<Option<&'a str>, String> {
+    let url = args.value("--url");
+    url.map(validate_remote_list_url).transpose()?;
+    Ok(url)
 }
 
-pub(crate) fn parse_list_cmd<'a>(rest: &[&'a str]) -> Result<ListCmd<'a>, String> {
-    match rest {
-        [] | ["ls"] => Ok(ListCmd::Show),
-        ["create", name, args @ ..] => parse_list_create(name, args),
-        ["edit", key, args @ ..] => parse_list_edit(key, args),
-        ["delete", key] => Ok(ListCmd::Delete { key }),
-        ["refresh", key, args @ ..] => parse_list_refresh(key, args),
-        _ => Err(
-            "usage: deepworkctl list <create|edit|delete|refresh> ... (see: deepworkctl --help)"
-                .into(),
-        ),
-    }
-}
-
-fn parse_list_create<'a>(name: &'a str, args: &[&'a str]) -> Result<ListCmd<'a>, String> {
+fn list_name(name: &str) -> Result<String, String> {
     if name.trim().is_empty() {
         return Err("custom list name cannot be empty".into());
     }
-    let mut url = None;
-    let mut file = None;
-    let mut domains = Vec::new();
-    let mut it = args.iter();
-    while let Some(&arg) = it.next() {
-        match arg {
-            "--url" => {
-                let u = it
-                    .next()
-                    .copied()
-                    .ok_or_else(|| "--url requires an https:// URL".to_string())?;
-                validate_remote_list_url(u)?;
-                url = Some(u);
-            }
-            "--file" => {
-                let f = it
-                    .next()
-                    .copied()
-                    .ok_or_else(|| "--file requires a file path (or - for stdin)".to_string())?;
-                file = Some(f);
-            }
-            other if other.starts_with("--") => {
-                return Err(format!("unknown flag for `list create`: {other}"));
-            }
-            domain => domains.push(domain),
-        }
-    }
-    Ok(ListCmd::Create {
-        name,
-        url,
-        file,
-        domains,
-    })
+    Ok(name.to_string())
 }
 
-fn parse_list_edit<'a>(key: &'a str, args: &[&'a str]) -> Result<ListCmd<'a>, String> {
-    let mut name = None;
-    let mut url = None;
-    let mut clear_url = false;
-    let mut file = None;
-    let mut add = Vec::new();
-    let mut remove = Vec::new();
-    let mut merge_only = false;
-    let mut it = args.iter();
-    while let Some(&arg) = it.next() {
-        match arg {
-            "--name" => {
-                let n = it
-                    .next()
-                    .copied()
-                    .ok_or_else(|| "--name requires a list name".to_string())?;
-                if n.trim().is_empty() {
-                    return Err("custom list name cannot be empty".into());
-                }
-                name = Some(n);
-            }
-            "--url" => {
-                if clear_url {
-                    return Err("--url and --clear-url cannot be used together".into());
-                }
-                let u = it
-                    .next()
-                    .copied()
-                    .ok_or_else(|| "--url requires an https:// URL".to_string())?;
-                validate_remote_list_url(u)?;
-                url = Some(u);
-            }
-            "--clear-url" => {
-                if url.is_some() {
-                    return Err("--url and --clear-url cannot be used together".into());
-                }
-                clear_url = true;
-            }
-            "--file" => {
-                let f = it
-                    .next()
-                    .copied()
-                    .ok_or_else(|| "--file requires a file path (or - for stdin)".to_string())?;
-                file = Some(f);
-            }
-            "--add" => {
-                let d = it
-                    .next()
-                    .copied()
-                    .ok_or_else(|| "--add requires a domain".to_string())?;
-                add.push(d);
-            }
-            "--remove" => {
-                let d = it
-                    .next()
-                    .copied()
-                    .ok_or_else(|| "--remove requires a domain".to_string())?;
-                remove.push(d);
-            }
-            "--merge" => {
-                merge_only = true;
-            }
-            other => {
-                return Err(format!("unknown argument for `list edit`: {other}"));
-            }
+fn rules(rules: &[&str]) -> Result<Vec<String>, String> {
+    rules.iter().map(|rule| website_rule(rule)).collect()
+}
+
+/// Adds the websites that a list doesn't have yet.
+fn add(list: &mut CustomList, websites: Vec<String>) {
+    let mut known: HashSet<String> = list.websites.iter().cloned().collect();
+    let new = websites
+        .into_iter()
+        .filter(|site| known.insert(site.clone()));
+    list.websites.extend(new);
+}
+
+fn skipped_note(skipped: usize) -> String {
+    match skipped {
+        0 => String::new(),
+        n => format!("{n} lines skipped"),
+    }
+}
+
+impl Cli<'_> {
+    pub(crate) fn list(&mut self, rest: &[&str]) -> Done {
+        match rest {
+            [] | ["ls"] => self.lists(),
+            ["create", rest @ ..] => self.create_list(rest),
+            ["edit", rest @ ..] => self.edit_list(rest),
+            ["delete", key] => self.delete_list(key),
+            ["refresh", rest @ ..] => self.refresh_list(rest),
+            _ => Err(wrong_arguments("list").into()),
         }
     }
-    if name.is_none()
-        && url.is_none()
-        && !clear_url
-        && file.is_none()
-        && add.is_empty()
-        && remove.is_empty()
-    {
-        return Err(
-            "specify at least one change: --name, --url, --clear-url, --file, --add, or --remove"
-                .into(),
+
+    fn custom_list(&self, key: &str) -> Result<CustomList, CliExit> {
+        let lists = self.client.status()?.custom_lists;
+        let id = key.strip_prefix("list:").unwrap_or(key);
+        Ok(find(&lists, "custom list", id, key, |l| (&l.id, &l.name))?.clone())
+    }
+
+    /// The websites in a file, and how many of its lines aren't any.
+    fn read_list(&mut self, path: &str) -> Result<(Vec<String>, usize), CliExit> {
+        let text = if path == "-" {
+            read_bounded(&mut *self.input, MAX_REMOTE_LIST_BYTES)?
+        } else {
+            let file = std::fs::File::open(path);
+            let file = file.map_err(|e| format!("cannot open {path}: {e}"))?;
+            read_bounded(file, MAX_REMOTE_LIST_BYTES)?
+        };
+        Ok(parse_domain_list(&String::from_utf8_lossy(&text)))
+    }
+
+    fn create_list(&mut self, rest: &[&str]) -> Done {
+        let args = Args::new("list", rest, &[URL, FILE])?;
+        let Some((name, domains)) = args.rest.split_first() else {
+            return Err(wrong_arguments("list").into());
+        };
+        let url = url(&args)?;
+        let mut list = CustomList {
+            id: String::new(),
+            name: list_name(name)?,
+            websites: vec![],
+            source_url: url.map(Into::into),
+            last_refreshed: None,
+        };
+        let mut skipped = 0;
+        if let Some(path) = args.value("--file") {
+            let (websites, not_websites) = self.read_list(path)?;
+            skipped += not_websites;
+            add(&mut list, websites);
+        }
+        if let Some(url) = url {
+            let fetched = fetch_remote_domain_list(url)?;
+            skipped += fetched.skipped;
+            add(&mut list, fetched.domains);
+            list.last_refreshed = Some(now());
+        }
+        add(&mut list, rules(domains)?);
+        let count = websites(list.websites.len());
+        let id = self.client.create_custom_list(list)?;
+        let mut note = skipped_note(skipped);
+        if !note.is_empty() {
+            note = format!(" ({note})");
+        }
+        say!(
+            self,
+            "Created custom list “{name}” [{id}] with {count}{note}. Use it in a new block with: \
+             deepworkctl add <name> list:{id}"
+        )
+    }
+
+    fn edit_list(&mut self, rest: &[&str]) -> Done {
+        let flags = [
+            URL,
+            FILE,
+            MERGE,
+            ("--name", "a list name"),
+            ("--clear-url", ""),
+            ("--add", "a domain"),
+            ("--remove", "a domain"),
+        ];
+        let args = Args::new("list", rest, &flags)?;
+        let [key] = args.exactly()?;
+        let (url, clear_url) = (url(&args)?, args.has("--clear-url"));
+        if url.is_some() && clear_url {
+            Err("--url and --clear-url cannot be used together")?;
+        }
+        if flags
+            .iter()
+            .all(|flag| flag.0 == "--merge" || !args.has(flag.0))
+        {
+            Err(
+                "specify at least one change: --name, --url, --clear-url, --file, --add, or --remove",
+            )?;
+        }
+        let name = args.value("--name").map(list_name).transpose()?;
+        let mut list = self.custom_list(key)?;
+        if let Some(name) = name {
+            list.name = name;
+        }
+        if clear_url {
+            (list.source_url, list.last_refreshed) = (None, None);
+        } else if let Some(url) = url {
+            list.source_url = Some(url.to_string());
+        }
+        if let Some(path) = args.value("--file") {
+            list.websites = self.read_list(path)?.0;
+        }
+        add(&mut list, rules(&args.values("--add"))?);
+        let removed = rules(&args.values("--remove"))?;
+        list.websites.retain(|site| !removed.contains(site));
+
+        let (name, id, count) = (&list.name, &list.id, websites(list.websites.len()));
+        let done = format!("Updated custom list “{name}” [{id}] ({count})");
+        let retry = format!("edit {} ...", shell_quote(key));
+        self.update_list(list, args.has("--merge"), &retry)?;
+        self.say(done)
+    }
+
+    fn delete_list(&mut self, key: &str) -> Done {
+        let CustomList { id, name, .. } = self.custom_list(key)?;
+        let retry = format!("delete {}", shell_quote(key));
+        let result = self.client.delete_custom_list(&id);
+        result.map_err(|error| self.list_refused(error, &id, &retry))?;
+        say!(self, "Deleted custom list “{name}” [{id}]")
+    }
+
+    fn refresh_list(&mut self, rest: &[&str]) -> Done {
+        let args = Args::new("list", rest, &[URL, MERGE])?;
+        let [key] = args.exactly()?;
+        let given = url(&args)?;
+        let list = self.custom_list(key)?;
+        let (id, name) = (&list.id, &list.name);
+        let Some(url) = given.or(list.source_url.as_deref()) else {
+            return Err(
+                format!("custom list “{name}” has no source URL (pass --url <https-url>)").into(),
+            );
+        };
+        let RemoteListFetch {
+            domains, skipped, ..
+        } = fetch_remote_domain_list(url)?;
+        let mut done = format!(
+            "Refreshed “{name}” [{id}] from {url}: {}",
+            websites(domains.len())
         );
-    }
-    Ok(ListCmd::Edit {
-        key,
-        name,
-        url,
-        clear_url,
-        file,
-        add,
-        remove,
-        merge_only,
-    })
-}
-
-fn parse_list_refresh<'a>(key: &'a str, args: &[&'a str]) -> Result<ListCmd<'a>, String> {
-    let mut url = None;
-    let mut merge_only = false;
-    let mut it = args.iter();
-    while let Some(&arg) = it.next() {
-        match arg {
-            "--url" => {
-                let u = it
-                    .next()
-                    .copied()
-                    .ok_or_else(|| "--url requires an https:// URL".to_string())?;
-                validate_remote_list_url(u)?;
-                url = Some(u);
-            }
-            "--merge" => {
-                merge_only = true;
-            }
-            other => {
-                return Err(format!("unknown argument for `list refresh`: {other}"));
-            }
+        if skipped > 0 {
+            done += &format!(", {}", skipped_note(skipped));
         }
-    }
-    Ok(ListCmd::Refresh {
-        key,
-        url,
-        merge_only,
-    })
-}
-
-pub(crate) fn find_custom_list<'a>(
-    lists: &'a [CustomList],
-    key: &str,
-) -> Result<&'a CustomList, String> {
-    let normalized_key = key.strip_prefix("list:").unwrap_or(key);
-    find_by_id_or_name(
-        lists,
-        normalized_key,
-        key,
-        LookupLabels {
-            singular: "custom list",
-            plural: "custom lists",
-            id_kind: "list",
-        },
-        |l| l.id.as_str(),
-        |l| l.name.as_str(),
-    )
-}
-
-fn read_domains_from_file(path: &str) -> Result<(Vec<String>, usize), String> {
-    let bytes = if path == "-" {
-        read_bounded(std::io::stdin().lock(), MAX_REMOTE_LIST_BYTES)?
-    } else {
-        let f = std::fs::File::open(path).map_err(|e| format!("cannot open {path}: {e}"))?;
-        read_bounded(f, MAX_REMOTE_LIST_BYTES)?
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    Ok(parse_domain_list(&text))
-}
-
-pub(crate) fn cmd_list(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
-    match parse_list_cmd(rest).map_err(CliExit::fail)? {
-        ListCmd::Show => crate::commands::cmd_lists(client),
-        ListCmd::Create {
-            name,
-            url,
-            file,
-            domains,
-        } => cmd_list_create(client, name, url, file, &domains),
-        ListCmd::Edit {
-            key,
-            name,
-            url,
-            clear_url,
-            file,
-            add,
-            remove,
-            merge_only,
-        } => cmd_list_edit(
-            client, key, name, url, clear_url, file, &add, &remove, merge_only,
-        ),
-        ListCmd::Delete { key } => cmd_list_delete(client, key),
-        ListCmd::Refresh {
-            key,
-            url,
-            merge_only,
-        } => cmd_list_refresh(client, key, url, merge_only),
-    }
-}
-
-fn cmd_list_create(
-    client: &Client,
-    name: &str,
-    url: Option<&str>,
-    file: Option<&str>,
-    domains: &[&str],
-) -> Result<(), CliExit> {
-    let mut websites = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut last_refreshed = None;
-    let mut skipped_total = 0usize;
-
-    if let Some(path) = file {
-        let (parsed, skipped) = read_domains_from_file(path).map_err(CliExit::fail)?;
-        skipped_total += skipped;
-        for d in parsed {
-            if seen.insert(d.clone()) {
-                websites.push(d);
-            }
+        let merge = args.has("--merge");
+        if merge {
+            done += " (merged)";
         }
+        let list = CustomList {
+            websites: domains,
+            source_url: Some(url.to_string()),
+            last_refreshed: Some(now()),
+            ..list.clone()
+        };
+        let retry = format!("refresh {}", shell_quote(key));
+        self.update_list(list, merge, &retry)?;
+        self.say(done)
     }
 
-    if let Some(u) = url {
-        let fetched = fetch_remote_domain_list(u).map_err(CliExit::fail)?;
-        skipped_total += fetched.skipped;
-        for d in fetched.domains {
-            if seen.insert(d.clone()) {
-                websites.push(d);
-            }
+    fn update_list(&mut self, list: CustomList, merge: bool, retry: &str) -> Done {
+        let id = list.id.clone();
+        let Err(error) = self.client.update_custom_list(&id, list, merge) else {
+            return Ok(());
+        };
+        let waits = matches!(error.code(), Some(ErrorCode::Cooldown | ErrorCode::Locked));
+        let mut exit = self.list_refused(error, &id, retry);
+        if waits
+            && !merge
+            && let Some(message) = &mut exit.message
+        {
+            *message +=
+                "\nTip: re-run with --merge to add new websites without removing existing ones.";
         }
-        last_refreshed = Some(now());
+        Err(exit)
     }
 
-    for raw in domains {
-        let norm = normalize_website_rule(raw).map_err(|e| CliExit::fail(format!("{raw}: {e}")))?;
-        if seen.insert(norm.clone()) {
-            websites.push(norm);
-        }
-    }
-
-    let count = websites.len();
-    let list = CustomList {
-        id: String::new(),
-        name: name.to_string(),
-        websites,
-        source_url: url.map(str::to_string),
-        last_refreshed,
-    };
-    let id = client.create_custom_list(list).map_err(CliExit::fail)?;
-    let skip_note = if skipped_total > 0 {
-        format!(" ({skipped_total} lines skipped)")
-    } else {
-        String::new()
-    };
-    println!(
-        "Created custom list “{name}” [{id}] with {}{skip_note}. Use it in a new block with: deepworkctl add <name> list:{id}",
-        websites_label(count)
-    );
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn cmd_list_edit(
-    client: &Client,
-    key: &str,
-    name: Option<&str>,
-    url: Option<&str>,
-    clear_url: bool,
-    file: Option<&str>,
-    add: &[&str],
-    remove: &[&str],
-    merge_only: bool,
-) -> Result<(), CliExit> {
-    let status = client.status().map_err(CliExit::fail)?;
-    let existing = find_custom_list(&status.custom_lists, key).map_err(CliExit::fail)?;
-    let mut updated = existing.clone();
-
-    if let Some(n) = name {
-        updated.name = n.to_string();
-    }
-    if clear_url {
-        updated.source_url = None;
-        updated.last_refreshed = None;
-    } else if let Some(u) = url {
-        updated.source_url = Some(u.to_string());
-    }
-    if let Some(path) = file {
-        let (parsed, _) = read_domains_from_file(path).map_err(CliExit::fail)?;
-        updated.websites = parsed;
-    }
-    if !add.is_empty() {
-        let mut seen: BTreeSet<String> = updated.websites.iter().cloned().collect();
-        for raw in add {
-            let norm =
-                normalize_website_rule(raw).map_err(|e| CliExit::fail(format!("{raw}: {e}")))?;
-            if seen.insert(norm.clone()) {
-                updated.websites.push(norm);
-            }
-        }
-    }
-    if !remove.is_empty() {
-        let mut to_remove = BTreeSet::new();
-        for raw in remove {
-            let norm =
-                normalize_website_rule(raw).map_err(|e| CliExit::fail(format!("{raw}: {e}")))?;
-            to_remove.insert(norm);
-        }
-        updated.websites.retain(|w| !to_remove.contains(w));
-    }
-
-    let id = existing.id.clone();
-    let display_name = updated.name.clone();
-    let count = updated.websites.len();
-    let retry_cmd = format!("deepworkctl list edit {} ...", shell_quote(key));
-    client
-        .update_custom_list(&id, updated, merge_only)
-        .map_err(|err| map_list_update_error(client, &id, &retry_cmd, merge_only, err))?;
-    println!(
-        "Updated custom list “{display_name}” [{id}] ({})",
-        websites_label(count)
-    );
-    Ok(())
-}
-
-fn cmd_list_delete(client: &Client, key: &str) -> Result<(), CliExit> {
-    let status = client.status().map_err(CliExit::fail)?;
-    let existing = find_custom_list(&status.custom_lists, key).map_err(CliExit::fail)?;
-    match client.delete_custom_list(&existing.id) {
-        Ok(()) => {
-            println!("Deleted custom list “{}” [{}]", existing.name, existing.id);
-            Ok(())
-        }
-        Err(ClientError::Refused {
-            code: Some(ErrorCode::Cooldown),
-            message,
-        }) => {
-            let retry_cmd = format!("deepworkctl list delete {}", shell_quote(key));
-            report_list_cooldown(client, &existing.id, &retry_cmd, &message, false);
-            Err(CliExit::silent(1))
-        }
-        Err(e) => Err(CliExit::fail(e)),
-    }
-}
-
-fn cmd_list_refresh(
-    client: &Client,
-    key: &str,
-    url_override: Option<&str>,
-    merge_only: bool,
-) -> Result<(), CliExit> {
-    let status = client.status().map_err(CliExit::fail)?;
-    let existing = find_custom_list(&status.custom_lists, key).map_err(CliExit::fail)?;
-    let url = url_override
-        .or(existing.source_url.as_deref())
-        .ok_or_else(|| {
-            CliExit::fail(format!(
-                "custom list “{}” has no source URL (pass --url <https-url>)",
-                existing.name
-            ))
-        })?;
-    let fetched = fetch_remote_domain_list(url).map_err(CliExit::fail)?;
-    let fetched_count = fetched.domains.len();
-    let skipped = fetched.skipped;
-    let updated = CustomList {
-        id: existing.id.clone(),
-        name: existing.name.clone(),
-        websites: fetched.domains,
-        source_url: Some(url.to_string()),
-        last_refreshed: Some(now()),
-    };
-    submit_list_refresh(
-        client,
-        key,
-        existing,
-        updated,
-        url,
-        fetched_count,
-        skipped,
-        merge_only,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn submit_list_refresh(
-    client: &Client,
-    key: &str,
-    existing: &CustomList,
-    updated: CustomList,
-    url: &str,
-    fetched_count: usize,
-    skipped: usize,
-    merge_only: bool,
-) -> Result<(), CliExit> {
-    let retry_cmd = format!("deepworkctl list refresh {}", shell_quote(key));
-    client
-        .update_custom_list(&existing.id, updated, merge_only)
-        .map_err(|err| map_list_update_error(client, &existing.id, &retry_cmd, merge_only, err))?;
-    let skip_note = if skipped > 0 {
-        format!(", {skipped} lines skipped")
-    } else {
-        String::new()
-    };
-    let mode_note = if merge_only { " (merged)" } else { "" };
-    println!(
-        "Refreshed “{}” [{}] from {url}: {}{skip_note}{mode_note}",
-        existing.name,
-        existing.id,
-        websites_label(fetched_count)
-    );
-    Ok(())
-}
-
-fn map_list_update_error(
-    client: &Client,
-    list_id: &str,
-    retry_cmd: &str,
-    merge_only: bool,
-    err: ClientError,
-) -> CliExit {
-    match err {
-        ClientError::Refused {
-            code: Some(ErrorCode::Cooldown),
-            message,
-        } => {
-            report_list_cooldown(client, list_id, retry_cmd, &message, !merge_only);
-            CliExit::silent(1)
-        }
-        ClientError::Refused {
-            code: Some(ErrorCode::Locked),
-            message,
-        } if !merge_only => CliExit::fail(format!(
-            "{message}\nTip: re-run with --merge to add new websites without removing existing ones."
-        )),
-        e => CliExit::fail(e),
-    }
-}
-
-pub(crate) fn format_list_cooldown_lines(
-    blocks: &[BlockStatus],
-    list_id: &str,
-    retry_cmd: &str,
-    message: &str,
-    merge_tip: bool,
-    current_time: f64,
-) -> Vec<String> {
-    let mut lines = vec![format!("deepworkctl: {message}")];
-    let ready_at = blocks
-        .iter()
-        .filter(|b| {
-            b.config.lists.iter().any(|l| l == list_id)
-                && b.exit_cooldown_until > 0.0
-                && b.exit_cooldown_action
-                    .is_none_or(|a| a == ExitCooldownAction::Update)
+    /// How a command ends that the service refused because of blocks with this list.
+    fn list_refused(
+        &self,
+        error: deepwork_core::client::ClientError,
+        id: &str,
+        retry: &str,
+    ) -> CliExit {
+        self.refused(error, &format!("deepworkctl list {retry}"), |b| {
+            let action = b.exit_cooldown_action;
+            b.config.lists.iter().any(|list| list == id)
+                && action.is_none_or(|action| action == ExitCooldownAction::Update)
         })
-        .map(|b| b.exit_cooldown_until)
-        .fold(0.0_f64, f64::max);
-    if ready_at > 0.0 {
-        let remaining = (ready_at - current_time).max(0.0);
-        lines.push(format!(
-            "Exit ready at {} ({} remaining). Run `{retry_cmd}` again then to confirm.",
-            format_time(ready_at),
-            format_duration(remaining)
-        ));
-    }
-    if merge_tip {
-        lines.push(
-            "Tip: re-run with --merge to add new websites without removing existing ones."
-                .to_string(),
-        );
-    }
-    lines
-}
-
-fn report_list_cooldown(
-    client: &Client,
-    list_id: &str,
-    retry_cmd: &str,
-    message: &str,
-    merge_tip: bool,
-) {
-    let blocks = client.status().map(|s| s.blocks).unwrap_or_default();
-    for line in format_list_cooldown_lines(&blocks, list_id, retry_cmd, message, merge_tip, now()) {
-        eprintln!("{line}");
     }
 }

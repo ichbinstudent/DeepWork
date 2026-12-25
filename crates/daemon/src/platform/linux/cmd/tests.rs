@@ -12,7 +12,7 @@ fn captures_stdout_and_stderr_on_success() {
         true,
         Duration::from_secs(2),
     )
-    .expect("command should succeed");
+    .unwrap();
     assert!(out.status.success());
     assert_eq!(out.stdout, b"hello out");
     assert_eq!(out.stderr, b"hello err");
@@ -29,7 +29,7 @@ fn writes_stdin_and_reads_stdout() {
         true,
         Duration::from_secs(2),
     )
-    .expect("cat should succeed");
+    .unwrap();
     assert!(out.status.success());
     assert_eq!(out.stdout, payload.as_bytes());
 }
@@ -54,7 +54,7 @@ fn drains_large_stdout_and_stderr_concurrently_without_deadlock() {
         true,
         Duration::from_secs(5),
     )
-    .expect("large output should drain without deadlocking");
+    .unwrap();
     assert!(out.status.success());
     assert_eq!(out.stdout.len(), 260 * 1024);
     assert_eq!(out.stderr.len(), 260 * 1024);
@@ -72,7 +72,7 @@ fn stdin_broken_pipe_preserves_child_stderr() {
         true,
         Duration::from_secs(2),
     )
-    .expect("command should return Output even on broken stdin pipe");
+    .unwrap();
     assert!(!out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stderr), "syntax error");
 }
@@ -96,14 +96,11 @@ fn kills_and_reaps_timed_out_child_without_zombie() {
         Duration::from_millis(150),
     )
     .err()
-    .expect("sleeping child should time out");
+    .unwrap();
     let elapsed = start.elapsed();
 
     assert!(err.contains("timed out"), "unexpected error: {err}");
-    assert!(
-        elapsed < Duration::from_secs(1),
-        "timeout took too long: {elapsed:?}"
-    );
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
 
     if let Ok(pid_str) = std::fs::read_to_string(&pid_file)
         && let Ok(pid) = pid_str.trim().parse::<libc::pid_t>()
@@ -112,11 +109,7 @@ fn kills_and_reaps_timed_out_child_without_zombie() {
         let rc = unsafe { libc::kill(pid, 0) };
         let errno = std::io::Error::last_os_error().raw_os_error();
         assert_eq!(rc, -1, "child pid {pid} should be terminated and reaped");
-        assert_eq!(
-            errno,
-            Some(libc::ESRCH),
-            "expected ESRCH for reaped child pid {pid}, got errno {errno:?}"
-        );
+        assert_eq!(errno, Some(libc::ESRCH), "{pid} {errno:?}");
     }
     let _ = std::fs::remove_file(&pid_file);
 }
@@ -131,7 +124,7 @@ fn empty_stdin_closes_pipe_immediately() {
         true,
         Duration::from_secs(2),
     )
-    .expect("cat with empty stdin should exit immediately");
+    .unwrap();
     assert!(out.status.success());
     assert!(out.stdout.is_empty());
     assert!(out.stderr.is_empty());
@@ -150,7 +143,7 @@ fn disabled_stdout_and_stderr_capture_discards_output() {
         false,
         Duration::from_secs(2),
     )
-    .expect("command with disabled capture should succeed");
+    .unwrap();
     assert!(out.status.success());
     assert!(out.stdout.is_empty());
     assert!(out.stderr.is_empty());
@@ -164,8 +157,7 @@ fn dropping_child_guard_early_kills_and_reaps_child() {
         Instant::now().elapsed().as_nanos()
     ));
     let script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
-    let guard = ChildGuard::spawn("/bin/sh", &["-c", &script], None, true, true)
-        .expect("guard should spawn sleeping child");
+    let guard = ChildGuard::spawn("/bin/sh", &["-c", &script], None, true, true).unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(2);
     let pid = loop {
@@ -174,10 +166,7 @@ fn dropping_child_guard_early_kills_and_reaps_child() {
         {
             break pid;
         }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for child to write pid file"
-        );
+        assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(5));
     };
 
@@ -188,9 +177,5 @@ fn dropping_child_guard_early_kills_and_reaps_child() {
     let _ = std::fs::remove_file(&pid_file);
 
     assert_eq!(rc, -1, "child pid {pid} should be terminated and reaped");
-    assert_eq!(
-        errno,
-        Some(libc::ESRCH),
-        "expected ESRCH for reaped child pid {pid}, got errno {errno:?}"
-    );
+    assert_eq!(errno, Some(libc::ESRCH), "{pid} {errno:?}");
 }

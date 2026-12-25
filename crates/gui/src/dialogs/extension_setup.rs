@@ -11,7 +11,7 @@ use deepwork_core::native_host::{
 use deepwork_core::protocol::ExtensionStatus;
 use gtk::{gio, glib};
 
-use super::{dialog_shell, vbox};
+use super::{dialog_box, dialog_shell};
 use crate::util::{
     FormError, action_button_row, decorative_image, glib_escape, present_dialog_with_focus,
     text_button_labeled,
@@ -61,7 +61,7 @@ fn format_registered_browsers(browsers: &[NativeHostBrowser]) -> String {
 
 /// Present the guided browser extension setup and pairing dialog.
 pub fn extension_setup(ctx: &Rc<Ctx>) {
-    let content = vbox(18);
+    let content = dialog_box(18);
 
     // Live connection status banner/row.
     let status_group = adw::PreferencesGroup::builder()

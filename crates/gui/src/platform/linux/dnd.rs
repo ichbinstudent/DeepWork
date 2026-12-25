@@ -100,8 +100,7 @@ impl SystemDnd {
             this.probe_candidates(candidates, 0);
         }
 
-        let shutdown_ref = this.clone();
-        app.connect_shutdown(move |_| shutdown_ref.shutdown());
+        app.connect_shutdown(with!([shutdown_ref = this], move |_| shutdown_ref.shutdown()));
 
         this
     }
@@ -158,9 +157,7 @@ impl SystemDnd {
             DndBackendKind::KdePlasma => {
                 let weak = Rc::downgrade(self);
                 gio::bus_get(gio::BusType::Session, gio::Cancellable::NONE, move |res| {
-                    let Some(this) = weak.upgrade() else {
-                        return;
-                    };
+                    let Some(this) = weak.upgrade() else { return };
                     let Ok(conn) = res else {
                         this.probe_candidates(candidates, index + 1);
                         return;
@@ -179,9 +176,7 @@ impl SystemDnd {
                         DBUS_TIMEOUT_MS,
                         gio::Cancellable::NONE,
                         move |reply| {
-                            let Some(this) = weak2.upgrade() else {
-                                return;
-                            };
+                            let Some(this) = weak2.upgrade() else { return };
                             if reply.ok().and_then(|v| unwrap_dbus_bool(&v)).is_some() {
                                 this.activate_backend(ActiveBackend::KdePlasma(conn_clone));
                             } else {
@@ -194,9 +189,7 @@ impl SystemDnd {
             DndBackendKind::Xfce => {
                 let weak = Rc::downgrade(self);
                 gio::bus_get(gio::BusType::Session, gio::Cancellable::NONE, move |res| {
-                    let Some(this) = weak.upgrade() else {
-                        return;
-                    };
+                    let Some(this) = weak.upgrade() else { return };
                     let Ok(conn) = res else {
                         this.probe_candidates(candidates, index + 1);
                         return;
@@ -215,9 +208,7 @@ impl SystemDnd {
                         DBUS_TIMEOUT_MS,
                         gio::Cancellable::NONE,
                         move |reply| {
-                            let Some(this) = weak2.upgrade() else {
-                                return;
-                            };
+                            let Some(this) = weak2.upgrade() else { return };
                             let has_owner = reply
                                 .ok()
                                 .and_then(|v| v.get::<(bool,)>())
@@ -333,9 +324,7 @@ impl SystemDnd {
                     DBUS_TIMEOUT_MS,
                     gio::Cancellable::NONE,
                     move |reply| {
-                        let Some(this) = weak.upgrade() else {
-                            return;
-                        };
+                        let Some(this) = weak.upgrade() else { return };
                         let prior_dnd = match reply.ok().and_then(|v| unwrap_dbus_bool(&v)) {
                             Some(v) => v,
                             None => {
@@ -370,9 +359,7 @@ impl SystemDnd {
                     DBUS_TIMEOUT_MS,
                     gio::Cancellable::NONE,
                     move |reply| {
-                        let Some(this) = weak.upgrade() else {
-                            return;
-                        };
+                        let Some(this) = weak.upgrade() else { return };
                         // In xfconf, an unset `/do-not-disturb` property defaults to false.
                         let prior_dnd = match reply {
                             Ok(v) => unwrap_dbus_bool(&v).unwrap_or(false),
@@ -396,9 +383,7 @@ impl SystemDnd {
                             DBUS_TIMEOUT_MS,
                             gio::Cancellable::NONE,
                             move |set_reply| {
-                                let Some(this) = weak2.upgrade() else {
-                                    return;
-                                };
+                                let Some(this) = weak2.upgrade() else { return };
                                 match set_reply {
                                     Ok(_) => this.finish_acquire(Ok(false)),
                                     Err(e) => this.finish_acquire(Err(format!(
@@ -428,9 +413,7 @@ impl SystemDnd {
             DBUS_TIMEOUT_MS,
             gio::Cancellable::NONE,
             move |reply| {
-                let Some(this) = weak.upgrade() else {
-                    return;
-                };
+                let Some(this) = weak.upgrade() else { return };
                 if reply.is_ok() {
                     this.kde_inhibit_cookie.set(None);
                     this.finish_acquire(Ok(false));
@@ -451,9 +434,7 @@ impl SystemDnd {
                     DBUS_TIMEOUT_MS,
                     gio::Cancellable::NONE,
                     move |inhibit_reply| {
-                        let Some(this) = weak2.upgrade() else {
-                            return;
-                        };
+                        let Some(this) = weak2.upgrade() else { return };
                         match inhibit_reply.ok().and_then(|v| v.get::<(u32,)>()) {
                             Some((cookie,)) => {
                                 this.kde_inhibit_cookie.set(Some(cookie));
@@ -501,9 +482,7 @@ impl SystemDnd {
                         DBUS_TIMEOUT_MS,
                         gio::Cancellable::NONE,
                         move |reply| {
-                            let Some(this) = weak.upgrade() else {
-                                return;
-                            };
+                            let Some(this) = weak.upgrade() else { return };
                             match reply {
                                 Ok(_) => this.finish_restore(Ok(())),
                                 Err(e) => this.finish_restore(Err(format!(
@@ -526,9 +505,7 @@ impl SystemDnd {
                         DBUS_TIMEOUT_MS,
                         gio::Cancellable::NONE,
                         move |reply| {
-                            let Some(this) = weak.upgrade() else {
-                                return;
-                            };
+                            let Some(this) = weak.upgrade() else { return };
                             match reply {
                                 Ok(_) => this.finish_restore(Ok(())),
                                 Err(e) => this.finish_restore(Err(format!(
@@ -555,9 +532,7 @@ impl SystemDnd {
                     DBUS_TIMEOUT_MS,
                     gio::Cancellable::NONE,
                     move |reply| {
-                        let Some(this) = weak.upgrade() else {
-                            return;
-                        };
+                        let Some(this) = weak.upgrade() else { return };
                         match reply {
                             Ok(_) => this.finish_restore(Ok(())),
                             Err(e) => this.finish_restore(Err(format!(

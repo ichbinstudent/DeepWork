@@ -189,8 +189,7 @@ impl Tray {
         tray.render_icons();
         tray.add();
 
-        let t = tray.clone();
-        app.connect_shutdown(move |_| t.remove());
+        app.connect_shutdown(with!([tray], move |_| tray.remove()));
         Ok(tray)
     }
 
@@ -330,8 +329,7 @@ impl Tray {
 
     fn act(self: &Rc<Self>, action: Action) {
         // Leave the window procedure first.
-        let t = self.clone();
-        glib::idle_add_local_once(move || (t.on_action)(action));
+        glib::idle_add_local_once(with!([t = self], move || (t.on_action)(action)));
     }
 
     fn show_menu(self: &Rc<Self>) {
@@ -339,9 +337,7 @@ impl Tray {
         let mut actions = vec![];
         // SAFETY: menus we create and destroy here; our own window.
         let chosen = unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
+            let Ok(menu) = CreatePopupMenu() else { return };
             append(menu, &items, &mut actions);
             let mut at = POINT { x: 0, y: 0 };
             let _ = GetCursorPos(&mut at);
@@ -564,51 +560,4 @@ fn hicon(pb: &gtk::gdk_pixbuf::Pixbuf) -> Option<HICON> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn info_flags_bypass_quiet_time_for_urgent_alerts() {
-        assert_eq!(
-            info_flags(NotificationUrgency::Info),
-            NIIF_INFO | NIIF_RESPECT_QUIET_TIME
-        );
-        assert_eq!(info_flags(NotificationUrgency::Warning), NIIF_WARNING);
-        assert_eq!(
-            info_flags(NotificationUrgency::Warning) & NIIF_RESPECT_QUIET_TIME,
-            NOTIFY_ICON_INFOTIP_FLAGS(0)
-        );
-        assert_eq!(info_flags(NotificationUrgency::Error), NIIF_ERROR);
-        assert_eq!(
-            info_flags(NotificationUrgency::Error) & NIIF_RESPECT_QUIET_TIME,
-            NOTIFY_ICON_INFOTIP_FLAGS(0)
-        );
-    }
-
-    #[test]
-    fn balloon_click_routes_to_stored_target_page_and_clears_state() {
-        let target = Cell::new(Some("freeze"));
-        assert_eq!(
-            resolve_balloon_event(NIN_BALLOONUSERCLICK, &target),
-            Some(Action::Open(Some("freeze")))
-        );
-        assert_eq!(target.get(), None);
-
-        // Subsequent click without an active target falls back to Action::Open(None).
-        assert_eq!(
-            resolve_balloon_event(NIN_BALLOONUSERCLICK, &target),
-            Some(Action::Open(None))
-        );
-    }
-
-    #[test]
-    fn balloon_hide_and_timeout_clear_stored_target_page() {
-        let target = Cell::new(Some("focus"));
-        assert_eq!(resolve_balloon_event(NIN_BALLOONHIDE, &target), None);
-        assert_eq!(target.get(), None);
-
-        target.set(Some("freeze"));
-        assert_eq!(resolve_balloon_event(NIN_BALLOONTIMEOUT, &target), None);
-        assert_eq!(target.get(), None);
-    }
-}
+mod tests;

@@ -3,6 +3,7 @@
 //! addresses is refused for a while ([`wfp`](super::wfp)), and browsers go
 //! back to HTTPS over TCP.
 
+use deepwork_core::Held;
 use std::net::IpAddr;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -17,7 +18,7 @@ const REFUSED: Duration = Duration::from_secs(45);
 static HELD: Mutex<Option<(Filters, Instant)>> = Mutex::new(None);
 
 fn held() -> MutexGuard<'static, Option<(Filters, Instant)>> {
-    HELD.lock().unwrap_or_else(|e| e.into_inner())
+    HELD.lock().held()
 }
 
 /// End open HTTP/3 connections to these addresses by refusing them for a

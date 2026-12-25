@@ -138,7 +138,14 @@ pub enum UnlockScope {
 }
 
 impl UnlockScope {
-    /// How long an unlock for this scope lasts (in seconds) before re-locking.
+    const fn pick(self, session: &'static str, settings: &'static str) -> &'static str {
+        match self {
+            UnlockScope::Session => session,
+            UnlockScope::Settings => settings,
+        }
+    }
+
+    /// How long an unlock lasts, in seconds.
     pub const fn grace_seconds(self) -> f64 {
         match self {
             UnlockScope::Session => SESSION_UNLOCK_GRACE,
@@ -146,68 +153,42 @@ impl UnlockScope {
         }
     }
 
-    /// Plain-language grace duration (e.g. `"5 minutes"` or `"15 minutes"`).
+    /// How long an unlock lasts, in words.
     pub const fn grace_label(self) -> &'static str {
-        match self {
-            UnlockScope::Session => "5 minutes",
-            UnlockScope::Settings => "15 minutes",
-        }
+        self.pick("5 minutes", "15 minutes")
     }
 
-    /// Plain-language scope label (`"Session"` or `"Settings"`).
     pub const fn label(self) -> &'static str {
-        match self {
-            UnlockScope::Session => "Session",
-            UnlockScope::Settings => "Settings",
-        }
+        self.pick("Session", "Settings")
     }
 
-    /// Plain-language dialog title (`"Unlock session"` or `"Unlock settings"`).
+    /// Title of the dialog for random text and passwords.
     pub const fn dialog_title(self) -> &'static str {
-        match self {
-            UnlockScope::Session => "Unlock session",
-            UnlockScope::Settings => "Unlock settings",
-        }
+        self.pick("Unlock session", "Unlock settings")
     }
 
-    /// Plain-language cooldown dialog title.
     pub const fn cooldown_dialog_title(self) -> &'static str {
-        match self {
-            UnlockScope::Session => "Session cooldown unlock",
-            UnlockScope::Settings => "Settings cooldown unlock",
-        }
+        self.pick("Session cooldown unlock", "Settings cooldown unlock")
     }
 
-    /// Primary submit button label (`"Unlock Session"` or `"Unlock Settings"`).
+    /// The button that unlocks.
     pub const fn action_label(self) -> &'static str {
-        match self {
-            UnlockScope::Session => "Unlock Session",
-            UnlockScope::Settings => "Unlock Settings",
-        }
+        self.pick("Unlock Session", "Unlock Settings")
     }
 
-    /// Cooldown confirmation button label.
+    /// The button that confirms a cooldown unlock.
     pub const fn confirm_action_label(self) -> &'static str {
-        match self {
-            UnlockScope::Session => "Confirm Session Unlock",
-            UnlockScope::Settings => "Confirm Settings Unlock",
-        }
+        self.pick("Confirm Session Unlock", "Confirm Settings Unlock")
     }
 
-    /// Plain-language target description for unlock prompts and status copy.
+    /// What gets unlocked, within a sentence.
     pub const fn target_phrase(self) -> &'static str {
-        match self {
-            UnlockScope::Session => "the running session",
-            UnlockScope::Settings => "settings",
-        }
+        self.pick("the running session", "settings")
     }
 
-    /// CLI scope argument accepted by `deepworkctl unlock <block> <scope>`.
+    /// What `deepworkctl unlock <block>` calls it.
     pub const fn cli_arg(self) -> &'static str {
-        match self {
-            UnlockScope::Session => "session",
-            UnlockScope::Settings => "settings",
-        }
+        self.pick("session", "settings")
     }
 }
 

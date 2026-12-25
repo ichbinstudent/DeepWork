@@ -93,18 +93,20 @@ function Uninstall([string[]]$extra) {
         if (-not $p.HasExited) { try { $p.Kill() } catch {} }
         Check $false "$name finished in time"
     }
-    # The uninstaller hands over to a copy of itself; give the helper a brief
+    # The uninstaller hands over to a copy of itself (_unins.tmp; _iu*.tmp in
+    # older versions of Inno Setup) and exits first. Give the helper a brief
     # moment to appear if it has not already, then wait for it to exit.
-    Wait-Until { [bool](Get-Process -Name '_iu*' -ErrorAction SilentlyContinue) } 1 | Out-Null
-    if (-not (Wait-Until { -not (Get-Process -Name '_iu*' -ErrorAction SilentlyContinue) } 60)) {
+    $helper = '_unins*', '_iu*'
+    Wait-Until { [bool](Get-Process -Name $helper -ErrorAction SilentlyContinue) } 1 | Out-Null
+    if (-not (Wait-Until { -not (Get-Process -Name $helper -ErrorAction SilentlyContinue) } 60)) {
         try { Save-Screen (Join-Path $logs "desktop-$name-iu.png") } catch { Write-Host "note: Save-Screen failed: $($_.Exception.Message)" }
-        $lingering = @(Get-Process -Name '_iu*' -ErrorAction SilentlyContinue)
+        $lingering = @(Get-Process -Name $helper -ErrorAction SilentlyContinue)
         foreach ($proc in $lingering) {
             Write-Host "lingering uninstaller process: $($proc.ProcessName) (PID $($proc.Id))"
         }
         if (Test-Path $log) { Get-Content $log -ErrorAction SilentlyContinue | Write-Host }
         $lingering | Stop-Process -Force -ErrorAction SilentlyContinue
-        Check $false "$name helper (_iu*) exited in time"
+        Check $false "$name helper exited in time"
     }
     $p.ExitCode
 }

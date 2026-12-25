@@ -1,6 +1,7 @@
 //! Lock type and protection-date controls for the block editor.
 
-use std::cell::Cell;
+use gdk::{Key, ModifierType};
+use glib::Propagation;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -10,11 +11,11 @@ use deepwork_core::model::{
     MIN_RANDOM_LENGTH,
 };
 use deepwork_core::protocol::Capabilities;
-use gtk::{gdk, glib};
+use gtk::{Align, gdk, glib};
 
 use super::{Editor, group};
 use crate::a11y;
-use crate::util::{FormError, decorative_icon, present_alert_dialog_with_focus, text_button};
+use crate::util::{FormError, ask, decorative_icon, hbox, text_button, vbox};
 
 /// Returns true when saving should prompt for Hardcore confirmation.
 pub(crate) fn needs_hardcore_confirm(lock: LockKind, original_lock: LockKind) -> bool {
@@ -22,39 +23,26 @@ pub(crate) fn needs_hardcore_confirm(lock: LockKind, original_lock: LockKind) ->
 }
 
 /// Hardcore takes administrator rights away, so make sure that's wanted before saving.
-pub(super) fn confirm_hardcore(ed: &Rc<Editor>, on_confirm: impl FnOnce() + 'static) {
-    let name = ed.draft.borrow().config.name.clone();
+pub(super) async fn confirm_hardcore(ed: &Editor) -> bool {
     let mut body = format!(
-        "While “{name}” runs, nobody on this computer gets administrator rights:\n\n\
+        "While “{}” runs, nobody on this computer gets administrator rights:\n\n\
          • sudo, su, pkexec and run0 are refused, and admin passwords stop working\n\
          • software can't be installed, updated or removed\n\
          • the clock can't be changed\n\
          • VPN apps, Tor and web proxies are blocked\n\n\
          There is no way to end it early, not even by restarting. If something needs \
-         administrator rights, it has to wait until the block is over."
+         administrator rights, it has to wait until the block is over.",
+        ed.draft.borrow().config.name
     );
     let groups = crate::util::root_equivalent_groups();
     if !groups.is_empty() {
-        body.push_str(&format!(
-            "\n\nYou're in the {} group, which can still get administrator rights. Leave it \
-             if you want no way around the block.",
+        body += &format!(
+            "\n\nYou're in the {} group, which can still get administrator rights. Leave it if you want no way around the block.",
             groups.join(" and ")
-        ));
+        );
     }
-    let d = adw::AlertDialog::new(Some("Use hardcore mode?"), Some(&body));
-    d.add_response("cancel", "Cancel");
-    d.add_response("hardcore", "Use Hardcore");
-    d.set_response_appearance("hardcore", adw::ResponseAppearance::Destructive);
-    d.set_default_response(Some("cancel"));
-    d.set_close_response("cancel");
-    let on_confirm = Cell::new(Some(on_confirm));
-    present_alert_dialog_with_focus(&d, &ed.ctx.window, &[], move |r| {
-        if r == "hardcore"
-            && let Some(confirm) = on_confirm.take()
-        {
-            confirm();
-        }
-    });
+    let answers = ["Cancel", "Use Hardcore"];
+    ask(&ed.ctx.window, "Use hardcore mode?", &body, answers, &[]).await
 }
 
 fn end_of_day(date: &glib::DateTime) -> f64 {
@@ -114,30 +102,20 @@ impl ProtectUntilPopover {
         let clear = text_button("Turn Off", &["flat"]);
         clear.set_sensitive(!locked);
         clear.set_hexpand(true);
-        clear.set_halign(gtk::Align::Start);
+        clear.set_halign(Align::Start);
         let apply = text_button("Apply", &["suggested-action"]);
-        apply.set_halign(gtk::Align::End);
-        let actions = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(6)
-            .build();
-        actions.append(&clear);
-        actions.append(&apply);
-        let pop_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(6)
-            .build();
-        pop_box.append(&cal);
-        pop_box.append(&cal_status);
-        pop_box.append(protect_error.widget());
-        pop_box.append(&actions);
+        apply.set_halign(Align::End);
+        let actions = hbox(6).build();
+        append!(actions; clear, apply);
+        let pop_box = vbox(6).build();
+        append!(pop_box; cal, cal_status, protect_error.widget(), actions);
         let pop = gtk::Popover::builder().child(&pop_box).build();
         pop.set_default_widget(Some(&apply));
         let date_btn = gtk::MenuButton::builder()
             .icon_name("dw-calendar-symbolic")
             .tooltip_text("Choose protect-until date")
             .popover(&pop)
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .build();
         a11y::set_label(&date_btn, "Choose protect-until date");
         date_btn.add_css_class("flat");
@@ -223,77 +201,50 @@ impl ProtectUntilPopover {
     }
 
     fn connect_signals(&self, clear: &gtk::Button) {
-        {
-            let protect_error = self.protect_error.clone();
-            self.pop.connect_closed(move |_| protect_error.clear());
-        }
-        {
-            let h = self.clone();
-            self.cal
-                .connect_day_selected(move |_| h.sync_calendar_status());
-        }
-        {
-            let h = self.clone();
-            self.cal
-                .connect_prev_month(move |_| h.sync_calendar_status());
-        }
-        {
-            let h = self.clone();
-            self.cal
-                .connect_next_month(move |_| h.sync_calendar_status());
-        }
-        {
-            let h = self.clone();
-            self.cal
-                .connect_prev_year(move |_| h.sync_calendar_status());
-        }
-        {
-            let h = self.clone();
-            self.cal
-                .connect_next_year(move |_| h.sync_calendar_status());
-        }
-        {
-            let h = self.clone();
-            self.apply.connect_clicked(move |_| h.commit());
-        }
+        self.pop
+            .connect_closed(with!([protect_error = self.protect_error], move |_| {
+                protect_error.clear()
+            }));
+        self.cal
+            .connect_day_selected(with!([h = self], move |_| h.sync_calendar_status()));
+        self.cal
+            .connect_prev_month(with!([h = self], move |_| h.sync_calendar_status()));
+        self.cal
+            .connect_next_month(with!([h = self], move |_| h.sync_calendar_status()));
+        self.cal
+            .connect_prev_year(with!([h = self], move |_| h.sync_calendar_status()));
+        self.cal
+            .connect_next_year(with!([h = self], move |_| h.sync_calendar_status()));
+        self.apply
+            .connect_clicked(with!([h = self], move |_| h.commit()));
         {
             let key_ctrl = gtk::EventControllerKey::new();
-            let h = self.clone();
-            key_ctrl.connect_key_pressed(move |_, key, _, mods| {
-                let blocked_mods = gdk::ModifierType::CONTROL_MASK
-                    | gdk::ModifierType::ALT_MASK
-                    | gdk::ModifierType::SUPER_MASK;
-                if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
-                    && !mods.intersects(blocked_mods)
-                {
+            key_ctrl.connect_key_pressed(with!([h = self], move |_, key, _, mods| {
+                let blocked_mods =
+                    ModifierType::CONTROL_MASK | ModifierType::ALT_MASK | ModifierType::SUPER_MASK;
+                if matches!(key, Key::Return | Key::KP_Enter) && !mods.intersects(blocked_mods) {
                     h.commit();
-                    glib::Propagation::Stop
+                    Propagation::Stop
                 } else {
-                    glib::Propagation::Proceed
+                    Propagation::Proceed
                 }
-            });
+            }));
             self.cal.add_controller(key_ctrl);
         }
-        {
-            let h = self.clone();
-            self.pop.connect_show(move |_| {
-                let ts = h.ed.draft.borrow().config.protect_until;
-                if let Some(dt) = initial_protect_date(ts, deepwork_core::now()) {
-                    h.cal.select_day(&dt);
-                }
-                h.sync_calendar_status();
-                h.cal.grab_focus();
-            });
-        }
-        {
-            let h = self.clone();
-            clear.connect_clicked(move |_| {
-                h.protect_error.clear();
-                h.ed.draft.borrow_mut().config.protect_until = 0.0;
-                h.update_subtitle(0.0);
-                h.pop.popdown();
-            });
-        }
+        self.pop.connect_show(with!([h = self], move |_| {
+            let ts = h.ed.draft.borrow().config.protect_until;
+            if let Some(dt) = initial_protect_date(ts, deepwork_core::now()) {
+                h.cal.select_day(&dt);
+            }
+            h.sync_calendar_status();
+            h.cal.grab_focus();
+        }));
+        clear.connect_clicked(with!([h = self], move |_| {
+            h.protect_error.clear();
+            h.ed.draft.borrow_mut().config.protect_until = 0.0;
+            h.update_subtitle(0.0);
+            h.pop.popdown();
+        }));
     }
 }
 
@@ -375,13 +326,9 @@ pub(super) fn build_lock_group(
     sync_lock_rows(cfg.lock);
 
     let protect = ProtectUntilPopover::new(ed, cfg.lock, cfg.protect_until, locked);
-    {
-        let ed = ed.clone();
-        let hint = sched_hint.clone();
-        let hardcore_row = hardcore_row.clone();
-        let protect = protect.clone();
-        let kinds = kinds.clone();
-        lock_row.connect_selected_notify(move |row| {
+    lock_row.connect_selected_notify(with!(
+        [ed, hint = sched_hint, hardcore_row, protect, kinds],
+        move |row| {
             let k = kinds[row.selected() as usize];
             let was_hardcore = hardcore_row.is_visible();
             row.set_subtitle(k.description());
@@ -403,20 +350,14 @@ pub(super) fn build_lock_group(
             let ts = ed.draft.borrow().config.protect_until;
             protect.update_subtitle(ts);
             ed.refresh_usage_limit();
-        });
-    }
-    {
-        let ed = ed.clone();
-        random_len.connect_value_notify(move |r| {
-            ed.draft.borrow_mut().config.random_length = r.value() as u32
-        });
-    }
-    {
-        let ed = ed.clone();
-        cooldown_mins.connect_value_notify(move |r| {
-            ed.draft.borrow_mut().config.cooldown_minutes = r.value() as u32
-        });
-    }
+        }
+    ));
+    random_len.connect_value_notify(with!([ed], move |r| {
+        ed.draft.borrow_mut().config.random_length = r.value() as u32
+    }));
+    cooldown_mins.connect_value_notify(with!([ed], move |r| {
+        ed.draft.borrow_mut().config.cooldown_minutes = r.value() as u32
+    }));
     if locked {
         // Mirror the daemon's rules so the form only offers allowed changes.
         lock_row.set_sensitive(false);

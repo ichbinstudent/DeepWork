@@ -9,7 +9,9 @@ use deepwork_core::diagnostics::{
 use gtk::{gio, glib};
 
 use crate::backup;
-use crate::util::{AsyncFocusGuard, action_button_row, decorative_icon, has_focus_within};
+use crate::util::{
+    AsyncFocusGuard, action_button_row, decorative_icon, has_focus_within, on_click,
+};
 use crate::window::Ctx;
 
 use super::display::LIMITS;
@@ -35,12 +37,10 @@ pub(super) fn backup_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
         &[],
         "Export configuration",
     );
-    {
-        let (ctx, include_stats) = (ctx.clone(), include_stats.clone());
-        export_btn.connect_clicked(move |_| {
-            backup::export_dialog(&ctx, include_stats.is_active(), "deepwork-backup.json");
-        });
-    }
+    let export = with!([ctx, include_stats], move || {
+        backup::export(ctx.clone(), include_stats.is_active())
+    });
+    on_click(&export_btn, export);
     let (import_row, import_btn) = action_button_row(
         "Import configuration",
         "Import a DeepWork JSON backup, Cold Turkey .ctb export, or LeechBlock .txt file",
@@ -48,10 +48,10 @@ pub(super) fn backup_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
         &[],
         "Import configuration",
     );
-    {
-        let ctx = ctx.clone();
-        import_btn.connect_clicked(move |_| backup::import_dialog(&ctx));
-    }
+    on_click(
+        &import_btn,
+        with!([ctx], move || backup::import(ctx.clone())),
+    );
     backup_group.add(&include_stats);
     backup_group.add(&export_row);
     backup_group.add(&import_row);
@@ -145,12 +145,10 @@ fn save_diagnostic_report_dialog(ctx: &Rc<Ctx>, trigger: &gtk::Button) {
         .initial_name("deepwork-diagnostics.txt")
         .filters(&text_report_filters())
         .build();
-    let ctx = ctx.clone();
-    let trigger = trigger.clone();
     dialog.save(
         Some(&ctx.window.clone()),
         gio::Cancellable::NONE,
-        move |res| {
+        with!([ctx, trigger], move |res| {
             let Ok(file) = res else { return };
             let focus_guard = if has_focus_within(&trigger) {
                 AsyncFocusGuard::capture(&trigger)
@@ -158,7 +156,7 @@ fn save_diagnostic_report_dialog(ctx: &Rc<Ctx>, trigger: &gtk::Button) {
                 dialog_focus_guard.clone()
             };
             run_diagnostic_report_export(&ctx, &trigger, file, focus_guard, collect_recent_logs);
-        },
+        }),
     );
 }
 
@@ -172,24 +170,21 @@ pub(super) fn help_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
         &[],
         "Copy diagnostics",
     );
-    {
-        let ctx = ctx.clone();
-        copy_diag_btn.connect_clicked(move |_| {
-            let status = ctx.store.status();
-            let caps = ctx.store.capabilities();
-            let err = ctx.store.error();
-            let report = format_diagnostics(
-                status.as_deref(),
-                &caps,
-                err.as_ref(),
-                deepwork_core::VERSION,
-            );
-            gtk::prelude::WidgetExt::display(&ctx.window)
-                .clipboard()
-                .set_text(&report);
-            ctx.toast("Diagnostics copied to clipboard");
-        });
-    }
+    copy_diag_btn.connect_clicked(with!([ctx], move |_| {
+        let status = ctx.store.status();
+        let caps = ctx.store.capabilities();
+        let err = ctx.store.error();
+        let report = format_diagnostics(
+            status.as_deref(),
+            &caps,
+            err.as_ref(),
+            deepwork_core::VERSION,
+        );
+        gtk::prelude::WidgetExt::display(&ctx.window)
+            .clipboard()
+            .set_text(&report);
+        ctx.toast("Diagnostics copied to clipboard");
+    }));
     help.add(&copy_diag_row);
 
     let (save_diag_row, save_diag_btn) = action_button_row(
@@ -199,12 +194,9 @@ pub(super) fn help_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
         &[],
         "Save diagnostic report",
     );
-    {
-        let ctx = ctx.clone();
-        save_diag_btn.connect_clicked(move |btn| {
-            save_diagnostic_report_dialog(&ctx, btn);
-        });
-    }
+    save_diag_btn.connect_clicked(with!([ctx], move |btn| {
+        save_diagnostic_report_dialog(&ctx, btn);
+    }));
     help.add(&save_diag_row);
 
     let limits_row = adw::ActionRow::builder()
@@ -213,12 +205,9 @@ pub(super) fn help_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
         .activatable(true)
         .build();
     limits_row.add_suffix(&decorative_icon("go-next-symbolic"));
-    {
-        let window = ctx.window.clone();
-        limits_row.connect_activated(move |_| {
-            crate::dialogs::blocking_limits(Some(&window));
-        });
-    }
+    limits_row.connect_activated(with!([window = ctx.window], move |_| {
+        crate::dialogs::blocking_limits(Some(&window));
+    }));
     help.add(&limits_row);
 
     let troubleshooting = adw::ActionRow::builder()
@@ -227,16 +216,13 @@ pub(super) fn help_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
         .activatable(true)
         .build();
     troubleshooting.add_suffix(&decorative_icon("adw-external-link-symbolic"));
-    {
-        let window = ctx.window.clone();
-        troubleshooting.connect_activated(move |_| {
-            gtk::UriLauncher::new(crate::TROUBLESHOOTING_URL).launch(
-                Some(&window),
-                gtk::gio::Cancellable::NONE,
-                |_| {},
-            );
-        });
-    }
+    troubleshooting.connect_activated(with!([window = ctx.window], move |_| {
+        gtk::UriLauncher::new(crate::TROUBLESHOOTING_URL).launch(
+            Some(&window),
+            gtk::gio::Cancellable::NONE,
+            |_| {},
+        );
+    }));
     help.add(&troubleshooting);
     help
 }

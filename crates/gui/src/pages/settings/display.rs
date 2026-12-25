@@ -5,6 +5,7 @@ use deepwork_core::model::Settings;
 use deepwork_core::protocol::{
     BrowserEnforcementState, BrowserPolicyStatus, Capabilities, ExtensionStatus, NetStatus, Status,
 };
+use gtk::AccessibleAnnouncementPriority;
 
 use crate::util::plural;
 
@@ -14,7 +15,7 @@ pub(super) struct FirewallStatusDisplay {
     pub(super) text: String,
     pub(super) state_key: String,
     pub(super) spoken: String,
-    pub(super) priority: gtk::AccessibleAnnouncementPriority,
+    pub(super) priority: AccessibleAnnouncementPriority,
     pub(super) alert: bool,
 }
 
@@ -30,7 +31,7 @@ pub(super) fn firewall_status_display(
             text,
             state_key: "unavailable_os".to_string(),
             spoken: format!("Website protection is not available on {os} yet."),
-            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            priority: AccessibleAnnouncementPriority::Medium,
             alert: false,
         }
     } else if !net.firewall_available {
@@ -42,7 +43,7 @@ pub(super) fn firewall_status_display(
             spoken: "Website protection isn't available because system firewall support isn't \
                      set up for the DeepWork service."
                 .to_string(),
-            priority: gtk::AccessibleAnnouncementPriority::High,
+            priority: AccessibleAnnouncementPriority::High,
             alert: false,
         }
     } else if net.error.is_some() {
@@ -55,7 +56,7 @@ pub(super) fn firewall_status_display(
             spoken: "Firewall error: extra website protection couldn't be started. Check the \
                      DeepWork service logs or restart the service."
                 .to_string(),
-            priority: gtk::AccessibleAnnouncementPriority::High,
+            priority: AccessibleAnnouncementPriority::High,
             alert: true,
         }
     } else if net.filtering {
@@ -72,7 +73,7 @@ pub(super) fn firewall_status_display(
             ),
             state_key: format!("filtering:{}", net.doh_blocked),
             spoken: format!("Filtering web traffic{doh_suffix}."),
-            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            priority: AccessibleAnnouncementPriority::Medium,
             alert: false,
         }
     } else if net.doh_blocked {
@@ -81,7 +82,7 @@ pub(super) fn firewall_status_display(
             text: "Blocking encrypted DNS".to_string(),
             state_key: "doh".to_string(),
             spoken: "Blocking encrypted DNS.".to_string(),
-            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            priority: AccessibleAnnouncementPriority::Medium,
             alert: false,
         }
     } else if settings.block_doh || (settings.https_filter && os == "Linux") {
@@ -90,7 +91,7 @@ pub(super) fn firewall_status_display(
             text: "Waiting for the next website block".to_string(),
             state_key: "waiting".to_string(),
             spoken: "Waiting for the next website block.".to_string(),
-            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            priority: AccessibleAnnouncementPriority::Medium,
             alert: false,
         }
     } else {
@@ -99,7 +100,7 @@ pub(super) fn firewall_status_display(
             text: "Off".to_string(),
             state_key: "off".to_string(),
             spoken: "Website protection is off.".to_string(),
-            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            priority: AccessibleAnnouncementPriority::Medium,
             alert: false,
         }
     }
@@ -120,7 +121,7 @@ pub(crate) struct BrowserProtectionDisplay {
     pub(crate) warnings: Vec<(String, String)>,
     pub(crate) state_key: String,
     pub(crate) spoken: String,
-    pub(crate) priority: gtk::AccessibleAnnouncementPriority,
+    pub(crate) priority: AccessibleAnnouncementPriority,
     pub(crate) alert: bool,
 }
 
@@ -128,7 +129,7 @@ struct BrowserStatusSummary {
     icon: &'static str,
     summary: String,
     spoken: String,
-    priority: gtk::AccessibleAnnouncementPriority,
+    priority: AccessibleAnnouncementPriority,
     alert: bool,
 }
 
@@ -299,7 +300,7 @@ fn browser_status_summary(bp: &BrowserPolicyStatus, caps: &Capabilities) -> Brow
             "dialog-warning-symbolic",
             summary,
             spoken,
-            gtk::AccessibleAnnouncementPriority::Medium,
+            AccessibleAnnouncementPriority::Medium,
             false,
         )
     } else if bp.error.is_some() {
@@ -311,7 +312,7 @@ fn browser_status_summary(bp: &BrowserPolicyStatus, caps: &Capabilities) -> Brow
             "dialog-warning-symbolic",
             summary,
             spoken,
-            gtk::AccessibleAnnouncementPriority::High,
+            AccessibleAnnouncementPriority::High,
             true,
         )
     } else if bp.firefox_skipped_non_admin {
@@ -323,7 +324,7 @@ fn browser_status_summary(bp: &BrowserPolicyStatus, caps: &Capabilities) -> Brow
             "dialog-warning-symbolic",
             summary,
             spoken,
-            gtk::AccessibleAnnouncementPriority::High,
+            AccessibleAnnouncementPriority::High,
             true,
         )
     } else if bp.firefox_restart_required {
@@ -333,7 +334,7 @@ fn browser_status_summary(bp: &BrowserPolicyStatus, caps: &Capabilities) -> Brow
             "dialog-warning-symbolic",
             summary,
             spoken,
-            gtk::AccessibleAnnouncementPriority::High,
+            AccessibleAnnouncementPriority::High,
             true,
         )
     } else if bp.firefox_restart_to_unblock {
@@ -343,7 +344,7 @@ fn browser_status_summary(bp: &BrowserPolicyStatus, caps: &Capabilities) -> Brow
             "dialog-information-symbolic",
             summary,
             spoken,
-            gtk::AccessibleAnnouncementPriority::Medium,
+            AccessibleAnnouncementPriority::Medium,
             false,
         )
     } else if has_truncation {
@@ -353,7 +354,7 @@ fn browser_status_summary(bp: &BrowserPolicyStatus, caps: &Capabilities) -> Brow
             "dialog-warning-symbolic",
             summary,
             spoken,
-            gtk::AccessibleAnnouncementPriority::Medium,
+            AccessibleAnnouncementPriority::Medium,
             false,
         )
     } else if bp.firefox_exceptions_suppressed > 0 {
@@ -363,7 +364,7 @@ fn browser_status_summary(bp: &BrowserPolicyStatus, caps: &Capabilities) -> Brow
             "dialog-warning-symbolic",
             summary,
             spoken,
-            gtk::AccessibleAnnouncementPriority::Medium,
+            AccessibleAnnouncementPriority::Medium,
             false,
         )
     } else if bp.browsers.is_empty() {
@@ -371,7 +372,7 @@ fn browser_status_summary(bp: &BrowserPolicyStatus, caps: &Capabilities) -> Brow
             "security-low-symbolic",
             "No supported browsers detected".to_string(),
             "Browser protection: no supported browsers detected.".to_string(),
-            gtk::AccessibleAnnouncementPriority::Medium,
+            AccessibleAnnouncementPriority::Medium,
             false,
         )
     } else if enforcing_count > 0 {
@@ -384,7 +385,7 @@ fn browser_status_summary(bp: &BrowserPolicyStatus, caps: &Capabilities) -> Brow
             "security-high-symbolic",
             summary,
             spoken,
-            gtk::AccessibleAnnouncementPriority::Medium,
+            AccessibleAnnouncementPriority::Medium,
             false,
         )
     } else {
@@ -397,7 +398,7 @@ fn browser_status_summary(bp: &BrowserPolicyStatus, caps: &Capabilities) -> Brow
             "security-low-symbolic",
             summary,
             spoken,
-            gtk::AccessibleAnnouncementPriority::Medium,
+            AccessibleAnnouncementPriority::Medium,
             false,
         )
     };

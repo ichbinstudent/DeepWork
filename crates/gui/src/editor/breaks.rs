@@ -17,12 +17,9 @@ pub(super) fn build_breaks_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
     allowance.set_title("Daily break allowance");
     allowance.set_subtitle("Minutes per day you may pause this block, even when it's locked");
     allowance.set_value(cfg.allowance_minutes as f64);
-    {
-        let ed = ed.clone();
-        allowance.connect_value_notify(move |r| {
-            ed.draft.borrow_mut().config.allowance_minutes = r.value() as u32
-        });
-    }
+    allowance.connect_value_notify(with!([ed], move |r| {
+        ed.draft.borrow_mut().config.allowance_minutes = r.value() as u32
+    }));
     breaks.add(&allowance);
     let pomo_enabled = cfg.break_every > 0 && cfg.break_length > 0;
     let pomo = adw::ExpanderRow::builder()
@@ -84,22 +81,10 @@ pub(super) fn build_breaks_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
             }
         }
     };
-    {
-        let f = sync_pomo.clone();
-        pomo.connect_enable_expansion_notify(move |_| f());
-    }
-    {
-        let f = sync_pomo.clone();
-        every.connect_value_notify(move |_| f());
-    }
-    {
-        let f = sync_pomo.clone();
-        length.connect_value_notify(move |_| f());
-    }
-    {
-        let f = sync_pomo.clone();
-        long_length.connect_value_notify(move |_| f());
-    }
+    pomo.connect_enable_expansion_notify(with!([sync_pomo], move |_| sync_pomo()));
+    every.connect_value_notify(with!([sync_pomo], move |_| sync_pomo()));
+    length.connect_value_notify(with!([sync_pomo], move |_| sync_pomo()));
+    long_length.connect_value_notify(with!([sync_pomo], move |_| sync_pomo()));
     long_every.connect_value_notify(move |_| sync_pomo());
     if locked {
         allowance

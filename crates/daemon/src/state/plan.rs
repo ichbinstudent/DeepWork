@@ -1,361 +1,182 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use deepwork_core::format_time;
 use deepwork_core::model::{
-    Block, BlockConfig, HARDCORE_LIST, LockKind, Settings, TimeZone, WebsiteMode, current_zone,
-    domain_matches_set, is_bare_domain_rule, is_path_or_wildcard_rule, minute_of_week_in,
-    website_rule_covered_by, website_rule_host,
+    Block, BlockConfig, CustomList, HARDCORE_LIST, LockKind, WebsiteMode, domain_matches_set,
+    domain_suffixes, is_bare_domain_rule, is_path_or_wildcard_rule, website_rule_covered_by,
+    website_rule_host,
 };
-use deepwork_core::protocol::{FREEZE_SESSION_BLOCK_ID, SessionTrigger};
+use deepwork_core::protocol::{ExtensionAllowlist, FREEZE_SESSION_BLOCK_ID, SessionTrigger};
+use deepwork_core::{format_time, lists};
 
 use crate::webfilter::{AllowlistRule, BlockMeta, WebRules};
 
 use super::breaks::{MIN_BREAK_CHARGE, break_resume_time, effective_break_cooldown_until};
-use super::{Daemon, Persisted, Plan, PlanAllowlist};
+use super::{Daemon, Persisted, Plan};
 
-enum Transition {
-    BlockStarted {
-        id: String,
-        name: String,
-        trigger: SessionTrigger,
-    },
-    UsageLimitReached {
-        id: String,
-        name: String,
-        until: Option<f64>,
-    },
-    BlockEnded {
-        id: String,
-        name: String,
-    },
-    BreakStarted {
-        id: String,
-        name: String,
-        trigger: SessionTrigger,
-        resume: Option<f64>,
-    },
-    BreakEnded {
-        id: String,
-        name: String,
-    },
+/// Website rules, to look up whether they cover another one.
+#[derive(Default)]
+struct RuleSet<'a> {
+    domains: HashSet<&'a str>,
+    /// The ones with a path, by their host.
+    paths: HashMap<&'a str, Vec<&'a str>>,
 }
 
-struct PlanSnapshot {
-    enforcing_now: HashSet<String>,
-    active_now: HashSet<String>,
-    on_break_now: HashSet<String>,
-    locked_now: HashSet<String>,
-    transitions: Vec<Transition>,
-    hardcore_wanted: f64,
-    block_tunnels: bool,
-}
-
-struct EnforcingWebsiteRules {
-    all_denied: BTreeSet<String>,
-    user_defined_rules: HashSet<String>,
-    raw_allow_sets: Vec<BTreeSet<String>>,
-    active_path_exceptions: Vec<String>,
-}
-
-struct CollectedEnforcingTargets<'a> {
-    all_denied: BTreeSet<String>,
-    user_defined_rules: HashSet<String>,
-    raw_allow_sets: Vec<BTreeSet<String>>,
-    hardcore_domains: HashSet<&'static str>,
-    candidate_path_exceptions: BTreeSet<String>,
-    block_indices: Vec<BlockRuleIndex<'a>>,
-    has_any_path_exceptions: bool,
-}
-
-impl<'a> CollectedEnforcingTargets<'a> {
-    fn new(has_any_path_exceptions: bool) -> Self {
-        Self {
-            all_denied: BTreeSet::new(),
-            user_defined_rules: HashSet::new(),
-            raw_allow_sets: Vec::new(),
-            hardcore_domains: HashSet::new(),
-            candidate_path_exceptions: BTreeSet::new(),
-            block_indices: Vec::new(),
-            has_any_path_exceptions,
-        }
-    }
-
-    fn init_block_index(&mut self, cfg: &'a BlockConfig) -> Option<BlockRuleIndex<'a>> {
-        if !self.has_any_path_exceptions || cfg.website_mode != WebsiteMode::Block {
-            return None;
-        }
-        for ex in &cfg.website_exceptions {
-            if is_path_or_wildcard_rule(ex) {
-                self.candidate_path_exceptions.insert(ex.clone());
-            }
-        }
-        Some(BlockRuleIndex::from_exceptions(cfg))
-    }
-
-    fn record_allowlist(&mut self, plan: &mut Plan, block: &Block, meta: &BlockMeta) {
-        let Some(allowed) = block.config.allowed_websites() else {
-            return;
-        };
-        // Network-layer allowlists only match hostnames; browser policies
-        // receive the exact URL rules via `allowed_priority`.
-        plan.allow_domains.push(PlanAllowlist {
-            block_id: block.id.clone(),
-            domains: allowed
-                .iter()
-                .map(|site| website_rule_host(site).to_string())
-                .collect(),
-            rules: allowed.iter().cloned().collect(),
-            meta: meta.clone(),
-        });
-        self.raw_allow_sets.push(allowed.iter().cloned().collect());
-    }
-
-    fn collect_block_websites(
-        &mut self,
-        plan: &mut Plan,
-        block: &'a Block,
-        custom_lists: &'a [deepwork_core::model::CustomList],
-        meta: &BlockMeta,
-    ) {
-        let mut block_index = self.init_block_index(&block.config);
-        visit_effective_websites_tagged(&block.config, custom_lists, |site, is_user_defined| {
-            self.record_denied_website(plan, block_index.as_mut(), site, is_user_defined, meta);
-        });
-        if let Some(idx) = block_index {
-            self.block_indices.push(idx);
-        }
-        collect_block_extension_url_patterns(plan, block, meta);
-    }
-
-    fn record_denied_website(
-        &mut self,
-        plan: &mut Plan,
-        block_index: Option<&mut BlockRuleIndex<'a>>,
-        site: &'a str,
-        is_user_defined: bool,
-        meta: &BlockMeta,
-    ) {
-        if let Some(idx) = block_index {
-            idx.insert_denied(site);
-        }
-        if !self.all_denied.contains(site) {
-            self.all_denied.insert(site.to_string());
-        }
-        if is_user_defined && !self.user_defined_rules.contains(site) {
-            self.user_defined_rules.insert(site.to_string());
-        }
-        if is_bare_domain_rule(site) {
-            if !plan.domains.contains(site) {
-                plan.domains.insert(site.to_string());
-            }
-            merge_block_meta(&mut plan.domain_meta, site, meta);
-        } else {
-            merge_block_meta(&mut plan.browser_rule_meta, site, meta);
-        }
-    }
-
-    fn finish(mut self, plan: &mut Plan) -> EnforcingWebsiteRules {
-        let active_path_exceptions = resolve_active_path_exceptions_indexed(
-            self.candidate_path_exceptions,
-            &self.hardcore_domains,
-            &self.block_indices,
-        );
-
-        demote_excepted_domains_to_browser(
-            plan,
-            &active_path_exceptions,
-            &mut self.user_defined_rules,
-        );
-
-        EnforcingWebsiteRules {
-            all_denied: self.all_denied,
-            user_defined_rules: self.user_defined_rules,
-            raw_allow_sets: self.raw_allow_sets,
-            active_path_exceptions,
-        }
-    }
-}
-
-/// Per-block index of effective denied rules and website exceptions built in a
-/// single pass so path exception resolution avoids nested full scans.
-struct BlockRuleIndex<'a> {
-    denied_bare: HashSet<&'a str>,
-    denied_paths_by_host: HashMap<&'a str, Vec<&'a str>>,
-    exception_bare: HashSet<&'a str>,
-    exception_paths_exact: HashSet<&'a str>,
-    exception_paths_by_host: HashMap<&'a str, Vec<&'a str>>,
-}
-
-impl<'a> BlockRuleIndex<'a> {
-    fn from_exceptions(cfg: &'a BlockConfig) -> Self {
-        let mut exception_bare = HashSet::new();
-        let mut exception_paths_exact = HashSet::new();
-        let mut exception_paths_by_host: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
-        for ex in &cfg.website_exceptions {
-            let ex = ex.as_str();
-            if is_bare_domain_rule(ex) {
-                exception_bare.insert(ex);
+impl<'a> RuleSet<'a> {
+    fn new(rules: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut set = Self::default();
+        for rule in rules {
+            if is_bare_domain_rule(rule) {
+                set.domains.insert(rule);
             } else {
-                exception_paths_exact.insert(ex);
-                exception_paths_by_host
-                    .entry(website_rule_host(ex))
+                set.paths
+                    .entry(website_rule_host(rule))
                     .or_default()
-                    .push(ex);
+                    .push(rule);
             }
         }
-        Self {
-            denied_bare: HashSet::new(),
-            denied_paths_by_host: HashMap::new(),
-            exception_bare,
-            exception_paths_exact,
-            exception_paths_by_host,
-        }
+        set
     }
 
-    #[inline]
-    fn insert_denied(&mut self, site: &'a str) {
-        if is_bare_domain_rule(site) {
-            self.denied_bare.insert(site);
-        } else {
-            self.denied_paths_by_host
-                .entry(website_rule_host(site))
-                .or_default()
-                .push(site);
+    fn covers(&self, rule: &str) -> bool {
+        let host = website_rule_host(rule);
+        let mut paths = domain_suffixes(host).filter_map(|domain| self.paths.get(domain));
+        domain_matches_set(host, &self.domains)
+            || paths.any(|paths| paths.iter().any(|path| website_rule_covered_by(rule, path)))
+    }
+}
+
+/// The exceptions with a path that browsers have to make for blocks that are
+/// on. One only takes effect if some block denies it and none does so without
+/// an exception, and never for what hardcore blocks always cover.
+pub(super) fn path_exceptions(
+    configs: &[&BlockConfig],
+    custom_lists: &[CustomList],
+) -> Vec<String> {
+    let blocking = || {
+        configs
+            .iter()
+            .filter(|c| c.website_mode == WebsiteMode::Block)
+    };
+    let mut exceptions: BTreeSet<&String> = blocking()
+        .flat_map(|c| &c.website_exceptions)
+        .filter(|rule| is_path_or_wildcard_rule(rule))
+        .collect();
+    if exceptions.is_empty() {
+        return Vec::new();
+    }
+    let hardcore = configs.iter().any(|c| c.lock == LockKind::Hardcore);
+    let always = lists::get(HARDCORE_LIST).filter(|_| hardcore);
+    let always = RuleSet::new(
+        always
+            .into_iter()
+            .flat_map(|list| list.websites.iter().copied()),
+    );
+    let rules: Vec<_> = blocking()
+        .map(|c| {
+            let excepted = c.website_exceptions.iter().map(String::as_str);
+            let denied = c.denied_websites(custom_lists).map(|(site, _)| site);
+            (RuleSet::new(denied), RuleSet::new(excepted))
+        })
+        .collect();
+    exceptions.retain(|rule| {
+        let mut denying = rules
+            .iter()
+            .filter(|(denied, _)| denied.covers(rule))
+            .peekable();
+        !always.covers(rule)
+            && denying.peek().is_some()
+            && denying.all(|(_, excepted)| excepted.covers(rule))
+    });
+    exceptions.into_iter().cloned().collect()
+}
+
+fn add_meta(metas: &mut BTreeMap<String, BlockMeta>, site: &str, meta: &BlockMeta) {
+    match metas.get_mut(site) {
+        Some(existing) => existing.merge(meta),
+        None => {
+            metas.insert(site.into(), meta.clone());
         }
     }
+}
 
-    fn denies_rule(&self, target_rule: &str, target_host: &str) -> bool {
-        if domain_matches_set(target_host, &self.denied_bare) {
-            return true;
-        }
-        if self.denied_paths_by_host.is_empty() {
-            return false;
-        }
-        let mut suffix = target_host;
-        loop {
-            if let Some(rules) = self.denied_paths_by_host.get(suffix)
-                && rules
-                    .iter()
-                    .any(|rule| website_rule_covered_by(target_rule, rule))
-            {
-                return true;
-            }
-            match suffix.find('.') {
-                Some(i) => suffix = &suffix[i + 1..],
-                None => return false,
-            }
-        }
-    }
-
-    fn excepts_rule(&self, target_rule: &str, target_host: &str) -> bool {
-        if !self.exception_bare.is_empty() && domain_matches_set(target_host, &self.exception_bare)
-        {
-            return true;
-        }
-        if self.exception_paths_exact.contains(target_rule) {
-            return true;
-        }
-        if self.exception_paths_by_host.is_empty() {
-            return false;
-        }
-        let mut suffix = target_host;
-        loop {
-            if let Some(rules) = self.exception_paths_by_host.get(suffix)
-                && rules
-                    .iter()
-                    .any(|b_ex| website_rule_covered_by(target_rule, b_ex))
-            {
-                return true;
-            }
-            match suffix.find('.') {
-                Some(i) => suffix = &suffix[i + 1..],
-                None => return false,
-            }
+fn add_missing(items: &mut Vec<String>, new: &[String]) {
+    for item in new {
+        if !items.contains(item) {
+            items.push(item.clone());
         }
     }
 }
 
 impl Daemon {
-    pub(super) fn build_plan(
-        &mut self,
-        now: f64,
-        mow: f64,
-        zone: &TimeZone,
-        windows: &[Option<(f64, f64)>],
-    ) -> Arc<Plan> {
-        let snap = self.collect_plan_snapshot(now, mow, zone, windows);
-        self.emit_transitions(now, snap.transitions);
-
-        let hardcore_until = self.hardcore_cap(now, snap.hardcore_wanted);
-        let frozen_until = self.effective_frozen_until_at(now, mow);
-        let frozen = frozen_until > now;
-        if !self.was_frozen && frozen {
-            let resumed = self.open_session(
-                FREEZE_SESSION_BLOCK_ID.into(),
-                "Freeze".into(),
-                SessionTrigger::Freeze,
-                now,
-            );
-            if self.p.frozen_until <= now && !resumed {
-                self.push_event(
-                    now,
-                    "frozen",
-                    "Scheduled freeze started".into(),
-                    "Your computer will stay locked until the scheduled freeze ends.".into(),
-                );
+    pub(super) fn build_plan(&mut self, now: f64) -> Arc<Plan> {
+        let mut enforcing = HashSet::new();
+        let mut on_break = HashSet::new();
+        let mut active = HashSet::new();
+        let mut locked = HashSet::new();
+        let mut hardcore_wanted: f64 = 0.0;
+        for b in self.p.blocks.clone() {
+            hardcore_wanted = hardcore_wanted.max(b.hardcore_until(now).unwrap_or(0.0));
+            if b.settings_locked(now, &self.boot_id) {
+                locked.insert(b.id.clone());
             }
-        } else if self.was_frozen && !frozen {
-            self.close_session(FREEZE_SESSION_BLOCK_ID, now);
-            self.push_event(
-                now,
-                "thawed",
-                "Freeze is over".into(),
-                "Your computer is unlocked again.".into(),
-            );
+            self.announce(&b, now);
+            if b.in_window(now) {
+                let which = if b.on_break(now) {
+                    &mut on_break
+                } else {
+                    &mut enforcing
+                };
+                which.insert(b.id.clone());
+                active.insert(b.id);
+            }
         }
+        let block_tunnels = hardcore_wanted > 0.0;
+        let hardcore_until = self.hardcore_cap(now, hardcore_wanted);
+        let frozen = self.is_frozen(now);
+        self.announce_freeze(frozen, now);
 
         let foreground_app_metering = self.p.settings.foreground_app_metering;
-        let defer_firefox_url_filter = self.defers_firefox_url_filter(now);
-        let needs_rebuild = self.plan_dirty
-            || snap.enforcing_now != self.was_enforcing
-            || snap.locked_now != self.was_locked
-            || frozen != self.was_frozen
-            || self.cached_plan.as_ref().is_none_or(|p| {
-                p.hardcore_until != hardcore_until
-                    || p.block_tunnels != snap.block_tunnels
-                    || p.foreground_app_metering != foreground_app_metering
-                    || p.defer_firefox_url_filter != defer_firefox_url_filter
-            });
-
-        self.was_enforcing = snap.enforcing_now;
-        self.was_active = snap.active_now;
-        self.was_on_break = snap.on_break_now;
-        self.was_locked = snap.locked_now;
+        let defer_firefox_url_filter = self.extension().defers_firefox_url_filter(now);
+        let plan_changed = self.plan_dirty
+            || enforcing != self.was_enforcing
+            || locked != self.was_locked
+            || frozen != self.was_frozen;
+        self.was_enforcing = enforcing;
+        self.was_active = active;
+        self.was_on_break = on_break;
+        self.was_locked = locked;
         self.was_frozen = frozen;
-
-        if !needs_rebuild && let Some(cached) = &self.cached_plan {
-            return Arc::clone(cached);
+        if let Some(plan) = &self.cached_plan
+            && !plan_changed
+            && plan.hardcore_until == hardcore_until
+            && plan.block_tunnels == block_tunnels
+            && plan.foreground_app_metering == foreground_app_metering
+            && plan.defer_firefox_url_filter == defer_firefox_url_filter
+        {
+            return Arc::clone(plan);
         }
 
         let mut plan = Plan {
-            block_tunnels: snap.block_tunnels,
+            block_tunnels,
             hardcore_until,
             frozen,
             foreground_app_metering,
             defer_firefox_url_filter,
             ..Plan::default()
         };
-        let rules = self.populate_enforcing_targets(&mut plan, now, windows);
-        self.populate_metered_targets(&mut plan, now);
+        self.order_locked_sites(now);
+        self.add_enforced(&mut plan, now);
+        self.add_metered(&mut plan, now);
 
-        let was_locked = &self.was_locked;
-        order_locked_sites_inner(&mut self.p, &mut self.config_dirty, |b| {
-            was_locked.contains(&b.id)
-        });
-
-        self.finalize_plan_priorities(&mut plan, rules);
-        self.apply_network_flags(&mut plan);
+        // Hardcore blocks and website allowlists always get the network protections.
+        let settings = &self.p.settings;
+        let allowlist = !plan.allow_domains.is_empty();
+        let always = plan.block_tunnels || allowlist;
+        let websites = !plan.domains.is_empty() || allowlist;
+        let metering = !plan.meter_websites.is_empty();
+        plan.block_doh = (settings.block_doh || always) && (websites || metering);
+        plan.https_filter = (settings.https_filter || always) && websites || metering;
 
         let plan = Arc::new(plan);
         self.cached_plan = Some(Arc::clone(&plan));
@@ -364,334 +185,248 @@ impl Daemon {
         plan
     }
 
-    fn collect_plan_snapshot(
-        &self,
-        now: f64,
-        mow: f64,
-        zone: &TimeZone,
-        windows: &[Option<(f64, f64)>],
-    ) -> PlanSnapshot {
-        let mut snap = PlanSnapshot {
-            enforcing_now: HashSet::new(),
-            active_now: HashSet::new(),
-            on_break_now: HashSet::new(),
-            locked_now: HashSet::new(),
-            transitions: Vec::new(),
-            hardcore_wanted: 0.0,
-            block_tunnels: false,
+    /// Tells about a block that is on or off now, or whose break started or
+    /// ended, and keeps the history.
+    fn announce(&mut self, b: &Block, now: f64) {
+        let was_active = self.was_active.contains(&b.id);
+        let was_on_break = self.was_on_break.contains(&b.id);
+        let name = &b.config.name;
+        let on_break = b.on_break(now);
+        let by_hand = b.session_active(now);
+        let limit = !on_break && b.usage_exhausted(now) && b.sched_window(now).is_none();
+        let trigger = match (by_hand, limit) {
+            (true, _) => SessionTrigger::Manual,
+            (_, true) => SessionTrigger::UsageLimit,
+            _ => SessionTrigger::Scheduled,
         };
-        for (b, &window) in self.p.blocks.iter().zip(windows) {
-            let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, zone);
-            if let Some(until) = b.hardcore_until_for_window(now, window, in_undo_grace) {
-                snap.hardcore_wanted = snap.hardcore_wanted.max(until);
-                snap.block_tunnels = true;
+        let (kind, title, body) = match b.window(now) {
+            None if !was_active => return,
+            None => {
+                self.close_session(&b.id, now);
+                let body = "Distractions are unblocked.".into();
+                ("block_ended", format!("{name} is off"), body)
             }
-            if b.settings_locked_for_window(now, &self.boot_id, window.is_some(), in_undo_grace) {
-                snap.locked_now.insert(b.id.clone());
+            Some(_) if was_active && was_on_break == on_break => return,
+            Some(_) if was_active && was_on_break => {
+                let body = "Break is over. Time to focus.".into();
+                ("break_ended", format!("{name} resumed"), body)
             }
-            let in_window = window.is_some();
-            let non_manual_active = self.block_non_manual_window_active_at(b, now, mow, zone);
-            let on_break =
-                in_window && b.on_break_for_window_scoped(now, window, non_manual_active);
-            let was_active = self.was_active.contains(&b.id);
-            let was_on_break = self.was_on_break.contains(&b.id);
-            if in_window {
-                snap.active_now.insert(b.id.clone());
+            Some((_, end)) => {
+                if self.open_session(&b.id, name, trigger, now) {
+                    return;
+                }
                 if on_break {
-                    snap.on_break_now.insert(b.id.clone());
-                    if !was_active || !was_on_break {
-                        snap.transitions.push(Transition::BreakStarted {
-                            id: b.id.clone(),
-                            name: b.config.name.clone(),
-                            trigger: session_trigger(b, now),
-                            resume: break_resume_time(b, now, window, non_manual_active),
-                        });
-                    }
-                } else {
-                    snap.enforcing_now.insert(b.id.clone());
-                    if !was_active {
-                        if b.usage_exhausted(now)
-                            && !b.session_active(now)
-                            && b.sched_window(now).is_none()
-                        {
-                            snap.transitions.push(Transition::UsageLimitReached {
-                                id: b.id.clone(),
-                                name: b.config.name.clone(),
-                                until: window.map(|(_, end)| end),
-                            });
-                        } else {
-                            snap.transitions.push(Transition::BlockStarted {
-                                id: b.id.clone(),
-                                name: b.config.name.clone(),
-                                trigger: session_trigger(b, now),
-                            });
-                        }
-                    } else if was_on_break {
-                        snap.transitions.push(Transition::BreakEnded {
-                            id: b.id.clone(),
-                            name: b.config.name.clone(),
-                        });
-                    }
-                }
-            } else if was_active {
-                snap.transitions.push(Transition::BlockEnded {
-                    id: b.id.clone(),
-                    name: b.config.name.clone(),
-                });
-            }
-        }
-        snap
-    }
-
-    fn emit_transitions(&mut self, now: f64, transitions: Vec<Transition>) {
-        for t in transitions {
-            match t {
-                Transition::BlockStarted { id, name, trigger } => {
-                    if self.open_session(id.clone(), name.clone(), trigger, now) {
-                        continue;
-                    }
-                    self.push_block_event(
-                        now,
-                        "block_started",
-                        format!("{name} is on"),
-                        "Time to focus.".into(),
-                        Some(id),
-                        Some(name),
-                    );
-                }
-                Transition::UsageLimitReached { id, name, until } => {
-                    let trigger = SessionTrigger::UsageLimit;
-                    if self.open_session(id.clone(), name.clone(), trigger, now) {
-                        continue;
-                    }
-                    let body = match until.map(format_time).filter(|at| !at.is_empty()) {
-                        Some(at) => format!("Blocked until {at}."),
-                        None => "Blocked until the limit starts over.".into(),
-                    };
-                    self.push_block_event(
-                        now,
-                        "usage_limit_reached",
-                        format!("{name}: usage limit reached"),
-                        body,
-                        Some(id),
-                        Some(name),
-                    );
-                }
-                Transition::BlockEnded { id, name } => {
-                    self.close_session(&id, now);
-                    self.push_block_event(
-                        now,
-                        "block_ended",
-                        format!("{name} is off"),
-                        "Distractions are unblocked.".into(),
-                        Some(id),
-                        Some(name),
-                    );
-                }
-                Transition::BreakStarted {
-                    id,
-                    name,
-                    trigger,
-                    resume,
-                } => {
-                    if self.open_session(id.clone(), name.clone(), trigger, now) {
-                        continue;
-                    }
-                    let body = match resume {
+                    let body = match break_resume_time(b, now) {
                         Some(until) => format!("Blocking resumes at {}.", format_time(until)),
                         None => "Blocking is paused for a break.".into(),
                     };
-                    self.push_block_event(
-                        now,
-                        "break_started",
-                        format!("{name} is on a break"),
+                    ("break_started", format!("{name} is on a break"), body)
+                } else if trigger == SessionTrigger::UsageLimit {
+                    let body = match format_time(end).as_str() {
+                        "" => "Blocked until the limit starts over.".into(),
+                        at => format!("Blocked until {at}."),
+                    };
+                    (
+                        "usage_limit_reached",
+                        format!("{name}: usage limit reached"),
                         body,
-                        Some(id),
-                        Some(name),
-                    );
-                }
-                Transition::BreakEnded { id, name } => {
-                    self.push_block_event(
-                        now,
-                        "break_ended",
-                        format!("{name} resumed"),
-                        "Break is over. Time to focus.".into(),
-                        Some(id),
-                        Some(name),
-                    );
+                    )
+                } else {
+                    (
+                        "block_started",
+                        format!("{name} is on"),
+                        "Time to focus.".into(),
+                    )
                 }
             }
+        };
+        self.push_block_event(now, kind, title, body, Some((&b.id, name)));
+    }
+
+    fn announce_freeze(&mut self, frozen: bool, now: f64) {
+        if frozen && !self.was_frozen {
+            let trigger = SessionTrigger::Freeze;
+            let resumed = self.open_session(FREEZE_SESSION_BLOCK_ID, "Freeze", trigger, now);
+            if self.p.frozen_until <= now && !resumed {
+                let body = "Your computer will stay locked until the scheduled freeze ends.";
+                self.push_event(now, "frozen", "Scheduled freeze started", body);
+            }
+        } else if self.was_frozen && !frozen {
+            self.close_session(FREEZE_SESSION_BLOCK_ID, now);
+            self.push_event(
+                now,
+                "thawed",
+                "Freeze is over",
+                "Your computer is unlocked again.",
+            );
         }
     }
 
-    fn populate_enforcing_targets(
-        &self,
-        plan: &mut Plan,
-        now: f64,
-        windows: &[Option<(f64, f64)>],
-    ) -> EnforcingWebsiteRules {
-        self.collect_enforcing_block_targets(plan, now, windows)
-            .finish(plan)
-    }
-
-    fn collect_enforcing_block_targets<'a>(
-        &'a self,
-        plan: &mut Plan,
-        now: f64,
-        windows: &[Option<(f64, f64)>],
-    ) -> CollectedEnforcingTargets<'a> {
-        let mut targets = CollectedEnforcingTargets::new(has_enforcing_path_exceptions(
-            &self.p.blocks,
-            &self.was_enforcing,
-        ));
-        for ((block_idx, b), &window) in self.p.blocks.iter().enumerate().zip(windows) {
-            if !self.was_enforcing.contains(&b.id) {
-                continue;
-            }
-            collect_block_non_website_targets(plan, b, &mut targets.hardcore_domains);
-            let meta = build_block_meta(b, &self.p.settings, block_idx, now, window);
-            targets.record_allowlist(plan, b, &meta);
-            targets.collect_block_websites(plan, b, &self.p.custom_lists, &meta);
+    fn block_meta(&self, b: &Block, block_idx: usize, now: f64) -> BlockMeta {
+        let settings = &self.p.settings;
+        let quotes = &settings.block_quotes;
+        let quote = quotes
+            .get(block_idx % quotes.len().max(1))
+            .map_or("", |quote| quote);
+        let first = |texts: &[&str]| {
+            let mut texts = texts.iter().map(|text| text.trim());
+            texts.find(|text| !text.is_empty()).map(str::to_string)
+        };
+        BlockMeta {
+            block_id: b.id.clone(),
+            block_name: b.config.name.clone(),
+            unblock_at: b.window(now).map(|w| w.1),
+            break_available: b.allowance_left(now) >= MIN_BREAK_CHARGE
+                && effective_break_cooldown_until(b, now) == 0.0,
+            message: first(&[&b.config.block_message, &settings.block_message, quote]),
+            redirect_url: first(&[&b.config.redirect_url, &settings.redirect_url]),
         }
-        targets
     }
 
-    fn populate_metered_targets(&self, plan: &mut Plan, now: f64) {
-        for b in &self.p.blocks {
-            if !b.usage_limit_active()
-                || b.usage_exhausted(now)
-                || self.was_enforcing.contains(&b.id)
-                || self.was_on_break.contains(&b.id)
-            {
-                continue;
-            }
-            if self.caps.apps {
-                let effective_apps = b.config.effective_apps();
-                if !effective_apps.is_empty() {
-                    plan.meter_apps.block.push((b.id.clone(), effective_apps));
+    /// Adds what the blocks that are on right now block.
+    fn add_enforced(&self, plan: &mut Plan, now: f64) {
+        let custom_lists = &self.p.custom_lists;
+        let blocks = self.p.blocks.iter().enumerate();
+        let blocks: Vec<_> = blocks
+            .filter(|(_, b)| self.was_enforcing.contains(&b.id))
+            .collect();
+        let configs: Vec<_> = blocks.iter().map(|(_, b)| &*b.config).collect();
+        let exceptions = path_exceptions(&configs, custom_lists);
+        let mut own = HashSet::new();
+        for (idx, b) in blocks {
+            let cfg = &*b.config;
+            let name = || cfg.name.clone();
+            plan.apps
+                .block
+                .extend(cfg.effective_apps().into_iter().map(|app| (app, name())));
+            plan.apps
+                .allow_only
+                .extend(cfg.allowed_apps().map(|apps| (apps.to_vec(), name())));
+            plan.window_titles
+                .extend(cfg.window_titles.iter().map(|t| (t.clone(), name())));
+            let meta = self.block_meta(b, idx, now);
+            for (site, is_own) in cfg.denied_websites(custom_lists) {
+                if is_own {
+                    own.insert(site);
                 }
-                if let Some(allowed) = b.config.allowed_apps() {
-                    plan.meter_apps
-                        .allow_only
-                        .push((b.id.clone(), allowed.to_vec()));
+                if is_bare_domain_rule(site) {
+                    plan.domains.insert(site.into());
+                    add_meta(&mut plan.domain_meta, site, &meta);
+                } else {
+                    add_meta(&mut plan.browser_rule_meta, site, &meta);
                 }
             }
-            if self.caps.https_filter {
-                let mut blocked = HashSet::new();
-                visit_effective_websites_with(&b.config, &self.p.custom_lists, |site| {
-                    if is_bare_domain_rule(site) {
-                        blocked.insert(site.to_string());
-                    }
+            add_missing(&mut plan.extension_url_patterns, &cfg.url_patterns);
+            for pattern in &cfg.url_patterns {
+                let metas = &mut plan.extension_pattern_meta;
+                metas.entry(pattern.clone()).or_insert_with(|| meta.clone());
+            }
+            if cfg.website_mode == WebsiteMode::Block {
+                let exceptions = &mut plan.extension_url_pattern_exceptions;
+                add_missing(exceptions, &cfg.url_pattern_exceptions);
+            }
+            if let Some(allowed) = cfg.allowed_websites() {
+                let (block_id, rules) = (b.id.clone(), allowed.to_vec());
+                plan.allow_domains.push(ExtensionAllowlist {
+                    block_id,
+                    rules,
+                    meta,
                 });
-                let allowlists = b
-                    .config
-                    .allowed_websites()
-                    .map(|allowed| {
-                        vec![AllowlistRule {
-                            id: b.id.clone(),
-                            domains: allowed
-                                .iter()
-                                .map(|site| website_rule_host(site).to_string())
-                                .collect(),
-                            meta: BlockMeta {
-                                block_id: b.id.clone(),
-                                block_name: b.config.name.clone(),
-                                unblock_at: None,
-                                break_available: false,
-                                message: None,
-                                redirect_url: None,
-                            },
-                        }]
-                    })
-                    .unwrap_or_default();
-                let rules = WebRules {
-                    blocked,
-                    allowlists,
-                };
-                if rules.is_active() {
-                    plan.meter_websites.insert(b.id.clone(), rules);
+            }
+        }
+        // Only browsers can make exceptions for a path, so they block its
+        // domain, like one of the block's own rather than one of many on a list.
+        for rule in &exceptions {
+            for domain in domain_suffixes(website_rule_host(rule)) {
+                if plan.domains.remove(domain) {
+                    let meta = plan.domain_meta.remove(domain).unwrap_or_default();
+                    plan.browser_rule_meta.insert(domain.into(), meta);
+                    own.insert(domain);
                 }
             }
         }
-    }
 
-    fn finalize_plan_priorities(&self, plan: &mut Plan, rules: EnforcingWebsiteRules) {
-        let EnforcingWebsiteRules {
-            all_denied,
-            user_defined_rules,
-            raw_allow_sets,
-            active_path_exceptions,
-        } = rules;
+        // Stable: the rest stays in alphabetical order.
+        let locked_at = |site: &String| {
+            let order = self.p.lock_order.get(site);
+            order.copied().unwrap_or(u64::MAX)
+        };
         plan.priority = plan.domains.iter().cloned().collect();
-        if !self.p.lock_order.is_empty() {
-            // Stable: the rest stays in alphabetical order.
-            plan.priority.sort_by_cached_key(|site| {
-                self.p.lock_order.get(site).copied().unwrap_or(u64::MAX)
-            });
-        }
-
-        // Browser policies receive all denied rules (bare domains, path/wildcard
-        // rules, and bare domains with active path exceptions). Prioritize
-        // user-defined rules (and browser-only rules) ahead of bulk filter lists
-        // within the 1000-entry browser cap, preserving lock order within each tier.
-        plan.browser_priority = all_denied.iter().cloned().collect();
+        plan.priority.sort_by_cached_key(locked_at);
+        let denied: BTreeSet<_> = plan
+            .domains
+            .iter()
+            .chain(plan.browser_rule_meta.keys())
+            .collect();
+        let rules = RuleSet::new(denied.iter().map(|site| site.as_str()));
+        let allowed = plan.allow_domains.iter().map(|allow| &allow.rules);
+        let sets: Vec<_> = allowed
+            .clone()
+            .map(|rules| RuleSet::new(rules.iter().map(String::as_str)))
+            .collect();
+        let mut allowed: Vec<String> = allowed
+            .flatten()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|site| !rules.covers(site) && sets.iter().all(|set| set.covers(site)))
+            .cloned()
+            .collect();
+        allowed.sort_by_cached_key(locked_at);
+        // Browsers only take so many rules: the ones from lists come last.
+        plan.browser_priority = denied.into_iter().cloned().collect();
         plan.browser_priority.sort_by_cached_key(|site| {
-            let is_bulk_only =
-                is_bare_domain_rule(site) && !user_defined_rules.contains(site.as_str());
-            let lock_ord = self.p.lock_order.get(site).copied().unwrap_or(u64::MAX);
-            (is_bulk_only, lock_ord)
+            let from_list = is_bare_domain_rule(site) && !own.contains(site.as_str());
+            (from_list, locked_at(site))
         });
-        plan.browser_exceptions = active_path_exceptions;
-
-        if !raw_allow_sets.is_empty() {
-            let candidates: BTreeSet<String> = raw_allow_sets
-                .iter()
-                .flat_map(|allow| allow.iter().cloned())
-                .collect();
-            let denied_bare: HashSet<&str> = all_denied
-                .iter()
-                .filter(|s| is_bare_domain_rule(s))
-                .map(String::as_str)
-                .collect();
-            let denied_paths: Vec<&str> = all_denied
-                .iter()
-                .filter(|s| is_path_or_wildcard_rule(s))
-                .map(String::as_str)
-                .collect();
-            plan.allowed_priority = candidates
-                .into_iter()
-                .filter(|site| {
-                    let denied = domain_matches_set(website_rule_host(site), &denied_bare)
-                        || (is_path_or_wildcard_rule(site)
-                            && denied_paths
-                                .iter()
-                                .any(|d| website_rule_covered_by(site, d)));
-                    !denied
-                        && raw_allow_sets.iter().all(|allow| {
-                            allow
-                                .iter()
-                                .any(|allowed_rule| website_rule_covered_by(site, allowed_rule))
-                        })
-                })
-                .collect();
-            if !self.p.lock_order.is_empty() {
-                plan.allowed_priority.sort_by_cached_key(|site| {
-                    self.p.lock_order.get(site).copied().unwrap_or(u64::MAX)
-                });
-            }
-        }
+        plan.allowed_priority = allowed;
+        plan.browser_exceptions = exceptions;
     }
 
-    fn apply_network_flags(&self, plan: &mut Plan) {
-        // Hardcore blocks and website allowlists always get the network protections.
-        let allowlist_active = !plan.allow_domains.is_empty();
-        let websites = !plan.domains.is_empty() || allowlist_active;
-        let metering_websites = !plan.meter_websites.is_empty() && self.caps.https_filter;
-        plan.block_doh = (self.p.settings.block_doh || plan.block_tunnels || allowlist_active)
-            && (websites || metering_websites);
-        plan.https_filter =
-            ((self.p.settings.https_filter || plan.block_tunnels || allowlist_active) && websites)
-                || metering_websites;
+    /// Adds what counts for the usage limits of blocks that aren't on.
+    fn add_metered(&self, plan: &mut Plan, now: f64) {
+        let blocks = self.p.blocks.iter().filter(|b| {
+            b.usage_limit_active()
+                && !b.usage_exhausted(now)
+                && !self.was_enforcing.contains(&b.id)
+                && !self.was_on_break.contains(&b.id)
+        });
+        for b in blocks {
+            let (id, cfg) = (&b.id, &b.config);
+            if self.caps.apps {
+                let apps = cfg.effective_apps();
+                if !apps.is_empty() {
+                    plan.meter_apps.block.push((id.clone(), apps));
+                }
+                let allowed = cfg.allowed_apps().map(|apps| (id.clone(), apps.to_vec()));
+                plan.meter_apps.allow_only.extend(allowed);
+            }
+            if !self.caps.https_filter {
+                continue;
+            }
+            let denied = cfg
+                .denied_websites(&self.p.custom_lists)
+                .map(|(site, _)| site);
+            let (block_id, block_name) = (id.clone(), cfg.name.clone());
+            let meta = BlockMeta {
+                block_id,
+                block_name,
+                ..BlockMeta::default()
+            };
+            let allowed = cfg.allowed_websites();
+            let rules = WebRules {
+                blocked: denied
+                    .filter(|s| is_bare_domain_rule(s))
+                    .map(str::to_string)
+                    .collect(),
+                allowlists: allowed
+                    .map(|sites| AllowlistRule::new(id, sites, &meta))
+                    .into_iter()
+                    .collect(),
+            };
+            if rules.is_active() {
+                plan.meter_websites.insert(id.clone(), rules);
+            }
+        }
     }
 
     /// Numbers the websites of locked blocks in the order they were first
@@ -700,355 +435,46 @@ impl Daemon {
     /// isn't running too: websites added to it then must still go behind
     /// the ones it had.
     pub(super) fn order_locked_sites(&mut self, now: f64) {
-        let zone = self.zone.clone().unwrap_or_else(current_zone);
-        let mow = minute_of_week_in(now, &zone);
-        let compiled_schedules = &self.compiled_schedules;
-        let boot_id = &self.boot_id;
-        order_locked_sites_inner(&mut self.p, &mut self.config_dirty, |b| {
-            let in_window = compiled_schedules
-                .get(&b.id)
-                .map_or_else(|| b.window(now), |c| b.window_at(now, c, mow))
-                .is_some();
-            let in_undo_grace = compiled_schedules.get(&b.id).map_or_else(
-                || b.in_undo_grace_in(now, &zone),
-                |c| b.in_undo_grace_at(now, c, mow, &zone),
-            );
-            b.settings_locked_for_window(now, boot_id, in_window, in_undo_grace)
-        });
-    }
-}
-
-fn session_trigger(b: &Block, now: f64) -> SessionTrigger {
-    if b.session_active(now) {
-        SessionTrigger::Manual
-    } else {
-        SessionTrigger::Scheduled
-    }
-}
-
-fn has_enforcing_path_exceptions(blocks: &[Block], enforcing: &HashSet<String>) -> bool {
-    blocks.iter().any(|b| {
-        enforcing.contains(&b.id)
-            && b.config.website_mode == WebsiteMode::Block
-            && b.config
-                .website_exceptions
-                .iter()
-                .any(|ex| is_path_or_wildcard_rule(ex))
-    })
-}
-
-fn collect_block_extension_url_patterns(plan: &mut Plan, block: &Block, meta: &BlockMeta) {
-    for pattern in &block.config.url_patterns {
-        if !plan.extension_url_patterns.contains(pattern) {
-            plan.extension_url_patterns.push(pattern.clone());
-        }
-        plan.extension_pattern_meta
-            .entry(pattern.clone())
-            .or_insert_with(|| meta.clone());
-    }
-    if block.config.website_mode == WebsiteMode::Block {
-        for ex in &block.config.url_pattern_exceptions {
-            if !plan.extension_url_pattern_exceptions.contains(ex) {
-                plan.extension_url_pattern_exceptions.push(ex.clone());
-            }
-        }
-    }
-}
-
-fn collect_block_non_website_targets(
-    plan: &mut Plan,
-    block: &Block,
-    hardcore_domains: &mut HashSet<&'static str>,
-) {
-    plan.apps.block.extend(
-        block
-            .config
-            .effective_apps()
-            .into_iter()
-            .map(|a| (a, block.config.name.clone())),
-    );
-    if let Some(allowed) = block.config.allowed_apps() {
-        plan.apps
-            .allow_only
-            .push((allowed.to_vec(), block.config.name.clone()));
-    }
-    if block.config.lock == LockKind::Hardcore
-        && let Some(hc) = deepwork_core::lists::get(HARDCORE_LIST)
-    {
-        hardcore_domains.extend(hc.websites.iter().copied());
-    }
-    plan.window_titles.extend(
-        block
-            .config
-            .window_titles
+        let Persisted {
+            blocks,
+            custom_lists,
+            lock_order,
+            next_lock_order,
+            ..
+        } = &mut self.p;
+        let mut locked = HashSet::new();
+        let mut new = Vec::new();
+        for b in blocks
             .iter()
-            .map(|t| (t.clone(), block.config.name.clone())),
-    );
-}
-
-fn build_block_meta(
-    block: &Block,
-    settings: &Settings,
-    block_idx: usize,
-    now: f64,
-    window: Option<(f64, f64)>,
-) -> BlockMeta {
-    let message = resolve_block_message(&block.config, settings, block_idx);
-    let redirect_url = resolve_redirect_url(&block.config, settings);
-    BlockMeta {
-        block_id: block.id.clone(),
-        block_name: block.config.name.clone(),
-        unblock_at: window.map(|(_, end)| end),
-        break_available: block.config.allowance_minutes > 0
-            && block.allowance_left(now) >= MIN_BREAK_CHARGE
-            && effective_break_cooldown_until(block, now) == 0.0,
-        message,
-        redirect_url,
-    }
-}
-
-fn merge_block_meta(map: &mut BTreeMap<String, BlockMeta>, key: &str, meta: &BlockMeta) {
-    match map.get_mut(key) {
-        Some(existing) => existing.merge(meta),
-        None => {
-            map.insert(key.to_string(), meta.clone());
-        }
-    }
-}
-
-/// Resolve active path/wildcard exceptions across enforcing blocks using
-/// pre-built per-block rule indices:
-/// 1. Hardcore blocks' `HARDCORE_LIST` domains are immune to path exceptions.
-/// 2. An exception only takes effect if some active block denies it and no
-///    active block denies it unconditionally (without an exception covering it).
-fn resolve_active_path_exceptions_indexed(
-    candidate_path_exceptions: BTreeSet<String>,
-    hardcore_domains: &HashSet<&'static str>,
-    block_indices: &[BlockRuleIndex<'_>],
-) -> Vec<String> {
-    if candidate_path_exceptions.is_empty() {
-        return Vec::new();
-    }
-    let mut active_path_exceptions: Vec<String> = Vec::new();
-    for ex in candidate_path_exceptions {
-        let ex_host = website_rule_host(&ex);
-        if !hardcore_domains.is_empty() && domain_matches_set(ex_host, hardcore_domains) {
-            continue;
-        }
-        let mut denied_by_any = false;
-        let mut unconditionally_denied = false;
-        for idx in block_indices {
-            if !idx.denies_rule(&ex, ex_host) {
-                continue;
-            }
-            denied_by_any = true;
-            if !idx.excepts_rule(&ex, ex_host) {
-                unconditionally_denied = true;
-                break;
-            }
-        }
-        if denied_by_any && !unconditionally_denied {
-            active_path_exceptions.push(ex);
-        }
-    }
-    active_path_exceptions
-}
-
-/// Resolve active path/wildcard exceptions directly from block configs (used by
-/// unit tests to exercise the indexed resolver in isolation).
-#[cfg(test)]
-pub(super) fn resolve_active_path_exceptions(
-    candidate_path_exceptions: BTreeSet<String>,
-    hardcore_domains: &HashSet<&'static str>,
-    active_block_configs: &[&BlockConfig],
-    custom_lists: &[deepwork_core::model::CustomList],
-) -> Vec<String> {
-    if candidate_path_exceptions.is_empty() {
-        return Vec::new();
-    }
-    let block_indices: Vec<BlockRuleIndex<'_>> = active_block_configs
-        .iter()
-        .copied()
-        .filter(|cfg| cfg.website_mode == WebsiteMode::Block)
-        .map(|cfg| {
-            let mut idx = BlockRuleIndex::from_exceptions(cfg);
-            visit_effective_websites_with(cfg, custom_lists, |site| {
-                idx.insert_denied(site);
-            });
-            idx
-        })
-        .collect();
-    resolve_active_path_exceptions_indexed(
-        candidate_path_exceptions,
-        hardcore_domains,
-        &block_indices,
-    )
-}
-
-/// Demote bare domains with active path exceptions from network-layer blocking
-/// (`/etc/hosts` and the Linux SNI proxy) to browser-policy enforcement,
-/// removing their network metadata and promoting them into `user_defined_rules`
-/// so they are not evicted behind bulk filter lists.
-pub(super) fn demote_excepted_domains_to_browser(
-    plan: &mut Plan,
-    active_path_exceptions: &[String],
-    user_defined_rules: &mut HashSet<String>,
-) {
-    if active_path_exceptions.is_empty() {
-        return;
-    }
-    let excepted_hosts: HashSet<&str> = active_path_exceptions
-        .iter()
-        .map(|ex| website_rule_host(ex))
-        .collect();
-    for host in excepted_hosts {
-        let mut suffix = host;
-        loop {
-            if let Some(domain) = plan.domains.take(suffix) {
-                if let Some(meta) = plan.domain_meta.remove(&domain) {
-                    match plan.browser_rule_meta.get_mut(&domain) {
-                        Some(existing) => existing.merge(&meta),
-                        None => {
-                            plan.browser_rule_meta.insert(domain.clone(), meta);
-                        }
-                    }
-                }
-                // Promote domains with active path exceptions into the user-defined
-                // browser tier so they aren't evicted behind bulk filter lists.
-                user_defined_rules.insert(domain);
-            }
-            match suffix.find('.') {
-                Some(i) => suffix = &suffix[i + 1..],
-                None => break,
-            }
-        }
-    }
-}
-
-/// Iterate a block's effective denied websites without allocating an
-/// intermediate `BTreeSet<String>`.
-#[cfg(test)]
-pub(super) fn visit_effective_websites(cfg: &BlockConfig, f: impl FnMut(&str)) {
-    visit_effective_websites_with(cfg, &[], f);
-}
-
-/// Iterate a block's effective denied websites, resolving custom lists.
-pub(super) fn visit_effective_websites_with<'a>(
-    cfg: &'a BlockConfig,
-    custom_lists: &'a [deepwork_core::model::CustomList],
-    mut f: impl FnMut(&'a str),
-) {
-    visit_effective_websites_tagged(cfg, custom_lists, |site, _| f(site));
-}
-
-/// Iterate a block's effective denied websites, tagging whether each entry came
-/// from the block's own user-defined `websites` list (`true`) vs a filter list
-/// (`false`).
-fn visit_effective_websites_tagged<'a>(
-    cfg: &'a BlockConfig,
-    custom_lists: &'a [deepwork_core::model::CustomList],
-    f: impl FnMut(&'a str, bool),
-) {
-    cfg.visit_effective_websites_tagged(custom_lists, f);
-}
-
-fn order_locked_sites_inner(
-    p: &mut Persisted,
-    config_dirty: &mut bool,
-    mut is_locked: impl FnMut(&Block) -> bool,
-) {
-    let Persisted {
-        blocks,
-        custom_lists,
-        lock_order,
-        next_lock_order,
-        ..
-    } = p;
-    let mut locked_sites: HashSet<String> = HashSet::new();
-    let mut new_locked_user: Vec<String> = Vec::new();
-    let mut new_locked_list: Vec<String> = Vec::new();
-    for b in blocks.iter() {
-        if !is_locked(b) {
-            continue;
-        }
-        new_locked_user.clear();
-        new_locked_list.clear();
-        visit_effective_websites_tagged(&b.config, custom_lists, |site, is_user| {
-            if !lock_order.contains_key(site) {
-                if is_user || is_path_or_wildcard_rule(site) {
-                    new_locked_user.push(site.to_string());
-                } else {
-                    new_locked_list.push(site.to_string());
+            .filter(|b| b.settings_locked(now, &self.boot_id))
+        {
+            // What comes from a list goes last.
+            let denied = b.config.denied_websites(custom_lists);
+            let denied = denied.map(|(site, own)| (is_bare_domain_rule(site) && !own, site));
+            let allowed = b.config.allowed_websites().into_iter().flatten();
+            let allowed = allowed.map(|site| (false, site.as_str()));
+            for (_, site) in denied.chain(allowed).collect::<BTreeSet<_>>() {
+                if locked.insert(site) && !lock_order.contains_key(site) {
+                    new.push(site);
                 }
             }
-            locked_sites.insert(site.to_string());
-        });
-        if let Some(allowed) = b.config.allowed_websites() {
-            for site in allowed {
-                if !lock_order.contains_key(site.as_str()) {
-                    new_locked_user.push(site.clone());
-                }
-                locked_sites.insert(site.clone());
-            }
         }
-        if !new_locked_user.is_empty() || !new_locked_list.is_empty() {
-            new_locked_user.sort_unstable();
-            new_locked_user.dedup();
-            new_locked_list.sort_unstable();
-            new_locked_list.dedup();
-            let map = Arc::make_mut(lock_order);
-            for site in new_locked_user.iter().chain(new_locked_list.iter()) {
-                if !map.contains_key(site.as_str()) {
-                    map.insert(site.clone(), *next_lock_order);
-                    *next_lock_order += 1;
-                }
-            }
-            *config_dirty = true;
+        let is_gone = |site: &String| !locked.contains(site.as_str());
+        if new.is_empty()
+            && !lock_order.keys().any(is_gone)
+            && (*next_lock_order == 0 || !locked.is_empty())
+        {
+            return;
         }
-    }
-    if lock_order
-        .keys()
-        .any(|site| !locked_sites.contains(site.as_str()))
-    {
-        let map = Arc::make_mut(lock_order);
-        map.retain(|site, _| locked_sites.contains(site.as_str()));
-        if map.is_empty() {
+        let order = Arc::make_mut(lock_order);
+        for site in new {
+            order.insert(site.into(), *next_lock_order);
+            *next_lock_order += 1;
+        }
+        order.retain(|site, _| !is_gone(site));
+        if order.is_empty() {
             *next_lock_order = 0;
         }
-        *config_dirty = true;
-    } else if lock_order.is_empty() && *next_lock_order != 0 {
-        *next_lock_order = 0;
-        *config_dirty = true;
+        self.config_dirty = true;
     }
-}
-
-fn resolve_block_message(
-    cfg: &BlockConfig,
-    settings: &Settings,
-    block_idx: usize,
-) -> Option<String> {
-    if !cfg.block_message.trim().is_empty() {
-        return Some(cfg.block_message.trim().to_string());
-    }
-    if !settings.block_message.trim().is_empty() {
-        return Some(settings.block_message.trim().to_string());
-    }
-    if !settings.block_quotes.is_empty() {
-        let quote = &settings.block_quotes[block_idx % settings.block_quotes.len()];
-        let trimmed = quote.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    None
-}
-
-fn resolve_redirect_url(cfg: &BlockConfig, settings: &Settings) -> Option<String> {
-    if !cfg.redirect_url.trim().is_empty() {
-        return Some(cfg.redirect_url.trim().to_string());
-    }
-    if !settings.redirect_url.trim().is_empty() {
-        return Some(settings.redirect_url.trim().to_string());
-    }
-    None
 }

@@ -1,400 +1,254 @@
-//! Pure, GTK-free presentation state for the floating mini-timer window.
+//! What the mini timer shows, without GTK.
 
 use deepwork_core::model::PomodoroPhase;
 use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::{format_clock, format_duration};
 
 use crate::block_actions::{BreakAction, StopAction, UnlockActionState, break_action, stop_action};
+use crate::platform::Action;
 use crate::platform::tray_menu::needs_confirmation;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MiniTimerPhase {
+const QUICK_ADD_MINUTES: u32 = 15;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum State {
     Offline,
     Idle,
-    Focus,
-    PomodoroFocus,
-    Break,
-    PomodoroBreak,
     Frozen,
+    Active,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MiniTimerBreakControl {
-    None,
-    EndBreak {
-        block_id: String,
-        block_name: String,
-    },
-    TakeBreak {
-        block_id: String,
-        block_name: String,
-        tooltip: String,
-    },
-    Cooldown {
-        block_id: String,
-        block_name: String,
-        tooltip: String,
-    },
+#[derive(Debug, Clone, PartialEq)]
+pub struct Button {
+    pub icon: &'static str,
+    pub tooltip: String,
+    /// What screen readers call it: always with the block's name.
+    pub name: String,
+    pub action: Action,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MiniTimerStopControl {
-    None,
-    Stop {
-        block_id: String,
-        block_name: String,
-        undo_grace: bool,
-    },
-    Unlock {
-        block_id: String,
-        block_name: String,
-        state: UnlockActionState,
-    },
-    Locked {
-        block_id: String,
-        block_name: String,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MiniTimerState {
-    pub phase: MiniTimerPhase,
-    pub phase_label: String,
-    pub phase_css_class: &'static str,
+#[derive(Debug, Clone, PartialEq)]
+pub struct View {
+    pub state: State,
+    /// "Focus", "Pomodoro 2/4", "Break", …
+    pub phase: String,
+    pub class: &'static str,
     pub title: String,
     pub countdown: String,
-    pub dot_color: Option<String>,
-    pub primary_block_id: Option<String>,
-    pub primary_block_name: Option<String>,
-    pub overflow_count: usize,
-    pub overflow_tooltip: Option<String>,
-    pub can_add_time: bool,
-    pub add_time_needs_confirm: bool,
-    pub break_control: MiniTimerBreakControl,
-    pub stop_control: MiniTimerStopControl,
-    pub is_active: bool,
+    pub color: Option<String>,
+    /// The other active blocks, as "Name — Focus".
+    pub others: Vec<String>,
+    pub break_button: Option<Button>,
+    pub add_button: Option<Button>,
+    pub stop_button: Option<Button>,
 }
 
-fn select_primary<'a>(active: &[&'a BlockStatus]) -> Option<&'a BlockStatus> {
-    active.iter().copied().max_by(|a, b| {
-        a.window_end
-            .unwrap_or(0.0)
-            .total_cmp(&b.window_end.unwrap_or(0.0))
-    })
+/// The phase of an active block, its style class, and the seconds left.
+fn phase(b: &BlockStatus, now: f64) -> (String, &'static str, f64) {
+    let detail = b.pomodoro_detail;
+    let switch = detail.map(|d| d.seconds_until_switch);
+    let switch = switch.or(b.pomodoro.map(|(_, left)| left));
+    let (label, class, left) = if b.paused {
+        ("Break".into(), "break", b.pause_until - now)
+    } else if !b.enforcing {
+        let label = match detail {
+            Some(d) if d.phase == PomodoroPhase::LongBreak => "Long Break",
+            _ if switch.is_some() => "Pomodoro Break",
+            _ => "Break",
+        };
+        (label.into(), "break", switch.unwrap_or(0.0))
+    } else {
+        let class = if b.session_locked { "locked" } else { "active" };
+        let is_focus = detail.is_some_and(|d| d.phase == PomodoroPhase::Focus)
+            || matches!(b.pomodoro, Some((false, _)));
+        match (switch, detail) {
+            (Some(left), Some(d)) if is_focus && d.cycles_per_long_break > 0 => (
+                format!("Pomodoro {}/{}", d.cycle, d.cycles_per_long_break),
+                class,
+                left,
+            ),
+            (Some(left), _) if is_focus => ("Pomodoro".into(), class, left),
+            _ => (
+                "Focus".into(),
+                class,
+                b.window_end.map_or(0.0, |end| end - now),
+            ),
+        }
+    };
+    (label, class, left.max(0.0))
 }
 
-fn derive_break_control(primary: &BlockStatus, now: f64, is_multi: bool) -> MiniTimerBreakControl {
-    match break_action(primary, now) {
-        BreakAction::EndBreak => MiniTimerBreakControl::EndBreak {
-            block_id: primary.id.clone(),
-            block_name: primary.config.name.clone(),
-        },
+/// The buttons for a break, more time, and to stop `b`. The tooltips only name
+/// it if other blocks are active too.
+fn buttons(b: &BlockStatus, now: f64, is_multi: bool) -> [Option<Button>; 3] {
+    let (id, name) = (&b.id, &b.config.name);
+    let button = |icon, tooltip: String, name: String, action| {
+        Some(Button {
+            icon,
+            tooltip,
+            name,
+            action,
+        })
+    };
+    let named = |text: String, else_text: &str| if is_multi { text } else { else_text.into() };
+    let coffee = "dw-coffee-symbolic";
+    let pause = match break_action(b, now) {
+        BreakAction::None => None,
+        BreakAction::EndBreak => {
+            let text = format!("End break for {name}");
+            button(
+                "",
+                named(text.clone(), "End break"),
+                text,
+                Action::EndBreak(id.clone()),
+            )
+        }
         BreakAction::Cooldown { remaining_secs } => {
-            let duration = format_duration(remaining_secs);
-            let tooltip = if is_multi {
-                format!(
-                    "Break cooldown for {} ({duration} left)",
-                    primary.config.name
-                )
-            } else {
-                format!("Break cooldown ({duration} left)")
-            };
-            MiniTimerBreakControl::Cooldown {
-                block_id: primary.id.clone(),
-                block_name: primary.config.name.clone(),
-                tooltip,
-            }
+            let text = format!("Break cooldown for {name}");
+            let left = format_duration(remaining_secs);
+            let tooltip = format!("{} ({left} left)", named(text.clone(), "Break cooldown"));
+            button(coffee, tooltip, text, Action::Break(id.clone()))
         }
         BreakAction::Available {
             allowance_left_secs,
         } => {
-            let duration = format_duration(allowance_left_secs);
-            let tooltip = if is_multi {
-                format!(
-                    "Take a break from {} ({duration} left today)",
-                    primary.config.name
-                )
-            } else {
-                format!("Take a break ({duration} left today)")
-            };
-            MiniTimerBreakControl::TakeBreak {
-                block_id: primary.id.clone(),
-                block_name: primary.config.name.clone(),
+            let text = format!("Take a break from {name}");
+            let left = format_duration(allowance_left_secs);
+            let tooltip = format!(
+                "{} ({left} left today)",
+                named(text.clone(), "Take a break")
+            );
+            button(coffee, tooltip, text, Action::Break(id.clone()))
+        }
+    };
+    let (stop, lock) = ("media-playback-stop-symbolic", "changes-prevent-symbolic");
+    let end = match stop_action(b, now) {
+        StopAction::UndoGrace => {
+            let text = format!("Undo start {name}");
+            button(
+                stop,
+                named(text.clone(), "Undo start"),
+                text,
+                Action::Stop(id.clone()),
+            )
+        }
+        StopAction::Stop => {
+            let tooltip = named(format!("Stop {name}"), "Stop block");
+            button(
+                stop,
                 tooltip,
-            }
+                format!("Stop block {name}"),
+                Action::Stop(id.clone()),
+            )
         }
-        BreakAction::None => MiniTimerBreakControl::None,
-    }
-}
-
-fn derive_stop_control(primary: &BlockStatus, now: f64) -> MiniTimerStopControl {
-    match stop_action(primary, now) {
-        StopAction::UndoGrace => MiniTimerStopControl::Stop {
-            block_id: primary.id.clone(),
-            block_name: primary.config.name.clone(),
-            undo_grace: true,
-        },
-        StopAction::Stop => MiniTimerStopControl::Stop {
-            block_id: primary.id.clone(),
-            block_name: primary.config.name.clone(),
-            undo_grace: false,
-        },
-        StopAction::Unlock(state) => MiniTimerStopControl::Unlock {
-            block_id: primary.id.clone(),
-            block_name: primary.config.name.clone(),
-            state,
-        },
-        StopAction::LockedUntilEnd { .. } => MiniTimerStopControl::Locked {
-            block_id: primary.id.clone(),
-            block_name: primary.config.name.clone(),
-        },
-    }
-}
-
-fn derive_block_phase(
-    block: &BlockStatus,
-    now: f64,
-) -> (MiniTimerPhase, String, &'static str, f64) {
-    if !block.enforcing || block.paused {
-        if block.paused {
-            return (
-                MiniTimerPhase::Break,
-                "Break".into(),
-                "break",
-                (block.pause_until - now).max(0.0),
-            );
-        }
-        if let Some(detail) = block.pomodoro_detail {
-            let label = if detail.phase == PomodoroPhase::LongBreak {
-                "Long Break".into()
-            } else {
-                "Pomodoro Break".into()
+        StopAction::Unlock(state) => {
+            let action = match state {
+                UnlockActionState::CooldownClaim => "Confirm unlock",
+                UnlockActionState::CooldownPending => "Cooldown pending",
+                UnlockActionState::Ready => "Unlock block",
             };
-            return (
-                MiniTimerPhase::PomodoroBreak,
-                label,
-                "break",
-                detail.seconds_until_switch.max(0.0),
-            );
+            let text = format!("{action} for {name}");
+            let tooltip = match state {
+                UnlockActionState::Ready => format!("Unlock {name}"),
+                _ => text.clone(),
+            };
+            button(
+                lock,
+                named(tooltip, action),
+                text,
+                Action::Unlock(id.clone()),
+            )
         }
-        if let Some((_, left)) = block.pomodoro {
-            return (
-                MiniTimerPhase::PomodoroBreak,
-                "Pomodoro Break".into(),
-                "break",
-                left.max(0.0),
-            );
+        StopAction::LockedUntilEnd { .. } => {
+            let text = format!("{name} is locked");
+            button(
+                lock,
+                named(text.clone(), "Locked"),
+                text,
+                Action::Unlock(id.clone()),
+            )
         }
-        return (MiniTimerPhase::Break, "Break".into(), "break", 0.0);
-    }
-
-    let is_pomodoro_focus = block
-        .pomodoro_detail
-        .is_some_and(|d| d.phase == PomodoroPhase::Focus)
-        || matches!(block.pomodoro, Some((false, _)));
-    let (phase, phase_label, countdown_secs) = if is_pomodoro_focus {
-        let secs = block
-            .pomodoro_detail
-            .map(|d| d.seconds_until_switch.max(0.0))
-            .or_else(|| block.pomodoro.map(|(_, left)| left.max(0.0)))
-            .unwrap_or_else(|| {
-                block
-                    .window_end
-                    .map(|end| (end - now).max(0.0))
-                    .unwrap_or(0.0)
-            });
-        let label = match block.pomodoro_detail {
-            Some(detail) if detail.cycles_per_long_break > 0 => {
-                format!("Pomodoro {}/{}", detail.cycle, detail.cycles_per_long_break)
-            }
-            _ => "Pomodoro".into(),
-        };
-        (MiniTimerPhase::PomodoroFocus, label, secs)
+    };
+    let text = format!("Add {QUICK_ADD_MINUTES} minutes to {name}");
+    let tooltip = if needs_confirmation(b) {
+        format!("{text}…")
     } else {
-        let secs = block
-            .window_end
-            .map(|end| (end - now).max(0.0))
-            .unwrap_or(0.0);
-        (MiniTimerPhase::Focus, "Focus".into(), secs)
+        text.clone()
     };
-    let phase_css_class = if block.session_locked {
-        "locked"
-    } else {
-        "active"
-    };
-    (phase, phase_label, phase_css_class, countdown_secs)
+    let add = button(
+        "",
+        tooltip,
+        text,
+        Action::AddTime(id.clone(), QUICK_ADD_MINUTES),
+    );
+    [pause, add, end]
 }
 
-fn format_overflow_tooltip(others: &[(&BlockStatus, String)]) -> Option<String> {
-    if others.is_empty() {
-        return None;
-    }
-    let header = if others.len() == 1 {
-        "1 other active block:".to_string()
-    } else {
-        format!("{} other active blocks:", others.len())
-    };
-    let mut lines = Vec::with_capacity(others.len() + 1);
-    lines.push(header);
-    for (block, phase_label) in others {
-        lines.push(format!("{} — {phase_label}", block.config.name));
-    }
-    Some(lines.join("\n"))
-}
-
-/// Derive the compact mini-timer presentation state from the current daemon status.
-pub fn derive_mini_timer_state(status: Option<&Status>, now: f64) -> MiniTimerState {
-    let Some(status) = status else {
-        return MiniTimerState {
-            phase: MiniTimerPhase::Offline,
-            phase_label: "Offline".into(),
-            phase_css_class: "",
-            title: "DeepWork".into(),
-            countdown: "--:--".into(),
-            dot_color: None,
-            primary_block_id: None,
-            primary_block_name: None,
-            overflow_count: 0,
-            overflow_tooltip: None,
-            can_add_time: false,
-            add_time_needs_confirm: false,
-            break_control: MiniTimerBreakControl::None,
-            stop_control: MiniTimerStopControl::None,
-            is_active: false,
+impl View {
+    pub fn new(status: Option<&Status>, now: f64) -> Self {
+        let plain = |state, phase: &str, title: &str, countdown: String| Self {
+            state,
+            phase: phase.into(),
+            class: "",
+            title: title.into(),
+            countdown,
+            color: None,
+            others: vec![],
+            break_button: None,
+            add_button: None,
+            stop_button: None,
         };
-    };
-
-    if status.frozen_until > now {
-        return MiniTimerState {
-            phase: MiniTimerPhase::Frozen,
-            phase_label: "Frozen".into(),
-            phase_css_class: "locked",
-            title: "Screen Frozen".into(),
-            countdown: format_clock(status.frozen_until - now),
-            dot_color: Some("blue".into()),
-            primary_block_id: None,
-            primary_block_name: None,
-            overflow_count: 0,
-            overflow_tooltip: None,
-            can_add_time: false,
-            add_time_needs_confirm: false,
-            break_control: MiniTimerBreakControl::None,
-            stop_control: MiniTimerStopControl::None,
-            is_active: true,
+        let Some(status) = status else {
+            return plain(State::Offline, "Offline", "DeepWork", "--:--".into());
         };
-    }
-
-    let active: Vec<&BlockStatus> = status.blocks.iter().filter(|b| b.active).collect();
-    let Some(primary) = select_primary(&active) else {
-        return MiniTimerState {
-            phase: MiniTimerPhase::Idle,
-            phase_label: "Idle".into(),
-            phase_css_class: "",
-            title: "DeepWork".into(),
-            countdown: "Ready".into(),
-            dot_color: None,
-            primary_block_id: None,
-            primary_block_name: None,
-            overflow_count: 0,
-            overflow_tooltip: None,
-            can_add_time: false,
-            add_time_needs_confirm: false,
-            break_control: MiniTimerBreakControl::None,
-            stop_control: MiniTimerStopControl::None,
-            is_active: false,
+        if status.frozen_until > now {
+            let left = format_clock(status.frozen_until - now);
+            let view = plain(State::Frozen, "Frozen", "Screen Frozen", left);
+            return Self {
+                class: "locked",
+                color: Some("blue".into()),
+                ..view
+            };
+        }
+        // The block that ends last counts.
+        let end = |b: &BlockStatus| b.window_end.unwrap_or(0.0);
+        let active = || status.blocks.iter().filter(|b| b.active);
+        let Some(block) = active().max_by(|a, b| end(a).total_cmp(&end(b))) else {
+            return plain(State::Idle, "Idle", "DeepWork", "Ready".into());
         };
-    };
-
-    let others: Vec<(&BlockStatus, String)> = active
-        .iter()
-        .copied()
-        .filter(|b| !std::ptr::eq(*b, primary))
-        .map(|b| (b, derive_block_phase(b, now).1))
-        .collect();
-    let overflow_count = others.len();
-    let overflow_tooltip = format_overflow_tooltip(&others);
-    let is_multi = overflow_count > 0;
-
-    let primary_name = primary.config.name.clone();
-    let break_control = derive_break_control(primary, now, is_multi);
-    let stop_control = derive_stop_control(primary, now);
-    let add_time_needs_confirm = needs_confirmation(primary);
-    let (phase, phase_label, phase_css_class, countdown_secs) = derive_block_phase(primary, now);
-
-    MiniTimerState {
-        phase,
-        phase_label,
-        phase_css_class,
-        title: primary_name.clone(),
-        countdown: format_clock(countdown_secs),
-        dot_color: Some(primary.config.color.clone()),
-        primary_block_id: Some(primary.id.clone()),
-        primary_block_name: Some(primary_name),
-        overflow_count,
-        overflow_tooltip,
-        can_add_time: true,
-        add_time_needs_confirm,
-        break_control,
-        stop_control,
-        is_active: true,
+        let others = active().filter(|b| !std::ptr::eq(*b, block));
+        let others: Vec<_> = others
+            .map(|b| format!("{} — {}", b.config.name, phase(b, now).0))
+            .collect();
+        let (phase, class, left) = phase(block, now);
+        let [break_button, add_button, stop_button] = buttons(block, now, !others.is_empty());
+        Self {
+            class,
+            color: Some(block.config.color.clone()),
+            others,
+            break_button,
+            add_button,
+            stop_button,
+            ..plain(
+                State::Active,
+                &phase,
+                &block.config.name,
+                format_clock(left),
+            )
+        }
     }
-}
 
-/// Deduplicated screen reader announcement metadata derived from a [`MiniTimerState`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MiniTimerAnnouncement {
-    /// Stable phase key that excludes the ticking `countdown` so 1-second ticks
-    /// never trigger repeated announcements.
-    pub key: String,
-    /// Spoken summary announced when the phase changes.
-    pub message: String,
-    /// Whether the announcement should use `High` priority (`Offline`, `Frozen`).
-    pub urgent: bool,
-}
-
-/// Map `state` to a stable announcement key, spoken summary, and urgency flag.
-pub fn mini_timer_announcement(state: &MiniTimerState) -> MiniTimerAnnouncement {
-    match state.phase {
-        MiniTimerPhase::Offline => MiniTimerAnnouncement {
-            key: "offline".into(),
-            message: "DeepWork service offline.".into(),
-            urgent: true,
-        },
-        MiniTimerPhase::Frozen => MiniTimerAnnouncement {
-            key: "frozen".into(),
-            message: "Screen frozen.".into(),
-            urgent: true,
-        },
-        MiniTimerPhase::Idle => MiniTimerAnnouncement {
-            key: "idle".into(),
-            message: "No active focus session.".into(),
-            urgent: false,
-        },
-        MiniTimerPhase::Focus => MiniTimerAnnouncement {
-            key: format!("focus:{}", state.title),
-            message: format!("{}: {}.", state.phase_label, state.title),
-            urgent: false,
-        },
-        MiniTimerPhase::PomodoroFocus => MiniTimerAnnouncement {
-            key: format!("pomodoro_focus:{}:{}", state.phase_label, state.title),
-            message: format!("{}: {}.", state.phase_label, state.title),
-            urgent: false,
-        },
-        MiniTimerPhase::Break => MiniTimerAnnouncement {
-            key: format!("break:{}", state.title),
-            message: format!("{}: {}.", state.phase_label, state.title),
-            urgent: false,
-        },
-        MiniTimerPhase::PomodoroBreak => MiniTimerAnnouncement {
-            key: format!("pomodoro_break:{}:{}", state.phase_label, state.title),
-            message: format!("{}: {}.", state.phase_label, state.title),
-            urgent: false,
-        },
+    pub fn is_active(&self) -> bool {
+        matches!(self.state, State::Frozen | State::Active)
     }
-}
 
-/// Returns true when `auto_show` should present the mini-timer on a rising edge
-/// from inactive to active.
-pub fn should_auto_show(auto_show_enabled: bool, was_active: bool, is_active: bool) -> bool {
-    auto_show_enabled && !was_active && is_active
+    /// What a screen reader says when this changes, and whether that is urgent.
+    pub fn announcement(&self) -> (String, bool) {
+        match self.state {
+            State::Offline => ("DeepWork service offline.".into(), true),
+            State::Frozen => ("Screen frozen.".into(), true),
+            State::Idle => ("No active focus session.".into(), false),
+            State::Active => (format!("{}: {}.", self.phase, self.title), false),
+        }
+    }
 }

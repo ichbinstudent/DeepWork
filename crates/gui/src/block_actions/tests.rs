@@ -5,20 +5,11 @@ use deepwork_core::protocol::{BlockStatus, ErrorCode};
 use super::*;
 
 fn active_block(lock: LockKind, session_locked: bool) -> BlockStatus {
-    BlockStatus {
-        id: "b1".into(),
-        config: BlockConfig {
-            name: "Focus".into(),
-            lock,
-            ..Default::default()
-        },
-        active: true,
-        enforcing: true,
-        locked: session_locked,
-        session_locked,
+    make!(
+        BlockStatus, id: "b1", config: make!(BlockConfig, name: "Focus", lock: lock),
+        active: true, enforcing: true, locked: session_locked, session_locked: session_locked,
         settings_locked: session_locked,
-        ..Default::default()
-    }
+    )
 }
 
 #[test]
@@ -41,7 +32,7 @@ fn break_action_covers_all_transitions_and_boundaries() {
     assert_eq!(break_action(&b, now), BreakAction::None);
 
     // Allowance configured, but less than 60s left -> None.
-    b.config.allowance_minutes = 15;
+    b.config_mut().allowance_minutes = 15;
     b.allowance_left = 59.9;
     assert_eq!(break_action(&b, now), BreakAction::None);
 
@@ -77,7 +68,7 @@ fn break_action_covers_all_transitions_and_boundaries() {
     assert_eq!(break_action(&b, now), BreakAction::EndBreak);
 
     // Paused with zero allowance still offers EndBreak.
-    b.config.allowance_minutes = 0;
+    b.config_mut().allowance_minutes = 0;
     b.allowance_left = 0.0;
     assert_eq!(break_action(&b, now), BreakAction::EndBreak);
 }
@@ -115,7 +106,7 @@ fn stop_action_covers_undo_grace_unlocked_unlockable_cooldown_and_hard_locks() {
         assert_eq!(
             stop_action(&b, now),
             StopAction::Unlock(UnlockActionState::Ready),
-            "lock={lock:?}"
+            "{lock:?}"
         );
     }
 
@@ -174,7 +165,7 @@ fn stop_action_covers_undo_grace_unlocked_unlockable_cooldown_and_hard_locks() {
             StopAction::LockedUntilEnd {
                 until_restart: false
             },
-            "lock={lock:?}"
+            "{lock:?}"
         );
     }
 }
