@@ -1,6 +1,2 @@
 . ./lib.sh
-s a0; k esc; sleep 1; k ctrl-a backspace; t test; k ret; sleep 4; s a1
-./g 'deepworkctl status'
-# the window again: settings, Do Not Disturb and the shortcut
-c 982 769; sleep 3; s a2; c 177 200; sleep 2; s a3
-c 1118 230; sleep 1; s a4
+./g 'sudo journalctl --since 02:55 --no-pager | grep -vE "sshd|sudo\[|systemd\[1\]: (Start|Stop)|audit" | grep -iE "lock|greet|pam|faillock|unix_chkpwd|auth|deepwork" | tail -70; faillock --user tester; sudo faillock --user tester; ps aux | grep -E "greet|kscreenlocker|chkpwd" | grep -v grep; ls /etc/pam.d | grep -i kde; cat /etc/pam.d/kde'
