@@ -21,31 +21,21 @@ mod sites;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
-#[cfg(test)]
-use std::io::{Read, Write};
-use std::mem::MaybeUninit;
-#[cfg(test)]
-use std::net::{IpAddr, Shutdown};
-use std::net::{
-    Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream,
-};
-use std::os::unix::io::AsRawFd;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-#[cfg(test)]
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use deepwork_core::doh::is_doh_host;
+use deepwork_core::lock;
+use socket2::SockRef;
 
 use self::lookup::LookupPool;
 use self::sites::{Names, is_name};
 use super::epoll::EventFd;
 use super::netfilter::FilterPorts;
 use crate::platform::{AttributedBlockedWebsiteCounts, BlockedWebsiteCounts};
-#[cfg(test)]
-use crate::webfilter::HttpGate;
-use crate::webfilter::{BlockMeta, SiteBlockEvent, Sites, WebRules, matched_domain};
+use crate::webfilter::{BlockMeta, SiteBlockEvent, WebRules, matched_domain};
 
 /// Mark set on the proxy's own outgoing connections so the firewall never
 /// redirects them back to the proxy.
@@ -58,7 +48,7 @@ const IDLE: Duration = Duration::from_secs(10 * 60);
 /// Website traffic inactivity timeout before daily usage metering pauses.
 pub const USAGE_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 /// Minimum interval between metered-activity touches from a single relayed connection.
-const METER_TOUCH_INTERVAL_MS: u64 = 1_000;
+const METER_TOUCH_INTERVAL: Duration = Duration::from_secs(1);
 /// Per-domain cooldown between emitted blocked-site refusal events.
 const REFUSAL_COOLDOWN: Duration = Duration::from_secs(30);
 /// Maximum buffered refusal events waiting for the daemon loop to drain.
@@ -95,35 +85,36 @@ impl BlockedState {
 
     fn match_host(&self, host: &str) -> Option<HostMatch> {
         if let Some(rule) = matched_domain(host, &self.rules.blocked) {
+            let meta = self.meta.get(rule).cloned();
             return Some(HostMatch {
                 rule: rule.to_string(),
-                meta: self.meta.get(rule).cloned(),
+                meta,
             });
         }
-        let mut excluding_ids: Vec<&str> = Vec::new();
-        let mut merged_meta: Option<BlockMeta> = None;
-        for allow in &self.rules.allowlists {
-            if matched_domain(host, &allow.domains).is_none() {
-                excluding_ids.push(allow.id.as_str());
-                match &mut merged_meta {
-                    Some(existing) => existing.merge(&allow.meta),
-                    None => merged_meta = Some(allow.meta.clone()),
-                }
-            }
-        }
-        if excluding_ids.is_empty() {
-            return None;
-        }
-        excluding_ids.sort_unstable();
-        excluding_ids.dedup();
+        let excluding = self.rules.allowlists.iter();
+        let excluding = excluding.filter(|allow| matched_domain(host, &allow.domains).is_none());
+        let (mut ids, metas): (Vec<_>, Vec<_>) = excluding
+            .map(|allow| (allow.id.as_str(), &allow.meta))
+            .unzip();
+        let (first, others) = metas.split_first()?;
+        let mut meta = (*first).clone();
+        others.iter().for_each(|other| meta.merge(other));
+        ids.sort_unstable();
+        ids.dedup();
+        let rule = format!("allowlist:{}", ids.join(","));
         Some(HostMatch {
-            rule: format!("allowlist:{}", excluding_ids.join(",")),
-            meta: merged_meta,
+            rule,
+            meta: Some(meta),
         })
+    }
+
+    fn any(&self, hosts: &[String]) -> bool {
+        hosts.iter().any(|host| self.rules.is_blocked(host))
     }
 }
 
-impl Sites for BlockedState {
+#[cfg(test)]
+impl crate::webfilter::Sites for BlockedState {
     fn blocked(&self, host: &str) -> bool {
         self.rules.is_blocked(host)
     }
@@ -145,31 +136,23 @@ impl RefusalTracker {
     }
 
     fn record_at(&mut self, now: Instant, key: &str, host: &str, meta: Option<BlockMeta>) {
-        if let Some(&last) = self.last_emitted.get(key)
-            && now.saturating_duration_since(last) < self.cooldown
-        {
+        let recent = |at: &Instant| now.saturating_duration_since(*at) < self.cooldown;
+        if self.last_emitted.get(key).is_some_and(recent) {
             return;
         }
         if self.last_emitted.len() >= MAX_COOLDOWN_ENTRIES {
-            self.last_emitted
-                .retain(|_, t| now.saturating_duration_since(*t) < self.cooldown);
-            if self.last_emitted.len() >= MAX_COOLDOWN_ENTRIES
-                && let Some(oldest_key) = self
-                    .last_emitted
-                    .iter()
-                    .min_by_key(|(_, t)| *t)
-                    .map(|(k, _)| k.clone())
-            {
-                self.last_emitted.remove(&oldest_key);
+            self.last_emitted.retain(|_, at| recent(at));
+        }
+        if self.last_emitted.len() >= MAX_COOLDOWN_ENTRIES {
+            let oldest = self.last_emitted.iter().min_by_key(|(_, at)| *at);
+            if let Some(oldest) = oldest.map(|(key, _)| key.clone()) {
+                self.last_emitted.remove(&oldest);
             }
         }
         self.last_emitted.insert(key.to_string(), now);
-        let normalized_host = host.trim_end_matches('.').to_ascii_lowercase();
-        self.queue.push_back(SiteBlockEvent {
-            host: normalized_host,
-            meta,
-        });
-        while self.queue.len() > MAX_REFUSAL_EVENTS {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        self.queue.push_back(SiteBlockEvent { host, meta });
+        if self.queue.len() > MAX_REFUSAL_EVENTS {
             self.queue.pop_front();
         }
     }
@@ -210,6 +193,16 @@ struct Shared {
     active_relays: AtomicUsize,
 }
 
+/// Count one more of `key`, unless there are too many different ones.
+fn count<K: Ord>(counts: &mut BTreeMap<K, u32>, key: K) -> bool {
+    if counts.len() >= MAX_BLOCKED_COUNT_DOMAINS && !counts.contains_key(&key) {
+        return false;
+    }
+    let n = counts.entry(key).or_default();
+    *n = n.saturating_add(1);
+    true
+}
+
 #[derive(Default)]
 struct Slots {
     total: usize,
@@ -229,22 +222,22 @@ impl Shared {
 
     fn with_cooldown(ports: Vec<u16>, max: usize, cooldown: Duration) -> Shared {
         Shared {
-            blocked: RwLock::new(Arc::new(BlockedState::default())),
-            metered: RwLock::new(Arc::new(HashMap::new())),
-            metered_activity: Mutex::new(HashMap::new()),
-            refused: AtomicU64::new(0),
+            blocked: RwLock::default(),
+            metered: RwLock::default(),
+            metered_activity: Mutex::default(),
+            refused: AtomicU64::default(),
             refusals: Mutex::new(RefusalTracker::new(cooldown)),
-            blocked_counts: Mutex::new(AttributedBlockedWebsiteCounts::default()),
+            blocked_counts: Mutex::default(),
             ports,
-            slots: Mutex::new(Slots::default()),
+            slots: Mutex::default(),
             max,
-            busy_warned: AtomicBool::new(false),
+            busy_warned: AtomicBool::default(),
             names: Names::default(),
-            blocked_gen: AtomicU64::new(0),
-            reactors: Mutex::new(Vec::new()),
-            lookup: Mutex::new(None),
-            shutdown: AtomicBool::new(false),
-            active_relays: AtomicUsize::new(0),
+            blocked_gen: AtomicU64::default(),
+            reactors: Mutex::default(),
+            lookup: Mutex::default(),
+            shutdown: AtomicBool::default(),
+            active_relays: AtomicUsize::default(),
         }
     }
 
@@ -263,76 +256,22 @@ impl Shared {
     }
 
     fn set_metered(&self, rules: HashMap<String, WebRules>) {
-        let mut activity = self
-            .metered_activity
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        activity.retain(|id, _| rules.contains_key(id));
-        drop(activity);
+        lock(&self.metered_activity).retain(|id, _| rules.contains_key(id));
         *self.metered.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
     }
 
-    fn record_metered_host(&self, host: &str) {
-        self.record_metered_host_at(host, Instant::now());
-    }
-
-    fn record_metered_hosts(&self, hosts: &[String]) {
-        if hosts.is_empty() {
-            return;
-        }
-        let metered = self.metered();
-        if metered.is_empty() {
-            return;
-        }
-        let now = Instant::now();
-        let mut matched = Vec::new();
-        for (id, rules) in metered.iter() {
-            if hosts.iter().any(|h| rules.is_blocked(h)) {
-                matched.push(id.clone());
-            }
-        }
-        if !matched.is_empty() {
-            let mut activity = self
-                .metered_activity
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for id in matched {
-                activity.insert(id, now);
-            }
-        }
-    }
-
-    fn record_metered_host_at(&self, host: &str, now: Instant) {
-        let metered = self.metered();
-        if metered.is_empty() {
-            return;
-        }
-        let mut matched = Vec::new();
-        for (id, rules) in metered.iter() {
-            if rules.is_blocked(host) {
-                matched.push(id.clone());
-            }
-        }
-        if !matched.is_empty() {
-            let mut activity = self
-                .metered_activity
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for id in matched {
-                activity.insert(id, now);
+    /// Note the use of `hosts` for the blocks that measure it.
+    fn record_metered(&self, hosts: &[impl AsRef<str>], now: Instant) {
+        for (id, rules) in self.metered().iter() {
+            if hosts.iter().any(|h| rules.is_blocked(h.as_ref())) {
+                lock(&self.metered_activity).insert(id.clone(), now);
             }
         }
     }
 
     fn active_metered_blocks_at(&self, now: Instant, timeout: Duration) -> HashSet<String> {
         let metered = self.metered();
-        if metered.is_empty() {
-            return HashSet::new();
-        }
-        let mut activity = self
-            .metered_activity
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut activity = lock(&self.metered_activity);
         activity.retain(|id, last| {
             metered.contains_key(id) && now.saturating_duration_since(*last) <= timeout
         });
@@ -340,40 +279,24 @@ impl Shared {
     }
 
     fn record_refusal(&self, host: &str, rule: &str, meta: Option<BlockMeta>) {
-        if let Ok(mut tracker) = self.refusals.lock() {
-            tracker.record_at(Instant::now(), rule, host, meta);
-        }
+        lock(&self.refusals).record_at(Instant::now(), rule, host, meta);
     }
 
     fn drain_refusals(&self) -> Vec<SiteBlockEvent> {
-        self.refusals
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain()
+        lock(&self.refusals).drain()
     }
 
     fn record_blocked(&self, domain: &str, block_id: Option<&str>) {
         if is_doh_host(domain) {
             return;
         }
-        let normalized_block_id = block_id.filter(|id| !id.is_empty());
-        let key = (domain.to_string(), normalized_block_id.map(str::to_string));
-        let mut counts = self
-            .blocked_counts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = counts.domains.get_mut(&key) {
-            *entry = entry.saturating_add(1);
-        } else if counts.domains.len() < MAX_BLOCKED_COUNT_DOMAINS {
-            counts.domains.insert(key, 1);
-        } else {
+        let block_id = block_id.filter(|id| !id.is_empty()).map(str::to_string);
+        let key = (domain.to_string(), block_id.clone());
+        let counts = &mut *lock(&self.blocked_counts);
+        if !count(&mut counts.domains, key) {
             counts.overflow = counts.overflow.saturating_add(1);
-            if let Some(bid) = normalized_block_id {
-                if let Some(entry) = counts.overflow_by_block.get_mut(bid) {
-                    *entry = entry.saturating_add(1);
-                } else if counts.overflow_by_block.len() < MAX_BLOCKED_COUNT_DOMAINS {
-                    counts.overflow_by_block.insert(bid.to_string(), 1);
-                }
+            if let Some(id) = block_id {
+                count(&mut counts.overflow_by_block, id);
             }
         }
     }
@@ -390,12 +313,7 @@ impl Shared {
     }
 
     fn drain_blocked_counts_attributed(&self) -> AttributedBlockedWebsiteCounts {
-        std::mem::take(
-            &mut *self
-                .blocked_counts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        )
+        std::mem::take(&mut *lock(&self.blocked_counts))
     }
 
     fn drain_blocked_counts(&self) -> BlockedWebsiteCounts {
@@ -434,32 +352,22 @@ impl Shared {
     }
 
     fn register_reactor(&self, wake: Arc<EventFd>) {
-        self.reactors
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(wake);
+        lock(&self.reactors).push(wake);
     }
 
     fn unregister_reactor(&self, wake: &Arc<EventFd>) {
-        self.reactors
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|w| !Arc::ptr_eq(w, wake));
+        lock(&self.reactors).retain(|w| !Arc::ptr_eq(w, wake));
     }
 
     fn wake_reactors(&self) {
-        let wakes: Vec<Arc<EventFd>> = self
-            .reactors
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let wakes: Vec<Arc<EventFd>> = lock(&self.reactors).clone();
         for w in wakes {
             w.notify();
         }
     }
 
     fn set_lookup_pool(&self, pool: Arc<LookupPool>) {
-        *self.lookup.lock().unwrap_or_else(|e| e.into_inner()) = Some(pool);
+        *lock(&self.lookup) = Some(pool);
     }
 
     fn is_shutdown(&self) -> bool {
@@ -468,18 +376,10 @@ impl Shared {
 
     fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
-        if let Some(pool) = self.lookup.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(pool) = lock(&self.lookup).take() {
             pool.shutdown();
         }
         self.wake_reactors();
-    }
-
-    fn inc_active_relays(&self) {
-        self.active_relays.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn dec_active_relays(&self) {
-        self.active_relays.fetch_sub(1, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -488,7 +388,7 @@ impl Shared {
     }
 
     #[cfg(test)]
-    fn leads_to(&self, host: &str, dst: IpAddr, by_address: bool) -> bool {
+    fn leads_to(&self, host: &str, dst: std::net::IpAddr, by_address: bool) -> bool {
         match sites::ip_literal(host) {
             Some(ip) => {
                 by_address && ip.to_canonical() == dst.to_canonical() && sites::local_network(dst)
@@ -569,7 +469,7 @@ impl Proxy {
                 .collect(),
             max_connections(),
         ));
-        reactor::start_pool(listeners, &shared)?;
+        reactor::start_pool(listeners, &shared, reactor::reactor_count())?;
         Ok(Proxy { shared, ports })
     }
 
@@ -626,7 +526,7 @@ struct Slot {
 impl Slot {
     /// Reserve a global slot before spawning a worker thread.
     fn take_global(shared: &Arc<Shared>) -> Option<Slot> {
-        let mut slots = shared.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slots = lock(&shared.slots);
         if slots.total >= shared.max {
             return None;
         }
@@ -643,7 +543,7 @@ impl Slot {
         if self.uid.is_some() {
             return false;
         }
-        let mut slots = self.shared.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slots = lock(&self.shared.slots);
         let mine = slots.per_user.get(&uid).copied().unwrap_or(0);
         if mine >= self.shared.per_user() {
             return false;
@@ -662,7 +562,7 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut slots = self.shared.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slots = lock(&self.shared.slots);
         slots.total -= 1;
         if let Some(uid) = self.uid
             && let Some(n) = slots.per_user.get_mut(&uid)
@@ -675,84 +575,15 @@ impl Drop for Slot {
     }
 }
 
-#[cfg(test)]
-fn handle(client: TcpStream, kind: Kind, dst: SocketAddr, shared: &Arc<Shared>) -> io::Result<()> {
-    reactor::run_single(
-        shared,
-        reactor::IncomingConn::Handle { client, kind, dst },
-        reactor::ReactorTimeouts::default(),
-    )
-}
-
-#[cfg(test)]
-fn relay(
-    client: TcpStream,
-    upstream: TcpStream,
-    gate: Option<HttpGate>,
-    dst: IpAddr,
-    hosts: Vec<String>,
-    shared: &Arc<Shared>,
-) {
-    let _ = reactor::run_single(
-        shared,
-        reactor::IncomingConn::Relay {
-            client,
-            upstream,
-            gate,
-            dst_ip: dst,
-            hosts,
-        },
-        reactor::ReactorTimeouts::default(),
-    );
-}
-
 /// Where the client was originally connecting to before the redirect.
 fn original_dst(s: &TcpStream) -> io::Result<SocketAddr> {
-    const SO_ORIGINAL_DST: libc::c_int = 80; // same value for IPv4 and IPv6
-    let fd = s.as_raw_fd();
-    if s.local_addr()?.is_ipv4() {
-        let mut addr = MaybeUninit::<libc::sockaddr_in>::zeroed();
-        let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-        let rc = unsafe {
-            libc::getsockopt(
-                fd,
-                libc::SOL_IP,
-                SO_ORIGINAL_DST,
-                addr.as_mut_ptr().cast(),
-                &mut len,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let a = unsafe { addr.assume_init() };
-        Ok(SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr)),
-            u16::from_be(a.sin_port),
-        )))
-    } else {
-        let mut addr = MaybeUninit::<libc::sockaddr_in6>::zeroed();
-        let mut len = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
-        let rc = unsafe {
-            libc::getsockopt(
-                fd,
-                libc::SOL_IPV6,
-                SO_ORIGINAL_DST,
-                addr.as_mut_ptr().cast(),
-                &mut len,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let a = unsafe { addr.assume_init() };
-        Ok(SocketAddr::V6(SocketAddrV6::new(
-            Ipv6Addr::from(a.sin6_addr.s6_addr),
-            u16::from_be(a.sin6_port),
-            a.sin6_flowinfo,
-            a.sin6_scope_id,
-        )))
-    }
+    let socket = SockRef::from(s);
+    let dst = match s.local_addr()? {
+        SocketAddr::V4(_) => socket.original_dst_v4()?,
+        SocketAddr::V6(_) => socket.original_dst_v6()?,
+    };
+    dst.as_socket()
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
 #[cfg(test)]
