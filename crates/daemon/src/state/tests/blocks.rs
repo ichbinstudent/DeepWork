@@ -1,6 +1,5 @@
 use super::*;
 use crate::state::blocks::{commitment_locked_error, commitment_weakening_error};
-use UnlockScope::Settings as InSettings;
 use deepwork_core::model::{EXIT_COOLDOWN_GRACE as GRACE, EXIT_COOLDOWN_SECONDS as WAIT};
 use deepwork_core::model::{
     EXIT_COOLDOWN_MAX_EXTENSIONS, EXIT_COOLDOWN_MAX_LIFETIME, ExitCooldown,
@@ -68,9 +67,7 @@ fn protection_date_follows_the_lock_type() {
     // Until restart: lifts after a reboot.
     let d = one(protect(LockKind::Restart));
     assert!(d.block(T).locked);
-    let saved = serde_json::to_string(&d.p).unwrap();
-    let d = Daemon::booted("boot-2", serde_json::from_str(&saved).unwrap());
-    assert!(!d.block(T).locked);
+    assert!(!d.restarted("boot-2").block(T).locked);
 }
 
 #[test]
@@ -121,7 +118,7 @@ fn settings_follow_the_lock_type() {
     // Random text: also after unlocking, until it's stopped.
     let mut d = start(LockKind::Random);
     refused(&mut d, T + 1.0);
-    let typed = d.type_text(UnlockScope::Session, T + 2.0);
+    let typed = d.type_text(InSession, T + 2.0);
     refused(&mut d, typed + 1.0);
     d.ok(Request::stop(ID), typed + 2.0);
     allowed(&mut d, typed + 3.0);
@@ -271,8 +268,8 @@ fn freeze_blocks_mutations_and_allows_safe_requests() {
         d.edit(|c| c.websites.push("x.com".into())),
         Request::delete(ID),
         Request::stop(ID),
-        Request::challenge(ID, UnlockScope::Session),
-        Request::unlock(ID, "anything", UnlockScope::Session),
+        Request::challenge(ID, InSession),
+        Request::unlock(ID, "anything", InSession),
     ] {
         d.refuse(change, now, Locked);
     }
@@ -1264,7 +1261,7 @@ fn changing_a_block_resets_what_belongs_to_the_old_settings() {
     let strict = |c: &mut BlockConfig| c.lock = LockKind::Strict;
     let mut d = one(make!(BlockConfig, ..sites(), lock: LockKind::Random, random_length: 20));
     d.ok(Request::start(ID, 10), T);
-    d.ok(Request::challenge(ID, UnlockScope::Session), T + 61.0);
+    d.ok(Request::challenge(ID, InSession), T + 61.0);
     d.random_backoff.insert(ID.into(), (1, T + 91.0));
     d.ok(d.edit(strict), T + 700.0);
     assert!(d.challenges.is_empty() && d.random_backoff.is_empty());

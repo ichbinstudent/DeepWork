@@ -6,6 +6,7 @@ use super::locks::{
 use super::plan::visit_effective_websites;
 use super::*;
 use ErrorCode::{Cooldown, InvalidInput, Locked, NotFound, Unsupported};
+use UnlockScope::{Session as InSession, Settings as InSettings};
 
 use crate::webfilter::{BlockMeta, SiteBlockEvent};
 use deepwork_core::format_time;
@@ -103,6 +104,42 @@ impl Daemon {
         let error = r.error.unwrap_or_default();
         reason.check(r.error_code, &error);
         error
+    }
+
+    /// The service after a restart, possibly of the computer.
+    fn restarted(&self, boot_id: &str) -> Self {
+        let saved = serde_json::to_string(&self.p).unwrap();
+        Self::booted(boot_id, serde_json::from_str(&saved).unwrap())
+    }
+
+    /// A tick in which the clock moves by `skew` within a second; returns the
+    /// time then.
+    fn jump(&mut self, now: f64, skew: f64) -> f64 {
+        self.tick(now + 1.0 + skew, 1.0 + skew, 1.0);
+        now + 1.0 + skew
+    }
+
+    /// How many events of a kind there were.
+    fn count(&self, kind: &str) -> usize {
+        self.events
+            .iter()
+            .filter(|event| event.kind == kind)
+            .count()
+    }
+
+    /// The last event of a kind.
+    fn event(&self, kind: &str) -> &Event {
+        self.events
+            .iter()
+            .rfind(|event| event.kind == kind)
+            .unwrap()
+    }
+
+    /// Starts the countdown of the first block; returns when it's over.
+    #[track_caller]
+    fn count_down(&mut self, now: f64) -> f64 {
+        let id = self.p.blocks[0].id.clone();
+        self.ok(Request::cooldown(id), now).as_f64().unwrap()
     }
 
     /// The answer in the time zone of the test instead of the computer's.
@@ -219,6 +256,16 @@ fn test_password() -> (String, String) {
 
 fn sites() -> BlockConfig {
     make!(BlockConfig, name: "Social", websites: ["reddit.com"])
+}
+
+/// Checks that two times are the same.
+#[track_caller]
+fn near(time: f64, expected: f64) {
+    assert!(
+        (time - expected).abs() < 1e-3,
+        "{:.3} s off",
+        time - expected
+    );
 }
 
 /// Tick every half hour from `from` to `to`, like the service does
