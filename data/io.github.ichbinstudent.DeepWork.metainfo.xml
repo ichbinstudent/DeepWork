@@ -45,6 +45,11 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="0.5.1" date="2026-12-25">
+      <description>
+        <p>Fixes a crash when a URL pattern is added in the block editor.</p>
+      </description>
+    </release>
     <release version="0.5.0" date="2026-12-25">
       <description>
         <p>New in this version:</p>

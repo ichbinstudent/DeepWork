@@ -6,6 +6,18 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-25
+
+### Changed
+
+- **`deepworkctl`** shows the help of a command when it's used wrongly, and some error messages are
+  worded differently.
+
+### Fixed
+
+- **Adding a URL pattern closed the app**: The app crashed when a URL pattern or an exception to one
+  was added in the block editor, and changes to the block that weren't saved yet were lost.
+- **URL patterns that aren't added yet** stay in their fields when a block is unlocked in the editor.
 ### Fixed
 
 - **Ghost windows in Alt+Tab on Windows on ARM**: After closing the window to the tray, Alt+Tab still
@@ -557,7 +569,8 @@ First release, in beta.
 - An administrator can always end a block by stopping the service; see the
   [known limitations](https://github.com/ichbinstudent/DeepWork/blob/main/docs/PLATFORMS.md#known-limitations).
 
-[Unreleased]: https://github.com/ichbinstudent/DeepWork/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/ichbinstudent/DeepWork/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/ichbinstudent/DeepWork/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.3...v0.5.0
 [0.4.3]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.1...v0.4.2
