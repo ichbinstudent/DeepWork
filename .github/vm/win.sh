@@ -1,20 +1,17 @@
 . ./w.sh
-c 731 295; sleep 5; python3 host.py wait 200; sleep 15; s a1
-r 60 <<'P'
-& 'C:\Program Files\DeepWork\deepworkctl.exe' status
-Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=[datetime]'2026-12-25 04:01:00'} | ? { $_.TimeCreated -lt [datetime]'2026-12-25 04:12:00' } | Sort-Object TimeCreated | Select-Object -First 30 | % { "$($_.TimeCreated.ToString('HH:mm:ss')) $($_.ProviderName) $($_.Id) $(($_.Message -split "`n")[0])" }
-Get-ChildItem D:\, E:\, F:\, G:\ -ErrorAction SilentlyContinue | ? Name -match 'qxl|vio|Balloon' | % FullName
-shutdown /s /t 3
+k shift; sleep 4; s a1; k esc; sleep 3; s a2
+export GH_TOKEN=$INPUT_TOKEN; rm -rf rel2; gh run download 51719942434 -R "$GITHUB_REPOSITORY" -n windows-x64 -D rel2 && cp $(find rel2 -name '*x64-setup.exe') files/setup.exe
+r 200 <<'P'
+(New-Object Net.WebClient).DownloadFile('http://10.0.2.2:8000/files/setup.exe', 'C:\vm\setup.exe')
+$p = Start-Process C:\vm\setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -PassThru; $null = $p.Handle; $null = $p.WaitForExit(120000); "setup: $($p.ExitCode)"; Start-Sleep 6
+Get-Process deepwork* | Format-Table Name, Id, SessionId, StartTime
+"killing the service: its helper has to go too"
+$d = Get-Process deepwork-daemon | ? SessionId -eq 0; $g = Get-Process deepwork-daemon | ? SessionId -ne 0; "service $($d.Id) helper $($g.Id)"
+Start-Process taskkill -ArgumentList "/F /PID $($d.Id)" -Wait -WindowStyle Hidden; Start-Sleep 1; "old helper gone: $(-not (Get-Process -Id $g.Id -ErrorAction SilentlyContinue))"
+Start-Sleep 8; Get-Process deepwork* | Format-Table Name, Id, SessionId, StartTime
+Get-Content "$env:ProgramData\DeepWork\*.log" -Tail 4
 P
-for i in $(seq 90); do pgrep -f 'qemu-system-x86_64 -name win' >/dev/null || break; sleep 1; done; echo "[off after $i s]"
-sed -i 's/-cpu host[^ ]*/-cpu host,-vmx,-svm,-hypervisor/' win-start.sh; grep -o -- '-cpu [^ ]*' win-start.sh; bash win-start.sh virtio; python3 host.py wait 300; sleep 30
-r 60 <<'P'
-powercfg /h off; & 'C:\Program Files\DeepWork\deepworkctl.exe' start Short 2
-Start-Process "$env:ProgramFiles\DeepWork\deepwork.exe"; Start-Sleep 3
-Start-Process powershell -ArgumentList '-NoProfile -Command "Start-Sleep 5; Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.Application]::SetSuspendState(0, $true, $false)"' -WindowStyle Hidden; "sleeping $((Get-Date).ToString('HH:mm:ss'))"
+r 40 <<'P'
+Start-Process "$env:ProgramFiles\DeepWork\deepwork.exe"; Start-Sleep 6
 P
-sleep 20; python3 host.py qmp '{"execute":"query-status"}'; sleep 125; python3 host.py qmp '{"execute":"system_wakeup"}'; date +%T; for i in 1 2 3; do sleep 3; s n$i; done; python3 host.py wait 60; st; sleep 5; s n5
-p=$(pgrep -f 'qemu-system-x86_64 -name win' | tail -1); top -b -n 2 -d 3 -p $p | tail -1
-r 30 <<'P'
-& 'C:\Program Files\DeepWork\deepworkctl.exe' events | Select-Object -Last 6; Get-Content "$env:ProgramData\DeepWork\*.log" -Tail 8
-P
+s b1

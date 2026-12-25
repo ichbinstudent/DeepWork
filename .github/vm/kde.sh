@@ -1,6 +1,6 @@
 . ./lib.sh
-python3 host.py qmp '{"execute":"quit"}'; sleep 4; sed -i 's/-device virtio-vga,xres=1280,yres=800/-device VGA,vgamem_mb=32,xres=1280,yres=800/' kde-start.sh; bash kde-start.sh
-for i in $(seq 60); do ./g true 2>/dev/null && break; sleep 3; done; sleep 30; ./g 'uptime; systemctl is-active deepwork; deepworkctl status; deepworkctl events; pgrep -a deepwork; ls ~/.config/autostart /etc/xdg/autostart | grep -i deepw'; s b1
-u 'systemd-run --user -q --collect deepwork'; sleep 6; s b2; c 177 200; sleep 2; s b3
-./g 'deepworkctl start End 2; date +%T; sudo systemd-run --on-active=4 systemctl suspend'
-sleep 20; python3 host.py qmp '{"execute":"query-status"}'; sleep 110; python3 host.py qmp '{"execute":"system_wakeup"}'; date +%T; sleep 6; s c1; k esc; sleep 5; k ctrl-a; k backspace; t test; sleep 1; k ret; sleep 5; s c2; ./g 'date +%T; deepworkctl events | tail -4'
+q() { u 'busctl --user get-property org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications Inhibited'; }
+q; c 1100 244; sleep 3; s a1; echo "on during a block:"; q; ./g 'deepworkctl stop Later; deepworkctl stop On'; sleep 32; ./g 'deepworkctl stop Later; deepworkctl stop On; deepworkctl status'; sleep 3; echo "after:"; q; s a2
+./g 'deepworkctl start End 1'; sleep 4; echo "again on:"; q; s a3; u 'busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications Notify susssasa\{sv\}i Test 0 "" "from another app" body 0 0 -- -1'; sleep 1; s a4
+sleep 62; echo "ended:"; q; s a5
+c 978 40; sleep 3; s b1; c 640 700; 
