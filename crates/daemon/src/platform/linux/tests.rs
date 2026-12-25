@@ -8,6 +8,51 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+/// Runs a test as a normal user: with user id 1000 if it was started as root.
+/// Programs of other users can't be looked into without more rights than root
+/// has in containers.
+pub(super) fn as_user<F: FnOnce()>(test: F) {
+    use std::os::unix::process::CommandExt;
+    if uid() != 0 {
+        return test();
+    }
+    let name = std::any::type_name::<F>().trim_end_matches("::{{closure}}");
+    let (_, name) = name.split_once("::").unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .uid(1000)
+        .gid(1000)
+        .args(["--exact", name, "--nocapture"]);
+    let output = command.output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{name}: {output:?}"
+    );
+}
+
+pub(super) fn uid() -> u32 {
+    // SAFETY: plain system call.
+    unsafe { libc::getuid() }
+}
+
+#[track_caller]
+pub(super) fn wait_for(mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(5), "still waiting");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A pipe in the file system that nobody writes to.
+pub(super) fn make_fifo(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a valid path.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
+}
+
 #[test]
 fn cuts_only_peoples_web_connections() {
     let listing = "\

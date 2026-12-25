@@ -13,24 +13,26 @@ use crate::persist::Saver;
 use crate::server::{Caller, Slot, UserId, handle_conn_with_saver, permitted};
 use crate::state::Daemon;
 
+/// Who is at the other end.
 #[cfg(target_os = "linux")]
-fn peer_uid(stream: &UnixStream) -> Option<u32> {
+pub fn peer(stream: &UnixStream) -> Option<libc::ucred> {
     let mut cred = libc::ucred {
         pid: 0,
         uid: 0,
         gid: 0,
     };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: a buffer of the size given.
     let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            &mut cred as *mut _ as *mut libc::c_void,
-            &mut len,
-        )
+        let (fd, cred) = (stream.as_raw_fd(), (&raw mut cred).cast());
+        libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, cred, &raw mut len)
     };
-    (rc == 0).then_some(cred.uid)
+    (rc == 0).then_some(cred)
+}
+
+#[cfg(target_os = "linux")]
+fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    peer(stream).map(|cred| cred.uid)
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -15,6 +15,7 @@ mod net;
 mod netfilter;
 mod procs;
 mod proxy;
+mod sandbox;
 mod x11;
 
 use deepwork_core::Held;
