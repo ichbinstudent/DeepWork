@@ -117,30 +117,17 @@ fn replacements_keep_labels() {
 
 #[test]
 fn startup_enforcement_runs_immediately_without_waiting() {
-    struct StopOnApply(Arc<AtomicBool>);
-
-    impl browser::PolicyStore for StopOnApply {
-        fn apply(
-            &self,
-            _domains: &[String],
-            _allowed: Option<&[String]>,
-            _exceptions: &[String],
-        ) -> std::io::Result<()> {
-            self.0.store(true, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let root = deepwork_core::testing::temp_dir();
     fs::create_dir_all(root.join("etc")).unwrap();
     fs::create_dir_all(root.join("state")).unwrap();
 
     let opts = Options::test(&root);
-    let applied = Arc::new(AtomicBool::new(false));
+    let store = browser::tests::Store::default();
+    let applied = || !store.applied.lock().unwrap().is_empty();
     let mut plat = platform::unsupported(&opts);
     plat.browsers = Some(browser::Layout {
         chromium: &[],
-        chromium_store: Some(Box::new(StopOnApply(Arc::clone(&applied)))),
+        chromium_store: Some(Box::new(store.clone())),
         firefox: None,
     });
     let mut enforcer = Enforcer::new(plat, &opts);
@@ -163,12 +150,12 @@ fn startup_enforcement_runs_immediately_without_waiting() {
         &daemon,
         &mut enforcer,
         &saver,
-        || applied.load(Ordering::SeqCst),
+        applied,
         Duration::from_millis(100),
     );
     let elapsed = started.elapsed();
 
-    assert!(applied.load(Ordering::SeqCst));
+    assert!(applied());
     assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
 }
 

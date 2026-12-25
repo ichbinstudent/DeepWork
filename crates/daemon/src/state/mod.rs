@@ -33,6 +33,7 @@ use deepwork_core::protocol::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::browser::Rules;
 use crate::procs::{AppRules, MeterAppRules};
 use crate::webfilter::{BlockMeta, WebRules};
 
@@ -216,6 +217,16 @@ impl Plan {
             &self.priority
         } else {
             &self.browser_priority
+        }
+    }
+
+    /// The rules for the browsers' own policies.
+    pub(crate) fn browser_rules(&self) -> Rules<'_> {
+        let allow = !self.allow_domains.is_empty();
+        Rules {
+            blocked: self.effective_browser_priority(),
+            allowed: allow.then_some(&self.allowed_priority),
+            exceptions: &self.browser_exceptions,
         }
     }
 }

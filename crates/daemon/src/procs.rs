@@ -635,10 +635,6 @@ impl Killer {
         }
     }
 
-    pub fn knows_apps(&self) -> bool {
-        self.table.knows_apps()
-    }
-
     pub fn process_table(&self) -> &dyn ProcessTable {
         self.table.as_ref()
     }

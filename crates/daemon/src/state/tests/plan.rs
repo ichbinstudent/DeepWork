@@ -47,10 +47,8 @@ fn numbered(n: usize, name: impl Fn(usize) -> String) -> Vec<String> {
 }
 
 /// The sites that a policy for Firefox blocks and allows.
-fn firefox(plan: &Plan, allowed: Option<&[String]>) -> [Vec<String>; 2] {
-    let empty = json!({"policies": {}});
-    let exceptions = &plan.browser_exceptions;
-    let policy = firefox_policy(&empty, &empty, &plan.browser_priority, allowed, exceptions);
+fn firefox(plan: &Plan) -> [Vec<String>; 2] {
+    let (policy, _) = firefox_policy(&json!({}), &json!({}), plan.browser_rules(), false);
     let filter = &policy["policies"]["WebsiteFilter"];
     ["Block", "Exceptions"].map(|key| serde_json::from_value(filter[key].clone()).unwrap())
 }
@@ -544,8 +542,7 @@ fn a_blocked_site_under_an_allowed_one_stays_blocked() {
         assert_eq!(rules.is_blocked(site), blocked, "{site}");
     }
 
-    let allowed = Some(&plan.allowed_priority[..]);
-    let chrome = chromium_policy(&plan.browser_priority, allowed, &plan.browser_exceptions);
+    let chrome = chromium_policy(plan.browser_rules());
     assert_eq!(
         chrome["URLBlocklist"],
         json!(["http://*", "https://*", "bad.example.com"])
@@ -554,7 +551,7 @@ fn a_blocked_site_under_an_allowed_one_stays_blocked() {
     assert_eq!(chrome["URLAllowlist"], exceptions);
 
     // Firefox's exceptions win, so the parent's subdomains can't be one.
-    let [blocked, exceptions] = firefox(&plan, allowed);
+    let [blocked, exceptions] = firefox(&plan);
     has(
         &blocked,
         &[
@@ -708,11 +705,11 @@ fn only_browsers_can_block_a_part_of_a_site() {
     has(&plan.browser_priority, &rules);
     assert_eq!(plan.browser_exceptions, ["youtube.com/@mitocw"]);
 
-    let chrome = chromium_policy(&plan.browser_priority, None, &plan.browser_exceptions);
+    let chrome = chromium_policy(plan.browser_rules());
     let list = |value: &Value| -> Vec<String> { serde_json::from_value(value.clone()).unwrap() };
     has(&list(&chrome["URLBlocklist"]), &rules[1..]);
     has(&list(&chrome["URLAllowlist"]), &["youtube.com/@mitocw"]);
-    let [blocked, exceptions] = firefox(&plan, None);
+    let [blocked, exceptions] = firefox(&plan);
     for rule in [
         "youtube.com/*",
         "youtube.com/shorts*",

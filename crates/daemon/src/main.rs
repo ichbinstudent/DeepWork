@@ -189,6 +189,19 @@ pub fn read_managed(path: &Path) -> std::io::Result<String> {
     fs::read_to_string(path)
 }
 
+/// Changes when somebody writes to a file: size, time and (on Unix) inode.
+#[derive(PartialEq, Debug)]
+pub struct FileStamp(u64, Option<std::time::SystemTime>, u64);
+
+pub fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some(FileStamp(meta.len(), meta.modified().ok(), inode))
+}
+
 /// Whether only administrators can decide what `dir` is and what's in it:
 /// every folder looked at on the way there, through links too, belongs to
 /// root and nobody else may change it (on macOS, members of `admin` may: they

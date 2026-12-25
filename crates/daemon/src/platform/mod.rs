@@ -284,7 +284,7 @@ impl Platform {
     pub fn capabilities(&self) -> Capabilities {
         let net = self.net.as_ref().map(|n| n.supported()).unwrap_or_default();
         let chromium_policies = self.browsers.as_ref().is_some_and(Layout::has_chromium);
-        let firefox_policies = self.browsers.as_ref().is_some_and(Layout::has_firefox);
+        let firefox_policies = self.browsers.as_ref().is_some_and(|b| b.firefox.is_some());
         let browser_policies = chromium_policies || firefox_policies;
         let mut caps = Capabilities {
             os: self.os.into(),
