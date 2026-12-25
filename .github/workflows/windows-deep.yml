@@ -5,11 +5,12 @@ on:
   push:
     branches: [claude/wonderful-volta-ow5lzz]
     paths:
-      - .github/scripts/deep-hosts.*
+      - .github/scripts/deep-fx.*
       - .github/workflows/windows-deep.yml
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   deep:
@@ -27,6 +28,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-${{ matrix.arch }}
+          path: dist
+          run-id: 51693184122
+          github-token: ${{ github.token }}
       - name: Look closely
         shell: pwsh
-        run: ./.github/scripts/deep-hosts.ps1
+        run: ./.github/scripts/deep-fx.ps1 -Setup (Get-Item dist/*-setup.exe).FullName
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: deep-${{ matrix.arch }}
+          path: ${{ runner.temp }}/deep
+          retention-days: 3
