@@ -7,7 +7,8 @@ use deepwork_core::lists;
 use gtk::glib;
 
 use super::Editor;
-use super::blocking_rules::update_exceptions_visibility;
+use super::blocking_rules::update_visibility;
+use super::draft::Rules;
 use crate::apps::{self, AppEntry};
 use crate::dialogs;
 use crate::util::{
@@ -103,7 +104,7 @@ pub(super) fn render_lists(ed: &Rc<Editor>) {
             lists_box.append(&row);
         }
     });
-    update_exceptions_visibility(ed);
+    update_visibility(ed, Rules::Exceptions);
     ed.refresh_usage_limit();
 }
 

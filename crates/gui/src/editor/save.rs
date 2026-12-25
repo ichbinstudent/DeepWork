@@ -13,10 +13,8 @@ use gdk::{Key, ModifierType};
 use glib::Propagation;
 use gtk::{gdk, glib};
 
-use super::blocking_rules::{
-    commit_pending_app, commit_pending_exception, commit_pending_site, commit_pending_url_pattern,
-    commit_pending_url_pattern_exception, commit_pending_window_title,
-};
+use super::blocking_rules::commit;
+use super::draft::Rules;
 use super::general::BlockPageWidgets;
 use super::lock::{confirm_hardcore, needs_hardcore_confirm};
 use super::{Editor, group, open_duplicate_with_return};
@@ -237,20 +235,10 @@ fn wire_save_shortcut(page: &adw::NavigationPage, save: &gtk::Button) {
 
 /// Adds what was typed into the entries and not confirmed yet.
 fn commit_pending_entries(ed: &Rc<Editor>) -> bool {
-    type Commit = fn(&Rc<Editor>) -> bool;
-    let entries: [(Commit, &adw::EntryRow); 6] = [
-        (commit_pending_site, &ed.add_site),
-        (commit_pending_exception, &ed.add_exception),
-        (commit_pending_url_pattern, &ed.add_url_pattern),
-        (
-            commit_pending_url_pattern_exception,
-            &ed.add_url_pattern_exception,
-        ),
-        (commit_pending_app, &ed.add_app),
-        (commit_pending_window_title, &ed.add_window_title),
-    ];
-    let wrong = entries.iter().find(|(commit, _)| !commit(ed));
-    wrong.map(|(_, entry)| entry.grab_focus()).is_none()
+    let wrong = Rules::ALL.into_iter().find(|kind| !commit(ed, *kind));
+    wrong
+        .map(|kind| ed.rules(kind).entry.grab_focus())
+        .is_none()
 }
 
 impl Checked {

@@ -72,7 +72,7 @@ impl MiniTimer {
         };
 
         // The upper row moves the window. Large text wraps.
-        let dot = dot("");
+        let dot = dot("blue");
         dot.set_accessible_role(gtk::AccessibleRole::Presentation);
         a11y::hide_from_screen_reader(&dot);
         let title = start_label("")

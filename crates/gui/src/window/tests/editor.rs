@@ -1,6 +1,7 @@
 use super::*;
 #[cfg(unix)]
 use crate::editor;
+use crate::util::row_key;
 use crate::util::tests::{assert_accessible_label, assert_accessible_value_text, enter, search};
 use deepwork_core::model::WebsiteMode;
 use gtk::{AccessibleRelation, AccessibleState};
@@ -8,6 +9,9 @@ use gtk::{AccessibleRelation, AccessibleState};
 const ADD_SITE: &str = "Add website or URL path, e.g. reddit.com or youtube.com/shorts";
 const ADD_TITLE: &str = "Add keyword or wildcard pattern, e.g. YouTube or sports*";
 const ADD_APP: &str = "Add by process name, e.g. steam";
+const ADD_PATTERN: &str = "Add pattern, e.g. /reddit\\.com\\/r\\/news/ or *gambling*";
+const ADD_PATTERN_EXCEPTION: &str =
+    "Add URL pattern exception, e.g. /youtube\\.com\\/watch\\?v=edu/";
 
 /// Whether a part of a page that isn't open is shown there.
 fn shown(widget: &impl IsA<gtk::Widget>) -> bool {
@@ -455,6 +459,59 @@ fn editor_mode_switches_stash_pending_inputs_and_clear_errors() {
         enter(&add_app, "steam");
         assert_eq!(add_app.text(), "");
         assert!(page.find_row("steam").is_some());
+    });
+}
+
+#[test]
+fn rules_of_every_kind_can_be_added_and_removed() {
+    run_on_gtk_thread(|| {
+        let ctx = test_ctx([]);
+        let page = ctx.edit(None);
+        for (title, wrong, rule) in [
+            (ADD_SITE, "bad!!", "reddit.com"),
+            (ADD_PATTERN, "/(/", "/news/"),
+            (ADD_PATTERN_EXCEPTION, "/(/", "/edu/"),
+            (ADD_APP, "a/b\\c", "steam"),
+            (ADD_TITLE, "*", "YouTube"),
+        ] {
+            let entry: adw::EntryRow = page.titled(title);
+            enter(&entry, wrong);
+            assert_eq!(entry.text(), wrong);
+            assert!(entry.has_css_class("error"), "{title}");
+            enter(&entry, rule);
+            assert_eq!(entry.text(), "");
+            assert!(!entry.has_css_class("error"), "{title}");
+            assert!(ctx.has_unsaved_editor_changes());
+            page.remove_row(rule);
+            let is_rule = |row: &gtk::ListBoxRow| row_key(row).as_deref() == Some(rule);
+            assert!(!page.has(is_rule));
+            assert!(!ctx.has_unsaved_editor_changes(), "{title}");
+        }
+    });
+}
+
+#[test]
+fn typed_text_is_an_unsaved_change() {
+    run_on_gtk_thread(|| {
+        let ctx = test_ctx([]);
+        let page = ctx.edit(None);
+        for title in [
+            ADD_SITE,
+            ADD_APP,
+            ADD_TITLE,
+            ADD_PATTERN,
+            ADD_PATTERN_EXCEPTION,
+        ] {
+            let entry: adw::EntryRow = page.titled(title);
+            for (text, unsaved) in [("  ", false), ("reddit.com", true), ("", false)] {
+                entry.set_text(text);
+                assert_eq!(ctx.has_unsaved_editor_changes(), unsaved, "{title} {text}");
+            }
+        }
+        // Every character of a password counts.
+        page.titled::<adw::PasswordEntryRow>("Password")
+            .set_text(" ");
+        assert!(ctx.has_unsaved_editor_changes());
     });
 }
 

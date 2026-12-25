@@ -23,10 +23,7 @@ async fn unlock(ed: Rc<Editor>, block: BlockStatus) {
     let preserved = PreservedDraft {
         config: ed.draft.borrow().config.clone(),
         hooks: ed.hooks.borrow().clone(),
-        add_site: ed.add_site.text().to_string(),
-        add_exception: ed.add_exception.text().to_string(),
-        add_app: ed.add_app.text().to_string(),
-        add_window_title: ed.add_window_title.text().to_string(),
+        typed: ed.rules.each_ref().map(|rules| rules.entry.text().into()),
         password: ed.password.text().to_string(),
     };
     let return_target = ctx.take_editor_return_target();

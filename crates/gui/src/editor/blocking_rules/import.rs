@@ -8,10 +8,9 @@ use deepwork_core::lists::{ParsedDomainList, parse_website_import_bytes};
 use deepwork_core::model::{MAX_URL_PATTERNS, MAX_WEBSITES, WebsiteMode};
 use gtk::gio;
 
-use super::url_patterns::render_url_patterns;
-use super::websites::{render_exceptions, render_sites};
+use super::render;
 use crate::editor::Editor;
-use crate::editor::draft::BlockDraft;
+use crate::editor::draft::{BlockDraft, Rules};
 use crate::util::{
     AsyncFocusGuard, ReadError, file_dialog, log_and_format_file_read_error, plural, read_file,
     spawn,
@@ -22,7 +21,7 @@ const MAX_BYTES: usize = 32 << 20;
 
 /// Lets the user choose a file, and adds its websites to the block.
 pub(super) fn import_sites(ed: &Rc<Editor>) {
-    if ed.import.borrow().is_some() || !ed.draft.borrow().can_add_sites() {
+    if ed.import.borrow().is_some() || !ed.draft.borrow().can_add(Rules::Sites) {
         return;
     }
     let cancellable = gio::Cancellable::new();
@@ -32,6 +31,7 @@ pub(super) fn import_sites(ed: &Rc<Editor>) {
 
 async fn import(ed: Rc<Editor>) {
     let focus = AsyncFocusGuard::capture(&ed.import_sites);
+    let sites = ed.rules(Rules::Sites);
     ed.import_sites.set_sensitive(false);
     let name = "Website lists, Cold Turkey (.ctb), and LeechBlock";
     let kinds = [
@@ -49,19 +49,17 @@ async fn import(ed: Rc<Editor>) {
     };
     if let Ok(Some(parsed)) = &result {
         let done = add(&mut ed.draft.borrow_mut(), parsed.clone());
-        render_sites(&ed);
-        render_exceptions(&ed);
-        render_url_patterns(&ed);
-        ed.site_error.clear();
+        Rules::ALL.iter().for_each(|kind| render(&ed, *kind));
+        sites.error.clear();
         ed.site_status.set(&done);
     }
     ed.import.take();
-    let can_add = ed.draft.borrow().can_add_sites();
+    let can_add = ed.draft.borrow().can_add(Rules::Sites);
     ed.import_sites.set_sensitive(can_add);
-    focus.restore_or_fallback(&widgets![ed.add_site, ed.sites_search]);
+    focus.restore_or_fallback(&widgets![sites.entry]);
     if let Err(why) = result {
         ed.site_status.clear();
-        ed.site_error.set_for(&ed.import_sites, &why);
+        sites.error.set_for(&ed.import_sites, &why);
     }
 }
 
@@ -83,20 +81,20 @@ pub(super) fn add(draft: &mut BlockDraft, parsed: ParsedDomainList) -> String {
     let unwanted = if draft.config.website_mode != WebsiteMode::Block {
         Some("allow-only mode does not use exceptions")
     } else {
-        (!draft.can_add_exceptions()).then_some(locked)
+        (!draft.can_add(Rules::Exceptions)).then_some(locked)
     };
-    let sites = draft.import_unique_sites(parsed.domains);
-    let patterns = draft.import_unique_url_patterns(parsed.url_patterns);
+    let sites = draft.import(Rules::Sites, parsed.domains);
+    let patterns = draft.import(Rules::UrlPatterns, parsed.url_patterns);
     let mut ignored = vec![];
     let mut exceptions = (0, 0);
     match unwanted {
-        None => exceptions = draft.import_unique_exceptions(parsed.exceptions),
+        None => exceptions = draft.import(Rules::Exceptions, parsed.exceptions),
         Some(why) => ignored.push((parsed.exceptions.len(), why)),
     }
     let mut pattern_exceptions = (0, 0);
-    if draft.can_add_url_pattern_exceptions() {
+    if draft.can_add(Rules::UrlPatternExceptions) {
         pattern_exceptions =
-            draft.import_unique_url_pattern_exceptions(parsed.url_pattern_exceptions);
+            draft.import(Rules::UrlPatternExceptions, parsed.url_pattern_exceptions);
     } else {
         ignored.push((parsed.url_pattern_exceptions.len(), locked));
     }
