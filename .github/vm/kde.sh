@@ -1,50 +1,10 @@
 . ./lib.sh
-./g 'cat > prerm.sh' <<'X'
-#!/bin/sh
-# Before removing DeepWork (deb: prerm, rpm: %preun). Removal is refused
-# while a block is locked; updates go ahead (locks survive them).
-set -e
-case "$1" in
-    remove | 0) ;;
-    *) exit 0 ;;
-esac
-# Whether a block is locked (0) or not (1). Anything else: no answer.
-lock_state() {
-    lock_rc=0
-    /usr/bin/deepworkctl locked >/dev/null 2>&1 || lock_rc=$?
-}
-lock_state
-if [ "$lock_rc" -gt 1 ] && [ -d /run/systemd/system ]; then
-    # The service may have been stopped: start it and ask again.
-    systemctl start deepwork.service >/dev/null 2>&1 || true
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-        lock_state
-        [ "$lock_rc" -gt 1 ] || break
-        sleep 1
-    done
-fi
-if [ "$lock_rc" -eq 0 ]; then
-    echo "DeepWork: a block is locked or a freeze is running. Remove DeepWork again when it's over." >&2
-    exit 1
-elif [ "$lock_rc" -ne 1 ]; then
-    # --cleanup refuses by itself while a lock is on.
-    echo "DeepWork: the service doesn't answer. Looking at the saved blocks instead." >&2
-fi
-if [ -d /run/systemd/system ]; then
-    systemctl stop deepwork.service >/dev/null 2>&1 || true
-    # Take the blocks out of the hosts file, browsers and firewall.
-    if ! /usr/bin/deepwork-daemon --cleanup; then
-        systemctl start deepwork.service >/dev/null 2>&1 || true
-        exit 1
-    fi
-    systemctl disable deepwork.service >/dev/null 2>&1 || true
-else
-    # Take the blocks out of the hosts file, browsers and firewall.
-    /usr/bin/deepwork-daemon --cleanup
-fi
-exit 0
-X
+export GH_TOKEN=$INPUT_TOKEN; rm -rf rel2; gh run download 51726751889 -R "$GITHUB_REPOSITORY" -n linux-x86_64 -D rel2
+cat $(find rel2 -name '*.rpm' | grep -v debug | head -1) | ./g 'cat > new.rpm; sudo dnf -y install ./new.rpm 2>&1 | tail -2; systemctl is-active deepwork'
+u 'systemd-run --user -q --collect deepwork'; sleep 6; s a1
 ./g 'cat > h.sh; bash h.sh' <<'X'
-t() { echo "== $1"; sudo sh prerm.sh remove; echo "exit $?, service: $(systemctl is-active deepwork)"; }
-date +%T; deepworkctl status | grep Lock; sudo systemctl stop deepwork; sudo systemctl mask --runtime deepwork; t "service can't start, nothing locked"; sudo systemctl unmask --runtime deepwork; sudo systemctl start deepwork; sleep 2; deepworkctl status | tail -2; grep -c kwrite /etc/hosts; sudo dnf -y remove deepwork 2>&1 | tail -3
+deepworkctl status | tail -3; deepworkctl add Lock2 --lock random example.org; deepworkctl start Lock2 2; sudo systemctl stop deepwork
+echo "== locked"; sudo dnf -y remove deepwork 2>&1 | grep -E "DeepWork|failed|Complete"; systemctl is-active deepwork; sleep 122
+sudo systemctl stop deepwork; echo "== not locked"; sudo dnf -y remove deepwork 2>&1 | grep -E "DeepWork|failed|Complete"
+sudo find / -xdev -iname '*deepwork*' -not -path '/proc/*' -not -path '/home/*' 2>/dev/null; sudo nft list tables; grep -c example /etc/hosts; sudo cat /etc/firefox/policies/policies.json; systemctl --no-pager list-units --all | grep -i deepw; sudo tail -1 /etc/sudoers; pgrep -a deepwork
 X
