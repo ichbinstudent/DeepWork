@@ -46,8 +46,5 @@ exit 0
 X
 ./g 'cat > h.sh; bash h.sh' <<'X'
 t() { echo "== $1"; sudo sh prerm.sh remove; echo "exit $?, service: $(systemctl is-active deepwork)"; }
-sudo systemctl stop deepwork; t "stopped, nothing locked"
-sudo systemctl start deepwork; sleep 2; deepworkctl add Lock --lock random example.org; deepworkctl start Lock 4; sudo systemctl stop deepwork; t "stopped, locked"
-sudo systemctl stop deepwork; sudo systemctl mask --runtime deepwork; t "service can't start, locked"
-sleep 200; date +%T; t "service can't start, not locked any more"; sudo systemctl unmask --runtime deepwork; sudo systemctl start deepwork; sleep 2; deepworkctl status | head -3
+date +%T; deepworkctl status | grep Lock; sudo systemctl stop deepwork; sudo systemctl mask --runtime deepwork; t "service can't start, nothing locked"; sudo systemctl unmask --runtime deepwork; sudo systemctl start deepwork; sleep 2; deepworkctl status | tail -2; grep -c kwrite /etc/hosts; sudo dnf -y remove deepwork 2>&1 | tail -3
 X
