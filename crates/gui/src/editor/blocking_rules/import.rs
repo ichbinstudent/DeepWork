@@ -75,15 +75,6 @@ pub(crate) struct ImportFeedback {
     pub(crate) skipped: usize,
 }
 
-fn join_english_list(items: &[String]) -> String {
-    match items {
-        [] => String::new(),
-        [a] => a.clone(),
-        [a, b] => format!("{a} and {b}"),
-        [head @ .., last] => format!("{}, and {last}", head.join(", ")),
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn format_import_summary(added: usize, over_limit: usize, skipped: usize) -> String {
     format_import_summary_with_exceptions(added, over_limit, 0, 0, skipped)
@@ -129,7 +120,7 @@ fn format_non_website_note(feedback: ImportFeedback) -> Option<String> {
     (!non_website.is_empty()).then(|| {
         format!(
             " {} can be imported via Settings backup import.",
-            join_english_list(&non_website)
+            deepwork_core::english_list(&non_website)
         )
     })
 }
@@ -153,7 +144,7 @@ pub(crate) fn format_import_feedback(feedback: ImportFeedback) -> String {
     if total_exceptions > 0 {
         imported_parts.push(plural(total_exceptions, "exception", "exceptions"));
     }
-    let mut msg = format!("Imported {}", join_english_list(&imported_parts));
+    let mut msg = format!("Imported {}", deepwork_core::english_list(&imported_parts));
     let over_limit = feedback.sites_over_limit + feedback.exceptions_over_limit;
     if over_limit > 0 {
         msg.push_str(&format!(", {over_limit} over the limit of {MAX_WEBSITES}"));

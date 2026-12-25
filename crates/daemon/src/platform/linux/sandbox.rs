@@ -2,14 +2,14 @@
 //! scope with an app's name, and mount things for it, so this checks that the
 //! program is a file of that app, installed by root.
 
-use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use deepwork_core::model::{
-    FLATPAK_PREFIX, SNAP_PREFIX, is_valid_flatpak_app_id, parse_snap_app_id,
+    FLATPAK_PREFIX, SNAP_PREFIX, is_inner_path, is_valid_flatpak_app_id, parse_snap_app_id,
+    parse_snap_yaml,
 };
 use deepwork_core::procinfo::{app_id_from_cgroup, app_unit_from_cgroup};
 
@@ -121,11 +121,6 @@ fn mounted<'m, 'a>(mounts: &'m [Mount<'a>], at: &str) -> Option<&'m Mount<'a>> {
     mounts.iter().rev().find(|mount| mount.at == at)
 }
 
-/// A path that can't lead out of its folder.
-fn is_inner(path: &str) -> bool {
-    !path.split('/').any(|part| matches!(part, "" | "." | ".."))
-}
-
 /// A folder or file of `uid`, with all links followed.
 fn owned(path: &Path, uid: u32) -> Option<(PathBuf, fs::Metadata)> {
     let path = fs::canonicalize(path).ok()?;
@@ -135,7 +130,7 @@ fn owned(path: &Path, uid: u32) -> Option<(PathBuf, fs::Metadata)> {
 
 /// Something of `uid` in `folder`, and not where a link leads out of it.
 fn inside(folder: &Path, path: &str, uid: u32) -> Option<(PathBuf, fs::Metadata)> {
-    let found = is_inner(path).then(|| owned(&folder.join(path), uid))??;
+    let found = is_inner_path(path).then(|| owned(&folder.join(path), uid))??;
     found.0.starts_with(folder).then_some(found)
 }
 
@@ -273,7 +268,7 @@ impl Snap {
             let (major, minor) = (libc::major(exe.file.0), libc::minor(exe.file.0));
             let mut folders = ["/usr/bin/", "/bin/", "/usr/lib/snapd/"].iter();
             base.is_some_and(|base| base.device == format!("{major}:{minor}"))
-                && folders.any(|folder| exe.path.strip_prefix(folder).is_some_and(is_inner))
+                && folders.any(|folder| exe.path.strip_prefix(folder).is_some_and(is_inner_path))
                 && self.declares(&folder, package, app, None)
         })
     }
@@ -296,80 +291,6 @@ impl Snap {
             && apps.contains_key(app)
             && (starts(app) || !apps.keys().any(|other| starts(other)))
     }
-}
-
-fn unquote(text: &str) -> &str {
-    let text = text.trim();
-    let quoted = |quote| text.strip_prefix(quote)?.strip_suffix(quote);
-    quoted('\'').or_else(|| quoted('"')).unwrap_or(text)
-}
-
-/// The programs of a snap that a command starts.
-fn programs(command: &str) -> impl Iterator<Item = &str> {
-    unquote(command)
-        .split_whitespace()
-        .enumerate()
-        .filter_map(|(i, word)| {
-            let word = unquote(word);
-            let own = word
-                .strip_prefix("$SNAP/")
-                .or_else(|| word.strip_prefix("${SNAP}/"));
-            let path = own.or_else(|| (i == 0).then(|| word.trim_start_matches('/')))?;
-            is_inner(path).then_some(path)
-        })
-}
-
-/// The name of a snap and the programs of its apps, from its `snap.yaml`.
-fn parse_snap_yaml(text: &str) -> (Option<&str>, HashMap<&str, Vec<&str>>) {
-    let mut name = None;
-    let mut apps: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut in_apps = false;
-    // How far apps and the entries of a `command-chain` are indented.
-    let (mut app_indent, mut chain_indent) = (None, None);
-    let mut app = None;
-    for line in text.lines() {
-        let entry = line.trim();
-        if entry.is_empty() || entry.starts_with('#') {
-            continue;
-        }
-        let indent = line.len() - line.trim_start_matches(' ').len();
-        let (key, value) = entry.split_once(':').unwrap_or((entry, "-"));
-        let (key, value) = (unquote(key), unquote(value));
-        if indent == 0 {
-            in_apps = key == "apps" && value.is_empty();
-            if key == "name" && !value.is_empty() {
-                name = Some(value);
-            }
-            (app_indent, chain_indent, app) = (None, None, None);
-            continue;
-        }
-        let app_indent = *app_indent.get_or_insert(indent);
-        in_apps &= indent >= app_indent;
-        if !in_apps {
-            continue;
-        }
-        if indent == app_indent {
-            chain_indent = None;
-            if entry.contains(':') {
-                app = Some(key).filter(|key| !key.is_empty());
-                app.map(|app| apps.entry(app).or_default());
-            }
-            continue;
-        }
-        let Some(programs_of_app) = app.and_then(|app| apps.get_mut(app)) else {
-            continue;
-        };
-        let in_chain = chain_indent.is_some_and(|chain| indent >= chain);
-        if let Some(command) = entry.strip_prefix('-').filter(|_| in_chain) {
-            programs_of_app.extend(programs(command));
-            continue;
-        }
-        chain_indent = (key == "command-chain").then_some(indent);
-        if key == "command" {
-            programs_of_app.extend(programs(value));
-        }
-    }
-    (name, apps)
 }
 
 #[cfg(test)]

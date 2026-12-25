@@ -238,68 +238,6 @@ fn a_snap_has_the_apps_that_it_declares() {
 }
 
 #[test]
-fn parses_snap_yaml() {
-    let yaml = "\
-# Top-level comment
-name: 'my-snap'
-version: \"2.0\"
-
-apps:
-  # Comment before first app
-  'primary-app':
-    command-chain:
-      # Comment inside command-chain
-      - snap/command-chain/desktop-launch
-      - $SNAP/bin/wrapper --flag
-    command: ${SNAP}/bin/primary --arg
-    plugs:
-      - desktop
-      - home
-  \"secondary-app\":
-    command-chain:
-      - /usr/local/launch
-  '':
-    command: bin/ignored
-  third-app:
-    command: bin/third
-    command-chain:
-      - snap/chain-last
-plugs:
-  not-an-app:
-    command: bin/should-not-parse
-";
-    let (name, apps) = parse_snap_yaml(yaml);
-    assert_eq!(name, Some("my-snap"));
-    let primary = vec![
-        "snap/command-chain/desktop-launch",
-        "bin/wrapper",
-        "bin/primary",
-    ];
-    let expected = [
-        ("primary-app", primary),
-        ("secondary-app", vec!["usr/local/launch"]),
-        ("third-app", vec!["bin/third", "snap/chain-last"]),
-    ];
-    assert_eq!(apps, expected.into());
-
-    let outdented = "\
-name: \"obsidian\"
-apps:
-    main:
-      command: bin/obsidian
-  outdented-sibling:
-    command: bin/should-be-ignored
-    another:
-      command: bin/also-ignored
-";
-    let (name, apps) = parse_snap_yaml(outdented);
-    assert_eq!(
-        (name, apps),
-        (Some("obsidian"), [("main", vec!["bin/obsidian"])].into())
-    );
-}
-
-#[test]
 fn a_pipe_as_flatpak_info_holds_nothing_up() {
     let dir = temp_dir();
     fs::create_dir(dir.join("root")).unwrap();

@@ -5,6 +5,8 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use serde::{Serialize, de::DeserializeOwned};
+
 use crate::model::{fixed_zone, pin_zone};
 
 thread_local! {
@@ -27,6 +29,14 @@ pub fn rows<const N: usize>(table: &str) -> impl Iterator<Item = [&str; N]> {
         let cells: Vec<&str> = line.split('|').map(str::trim).collect();
         cells.try_into().unwrap_or_else(|_| panic!("{line}"))
     })
+}
+
+/// `value` with other `fields`: JSON without the braces around it.
+pub fn changed<T: Serialize + DeserializeOwned>(value: &T, fields: &str) -> T {
+    let mut object = serde_json::to_value(value).unwrap();
+    let fields: serde_json::Map<_, _> = serde_json::from_str(&format!("{{{fields}}}")).unwrap();
+    object.as_object_mut().unwrap().extend(fields);
+    serde_json::from_value(object).unwrap()
 }
 
 /// An empty folder that is removed with everything in it when it is dropped.

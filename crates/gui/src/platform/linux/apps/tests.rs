@@ -242,7 +242,7 @@ fn rules_for_command_unwraps_env_for_elf_flatpak_and_snap() {
         Path::new("env"),
         Some(&format!("env -i -u FOO BAR=1 -- {system_elf} %u")),
         |_| false,
-        |p| verify_linux_allow_path(p).is_ok(),
+        |p| verify_linux_allow_rule(p).is_ok(),
     );
     assert_eq!(
         rules,

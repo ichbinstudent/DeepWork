@@ -18,31 +18,33 @@ use super::url_pattern::normalize_url_pattern_rule;
 use super::website::normalize_website_rule;
 use super::{ValidationError, invalid};
 
-fn normalize_dedup_capped(
-    items: &[String],
+/// Normalizes the rules of a list, without empty ones and those that are the
+/// same for `key`.
+fn normalize_rules(
+    rules: &mut Vec<String>,
     normalize: impl Fn(&str) -> Result<String, ValidationError>,
-    dedup_key: impl Fn(&str) -> String,
-    max: usize,
-    label: &str,
-) -> Result<Vec<String>, ValidationError> {
+    key: fn(&str) -> String,
+    (max, label): (usize, &str),
+) -> Result<(), ValidationError> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    for raw in items {
-        if raw.trim().is_empty() {
-            continue;
-        }
-        let normalized = normalize(raw)?;
-        if seen.insert(dedup_key(&normalized)) {
-            out.push(normalized);
+    for raw in rules.iter().filter(|raw| !raw.trim().is_empty()) {
+        let rule = normalize(raw)?;
+        if seen.insert(key(&rule)) {
+            out.push(rule);
         }
     }
-    if out.len() > max {
+    *rules = out;
+    check_count(rules.len(), max, label)
+}
+
+fn check_count(count: usize, max: usize, label: &str) -> Result<(), ValidationError> {
+    if count > max {
         return invalid(format!(
-            "A block can hold at most {max} {label} (this one has {})",
-            out.len()
+            "A block can hold at most {max} {label} (this one has {count})"
         ));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Validate and normalize a config relative to `now` (unix seconds), accepting
@@ -59,66 +61,47 @@ pub fn validate_config_with_lists_at(
     if !COLORS.contains(&c.color.as_str()) {
         c.color = "blue".into();
     }
-    c.websites = normalize_dedup_capped(
-        &c.websites,
-        normalize_website_rule,
-        str::to_owned,
-        MAX_WEBSITES,
-        "websites",
-    )?;
-    c.website_exceptions = normalize_dedup_capped(
-        &c.website_exceptions,
-        normalize_website_rule,
-        str::to_owned,
-        MAX_WEBSITES,
-        "website exceptions",
-    )?;
-    c.url_patterns = normalize_dedup_capped(
-        &c.url_patterns,
-        normalize_url_pattern_rule,
-        str::to_owned,
-        MAX_URL_PATTERNS,
-        "URL patterns",
-    )?;
-    c.url_pattern_exceptions = normalize_dedup_capped(
-        &c.url_pattern_exceptions,
-        normalize_url_pattern_rule,
-        str::to_owned,
-        MAX_URL_PATTERNS,
-        "URL pattern exceptions",
-    )?;
-    let app_mode = c.app_mode;
-    c.apps = normalize_dedup_capped(
-        &c.apps,
-        |a| normalize_app_rule(a, app_mode),
-        str::to_lowercase,
-        MAX_APPS,
-        "apps",
-    )?;
-    c.window_titles = normalize_dedup_capped(
-        &c.window_titles,
+    for (rules, label) in [
+        (&mut c.websites, "websites"),
+        (&mut c.website_exceptions, "website exceptions"),
+    ] {
+        normalize_rules(
+            rules,
+            normalize_website_rule,
+            str::to_owned,
+            (MAX_WEBSITES, label),
+        )?;
+    }
+    for (rules, label) in [
+        (&mut c.url_patterns, "URL patterns"),
+        (&mut c.url_pattern_exceptions, "URL pattern exceptions"),
+    ] {
+        let max = (MAX_URL_PATTERNS, label);
+        normalize_rules(rules, normalize_url_pattern_rule, str::to_owned, max)?;
+    }
+    let app_rule = |rule: &str| normalize_app_rule(rule, c.app_mode);
+    normalize_rules(&mut c.apps, app_rule, str::to_lowercase, (MAX_APPS, "apps"))?;
+    let max = (MAX_WINDOW_TITLES, "window titles");
+    normalize_rules(
+        &mut c.window_titles,
         normalize_window_title,
         str::to_lowercase,
-        MAX_WINDOW_TITLES,
-        "window titles",
+        max,
     )?;
     let mut seen = BTreeSet::new();
-    for id in &c.lists {
-        let known_builtin = crate::lists::get(id).is_some();
-        let known_custom = custom_lists.iter().any(|cl| cl.id == *id);
-        if !known_builtin && !known_custom {
-            return invalid(format!("Unknown filter list “{id}”"));
-        }
+    let is_known =
+        |id: &str| crate::lists::get(id).is_some() || custom_lists.iter().any(|l| l.id == id);
+    if let Some(id) = c.lists.iter().find(|id| !is_known(id)) {
+        return invalid(format!("Unknown filter list “{id}”"));
     }
     c.lists.retain(|id| seen.insert(id.clone()));
     c.schedule = normalize_schedule(&c.schedule);
     c.one_off_sessions = normalize_one_off_sessions(&c.one_off_sessions);
-    if c.one_off_sessions.len() > MAX_ONE_OFF_SESSIONS {
-        return invalid(format!(
-            "A block can hold at most {MAX_ONE_OFF_SESSIONS} scheduled sessions (this one has {})",
-            c.one_off_sessions.len()
-        ));
-    }
+    check_count(
+        c.one_off_sessions.len(),
+        MAX_ONE_OFF_SESSIONS,
+        "scheduled sessions",
+    )?;
     c.random_length = c.random_length.clamp(MIN_RANDOM_LENGTH, MAX_RANDOM_LENGTH);
     c.cooldown_minutes = c
         .cooldown_minutes

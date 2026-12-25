@@ -69,6 +69,15 @@ pub fn now() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// "a, b, and c"
+pub fn english_list(items: &[String]) -> String {
+    match items {
+        [a, b] => format!("{a} and {b}"),
+        [rest @ .., last] if !rest.is_empty() => format!("{}, and {last}", rest.join(", ")),
+        _ => items.concat(),
+    }
+}
+
 /// "2 d 3 h", "1 h 5 min", "1 h", "12 min", "45 s"
 pub fn format_duration(secs: f64) -> String {
     let s = secs.max(0.0).round() as u64;
