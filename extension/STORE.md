@@ -64,8 +64,8 @@ Firefox only keeps an extension that Mozilla has signed. Sending it to
 [addons.mozilla.org](https://addons.mozilla.org/developers/addon/submit/distribution) gets it signed, and
 listing it there also lets Firefox update it by itself.
 
-**Before the first submission**, release a DeepWork version whose Linux packages connect the extension
-(the first one after 0.5.1). Mozilla's reviewers may try it on Linux. A version number can only be used
+**Before the first submission**, release DeepWork 0.6.0, the first version whose Linux packages connect
+the extension. Mozilla's reviewers may try it on Linux. A version number can only be used
 once, so raise `version` in both manifests on release day, as [RELEASING.md](../docs/RELEASING.md) says.
 
 1. Sign in with a Mozilla account and choose **On this site**.
