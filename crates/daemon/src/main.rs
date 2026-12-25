@@ -876,7 +876,7 @@ fn run_enforcement_loop(
         };
 
         let outcome = enforcer.apply_shared(&plan);
-        let website_blocks = enforcer.drain_blocked_websites_attributed();
+        let website_blocks = enforcer.drain_blocked_websites();
         let new_caps = (mono - caps_checked >= CAPABILITIES_EVERY).then(|| {
             caps_checked = mono;
             let mut caps = daemon.read().held().caps.clone();
@@ -896,7 +896,7 @@ fn run_enforcement_loop(
                 d.record_window_closes(wall, outcome.window_closes);
             }
             if !website_blocks.is_empty() {
-                d.record_website_blocks_attributed(wall, website_blocks);
+                d.record_website_blocks(wall, website_blocks);
             }
             d.record_metered_usage_with_activity(
                 wall,

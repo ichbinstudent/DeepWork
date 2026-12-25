@@ -8,9 +8,7 @@ use deepwork_core::model::{
 use deepwork_core::protocol::FREEZE_SESSION_BLOCK_ID;
 use deepwork_core::{format_duration, format_time};
 
-#[cfg(test)]
-use crate::platform::BlockedWebsiteCounts;
-use crate::platform::{AttributedBlockedWebsiteCounts, UserActivity, WindowClose};
+use crate::platform::{BlockedWebsiteCounts, UserActivity, WindowClose};
 use crate::webfilter::{BlockMeta, SiteBlockEvent};
 
 use super::breaks::{LOCKED_BREAK_COOLDOWN, has_break_cooldown};
@@ -285,28 +283,7 @@ impl Daemon {
         }
     }
 
-    #[cfg(test)]
     pub fn record_website_blocks(&mut self, now: f64, blocks: BlockedWebsiteCounts) {
-        if blocks.is_empty() {
-            return;
-        }
-        let attributed = AttributedBlockedWebsiteCounts {
-            domains: blocks
-                .domains
-                .into_iter()
-                .map(|(domain, count)| ((domain, None), count))
-                .collect(),
-            overflow: blocks.overflow,
-            overflow_by_block: BTreeMap::new(),
-        };
-        self.record_website_blocks_attributed(now, attributed);
-    }
-
-    pub fn record_website_blocks_attributed(
-        &mut self,
-        now: f64,
-        blocks: AttributedBlockedWebsiteCounts,
-    ) {
         let mut recorded = false;
         let mut session_increments: BTreeMap<String, u32> = BTreeMap::new();
         for ((domain, block_id), count) in blocks.domains {

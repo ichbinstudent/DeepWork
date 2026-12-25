@@ -15,12 +15,11 @@ fn meta(name: &str, minutes: f64, break_available: bool) -> BlockMeta {
 
 #[track_caller]
 fn assert_counts(shared: &Shared, domains: &[&str]) {
-    let domains = domains.iter().map(|d| (d.to_string(), 1)).collect();
-    let expected = BlockedWebsiteCounts {
-        domains,
-        overflow: 0,
-    };
-    assert_eq!(shared.drain_blocked_counts(), expected);
+    let counts = shared.drain_blocked_counts();
+    assert_eq!(counts.overflow, 0);
+    let counted = counts.domains.iter().map(|((d, _), n)| (d.as_str(), *n));
+    let expected = domains.iter().map(|d| (*d, 1));
+    assert_eq!(counted.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
     // Draining resets the counts.
     assert!(shared.drain_blocked_counts().is_empty());
 }
@@ -384,7 +383,10 @@ fn allowlist_flood_caps_blocked_counts_and_aggregates_overflow() {
     }
     let drained = shared.drain_blocked_counts();
     assert_eq!(drained.domains.len(), MAX_BLOCKED_COUNT_DOMAINS);
-    assert_eq!(drained.domains["host-00000.noise.example"], 2);
+    assert_eq!(
+        drained.domains[&("host-00000.noise.example".into(), None)],
+        2
+    );
     assert_eq!(drained.overflow, OVERFLOW);
     assert_eq!(
         drained.domains.values().sum::<u32>() + drained.overflow,
@@ -394,9 +396,9 @@ fn allowlist_flood_caps_blocked_counts_and_aggregates_overflow() {
 
     // The overflow of each block is known as well.
     flood(Some("allow-1"));
-    let drained = shared.drain_blocked_counts_attributed();
+    let drained = shared.drain_blocked_counts();
     assert_eq!(drained.domains.len(), MAX_BLOCKED_COUNT_DOMAINS);
     assert_eq!(drained.overflow, OVERFLOW);
     assert_eq!(drained.overflow_by_block["allow-1"], OVERFLOW);
-    assert!(shared.drain_blocked_counts_attributed().is_empty());
+    assert!(shared.drain_blocked_counts().is_empty());
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::platform::AttributedBlockedWebsiteCounts;
+use crate::platform::BlockedWebsiteCounts;
 use crate::state::sessions::merge_day_stats;
 use deepwork_core::protocol::{
     FREEZE_SESSION_BLOCK_ID as FREEZE, MAX_SESSION_NOTE_CHARS, SessionHistoryPage, SessionRecord,
@@ -104,8 +104,8 @@ fn blocked_apps_and_websites_belong_to_their_block() {
         .map(|i| ((format!("site{i}.example"), Some(games.clone())), 1))
         .collect();
     domains.insert(("reddit.com".into(), Some(ID.into())), 3);
-    let counts = make!(AttributedBlockedWebsiteCounts, domains: domains);
-    d.record_website_blocks_attributed(T + 6.0, counts);
+    let counts = make!(BlockedWebsiteCounts, domains: domains);
+    d.record_website_blocks(T + 6.0, counts);
 
     let day = &d.p.stats[&today_key(T)];
     assert_eq!(day.blocked_apps, 3);

@@ -34,7 +34,7 @@ use self::lookup::LookupPool;
 use self::sites::{Names, is_name};
 use super::epoll::EventFd;
 use super::netfilter::FilterPorts;
-use crate::platform::{AttributedBlockedWebsiteCounts, BlockedWebsiteCounts};
+use crate::platform::BlockedWebsiteCounts;
 use crate::webfilter::{BlockMeta, SiteBlockEvent, WebRules, matched_domain};
 
 /// Mark set on the proxy's own outgoing connections so the firewall never
@@ -172,7 +172,7 @@ struct Shared {
     refusals: Mutex<RefusalTracker>,
     /// Per-`(domain, block_id)` counts of matched blocklist refusals since the last drain,
     /// bounded to [`MAX_BLOCKED_COUNT_DOMAINS`] entries with excess counts in `overflow`.
-    blocked_counts: Mutex<AttributedBlockedWebsiteCounts>,
+    blocked_counts: Mutex<BlockedWebsiteCounts>,
     /// Our own listening ports (connections to them aren't relayed).
     ports: Vec<u16>,
     /// Connections being handled, and how many may be: in all, and per user
@@ -312,21 +312,8 @@ impl Shared {
         }
     }
 
-    fn drain_blocked_counts_attributed(&self) -> AttributedBlockedWebsiteCounts {
-        std::mem::take(&mut *self.blocked_counts.lock().held())
-    }
-
     fn drain_blocked_counts(&self) -> BlockedWebsiteCounts {
-        let attributed = self.drain_blocked_counts_attributed();
-        let mut domains: BTreeMap<String, u32> = BTreeMap::new();
-        for ((domain, _), count) in attributed.domains {
-            let entry = domains.entry(domain).or_default();
-            *entry = entry.saturating_add(count);
-        }
-        BlockedWebsiteCounts {
-            domains,
-            overflow: attributed.overflow,
-        }
+        std::mem::take(&mut *self.blocked_counts.lock().held())
     }
 
     /// Connections one user may have: most, but never all, so others can
@@ -499,10 +486,6 @@ impl Proxy {
 
     pub fn drain_blocked_counts(&self) -> BlockedWebsiteCounts {
         self.shared.drain_blocked_counts()
-    }
-
-    pub fn drain_blocked_counts_attributed(&self) -> AttributedBlockedWebsiteCounts {
-        self.shared.drain_blocked_counts_attributed()
     }
 
     pub fn set_metered(&self, rules: HashMap<String, WebRules>) {

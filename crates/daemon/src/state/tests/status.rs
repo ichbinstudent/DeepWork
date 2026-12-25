@@ -1,274 +1,158 @@
 use super::*;
-use deepwork_core::protocol::{StateRecoveryOutcome, StateRecoveryStatus};
+use deepwork_core::protocol::{Response, StateRecoveryOutcome, StateRecoveryStatus};
+
+/// The status as the app gets it: its text and what is in it.
+#[track_caller]
+fn wire(d: &mut Daemon, known_config_version: Option<u64>, now: f64) -> (String, Status) {
+    let request = Request::Status {
+        known_config_version,
+    };
+    let answer = d.handle_to_wire(request, now);
+    let status: Response<Status> = serde_json::from_slice(&answer).unwrap();
+    assert!(status.ok);
+    (String::from_utf8(answer).unwrap(), status.data)
+}
 
 #[test]
-fn refusals_report_machine_readable_codes() {
-    let (mut d, id) = daemon(
-        make!(BlockConfig, name: "Focus", websites: ["example.com"], lock: LockKind::Strict),
-    );
-    d.refuse(Request::start(&id, 0), T, ErrorCode::InvalidInput);
-
-    let started = d.handle(Request::start(&id, 10), T);
-    assert!(started.ok);
-    assert_eq!(started.error_code, None);
-    d.refuse(
-        Request::stop(id),
-        T + STRICT_UNDO_GRACE + 1.0,
-        ErrorCode::Locked,
-    );
-
+fn refusals_have_codes() {
+    let mut d = one(with_lock(sites(), LockKind::Strict));
+    d.refuse(Request::start(ID, 0), T, InvalidInput);
+    assert_eq!(d.handle(Request::start(ID, 10), T).error_code, None);
+    d.refuse(Request::stop(ID), T + STRICT_UNDO_GRACE + 1.0, Locked);
     d.caps.freeze = false;
-    d.refuse(Request::Freeze { minutes: 10 }, T, ErrorCode::Unsupported);
-
-    d.refuse(Request::delete("missing"), T, ErrorCode::NotFound);
+    d.refuse(Request::Freeze { minutes: 10 }, T, Unsupported);
+    d.refuse(Request::delete("missing"), T, NotFound);
 }
 
+/// The version counts changes of blocks and settings, and nothing else.
 #[test]
-fn config_version_increments_on_config_and_settings_mutations() {
+fn config_version() {
     let mut d = Daemon::fresh();
-    let v0 = d.status(T).config_version;
-    assert_eq!(v0, 1);
+    assert_eq!(d.status(T).config_version, 1);
+    let id = d.id(Request::create(with_lock(sites(), LockKind::None)), T);
+    assert_eq!(d.status(T).config_version, 2);
 
-    // CreateBlock bumps version.
-    let r = d.ok(
-        Request::create(make!(BlockConfig, ..sites(), lock: LockKind::None)),
-        T,
-    );
-    let id = r.as_str().unwrap().to_string();
-    let v1 = d.status(T).config_version;
-    assert_eq!(v1, v0 + 1);
-
-    // Runtime-only operations do not bump config_version.
     d.ok(Request::start(&id, 10), T);
-    assert_eq!(d.status(T).config_version, v1);
-    d.refuse(Request::stop(&id), T, ErrorCode::Cooldown);
-    assert_eq!(d.status(T).config_version, v1);
+    d.refuse(Request::stop(&id), T, Cooldown);
     d.ok(Request::stop(&id), T + EXIT_COOLDOWN_SECONDS);
-    assert_eq!(d.status(T + EXIT_COOLDOWN_SECONDS).config_version, v1);
-
-    // UpdateBlock bumps version.
-    let mut updated = sites();
-    updated.websites.push("example.com".into());
-    d.ok(Request::update(&id, updated), T);
-    let v2 = d.status(T).config_version;
-    assert_eq!(v2, v1 + 1);
-
-    // Failed UpdateBlock does not bump version.
     d.refuse(Request::update("missing", sites()), T, ());
-    assert_eq!(d.status(T).config_version, v2);
+    assert_eq!(d.status(T).config_version, 2);
 
-    // SetSettings bumps version.
-    d.ok(
-        Request::set_settings(make!(Settings, block_doh: true, https_filter: true)),
-        T,
-    );
-    let v3 = d.status(T).config_version;
-    assert_eq!(v3, v2 + 1);
-
-    // DeleteBlock bumps version.
-    d.ok(Request::delete(id), T);
-    let v4 = d.status(T).config_version;
-    assert_eq!(v4, v3 + 1);
+    let changes = [
+        d.edit(|c| c.websites.push("example.com".into())),
+        d.set(|s| s.https_filter = true),
+        Request::delete(id),
+    ];
+    for (request, version) in changes.into_iter().zip(3..) {
+        d.ok(request, T);
+        assert_eq!(d.status(T).config_version, version);
+    }
 }
 
 #[test]
-fn status_omits_configs_only_when_known_version_matches() {
-    let (mut d, id) = daemon(make!(
+fn known_configs_are_left_out() {
+    let mut d = one(make!(
         BlockConfig, name: "Work", websites: ["reddit.com", "news.ycombinator.com"],
         apps: ["steam"],
     ));
-    d.ok(Request::start(&id, 30), T);
-    let ver = d.config_version;
-
-    // Omitted version returns full configs.
-    let full_wire = d.handle_to_wire(Request::status(), T + 5.0);
-    let full_text = std::str::from_utf8(&full_wire).unwrap();
-    assert!(full_text.contains("reddit.com"));
-    let full_resp: Response<Status> = serde_json::from_slice(&full_wire).unwrap();
-    assert!(full_resp.ok);
-    assert!(!full_resp.data.configs_omitted);
-    assert_eq!(full_resp.data.config_version, ver);
-    assert_eq!(full_resp.data.blocks[0].config.websites.len(), 2);
-    assert_eq!(full_resp.data.blocks[0].effective_website_count, 2);
-    assert_eq!(full_resp.data.blocks[0].effective_app_count, 1);
-
-    // Stale version also returns full configs.
-    let stale_wire = d.handle_to_wire(
-        Request::Status {
-            known_config_version: Some(ver - 1),
-        },
-        T + 5.0,
-    );
-    let stale_resp: Response<Status> = serde_json::from_slice(&stale_wire).unwrap();
-    assert!(!stale_resp.data.configs_omitted);
-    assert_eq!(stale_resp.data.blocks[0].config.websites.len(), 2);
-
-    // Matching version omits BlockConfig on the wire while keeping counts & runtime state.
-    let slim_wire = d.handle_to_wire(
-        Request::Status {
-            known_config_version: Some(ver),
-        },
-        T + 5.0,
-    );
-    let slim_text = std::str::from_utf8(&slim_wire).unwrap();
-    assert!(!slim_text.contains("reddit.com"));
-    assert!(!slim_text.contains("news.ycombinator.com"));
-    assert!(!slim_text.contains("\"config\""));
-    let slim_resp: Response<Status> = serde_json::from_slice(&slim_wire).unwrap();
-    assert!(slim_resp.ok);
-    assert!(slim_resp.data.configs_omitted);
-    assert_eq!(slim_resp.data.config_version, ver);
-    assert!(slim_resp.data.blocks[0].active);
-    assert!(slim_resp.data.blocks[0].enforcing);
-    assert_eq!(slim_resp.data.blocks[0].effective_website_count, 2);
-    assert_eq!(slim_resp.data.blocks[0].effective_app_count, 1);
-    assert!(slim_resp.data.blocks[0].config.websites.is_empty());
+    d.ok(Request::start(ID, 30), T);
+    let version = d.config_version;
+    for (known, omitted) in [
+        (None, false),
+        (Some(version - 1), false),
+        (Some(version), true),
+    ] {
+        let (text, status) = wire(&mut d, known, T + 5.0);
+        for config in ["reddit.com", "news.ycombinator.com", "\"config\""] {
+            assert_eq!(text.contains(config), !omitted, "{config}");
+        }
+        assert_eq!(status.configs_omitted, omitted);
+        assert_eq!(status.config_version, version);
+        let block = &status.blocks[0];
+        assert_eq!(block.config.websites.len(), if omitted { 0 } else { 2 });
+        assert_eq!(block.effective_website_count, 2);
+        assert_eq!(block.effective_app_count, 1);
+        assert!(block.active && block.enforcing);
+    }
 }
 
+/// The status is written without a copy of it, but has the same content.
 #[test]
-fn status_wire_matches_status_across_lock_cooldown_grace_and_count_fields() {
+fn every_state_reaches_the_app() {
     let mut d = Daemon::fresh();
+    let mut started = |config| {
+        let id = d.id(Request::create(config), T);
+        d.ok(Request::start(&id, 60), T);
+        id
+    };
+    let strict = started(make!(
+        BlockConfig, name: "Strict", websites: ["reddit.com", "x.com"], apps: ["steam"],
+        lock: LockKind::Strict, allowance_minutes: 15,
+    ));
+    let cooldown = started(make!(
+        BlockConfig, ..sites(), name: "Cooldown", lock: LockKind::Cooldown, cooldown_minutes: 5,
+    ));
+    let open = started(make!(BlockConfig, ..sites(), name: "Open", lock: LockKind::None));
+    d.ok(Request::take_break(&strict, 2), T + 1.0);
+    d.ok(Request::end_break(&strict), T + 2.0);
+    d.ok(Request::cooldown(&cooldown), T + 2.0);
+    d.refuse(Request::stop(open), T + 2.0, Cooldown);
 
-    // 1. Strict block with websites, apps, and break allowance -> active undo grace,
-    //    session/settings lock, lock_reason, effective counts, and break cooldown.
-    let strict_id: String = serde_json::from_value(
-        d.handle(
-            Request::create(make!(
-                BlockConfig, name: "Strict", websites: ["reddit.com", "x.com"], apps: ["steam"],
-                lock: LockKind::Strict, allowance_minutes: 15,
-            )),
-            T,
-        )
-        .data,
-    )
-    .unwrap();
-    d.ok(Request::start(&strict_id, 60), T);
-    d.ok(Request::take_break(&strict_id, 2), T + 1.0);
-    d.ok(Request::end_break(&strict_id), T + 2.0);
-
-    // 2. Cooldown-locked block with an active claim window -> cooldown_unlock_at
-    //    and cooldown_claim_until populated.
-    let cooldown_id: String = serde_json::from_value(
-        d.handle(
-            Request::create(make!(
-                BlockConfig, name: "Cooldown", websites: ["youtube.com"],
-                lock: LockKind::Cooldown, cooldown_minutes: 5,
-            )),
-            T,
-        )
-        .data,
-    )
-    .unwrap();
-    d.ok(Request::start(&cooldown_id, 60), T);
-    d.ok(Request::cooldown(&cooldown_id), T + 2.0);
-
-    // 3. Unlocked block with pending exit cooldown -> exit_cooldown_until populated.
-    let exit_id: String = serde_json::from_value(
-        d.handle(
-            Request::create(make!(
-                BlockConfig, name: "ExitCooldown", websites: ["news.ycombinator.com"],
-                lock: LockKind::None,
-            )),
-            T,
-        )
-        .data,
-    )
-    .unwrap();
-    d.ok(Request::start(&exit_id, 60), T);
-    // First stop triggers the exit cooldown instead of stopping immediately.
-    d.refuse(Request::stop(exit_id), T + 2.0, ErrorCode::Cooldown);
-
-    // At T + 3.0: strict block still in undo grace & break cooldown, cooldown block
-    // has pending cooldown_unlock_at, unlocked block has active exit_cooldown_until.
-    let check_pending = T + 3.0;
-    let wire_pending = d.handle_to_wire(Request::status(), check_pending);
-    let resp_pending: Response<Status> = serde_json::from_slice(&wire_pending).unwrap();
-    assert!(resp_pending.ok);
-    let expected_pending = d.status(check_pending);
-    assert_eq!(resp_pending.data, expected_pending);
-
-    let strict = &resp_pending.data.blocks[0];
-    assert!(strict.undo_grace_until > check_pending);
-    assert!(strict.break_cooldown_until > check_pending);
+    let now = T + 3.0;
+    let (_, status) = wire(&mut d, None, now);
+    assert_eq!(status, d.status(now));
+    let [strict, cooldown, open] = &status.blocks[..] else {
+        panic!()
+    };
+    assert!(strict.undo_grace_until > now && strict.break_cooldown_until > now);
     assert_eq!(strict.effective_website_count, 2);
     assert_eq!(strict.effective_app_count, 1);
-
-    let cooldown = &resp_pending.data.blocks[1];
-    assert!(cooldown.locked);
-    assert!(cooldown.session_locked);
-    assert!(cooldown.settings_locked);
+    assert!(cooldown.locked && cooldown.session_locked && cooldown.settings_locked);
     assert_eq!(cooldown.lock_reason, Some(LockKind::Cooldown));
-    assert!(cooldown.cooldown_unlock_at > check_pending);
+    assert!(cooldown.cooldown_unlock_at > now);
     assert_eq!(cooldown.cooldown_claim_until, 0.0);
+    assert!(!open.locked && open.exit_cooldown_until > now);
+    assert_eq!(open.exit_cooldown_action, Some(ExitCooldownAction::Stop));
 
-    let exit = &resp_pending.data.blocks[2];
-    assert!(!exit.locked);
-    assert!(exit.exit_cooldown_until > check_pending);
-    assert_eq!(exit.exit_cooldown_action, Some(ExitCooldownAction::Stop));
-
-    // After the undo grace window and 5-minute cooldown elapse, the strict block is
-    // locked and the cooldown block exposes both cooldown_unlock_at and cooldown_claim_until.
-    let check_claim = T + 2.0 + 5.0 * 60.0 + 1.0;
-    let wire_claim = d.handle_to_wire(Request::status(), check_claim);
-    let resp_claim: Response<Status> = serde_json::from_slice(&wire_claim).unwrap();
-    assert!(resp_claim.ok);
-    assert_eq!(resp_claim.data, d.status(check_claim));
-    let strict_after = &resp_claim.data.blocks[0];
-    assert!(strict_after.locked);
-    assert!(strict_after.session_locked);
-    assert!(strict_after.settings_locked);
-    assert_eq!(strict_after.lock_reason, Some(LockKind::Strict));
-    assert_eq!(strict_after.undo_grace_until, 0.0);
-    assert!(resp_claim.data.blocks[1].cooldown_unlock_at > 0.0);
-    assert!(resp_claim.data.blocks[1].cooldown_claim_until > check_claim);
+    // The first can't be undone any more, and the second unlocked.
+    let now = T + 303.0;
+    let (_, status) = wire(&mut d, None, now);
+    assert_eq!(status, d.status(now));
+    let [strict, cooldown, _] = &status.blocks[..] else {
+        panic!()
+    };
+    assert!(strict.locked && strict.session_locked && strict.settings_locked);
+    assert_eq!(strict.lock_reason, Some(LockKind::Strict));
+    assert_eq!(strict.undo_grace_until, 0.0);
+    assert!(cooldown.cooldown_unlock_at > 0.0);
+    assert!(cooldown.cooldown_claim_until > now);
 }
 
 #[test]
-fn state_recovery_is_exposed_in_status_and_cleared_by_dismiss_request() {
+fn restored_data_is_reported_until_dismissed() {
     let mut d = Daemon::new_at(
         Persisted::default(),
-        "boot-1".into(),
+        "b".into(),
         Capabilities::all("test"),
         T,
     );
-    // Clean daemon omits state_recovery from wire Status JSON.
-    let clean_wire = d.handle_to_wire(Request::status(), T);
-    let clean_text = String::from_utf8(clean_wire).unwrap();
-    assert!(!clean_text.contains("state_recovery"));
-    assert!(d.status(T).state_recovery.is_none());
-
-    // Setting startup recovery exposes it on both full and slim status responses.
-    let notice = StateRecoveryStatus {
-        outcome: StateRecoveryOutcome::RestoredFromBackup,
-        reason: "Saved state could not be read, so DeepWork restored the previous backup.".into(),
-        corrupt_path: Some("/var/lib/deepwork/state.json.corrupt".into()),
+    let missing = |d: &mut Daemon| {
+        let (text, status) = wire(d, None, T);
+        assert!(!text.contains("state_recovery"));
+        assert_eq!(status.state_recovery, None);
     };
-    d.state_recovery = Some(notice.clone());
-
-    let full_wire = d.handle_to_wire(Request::status(), T);
-    let full_resp: Response<Status> = serde_json::from_slice(&full_wire).unwrap();
-    assert!(full_resp.ok);
-    assert_eq!(full_resp.data.state_recovery.as_ref(), Some(&notice));
-
-    let slim_wire = d.handle_to_wire(
-        Request::Status {
-            known_config_version: Some(d.config_version),
-        },
-        T,
-    );
-    let slim_resp: Response<Status> = serde_json::from_slice(&slim_wire).unwrap();
-    assert!(slim_resp.ok);
-    assert_eq!(slim_resp.data.state_recovery.as_ref(), Some(&notice));
-
-    // Dismissing clears the active notice without dirtying persisted files.
-    d.config_dirty = false;
-    d.runtime_dirty = false;
+    missing(&mut d);
+    let notice = Some(StateRecoveryStatus {
+        outcome: StateRecoveryOutcome::RestoredFromBackup,
+        reason: "The data could not be read.".into(),
+        corrupt_path: Some("/var/lib/deepwork/state.json.corrupt".into()),
+    });
+    d.state_recovery = notice.clone();
+    for known in [None, Some(d.config_version)] {
+        assert_eq!(wire(&mut d, known, T).1.state_recovery, notice);
+    }
+    (d.config_dirty, d.runtime_dirty) = (false, false);
     d.ok(Request::DismissStateRecovery, T);
-    assert!(!d.config_dirty);
-    assert!(!d.runtime_dirty);
-    assert!(d.status(T).state_recovery.is_none());
-
-    let after_wire = d.handle_to_wire(Request::status(), T);
-    let after_text = String::from_utf8(after_wire).unwrap();
-    assert!(!after_text.contains("state_recovery"));
+    assert!(!d.config_dirty && !d.runtime_dirty);
+    missing(&mut d);
 }

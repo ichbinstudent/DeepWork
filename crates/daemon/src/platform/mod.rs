@@ -162,32 +162,18 @@ impl NetWant {
     }
 }
 
-/// Per-tick blocked website counts drained from a [`NetGuard`], with distinct
-/// domains capped and excess refusals aggregated into `overflow`.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct BlockedWebsiteCounts {
-    pub domains: BTreeMap<String, u32>,
-    pub overflow: u32,
-}
-
-impl BlockedWebsiteCounts {
-    pub fn is_empty(&self) -> bool {
-        self.domains.is_empty() && self.overflow == 0
-    }
-}
-
 /// Per-tick blocked website counts attributed by optional block id, with
 /// distinct `(domain, block_id)` entries capped and excess refusals aggregated
 /// into `overflow` (and `overflow_by_block` for per-block / session totals).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct AttributedBlockedWebsiteCounts {
+pub struct BlockedWebsiteCounts {
     pub domains: BTreeMap<(String, Option<String>), u32>,
     pub overflow: u32,
     /// Excess refusals attributed to a specific block id (subset of `overflow`).
     pub overflow_by_block: BTreeMap<String, u32>,
 }
 
-impl AttributedBlockedWebsiteCounts {
+impl BlockedWebsiteCounts {
     pub fn is_empty(&self) -> bool {
         self.domains.is_empty() && self.overflow == 0 && self.overflow_by_block.is_empty()
     }
@@ -221,25 +207,9 @@ pub trait NetGuard: Send {
     /// says (it only checks that file when it starts).
     fn hide_names(&mut self, _names: Vec<String>) {}
     fn status(&self) -> NetStatus;
-    /// Return and reset per-domain website block counts since the last drain.
+    /// Return and reset per-`(domain, block_id)` website block counts since the last drain.
     fn drain_blocked_websites(&mut self) -> BlockedWebsiteCounts {
         BlockedWebsiteCounts::default()
-    }
-    /// Return and reset per-`(domain, block_id)` website block counts since the last drain.
-    fn drain_blocked_websites_attributed(&mut self) -> AttributedBlockedWebsiteCounts {
-        let counts = self.drain_blocked_websites();
-        if counts.is_empty() {
-            return AttributedBlockedWebsiteCounts::default();
-        }
-        AttributedBlockedWebsiteCounts {
-            domains: counts
-                .domains
-                .into_iter()
-                .map(|(domain, count)| ((domain, None), count))
-                .collect(),
-            overflow: counts.overflow,
-            overflow_by_block: BTreeMap::new(),
-        }
     }
     /// Remove every rule (service stopping or uninstalling).
     fn cleanup(&mut self);

@@ -350,10 +350,3 @@ fn warning_events(d: &Daemon) -> Vec<&Event> {
         .filter(|e| e.kind == "block_warning")
         .collect()
 }
-
-fn freeze_warning_events(d: &Daemon) -> Vec<&Event> {
-    d.events
-        .iter()
-        .filter(|e| e.kind == "freeze_warning")
-        .collect()
-}

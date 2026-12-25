@@ -110,5 +110,4 @@ fn enforcer_forwards_allowlist_rules_and_updates_on_metadata_changes() {
 
     // 4. Draining blocked website counts returns empty BlockedWebsiteCounts by default.
     assert!(enforcer.drain_blocked_websites().is_empty());
-    assert!(enforcer.drain_blocked_websites_attributed().is_empty());
 }

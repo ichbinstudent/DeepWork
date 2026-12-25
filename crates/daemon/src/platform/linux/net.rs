@@ -10,9 +10,7 @@ use deepwork_core::protocol::NetStatus;
 
 use super::netfilter::{self, FilterPorts};
 use super::proxy::Proxy;
-use crate::platform::{
-    AttributedBlockedWebsiteCounts, BlockedWebsiteCounts, NetGuard, NetWant, Options,
-};
+use crate::platform::{BlockedWebsiteCounts, NetGuard, NetWant, Options};
 use crate::webfilter::{BlockMeta, SiteBlockEvent, WebRules};
 
 /// How often to look whether the rules are still there.
@@ -414,13 +412,6 @@ impl NetGuard for LinuxNet {
         self.proxy
             .as_ref()
             .map(Proxy::drain_blocked_counts)
-            .unwrap_or_default()
-    }
-
-    fn drain_blocked_websites_attributed(&mut self) -> AttributedBlockedWebsiteCounts {
-        self.proxy
-            .as_ref()
-            .map(Proxy::drain_blocked_counts_attributed)
             .unwrap_or_default()
     }
 
