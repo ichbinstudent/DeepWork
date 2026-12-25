@@ -46,19 +46,86 @@ impl Daemon {
     pub(crate) fn fresh() -> Self {
         Self::booted("boot-1", Default::default())
     }
+
+    /// The answer to a request that has to succeed.
+    #[track_caller]
+    pub(crate) fn ok(&mut self, req: Request, now: f64) -> serde_json::Value {
+        let r = self.handle(req, now);
+        assert!(r.ok, "{:?}", r.error);
+        r.data
+    }
+
+    /// The same for an answer that is a text, such as a new block's ID.
+    #[track_caller]
+    pub(crate) fn id(&mut self, req: Request, now: f64) -> String {
+        self.ok(req, now).as_str().unwrap().to_string()
+    }
+
+    /// Sends a request that has to be refused for `reason`: an error code, a
+    /// part of the message, or both. Returns the message.
+    #[track_caller]
+    pub(crate) fn refuse(&mut self, req: Request, now: f64, reason: impl Reason) -> String {
+        let r = self.handle(req, now);
+        assert!(!r.ok, "was not refused");
+        let error = r.error.unwrap_or_default();
+        reason.check(r.error_code, &error);
+        error
+    }
+
+    pub(crate) fn step(&mut self, now: f64) -> Arc<Plan> {
+        self.tick(now, 1.0, 1.0)
+    }
+
+    /// The first block as the app sees it.
+    pub(crate) fn block(&self, now: f64) -> deepwork_core::protocol::BlockStatus {
+        self.status(now).blocks.swap_remove(0)
+    }
+}
+
+pub(crate) trait Reason {
+    fn check(&self, code: Option<ErrorCode>, error: &str);
+}
+
+impl Reason for () {
+    fn check(&self, _: Option<ErrorCode>, _: &str) {}
+}
+
+impl Reason for ErrorCode {
+    #[track_caller]
+    fn check(&self, code: Option<ErrorCode>, error: &str) {
+        assert_eq!(code, Some(*self), "{error}");
+    }
+}
+
+impl Reason for &str {
+    #[track_caller]
+    fn check(&self, _: Option<ErrorCode>, error: &str) {
+        assert!(error.contains(self), "{error}");
+    }
+}
+
+impl Reason for (ErrorCode, &str) {
+    #[track_caller]
+    fn check(&self, code: Option<ErrorCode>, error: &str) {
+        self.0.check(code, error);
+        self.1.check(code, error);
+    }
+}
+
+fn daemon(cfg: BlockConfig) -> (Daemon, String) {
+    daemon_with(cfg, None)
 }
 
 fn daemon_with(cfg: BlockConfig, password: Option<&str>) -> (Daemon, String) {
     let mut d = Daemon::fresh();
-    let r = d.handle(
+    let r = d.ok(
         Request::CreateBlock {
             config: cfg,
             password: password.map(Into::into),
         },
         T,
     );
-    assert!(r.ok, "{:?}", r.error);
-    let id = r.data.as_str().unwrap().to_string();
+    let id = r.as_str().unwrap().to_string();
     (d, id)
 }
 
@@ -78,10 +145,10 @@ fn sites() -> BlockConfig {
 /// every second; returns the last plan.
 fn tick_through(d: &mut Daemon, from: f64, to: f64) -> Arc<Plan> {
     let mut t = from;
-    let mut plan = d.tick(t, 1.0, 1.0);
+    let mut plan = d.step(t);
     while t < to {
         t = (t + 1800.0).min(to);
-        plan = d.tick(t, 1.0, 1.0);
+        plan = d.step(t);
     }
     plan
 }

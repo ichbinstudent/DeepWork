@@ -189,7 +189,7 @@ fn allow_only_closes_every_other_app() {
         }
     };
     let (closed, reported) = run(&[&allow_rule("project-meta")]);
-    assert_eq!(closed, vec![20, 21, 30, 40]);
+    assert_eq!(closed, [20, 21, 30, 40]);
     assert_eq!(
         reported,
         vec![
@@ -200,14 +200,14 @@ fn allow_only_closes_every_other_app() {
     );
     // The desktop starts every app, but allowing it allows none of them.
     let (closed, _) = run(&[&allow_rule("project-meta"), &allow_rule("gnome-shell")]);
-    assert_eq!(closed, vec![20, 21, 30, 40]);
+    assert_eq!(closed, [20, 21, 30, 40]);
     // An allowed terminal keeps what runs in it; a blocked name stays blocked.
     let (closed, _) = run(&[
         &allow_rule("project-meta"),
         &allow_rule("alacritty"),
         &allow_rule("steam"),
     ]);
-    assert_eq!(closed, vec![20, 21, 40]);
+    assert_eq!(closed, [20, 21, 40]);
 
     // Spoofing comm or argv0 must not spare a disallowed app.
     let mut spoof = p(50, 2, "project-meta", Some("app-gnome-firefox-50.scope"));
@@ -327,7 +327,7 @@ fn linux_allow_only_rejects_spoofing_vectors() {
     };
     k.enforce(&rules);
     let closed: Vec<u32> = log.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
-    assert_eq!(closed, vec![10, 20, 30, 31, 40]);
+    assert_eq!(closed, [10, 20, 30, 31, 40]);
 
     // Verify block-list matching (AppMode::Block) still retains broad matching on comm,
     // argv0, cmdline, basename, and app_id.
@@ -366,7 +366,7 @@ fn linux_allow_only_rejects_spoofing_vectors() {
         .iter()
         .map(|(pid, _)| *pid)
         .collect();
-    assert_eq!(blocked, vec![60, 61]);
+    assert_eq!(blocked, [60, 61]);
 }
 
 #[test]
@@ -432,9 +432,9 @@ fn compiled_block_rules_match_all_rule_kinds() {
         .collect();
     assert_eq!(closed, expected_closed);
     if cfg!(target_os = "macos") {
-        assert_eq!(closed, vec![10, 11, 12, 14, 15, 16, 17, 18, 19]);
+        assert_eq!(closed, [10, 11, 12, 14, 15, 16, 17, 18, 19]);
     } else {
-        assert_eq!(closed, vec![10, 11, 12, 14, 15, 16, 18, 19]);
+        assert_eq!(closed, [10, 11, 12, 14, 15, 16, 18, 19]);
     }
     assert!(reported.contains(&("discord".into(), "Chat".into())));
     assert!(reported.contains(&("SLACK".into(), "Work".into())));
@@ -542,9 +542,9 @@ fn compiled_allow_only_rules_and_spoofing_protection() {
     k.enforce(&rules);
     let closed: Vec<u32> = log.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
     if cfg!(target_os = "linux") {
-        assert_eq!(closed, vec![10, 11, 13, 14, 15, 16]);
+        assert_eq!(closed, [10, 11, 13, 14, 15, 16]);
     } else {
-        assert_eq!(closed, vec![15, 16]);
+        assert_eq!(closed, [15, 16]);
     }
 }
 
@@ -815,7 +815,7 @@ fn linux_allow_only_verified_flatpak_and_snap_rules() {
     );
     k.enforce(&rules);
     let closed: Vec<u32> = log.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
-    assert_eq!(closed, vec![300, 301, 302]);
+    assert_eq!(closed, [300, 301, 302]);
 }
 
 #[cfg(target_os = "linux")]
@@ -961,7 +961,7 @@ fn linux_sandbox_scope_rejects_unverified_siblings_and_mnt_ns_escapes() {
     );
     k.enforce(&rules);
     let closed: Vec<u32> = log.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
-    assert_eq!(closed, vec![5001, 5002, 5003, 6001, 6002]);
+    assert_eq!(closed, [5001, 5002, 5003, 6001, 6002]);
 }
 
 #[test]

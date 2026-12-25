@@ -51,7 +51,7 @@ fn filter_lists() {
     w.lists.clear();
     assert_eq!(
         weakening_reasons(&base, &w, false),
-        vec!["remove websites", "remove applications"]
+        ["remove websites", "remove applications"]
     );
     // adding one is
     let mut w = base.clone();

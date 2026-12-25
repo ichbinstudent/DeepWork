@@ -1109,7 +1109,7 @@ fn editor_password_error_order_and_hardcore_save_confirmation() {
         }
         assert_eq!(
             order,
-            vec!["password", "password_error", "protect_row"],
+            ["password", "password_error", "protect_row"],
             "password_error must appear immediately after password and before protect_row"
         );
 
@@ -1274,7 +1274,7 @@ fn debug_shot_plan_parses_batch_pages_and_preserves_single_page_mode() {
 
     assert_eq!(
         parse_debug_pages(" focus , blocks, , settings "),
-        vec!["focus", "blocks", "settings"]
+        ["focus", "blocks", "settings"]
     );
     assert!(parse_debug_pages(" , , ").is_empty());
 
@@ -1437,7 +1437,7 @@ fn website_list_search_pagination_empty_state_and_clean_dirty_guard() {
         );
         assert_eq!(sites_group.title().as_str(), "Websites (1 of 250)");
         let filtered_keys = list_row_keys_in_group(&sites_group);
-        assert_eq!(filtered_keys, vec!["target-old.example.org", "__clear__"]);
+        assert_eq!(filtered_keys, ["target-old.example.org", "__clear__"]);
 
         // Searching for a non-existent domain shows the empty-state row.
         set_search_query(&search, "does-not-exist");
@@ -3814,7 +3814,7 @@ fn editor_choose_app_updates_app_rows_incrementally() {
         let apps_group = find_preferences_group_by_title_prefix(root, "Applications")
             .expect("apps preferences group");
         assert_eq!(apps_group.title().as_str(), "Applications (1)");
-        assert_eq!(list_row_keys_in_group(&apps_group), vec!["existing-app"]);
+        assert_eq!(list_row_keys_in_group(&apps_group), ["existing-app"]);
 
         // Open Choose apps from the editor header suffix button.
         let mut choose_btn: Option<gtk::Button> = None;
@@ -3852,13 +3852,13 @@ fn editor_choose_app_updates_app_rows_incrementally() {
         assert_eq!(apps_group.title().as_str(), "Applications (3)");
         assert_eq!(
             list_row_keys_in_group(&apps_group),
-            vec!["rule-two", "rule-one", "existing-app"]
+            ["rule-two", "rule-one", "existing-app"]
         );
 
         // Unchecking removes both rules incrementally and restores the previous row list and title.
         multi_check.set_active(false);
         assert_eq!(apps_group.title().as_str(), "Applications (1)");
-        assert_eq!(list_row_keys_in_group(&apps_group), vec!["existing-app"]);
+        assert_eq!(list_row_keys_in_group(&apps_group), ["existing-app"]);
 
         dialog.force_close();
         ctx.blocks_nav.pop();
@@ -3992,7 +3992,7 @@ fn editor_choose_app_refreshes_usage_limit_controls_incrementally() {
         let discord_check = find_app_check(&dialog, "Discord");
 
         discord_check.set_active(true);
-        assert_eq!(list_row_keys_in_group(&apps_group), vec!["discord"]);
+        assert_eq!(list_row_keys_in_group(&apps_group), ["discord"]);
         assert!(usage_switch.is_sensitive());
         assert!(!is_visible(usage_notice.upcast_ref()));
 
@@ -4077,10 +4077,7 @@ fn editor_choose_app_refreshes_usage_limit_controls_incrementally() {
         let dialog = open_choose_apps_dialog(&ctx, &apps_group);
         let steam_check = find_app_check(&dialog, "Steam");
         steam_check.set_active(true);
-        assert_eq!(
-            list_row_keys_in_group(&apps_group),
-            vec!["steam", "discord"]
-        );
+        assert_eq!(list_row_keys_in_group(&apps_group), ["steam", "discord"]);
         assert!(usage_switch.is_active());
         assert!(!usage_switch.is_sensitive());
 
@@ -4900,7 +4897,7 @@ fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
             );
             assert_eq!(
                 *calls.lock().unwrap(),
-                vec!["cancel_exit", "stop_block"],
+                ["cancel_exit", "stop_block"],
                 "restart should cancel stale local cooldown before re-arming"
             );
             assert!(!confirm.is_sensitive());
@@ -5096,7 +5093,7 @@ fn unlock_cooldown_zero_crossing_before_poll_confirms_unlock_without_idle_flash(
             "dialog should close after confirming unlock"
         );
         let reqs = seen_requests.lock().unwrap().clone();
-        assert_eq!(reqs, vec!["unlock:Session".to_string()]);
+        assert_eq!(reqs, ["unlock:Session"]);
 
         ctx.window.close();
         pump_until(|| !ctx.window.is_visible(), Duration::from_secs(1));
@@ -5454,7 +5451,7 @@ fn choose_app_linux_allow_mode_partitions_incompatible_apps_and_auto_expands_on_
             .and_downcast::<gtk::CheckButton>()
             .expect("compatible app check button");
         first_check.set_active(true);
-        assert_eq!(*state.borrow(), vec!["flatpak:org.mozilla.firefox"]);
+        assert_eq!(*state.borrow(), ["flatpak:org.mozilla.firefox"]);
 
         // Unavailable section starts collapsed with count in title.
         assert!(unavailable_list.is_visible());

@@ -1195,10 +1195,10 @@ fn lock_screen_batches_show_session_into_at_most_one_call() {
             "for N={n} sessions, each cycle must spawn exactly {expected_per_cycle} subprocesses"
         );
         let first_cycle = &recorded[..expected_per_cycle];
-        assert_eq!(first_cycle[0], vec!["lock-sessions"]);
+        assert_eq!(first_cycle[0], ["lock-sessions"]);
         assert_eq!(
             first_cycle[1],
-            vec!["list-sessions", "--no-legend", "--no-pager"]
+            ["list-sessions", "--no-legend", "--no-pager"]
         );
 
         let show_calls: Vec<&Vec<String>> = first_cycle

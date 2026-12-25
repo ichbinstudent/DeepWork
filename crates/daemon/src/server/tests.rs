@@ -184,13 +184,12 @@ fn slim_status_omits_large_website_lists_on_the_wire() {
             let websites: Vec<_> = (0..10_000)
                 .map(|i| format!("site-{b}-{i:05}.example.com"))
                 .collect();
-            let r = d.handle(
+            d.ok(
                 Request::create(make!(
                     BlockConfig, name: format!("Block {b}"), websites: websites,
                 )),
                 1_800_000_000.0,
             );
-            assert!(r.ok, "{:?}", r.error);
         }
     }
 
@@ -256,13 +255,12 @@ fn status_ipc_roundtrip_20k_websites() {
             let websites: Vec<_> = (0..10_000)
                 .map(|i| format!("site-{b}-{i:05}.example.com"))
                 .collect();
-            let r = d.handle(
+            d.ok(
                 Request::create(make!(
                     BlockConfig, name: format!("Block {b}"), websites: websites,
                 )),
                 1_800_000_000.0,
             );
-            assert!(r.ok, "{:?}", r.error);
         }
     }
 
@@ -1165,23 +1163,14 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
 
     // Simulate immediate daemon restart from state.json: backoff is enforced on next attempt.
     let mut restarted = Daemon::booted("boot-2", persisted_after_guesses);
-    let blocked = restarted.handle(
+    restarted.refuse(
         Request::unlock(
             id,
             "correct-horse",
             deepwork_core::protocol::UnlockScope::Session,
         ),
         deepwork_core::now(),
-    );
-    assert!(!blocked.ok);
-    assert!(
-        blocked
-            .error
-            .as_deref()
-            .unwrap_or_default()
-            .contains("Too many wrong passwords"),
-        "expected backoff after restart, got: {:?}",
-        blocked.error
+        "Too many wrong passwords",
     );
 
     // Freeze commits immediately before reply.

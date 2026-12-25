@@ -77,14 +77,14 @@ fn decode_falls_back_to_cold_turkey_and_leechblock() {
     assert_eq!(loaded.blocks.len(), 1);
     assert_eq!(
         loaded.blocks[0].config.websites,
-        vec!["reddit.com", "youtube.com/shorts"]
+        ["reddit.com", "youtube.com/shorts"]
     );
     assert_eq!(
         loaded.blocks[0].config.website_exceptions,
-        vec!["docs.reddit.com"]
+        ["docs.reddit.com"]
     );
-    assert_eq!(loaded.blocks[0].config.window_titles, vec!["Discord"]);
-    assert_eq!(loaded.blocks[0].config.apps, vec!["steam"]);
+    assert_eq!(loaded.blocks[0].config.window_titles, ["Discord"]);
+    assert_eq!(loaded.blocks[0].config.apps, ["steam"]);
     assert_eq!(
         loaded.competitor,
         Some(CompetitorSummary {
@@ -105,11 +105,8 @@ fn decode_falls_back_to_cold_turkey_and_leechblock() {
     let loaded = read_bounded_import(&lb[..]).expect("LeechBlockOptions.txt should decode");
     assert_eq!(loaded.blocks.len(), 1);
     assert_eq!(loaded.blocks[0].config.name, "News");
-    assert_eq!(loaded.blocks[0].config.websites, vec!["cnn.com", "bbc.com"]);
-    assert_eq!(
-        loaded.blocks[0].config.website_exceptions,
-        vec!["docs.bbc.com"]
-    );
+    assert_eq!(loaded.blocks[0].config.websites, ["cnn.com", "bbc.com"]);
+    assert_eq!(loaded.blocks[0].config.website_exceptions, ["docs.bbc.com"]);
     assert!(loaded.blocks[0].config.usage_limit_enabled);
     assert_eq!(loaded.blocks[0].config.usage_limit_minutes, 30);
     assert_eq!(
@@ -159,7 +156,7 @@ fn import_report_clauses_formats_all_fields_and_plurals() {
     };
     assert_eq!(
         import_report_clauses(&single),
-        vec!["1 added", "settings applied", "1 day of statistics merged"]
+        ["1 added", "settings applied", "1 day of statistics merged"]
     );
 
     let full = ImportReport {
@@ -172,7 +169,7 @@ fn import_report_clauses_formats_all_fields_and_plurals() {
     };
     assert_eq!(
         import_report_clauses(&full),
-        vec![
+        [
             "2 added",
             "3 updated",
             "4 unchanged",
@@ -197,11 +194,11 @@ fn competitor_summary_clauses_formats_optional_fields_and_nouns() {
     };
     assert_eq!(
         competitor_summary_clauses(&minimal, "domain", "domains"),
-        vec!["1 domain"]
+        ["1 domain"]
     );
     assert_eq!(
         competitor_summary_clauses(&minimal, "website", "websites"),
-        vec!["1 website"]
+        ["1 website"]
     );
 
     let full = CompetitorSummary {
@@ -217,7 +214,7 @@ fn competitor_summary_clauses_formats_optional_fields_and_nouns() {
     };
     assert_eq!(
         competitor_summary_clauses(&full, "domain", "domains"),
-        vec![
+        [
             "2 domains",
             "1 exception",
             "1 window title",
@@ -240,7 +237,7 @@ fn competitor_summary_clauses_formats_optional_fields_and_nouns() {
     };
     assert_eq!(
         competitor_summary_clauses(&plural_all, "website", "websites"),
-        vec![
+        [
             "3 websites",
             "2 exceptions",
             "2 window titles",
@@ -263,7 +260,7 @@ fn competitor_summary_clauses_formats_optional_fields_and_nouns() {
     };
     assert_eq!(
         competitor_summary_clauses(&apps_only, "website", "websites"),
-        vec!["1 window title", "2 apps"]
+        ["1 window title", "2 apps"]
     );
 }
 
@@ -277,7 +274,7 @@ fn decode_strips_utf8_bom_for_native_and_cold_turkey() {
     let ctb_bom = b"\xEF\xBB\xBF {\"name\":\"Social\",\"web\":[\"reddit.com\"]}";
     let loaded = decode_import_bytes(ctb_bom).expect("BOM Cold Turkey should decode");
     assert_eq!(loaded.blocks.len(), 1);
-    assert_eq!(loaded.blocks[0].config.websites, vec!["reddit.com"]);
+    assert_eq!(loaded.blocks[0].config.websites, ["reddit.com"]);
     assert_eq!(
         loaded.competitor.map(|c| c.format),
         Some(CompetitorFormat::ColdTurkey)

@@ -673,14 +673,14 @@ fn bounded_bundle_reader_falls_back_to_cold_turkey_and_leechblock() {
     assert_eq!(loaded.blocks.len(), 1);
     assert_eq!(
         loaded.blocks[0].config.websites,
-        vec!["reddit.com", "youtube.com/shorts"]
+        ["reddit.com", "youtube.com/shorts"]
     );
     assert_eq!(
         loaded.blocks[0].config.website_exceptions,
-        vec!["docs.reddit.com"]
+        ["docs.reddit.com"]
     );
-    assert_eq!(loaded.blocks[0].config.window_titles, vec!["Discord"]);
-    assert_eq!(loaded.blocks[0].config.apps, vec!["steam"]);
+    assert_eq!(loaded.blocks[0].config.window_titles, ["Discord"]);
+    assert_eq!(loaded.blocks[0].config.apps, ["steam"]);
     let summary = loaded
         .competitor
         .expect("competitor summary should be populated");
@@ -701,11 +701,8 @@ fn bounded_bundle_reader_falls_back_to_cold_turkey_and_leechblock() {
     let loaded = read_bounded_bundle(&lb[..]).expect("LeechBlockOptions.txt should import");
     assert_eq!(loaded.blocks.len(), 1);
     assert_eq!(loaded.blocks[0].config.name, "News");
-    assert_eq!(loaded.blocks[0].config.websites, vec!["cnn.com", "bbc.com"]);
-    assert_eq!(
-        loaded.blocks[0].config.website_exceptions,
-        vec!["docs.bbc.com"]
-    );
+    assert_eq!(loaded.blocks[0].config.websites, ["cnn.com", "bbc.com"]);
+    assert_eq!(loaded.blocks[0].config.website_exceptions, ["docs.bbc.com"]);
     assert!(loaded.blocks[0].config.usage_limit_enabled);
     assert_eq!(loaded.blocks[0].config.usage_limit_minutes, 30);
     let summary = loaded.competitor.expect("LeechBlock summary");
@@ -2020,10 +2017,7 @@ fn custom_list_cli_round_trip_with_mock_daemon() {
         Ok(())
     );
     assert_eq!(lists.lock().unwrap().len(), 1);
-    assert_eq!(
-        lists.lock().unwrap()[0].websites,
-        vec!["news.ycombinator.com"]
-    );
+    assert_eq!(lists.lock().unwrap()[0].websites, ["news.ycombinator.com"]);
 
     assert_eq!(
         run(&client, &["list", "edit", "News", "--add", "lobste.rs"]),
@@ -2031,7 +2025,7 @@ fn custom_list_cli_round_trip_with_mock_daemon() {
     );
     assert_eq!(
         lists.lock().unwrap()[0].websites,
-        vec!["news.ycombinator.com", "lobste.rs"]
+        ["news.ycombinator.com", "lobste.rs"]
     );
 
     assert_eq!(run(&client, &["lists"]), Ok(()));

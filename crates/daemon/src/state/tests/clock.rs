@@ -6,8 +6,8 @@ fn clock_jump_does_not_end_a_scheduled_window() {
         BlockConfig, ..sites(), schedule: window_around_t(), schedule_enabled: true,
         lock: LockKind::Strict,
     );
-    let (mut d, id) = daemon_with(cfg, None);
-    assert!(!d.tick(T, 1.0, 1.0).domains.is_empty());
+    let (mut d, id) = daemon(cfg);
+    assert!(!d.step(T).domains.is_empty());
     // wall clock jumps 3 hours ahead (past the window's end) in one tick
     let jumped = T + 1.0 + 3.0 * 3600.0;
     let plan = d.tick(jumped, 3.0 * 3600.0 + 1.0, 1.0);
@@ -17,8 +17,8 @@ fn clock_jump_does_not_end_a_scheduled_window() {
     );
     assert!(!d.handle(Request::stop(&id), jumped).ok, "still locked");
     // it ends after the hour that was left
-    assert!(!d.tick(jumped + 3500.0, 1.0, 1.0).domains.is_empty());
-    assert!(d.tick(jumped + 3700.0, 1.0, 1.0).domains.is_empty());
+    assert!(!d.step(jumped + 3500.0).domains.is_empty());
+    assert!(d.step(jumped + 3700.0).domains.is_empty());
 }
 
 /// Sleeping through the end of a scheduled window ends it: the steady clock
@@ -29,12 +29,12 @@ fn sleeping_past_a_scheduled_window_ends_it() {
         BlockConfig, ..sites(), schedule: window_around_t(), schedule_enabled: true,
         lock: LockKind::Strict,
     );
-    let (mut d, id) = daemon_with(cfg, None);
-    assert!(!d.tick(T, 1.0, 1.0).domains.is_empty());
+    let (mut d, id) = daemon(cfg);
+    assert!(!d.step(T).domains.is_empty());
     let woke = T + 1.0 + 10.0 * 3600.0;
     let slept = 10.0 * 3600.0 + 1.0;
     assert!(d.tick(woke, slept, slept).domains.is_empty());
-    assert!(d.handle(Request::stop(id), woke).ok);
+    d.ok(Request::stop(id), woke);
     assert!(!d.events.iter().any(|e| e.kind == "clock"));
 }
 
@@ -52,30 +52,30 @@ fn time_zone_change_does_not_end_a_scheduled_window() {
         BlockConfig, ..sites(), schedule: [[m - 60, m + 60]], schedule_enabled: true,
         lock: LockKind::Strict,
     );
-    let (mut d, id) = daemon_with(cfg, None);
+    let (mut d, id) = daemon(cfg);
     assert!(d.p.blocks[0].sched_window_in(T, &east).is_some());
     assert!(d.p.blocks[0].sched_window(T).is_none());
 
     // The service last saw the eastern zone; now the system's is back.
     d.zone = Some(east);
-    let plan = d.tick(T, 1.0, 1.0);
+    let plan = d.step(T);
     assert!(plan.domains.contains("reddit.com"), "still blocking");
     assert!(!d.handle(Request::stop(id), T + 1.0).ok, "still locked");
     assert!(d.events.iter().any(|e| e.title.contains("Time zone")));
     // It ends when the window would have ended.
-    assert!(!d.tick(T + 3500.0, 1.0, 1.0).domains.is_empty());
-    assert!(d.tick(T + 3700.0, 1.0, 1.0).domains.is_empty());
+    assert!(!d.step(T + 3500.0).domains.is_empty());
+    assert!(d.step(T + 3700.0).domains.is_empty());
     // No change, nothing happens.
     let events = d.events.len();
-    d.tick(T + 3701.0, 1.0, 1.0);
+    d.step(T + 3701.0);
     assert_eq!(d.events.len(), events);
 }
 
 #[test]
 fn clock_jump_preserves_remaining_time() {
-    let (mut d, id) = daemon_with(sites(), None);
+    let (mut d, id) = daemon(sites());
     d.handle(Request::start(id, 60), T);
-    d.tick(T + 1.0, 1.0, 1.0);
+    d.step(T + 1.0);
     // wall clock jumps two hours ahead within one tick
     let jumped = T + 2.0 + 7200.0;
     let plan = d.tick(jumped, 7201.0, 1.0);
@@ -89,11 +89,11 @@ fn clock_jump_preserves_remaining_time() {
 #[test]
 fn what_has_ended_stays_ended_when_the_clock_goes_back() {
     let cfg = make!(BlockConfig, ..sites(), lock: LockKind::Strict, protect_until: T + 60.0);
-    let (mut d, _) = daemon_with(cfg, None);
+    let (mut d, _) = daemon(cfg);
     d.p.frozen_until = T + 60.0;
     d.p.guesses.insert("x".into(), (3, T + 60.0));
     let protected = |d: &Daemon, now: f64| d.p.blocks[0].config.protect_until > now;
-    assert!(d.tick(T, 1.0, 1.0).frozen);
+    assert!(d.step(T).frozen);
     assert!(protected(&d, T));
 
     let over = T + 100.0;
@@ -119,9 +119,9 @@ fn what_has_ended_stays_ended_when_the_clock_goes_back() {
 fn clock_jump_keeps_the_rhythm_of_focus_and_breaks() {
     for skew in [17.0 * 60.0, -17.0 * 60.0, -DAY, 3.0 * 3600.0] {
         let cfg = make!(BlockConfig, ..sites(), break_every: 25, break_length: 5);
-        let (mut d, id) = daemon_with(cfg, None);
+        let (mut d, id) = daemon(cfg);
         d.handle(Request::start(id, 120), T);
-        d.tick(T + 1.0, 1.0, 1.0);
+        d.step(T + 1.0);
         d.tick(T + 600.0, 599.0, 599.0);
         let now = T + 601.0 + skew;
         assert!(!d.tick(now, skew + 1.0, 1.0).domains.is_empty());
@@ -150,14 +150,13 @@ fn time_zone_change_is_noticed_by_requests() {
         BlockConfig, ..sites(), schedule: [[m - 60, m + 60]], schedule_enabled: true,
         lock: LockKind::Strict,
     );
-    let (mut d, id) = daemon_with(cfg, None);
+    let (mut d, id) = daemon(cfg);
     d.zone = Some(east);
     let mut off = (*d.p.blocks[0].config).clone();
     off.schedule_enabled = false;
-    let r = d.handle(Request::update(&id, off), T);
-    assert!(!r.ok, "the schedule can't be turned off");
+    d.refuse(Request::update(&id, off), T, ());
     assert!(!d.handle(Request::delete(id), T).ok, "nor deleted");
-    assert!(d.tick(T + 1.0, 1.0, 1.0).domains.contains("reddit.com"));
+    assert!(d.step(T + 1.0).domains.contains("reddit.com"));
 }
 
 /// Shifting the system time zone across midnight (forward, backward, or
@@ -176,10 +175,8 @@ fn time_zone_change_carries_over_break_allowance() {
     assert_ne!(today_key_in(t, &utc), today_key_in(t, &east));
     assert_ne!(today_key_in(t, &west), today_key_in(t, &east));
 
-    let (mut d, id) = daemon_with(
-        make!(BlockConfig, ..sites(), allowance_minutes: 10, lock: LockKind::Strict),
-        None,
-    );
+    let (mut d, id) =
+        daemon(make!(BlockConfig, ..sites(), allowance_minutes: 10, lock: LockKind::Strict));
 
     pin_zone(utc.clone());
     d.zone = Some(utc.clone());
@@ -216,10 +213,8 @@ fn time_zone_change_carries_over_break_allowance() {
     assert_eq!(d.p.blocks[0].allowance_left(t + 603.0), 0.0);
 
     // Without a zone change, crossing local midnight resets the allowance.
-    let (mut d2, id2) = daemon_with(
-        make!(BlockConfig, ..sites(), allowance_minutes: 10, lock: LockKind::Strict),
-        None,
-    );
+    let (mut d2, id2) =
+        daemon(make!(BlockConfig, ..sites(), allowance_minutes: 10, lock: LockKind::Strict));
     // Creating it went by the system's zone.
     pin_zone(utc.clone());
     let late = T - (T % DAY) + 23.0 * 3600.0 + 55.0 * 60.0;
@@ -256,10 +251,8 @@ fn end_break_after_time_zone_change_does_not_inflate_allowance() {
     let sys_key = today_key_in(t, &sys);
     assert_ne!(prev_key, sys_key);
 
-    let (mut d, id) = daemon_with(
-        make!(BlockConfig, ..sites(), allowance_minutes: 10, lock: LockKind::Strict),
-        None,
-    );
+    let (mut d, id) =
+        daemon(make!(BlockConfig, ..sites(), allowance_minutes: 10, lock: LockKind::Strict));
 
     // Take a 10-minute break while in `prev`.
     pin_zone(prev.clone());
@@ -271,7 +264,7 @@ fn end_break_after_time_zone_change_does_not_inflate_allowance() {
 
     // System zone is now `sys`: `handle(EndBreak)` notices the zone shift,
     // carries over the 600s usage to `sys_key`, and refunds `prev_key` only.
-    assert!(d.handle(Request::end_break(&id), t + 60.0).ok);
+    d.ok(Request::end_break(&id), t + 60.0);
     assert!((d.p.blocks[0].rt.allowance_used[&prev_key] - 60.0).abs() < 1e-6);
     assert_eq!(d.p.blocks[0].rt.allowance_used[&sys_key], 600.0);
     assert_eq!(d.p.blocks[0].allowance_left(t + 60.0), 0.0);
@@ -307,11 +300,11 @@ fn repeated_small_clock_steps_preserve_session_freeze_and_hardcore() {
     )
     .unwrap();
 
-    assert!(d.handle(Request::start(&session_id, 60), T).ok);
-    assert!(d.handle(Request::start(&hardcore_id, 60), T).ok);
+    d.ok(Request::start(&session_id, 60), T);
+    d.ok(Request::start(&hardcore_id, 60), T);
     // Advance past the 60s Strict/Hardcore undo grace window so Hardcore is armed.
     let t_armed = T + 65.0;
-    assert!(d.handle(Request::Freeze { minutes: 10 }, t_armed).ok);
+    d.ok(Request::Freeze { minutes: 10 }, t_armed);
     let initial = d.tick(t_armed, 65.0, 65.0);
     assert!(initial.frozen);
     assert!(initial.hardcore_until > t_armed);
@@ -356,9 +349,9 @@ fn repeated_small_clock_steps_preserve_session_freeze_and_hardcore() {
 
 #[test]
 fn cumulative_sub_threshold_skew_compensates_and_ntp_slew_is_ignored() {
-    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::Strict), None);
-    assert!(d.handle(Request::start(id, 60), T).ok);
-    d.tick(T, 1.0, 1.0);
+    let (mut d, id) = daemon(make!(BlockConfig, ..sites(), lock: LockKind::Strict));
+    d.ok(Request::start(id, 60), T);
+    d.step(T);
 
     // 100 ticks of normal 400 ppm NTP slew should never emit a clock event.
     let mut wall = T;
@@ -403,7 +396,7 @@ fn clock_jump_shifts_password_backoff_and_carries_over_allowance_across_midnight
         Some("secret"),
     );
     d.zone = Some(utc.clone());
-    assert!(d.handle(Request::start(&id, 120), late).ok);
+    d.ok(Request::start(&id, 120), late);
 
     // Exhaust today's break allowance.
     assert!(d.take_break(&id, 10, late).is_ok());
@@ -411,8 +404,11 @@ fn clock_jump_shifts_password_backoff_and_carries_over_allowance_across_midnight
 
     // Trigger password backoff (FREE_GUESSES wrong passwords => 5s wait).
     for _ in 0..FREE_GUESSES {
-        let r = d.handle(Request::unlock(&id, "wrong", UnlockScope::Session), late);
-        assert!(!r.ok);
+        d.refuse(
+            Request::unlock(&id, "wrong", UnlockScope::Session),
+            late,
+            (),
+        );
     }
     let (_, next_before) = d.p.guesses[&id];
     assert!((next_before - (late + FIRST_GUESS_WAIT)).abs() < 1e-6);
@@ -458,15 +454,13 @@ fn clock_jump_shifts_password_backoff_and_carries_over_allowance_across_midnight
 
 #[test]
 fn clock_jump_preserves_break_cooldown() {
-    let (mut d, id) = daemon_with(
-        make!(BlockConfig, ..sites(), lock: LockKind::Strict, allowance_minutes: 10),
-        None,
-    );
-    assert!(d.handle(Request::start(&id, 120), T).ok);
-    assert!(d.handle(Request::take_break(&id, 1), T + 1.0).ok);
-    assert!(d.handle(Request::end_break(&id), T + 10.0).ok);
+    let (mut d, id) =
+        daemon(make!(BlockConfig, ..sites(), lock: LockKind::Strict, allowance_minutes: 10));
+    d.ok(Request::start(&id, 120), T);
+    d.ok(Request::take_break(&id, 1), T + 1.0);
+    d.ok(Request::end_break(&id), T + 10.0);
     // Cooldown ends at T + 310.0.
-    d.tick(T + 11.0, 1.0, 1.0);
+    d.step(T + 11.0);
 
     // Wall clock jumps 10 minutes ahead in 1 monotonic second.
     let jumped = T + 12.0 + 600.0;
@@ -477,31 +471,25 @@ fn clock_jump_preserves_break_cooldown() {
 
 #[test]
 fn clock_jump_shifts_pending_exit_cooldown() {
-    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::None), None);
-    assert!(d.handle(Request::start(&id, 30), T).ok);
-    let r = d.handle(Request::stop(&id), T + 1.0);
-    assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
+    let (mut d, id) = daemon(make!(BlockConfig, ..sites(), lock: LockKind::None));
+    d.ok(Request::start(&id, 30), T);
+    d.refuse(Request::stop(&id), T + 1.0, ErrorCode::Cooldown);
     let initial_until = T + 1.0 + EXIT_COOLDOWN_SECONDS;
-    assert_eq!(
-        d.status(T + 1.0).blocks[0].exit_cooldown_until,
-        initial_until
-    );
+    assert_eq!(d.block(T + 1.0).exit_cooldown_until, initial_until);
 
     // Wall clock jumps forward by 120 seconds while only 1 monotonic second passes.
     let jumped = T + 122.0;
     d.tick(jumped, 121.0, 1.0);
-    let shifted_until = d.status(jumped).blocks[0].exit_cooldown_until;
+    let shifted_until = d.block(jumped).exit_cooldown_until;
     assert!(
         shifted_until > jumped + 25.0,
         "cooldown should still have ~29s left after forward clock jump, got {}",
         shifted_until - jumped
     );
-    let refused = d.handle(Request::stop(&id), jumped);
-    assert!(!refused.ok);
-    assert_eq!(refused.error_code, Some(ErrorCode::Cooldown));
+    d.refuse(Request::stop(&id), jumped, ErrorCode::Cooldown);
 
     // After the shifted cooldown actually elapses, StopBlock succeeds.
-    assert!(d.handle(Request::stop(id), shifted_until).ok);
+    d.ok(Request::stop(id), shifted_until);
 }
 
 #[test]
@@ -509,20 +497,17 @@ fn clock_jump_shifts_all_per_action_exit_cooldowns() {
     let base = make!(
         BlockConfig, ..sites(), lock: LockKind::None, websites: ["reddit.com", "youtube.com"],
     );
-    let (mut d, id) = daemon_with(base.clone(), None);
-    assert!(d.handle(Request::start(&id, 30), T).ok);
+    let (mut d, id) = daemon(base.clone());
+    d.ok(Request::start(&id, 30), T);
 
     // Arm both Stop and Update cooldowns.
-    assert_eq!(
-        d.handle(Request::stop(&id), T + 1.0).error_code,
-        Some(ErrorCode::Cooldown)
-    );
+    d.refuse(Request::stop(&id), T + 1.0, ErrorCode::Cooldown);
     let mut weaker = base.clone();
     weaker.websites.retain(|w| w != "reddit.com");
-    assert_eq!(
-        d.handle(Request::update(&id, weaker.clone()), T + 2.0)
-            .error_code,
-        Some(ErrorCode::Cooldown)
+    d.refuse(
+        Request::update(&id, weaker.clone()),
+        T + 2.0,
+        ErrorCode::Cooldown,
     );
 
     // Wall clock jumps forward by 120 seconds while only 1 monotonic second passes.
@@ -530,40 +515,31 @@ fn clock_jump_shifts_all_per_action_exit_cooldowns() {
     d.tick(jumped, 121.0, 1.0);
 
     // Both Stop and Update must remain refused at the jumped timestamp.
-    assert_eq!(
-        d.handle(Request::stop(&id), jumped).error_code,
-        Some(ErrorCode::Cooldown)
-    );
-    assert_eq!(
-        d.handle(Request::update(&id, weaker.clone()), jumped)
-            .error_code,
-        Some(ErrorCode::Cooldown)
+    d.refuse(Request::stop(&id), jumped, ErrorCode::Cooldown);
+    d.refuse(
+        Request::update(&id, weaker.clone()),
+        jumped,
+        ErrorCode::Cooldown,
     );
 
     // After the shifted cooldowns elapse, Update succeeds and Stop also succeeds.
-    let shifted_update_until = d.status(jumped).blocks[0].exit_cooldown_until;
-    assert!(
-        d.handle(Request::update(&id, weaker), shifted_update_until)
-            .ok
-    );
-    assert!(d.handle(Request::stop(id), shifted_update_until).ok);
+    let shifted_update_until = d.block(jumped).exit_cooldown_until;
+    d.ok(Request::update(&id, weaker), shifted_update_until);
+    d.ok(Request::stop(id), shifted_update_until);
 }
 
 #[test]
 fn clock_jump_shifts_exit_cooldown_first_ready_at_alongside_until() {
     use deepwork_core::model::{EXIT_COOLDOWN_MAX_EXTENSIONS, EXIT_COOLDOWN_MAX_LIFETIME};
 
-    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::None), None);
-    assert!(d.handle(Request::start(&id, 120), T).ok);
+    let (mut d, id) = daemon(make!(BlockConfig, ..sites(), lock: LockKind::None));
+    d.ok(Request::start(&id, 120), T);
 
     // Arm Stop cooldown, wait until ready, and perform 1 extension.
-    assert_eq!(
-        d.handle(Request::stop(&id), T + 1.0).error_code,
-        Some(ErrorCode::Cooldown)
-    );
+    d.refuse(Request::stop(&id), T + 1.0, ErrorCode::Cooldown);
     let first_ready = T + 1.0 + EXIT_COOLDOWN_SECONDS;
     let first_ext = first_ready + 20.0;
-    assert!(d.handle(Request::extend_exit(&id), first_ext).ok);
+    d.ok(Request::extend_exit(&id), first_ext);
 
     // Forward wall-clock jump of +2 hours while 1 monotonic second passes.
     let fwd_skew = 7200.0;
@@ -586,18 +562,11 @@ fn clock_jump_shifts_exit_cooldown_first_ready_at_alongside_until() {
 
     // Remaining 9 extensions succeed, and the 11th is refused.
     let mut now = after_bwd;
-    for i in 1..EXIT_COOLDOWN_MAX_EXTENSIONS {
+    for _ in 1..EXIT_COOLDOWN_MAX_EXTENSIONS {
         now += 30.0;
-        let ext = d.handle(Request::extend_exit(&id), now);
-        assert!(
-            ext.ok,
-            "extension {i} after clock jumps should succeed: {:?}",
-            ext.error
-        );
+        d.ok(Request::extend_exit(&id), now);
     }
-    let eleventh = d.handle(Request::extend_exit(&id), now + 10.0);
-    assert!(!eleventh.ok);
-    assert_eq!(eleventh.error_code, Some(ErrorCode::Cooldown));
+    d.refuse(Request::extend_exit(&id), now + 10.0, ErrorCode::Cooldown);
     assert!(now + 10.0 < expected_first_ready + EXIT_COOLDOWN_MAX_LIFETIME);
 }
 
@@ -605,11 +574,9 @@ fn clock_jump_shifts_exit_cooldown_first_ready_at_alongside_until() {
 fn clock_jump_shifts_cooldown_unlock_first_ready_at_alongside_unlock_at() {
     use deepwork_core::model::{COOLDOWN_CLAIM_MAX_EXTENSIONS, COOLDOWN_CLAIM_MAX_LIFETIME};
 
-    let (mut d, id) = daemon_with(
-        make!(BlockConfig, ..sites(), lock: LockKind::Cooldown, cooldown_minutes: 5),
-        None,
-    );
-    assert!(d.handle(Request::start(&id, 120), T).ok);
+    let (mut d, id) =
+        daemon(make!(BlockConfig, ..sites(), lock: LockKind::Cooldown, cooldown_minutes: 5));
+    d.ok(Request::start(&id, 120), T);
 
     // Arm cooldown unlock, wait until ready, and perform 1 extension.
     let first_ready = d
@@ -618,7 +585,7 @@ fn clock_jump_shifts_cooldown_unlock_first_ready_at_alongside_unlock_at() {
         .as_f64()
         .unwrap();
     let first_ext = first_ready + 20.0;
-    assert!(d.handle(Request::extend_cooldown(&id), first_ext).ok);
+    d.ok(Request::extend_cooldown(&id), first_ext);
 
     // Forward wall-clock jump of +2 hours while 1 monotonic second passes.
     let fwd_skew = 7200.0;
@@ -641,18 +608,11 @@ fn clock_jump_shifts_cooldown_unlock_first_ready_at_alongside_unlock_at() {
 
     // Remaining 9 extensions succeed, and the 11th is refused.
     let mut now = after_bwd;
-    for i in 1..COOLDOWN_CLAIM_MAX_EXTENSIONS {
+    for _ in 1..COOLDOWN_CLAIM_MAX_EXTENSIONS {
         now += 60.0;
-        let ext = d.handle(Request::extend_cooldown(&id), now);
-        assert!(
-            ext.ok,
-            "extension {i} after clock jumps should succeed: {:?}",
-            ext.error
-        );
+        d.ok(Request::extend_cooldown(&id), now);
     }
-    let eleventh = d.handle(Request::extend_cooldown(&id), now + 10.0);
-    assert!(!eleventh.ok);
-    assert_eq!(eleventh.error_code, Some(ErrorCode::Locked));
+    d.refuse(Request::extend_cooldown(&id), now + 10.0, ErrorCode::Locked);
     assert!(now + 10.0 < expected_first_ready + COOLDOWN_CLAIM_MAX_LIFETIME);
 }
 
@@ -741,8 +701,8 @@ fn backward_clock_jump_preserves_scheduled_strict_and_hardcore_blocks() {
     let plan_after_end = d.tick(after_end, 120.0, 120.0);
     assert!(plan_after_end.domains.is_empty());
     assert_eq!(plan_after_end.hardcore_until, 0.0);
-    assert!(d.handle(Request::stop(strict_id), after_end).ok);
-    assert!(d.handle(Request::stop(hardcore_id), after_end).ok);
+    d.ok(Request::stop(strict_id), after_end);
+    d.ok(Request::stop(hardcore_id), after_end);
 }
 
 #[test]
@@ -755,10 +715,10 @@ fn backward_clock_jump_keeps_suppressed_schedule_inactive_and_small_jump_keeps_w
         BlockConfig, ..sites(), schedule: [[m + 10, m + 70]], schedule_enabled: true,
         lock: LockKind::Strict,
     );
-    let (mut d_skip, id_skip) = daemon_with(cfg, None);
-    assert!(d_skip.handle(Request::skip_next(id_skip), base).ok);
+    let (mut d_skip, id_skip) = daemon(cfg);
+    d_skip.ok(Request::skip_next(id_skip), base);
     let during_skipped = base + 20.0 * 60.0;
-    assert!(d_skip.tick(during_skipped, 1.0, 1.0).domains.is_empty());
+    assert!(d_skip.step(during_skipped).domains.is_empty());
     let jumped_back = during_skipped - 3600.0 + 1.0;
     let plan_skipped = d_skip.tick(jumped_back, -3600.0 + 1.0, 1.0);
     assert!(
@@ -768,15 +728,12 @@ fn backward_clock_jump_keeps_suppressed_schedule_inactive_and_small_jump_keeps_w
     assert_eq!(d_skip.p.blocks[0].rt.session_until, 0.0);
 
     // 2. Small backward jump landing inside the same scheduled window keeps the original end.
-    let (mut d_small, _) = daemon_with(
-        make!(
-            BlockConfig, ..sites(), schedule: window_around_t(), schedule_enabled: true,
-            lock: LockKind::Strict,
-        ),
-        None,
-    );
+    let (mut d_small, _) = daemon(make!(
+        BlockConfig, ..sites(), schedule: window_around_t(), schedule_enabled: true,
+        lock: LockKind::Strict,
+    ));
     let orig_end = d_small.p.blocks[0].sched_window(T).unwrap().1;
-    assert!(!d_small.tick(T, 1.0, 1.0).domains.is_empty());
+    assert!(!d_small.step(T).domains.is_empty());
     // Jump backward by 10 minutes (still inside [T-60m, T+60m]).
     let small_back = T - 600.0 + 1.0;
     let plan_small = d_small.tick(small_back, -600.0 + 1.0, 1.0);
@@ -986,17 +943,14 @@ fn shift_block_config_timers_is_lazy_and_shifts_only_pending_entries() {
     );
 
     // 3. Through adjust_for_clock_jump, config_dirty / config_version only bump when config shifts.
-    let (mut d_clean, _) = daemon_with(sites(), None);
+    let (mut d_clean, _) = daemon(sites());
     d_clean.config_dirty = false;
     let ver_before = d_clean.config_version;
     assert!(d_clean.adjust_for_clock_jump(T + 3601.0, 3601.0, 1.0));
     assert!(!d_clean.config_dirty);
     assert_eq!(d_clean.config_version, ver_before);
 
-    let (mut d_dirty, _) = daemon_with(
-        make!(BlockConfig, ..sites(), protect_until: T + 1800.0),
-        None,
-    );
+    let (mut d_dirty, _) = daemon(make!(BlockConfig, ..sites(), protect_until: T + 1800.0));
     d_dirty.config_dirty = false;
     let ver_before_dirty = d_dirty.config_version;
     assert!(d_dirty.adjust_for_clock_jump(T + 3601.0, 3601.0, 1.0));
@@ -1012,7 +966,7 @@ fn preserve_scheduled_window_respects_session_start_rules_across_zone_and_clock_
     use super::super::clock::preserve_scheduled_window;
 
     // 1. Direct helper checks for pull_start_earlier = true vs false.
-    let (mut d, _) = daemon_with(sites(), None);
+    let (mut d, _) = daemon(sites());
     let b = &mut d.p.blocks[0];
     b.rt.session_start = T - 100.0;
     b.rt.session_until = T + 600.0;
@@ -1048,13 +1002,10 @@ fn preserve_scheduled_window_respects_session_start_rules_across_zone_and_clock_
     let east = fixed_zone(utc_offset(&sys, T) + 5 * 3600);
     let m_east = minute_of_week_in(T, &east) as u32;
     assert!(m_east >= 60 && m_east + 60 <= WEEK_MINUTES);
-    let (mut d_zone, _) = daemon_with(
-        make!(
-            BlockConfig, ..sites(), schedule: [[m_east - 60, m_east + 60]],
-            schedule_enabled: true,
-        ),
-        None,
-    );
+    let (mut d_zone, _) = daemon(make!(
+        BlockConfig, ..sites(), schedule: [[m_east - 60, m_east + 60]],
+        schedule_enabled: true,
+    ));
     let (sched_start, sched_end) = d_zone.p.blocks[0].sched_window_in(T, &east).unwrap();
     d_zone.p.blocks[0].rt.session_start = T - 120.0;
     d_zone.p.blocks[0].rt.session_until = T + 300.0;
@@ -1064,10 +1015,8 @@ fn preserve_scheduled_window_respects_session_start_rules_across_zone_and_clock_
     assert!((d_zone.p.blocks[0].rt.session_start - sched_start).abs() < 1e-6);
     assert!((d_zone.p.blocks[0].rt.session_until - sched_end).abs() < 1e-6);
 
-    let (mut d_jump, _) = daemon_with(
-        make!(BlockConfig, ..sites(), schedule: window_around_t(), schedule_enabled: true),
-        None,
-    );
+    let (mut d_jump, _) =
+        daemon(make!(BlockConfig, ..sites(), schedule: window_around_t(), schedule_enabled: true));
     let (jump_sched_start, jump_sched_end) = d_jump.p.blocks[0].sched_window(T).unwrap();
     d_jump.p.blocks[0].rt.session_start = T - 120.0;
     d_jump.p.blocks[0].rt.session_until = T + 300.0;
@@ -1144,7 +1093,7 @@ fn backward_zone_shift_pins_zone_during_imminent_commitment_lock() {
         BlockConfig, ..sites(), schedule: [[m_east + 3, m_east + 63]], schedule_enabled: true,
         lock: LockKind::Strict,
     );
-    let (mut d, id) = daemon_with(cfg.clone(), None);
+    let (mut d, id) = daemon(cfg.clone());
     d.follow_zone_with(east.clone(), base);
     d.runtime_dirty = false;
     let events_before = d.events.len();
@@ -1266,11 +1215,10 @@ fn backward_zone_shift_adopts_zone_after_commitment_unlock() {
     assert!(!d.runtime_dirty);
 
     // Unlock settings to resolve the commitment lock.
-    let unlock = d.handle(
+    d.ok(
         Request::unlock(id, password, UnlockScope::Settings),
         base + 2.0,
     );
-    assert!(unlock.ok, "{:?}", unlock.error);
 
     // Next timezone sync adopts `sys`.
     d.follow_zone_with(sys.clone(), base + 3.0);
@@ -1334,14 +1282,11 @@ fn backward_zone_shift_pins_zone_during_imminent_scheduled_freeze() {
     assert_eq!(d_skip.events.len(), events_before);
 
     // Skipping the next freeze still requires the exit cooldown.
-    let first_skip = d_skip.handle(Request::SkipNextFreeze, base + 2.0);
-    assert!(!first_skip.ok);
-    assert_eq!(first_skip.error_code, Some(ErrorCode::Cooldown));
+    d_skip.refuse(Request::SkipNextFreeze, base + 2.0, ErrorCode::Cooldown);
 
     // Completing the exit cooldown skips the freeze and allows adopting `sys`.
     let after_cooldown = base + 2.0 + EXIT_COOLDOWN_SECONDS;
-    let second_skip = d_skip.handle(Request::SkipNextFreeze, after_cooldown);
-    assert!(second_skip.ok, "{:?}", second_skip.error);
+    d_skip.ok(Request::SkipNextFreeze, after_cooldown);
     d_skip.follow_zone_with(sys.clone(), after_cooldown + 1.0);
     assert!(
         d_skip

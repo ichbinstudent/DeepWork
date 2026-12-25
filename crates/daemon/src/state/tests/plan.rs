@@ -2,16 +2,16 @@ use super::*;
 
 #[test]
 fn start_tick_and_plan() {
-    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), apps: ["steam"]), None);
-    assert!(d.tick(T, 1.0, 1.0).domains.is_empty());
-    assert!(d.handle(Request::start(&id, 30), T).ok);
-    let plan = d.tick(T + 1.0, 1.0, 1.0);
+    let (mut d, id) = daemon(make!(BlockConfig, ..sites(), apps: ["steam"]));
+    assert!(d.step(T).domains.is_empty());
+    d.ok(Request::start(&id, 30), T);
+    let plan = d.step(T + 1.0);
     assert!(plan.domains.contains("reddit.com"));
     assert_eq!(
         plan.apps.block,
         vec![("steam".to_string(), "Social".to_string())]
     );
-    assert!(d.tick(T + 31.0 * 60.0, 1.0, 1.0).domains.is_empty());
+    assert!(d.step(T + 31.0 * 60.0).domains.is_empty());
     // session cleared after it ended
     assert_eq!(d.p.blocks[0].rt.session_until, 0.0);
 }
@@ -19,39 +19,34 @@ fn start_tick_and_plan() {
 #[test]
 fn filter_lists_are_enforced() {
     let cfg = make!(BlockConfig, lists: ["games"]);
-    let (mut d, id) = daemon_with(cfg, None);
-    assert!(
-        d.handle(Request::start(id, 10), T).ok,
-        "a list alone is enough to start"
-    );
-    let plan = d.tick(T + 1.0, 1.0, 1.0);
+    let (mut d, id) = daemon(cfg);
+    d.ok(Request::start(id, 10), T);
+    let plan = d.step(T + 1.0);
     assert!(plan.domains.contains("store.steampowered.com"));
     assert!(plan.apps.block.iter().any(|(a, _)| a == "steam"));
 }
 
 #[test]
 fn network_settings() {
-    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::Strict), None);
+    let (mut d, id) = daemon(make!(BlockConfig, ..sites(), lock: LockKind::Strict));
     assert!(
         d.p.settings.block_doh,
         "encrypted DNS blocking is on by default"
     );
     // nothing running: no network measures
-    let plan = d.tick(T, 1.0, 1.0);
+    let plan = d.step(T);
     assert!(!plan.block_doh && !plan.https_filter);
     let on = make!(Settings, block_doh: true, https_filter: true);
-    assert!(d.handle(Request::set_settings(on), T).ok);
+    d.ok(Request::set_settings(on), T);
     d.handle(Request::start(id, 30), T);
-    let plan = d.tick(T + STRICT_UNDO_GRACE + 1.0, 1.0, 1.0);
+    let plan = d.step(T + STRICT_UNDO_GRACE + 1.0);
     assert!(plan.block_doh && plan.https_filter);
     // locked: can't relax
     let off = make!(Settings, block_doh: false, https_filter: false);
-    let r = d.handle(Request::set_settings(off), T + STRICT_UNDO_GRACE + 2.0);
-    assert!(!r.ok);
-    assert!(
-        r.error
-            .unwrap()
-            .contains("turn off encrypted DNS blocking or turn off HTTPS filtering")
+    d.refuse(
+        Request::set_settings(off),
+        T + STRICT_UNDO_GRACE + 2.0,
+        "turn off encrypted DNS blocking or turn off HTTPS filtering",
     );
     assert!(d.status(T + STRICT_UNDO_GRACE + 2.0).settings.https_filter);
 }
@@ -63,10 +58,8 @@ fn network_settings() {
 fn websites_of_locked_blocks_come_first() {
     // A big unlocked block from before.
     let many: Vec<String> = (0..3000).map(|i| format!("a{i:04}.example")).collect();
-    let (mut d, big) = daemon_with(
-        make!(BlockConfig, name: "Imported", websites: many.clone(), lock: LockKind::None),
-        None,
-    );
+    let (mut d, big) =
+        daemon(make!(BlockConfig, name: "Imported", websites: many.clone(), lock: LockKind::None));
     let r = d.handle(
         Request::create(make!(BlockConfig, ..sites(), lock: LockKind::Strict)),
         T,
@@ -76,7 +69,7 @@ fn websites_of_locked_blocks_come_first() {
         d.handle(Request::start(id, 60), T);
     }
     let after_grace = T + STRICT_UNDO_GRACE + 1.0;
-    let plan = d.tick(after_grace, 1.0, 1.0);
+    let plan = d.step(after_grace);
     assert_eq!(plan.priority[0], "reddit.com");
     assert_eq!(plan.priority.len(), plan.domains.len());
 
@@ -84,22 +77,16 @@ fn websites_of_locked_blocks_come_first() {
     let mut cfg = (*d.p.blocks[1].config).clone();
     cfg.websites
         .extend((0..3000).map(|i| format!("a{i:04}.earlier")));
-    assert!(
-        d.handle(Request::update(&locked, cfg), after_grace + 1.0)
-            .ok
-    );
-    let plan = d.tick(after_grace + 2.0, 1.0, 1.0);
+    d.ok(Request::update(&locked, cfg), after_grace + 1.0);
+    let plan = d.step(after_grace + 2.0);
     assert_eq!(plan.priority[0], "reddit.com");
     assert!(plan.priority[1].ends_with(".earlier"));
     assert!(plan.priority[3001].ends_with(".example"));
     // Kept through a restart, forgotten once the lock is over.
     let json = serde_json::to_string(&d.p).unwrap();
     let mut d = Daemon::booted("boot-1", serde_json::from_str(&json).unwrap());
-    assert_eq!(
-        d.tick(after_grace + 3.0, 1.0, 1.0).priority[0],
-        "reddit.com"
-    );
-    d.tick(T + 3601.0, 1.0, 1.0);
+    assert_eq!(d.step(after_grace + 3.0).priority[0], "reddit.com");
+    d.step(T + 3601.0);
     assert!(d.p.lock_order.is_empty());
 }
 
@@ -108,21 +95,19 @@ fn websites_of_locked_blocks_come_first() {
 /// ones it had once it runs.
 #[test]
 fn websites_of_protected_blocks_keep_their_place() {
-    let (mut d, id) = daemon_with(
-        make!(BlockConfig, ..sites(), lock: LockKind::Strict, protect_until: T + 7.0 * DAY),
-        None,
-    );
+    let (mut d, id) =
+        daemon(make!(BlockConfig, ..sites(), lock: LockKind::Strict, protect_until: T + 7.0 * DAY));
     let mut cfg = (*d.p.blocks[0].config).clone();
     cfg.websites
         .extend((0..3000).map(|i| format!("a{i:04}.earlier")));
     let update = Request::update(&id, cfg);
-    assert!(d.handle(update, T).ok);
-    d.tick(T + 1.0, 1.0, 1.0);
+    d.ok(update, T);
+    d.step(T + 1.0);
     assert!(d.p.lock_order.contains_key("reddit.com"));
 
     let start = Request::start(id, 60);
-    assert!(d.handle(start, T + DAY).ok);
-    let plan = d.tick(T + DAY, 1.0, 1.0);
+    d.ok(start, T + DAY);
+    let plan = d.step(T + DAY);
     assert_eq!(plan.priority[0], "reddit.com");
     assert!(plan.priority[1].ends_with(".earlier"));
 }
@@ -130,17 +115,14 @@ fn websites_of_protected_blocks_keep_their_place() {
 #[test]
 fn lock_order_tracks_dirty_dedup_and_resets_across_updates_and_ticks() {
     let protect_until = T + 7.0 * DAY;
-    let (mut d, id) = daemon_with(
-        make!(
-            BlockConfig, lock: LockKind::Strict, protect_until: protect_until,
-            websites: ["reddit.com", "reddit.com", "news.ycombinator.com"],
-        ),
-        None,
-    );
+    let (mut d, id) = daemon(make!(
+        BlockConfig, lock: LockKind::Strict, protect_until: protect_until,
+        websites: ["reddit.com", "reddit.com", "news.ycombinator.com"],
+    ));
 
     // Protected (non-enforcing) block enters lock_order during build_plan, deduplicating sites.
     d.config_dirty = false;
-    let plan = d.tick(T, 1.0, 1.0);
+    let plan = d.step(T);
     assert!(plan.domains.is_empty());
     assert!(
         d.config_dirty,
@@ -153,7 +135,7 @@ fn lock_order_tracks_dirty_dedup_and_resets_across_updates_and_ticks() {
 
     // Steady-state tick does not re-dirty state or advance next_lock_order.
     d.config_dirty = false;
-    d.tick(T + 1.0, 1.0, 1.0);
+    d.step(T + 1.0);
     assert!(!d.config_dirty);
     assert_eq!(d.p.next_lock_order, 2);
 
@@ -161,9 +143,9 @@ fn lock_order_tracks_dirty_dedup_and_resets_across_updates_and_ticks() {
     let mut cfg = (*d.p.blocks[0].config).clone();
     cfg.websites.push("alpha.example".into());
     cfg.websites.push("alpha.example".into());
-    assert!(d.handle(Request::update(id, cfg), T + 2.0).ok);
+    d.ok(Request::update(id, cfg), T + 2.0);
     d.config_dirty = false;
-    d.tick(T + 3.0, 1.0, 1.0);
+    d.step(T + 3.0);
     assert!(
         d.config_dirty,
         "recording newly added locked site marks config dirty"
@@ -173,30 +155,30 @@ fn lock_order_tracks_dirty_dedup_and_resets_across_updates_and_ticks() {
 
     // Once protection expires and no block is locked, lock_order is pruned and next_lock_order resets to 0.
     d.config_dirty = false;
-    d.tick(protect_until + 1.0, 1.0, 1.0);
+    d.step(protect_until + 1.0);
     assert!(d.config_dirty, "pruning lock_order marks config dirty");
     assert!(d.p.lock_order.is_empty());
     assert_eq!(d.p.next_lock_order, 0);
 
     // Subsequent tick with empty lock_order stays clean.
     d.config_dirty = false;
-    d.tick(protect_until + 2.0, 1.0, 1.0);
+    d.step(protect_until + 2.0);
     assert!(!d.config_dirty);
     assert_eq!(d.p.next_lock_order, 0);
 }
 
 #[test]
 fn steady_state_tick_reuses_cached_plan() {
-    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::Strict), None);
-    assert!(d.handle(Request::start(id, 60), T).ok);
+    let (mut d, id) = daemon(make!(BlockConfig, ..sites(), lock: LockKind::Strict));
+    d.ok(Request::start(id, 60), T);
 
-    let first = d.tick(T, 1.0, 1.0);
+    let first = d.step(T);
     let gen_after_first = d.plan_generation;
     assert_eq!(gen_after_first, 1);
     assert!(first.domains.contains("reddit.com"));
 
     for step in 1..=5 {
-        let next = d.tick(T + step as f64, 1.0, 1.0);
+        let next = d.step(T + step as f64);
         assert!(
             Arc::ptr_eq(&first, &next),
             "unchanged tick {step} should reuse cached Arc<Plan>"
@@ -207,22 +189,19 @@ fn steady_state_tick_reuses_cached_plan() {
 
 #[test]
 fn plan_rebuilds_on_requests_and_time_transitions() {
-    let (mut d, id) = daemon_with(
-        make!(
-            BlockConfig, ..sites(), lock: LockKind::Random, random_length: 10,
-            allowance_minutes: 10,
-        ),
-        None,
-    );
+    let (mut d, id) = daemon(make!(
+        BlockConfig, ..sites(), lock: LockKind::Random, random_length: 10,
+        allowance_minutes: 10,
+    ));
 
     // Initial tick builds generation 1.
-    let p0 = d.tick(T, 1.0, 1.0);
+    let p0 = d.step(T);
     assert_eq!(d.plan_generation, 1);
     assert!(p0.domains.is_empty());
 
     // StartBlock -> enforces on next tick.
-    assert!(d.handle(Request::start(&id, 60), T + 1.0).ok);
-    let p_start = d.tick(T + 1.0, 1.0, 1.0);
+    d.ok(Request::start(&id, 60), T + 1.0);
+    let p_start = d.step(T + 1.0);
     assert_eq!(d.plan_generation, 2);
     assert!(!Arc::ptr_eq(&p0, &p_start));
     assert!(p_start.domains.contains("reddit.com"));
@@ -230,34 +209,34 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
     // UpdateBlock (adding a website while locked) -> rebuilds on next tick.
     let mut updated_cfg = (*d.p.blocks[0].config).clone();
     updated_cfg.websites.push("news.ycombinator.com".into());
-    assert!(d.handle(Request::update(&id, updated_cfg), T + 2.0).ok);
-    let p_update = d.tick(T + 2.0, 1.0, 1.0);
+    d.ok(Request::update(&id, updated_cfg), T + 2.0);
+    let p_update = d.step(T + 2.0);
     assert_eq!(d.plan_generation, 3);
     assert!(p_update.domains.contains("news.ycombinator.com"));
 
     // TakeBreak -> pauses enforcement on next tick.
-    assert!(d.handle(Request::take_break(&id, 5), T + 3.0).ok);
-    let p_break = d.tick(T + 3.0, 1.0, 1.0);
+    d.ok(Request::take_break(&id, 5), T + 3.0);
+    let p_break = d.step(T + 3.0);
     assert_eq!(d.plan_generation, 4);
     assert!(p_break.domains.is_empty());
 
     // EndBreak -> resumes enforcement on next tick.
-    assert!(d.handle(Request::end_break(&id), T + 4.0).ok);
-    let p_resumed = d.tick(T + 4.0, 1.0, 1.0);
+    d.ok(Request::end_break(&id), T + 4.0);
+    let p_resumed = d.step(T + 4.0);
     assert_eq!(d.plan_generation, 5);
     assert!(p_resumed.domains.contains("reddit.com"));
 
     // SetSettings -> updates plan flags on next tick.
     let mut settings = d.p.settings.clone();
     settings.https_filter = true;
-    assert!(d.handle(Request::set_settings(settings), T + 5.0).ok);
-    let p_settings = d.tick(T + 5.0, 1.0, 1.0);
+    d.ok(Request::set_settings(settings), T + 5.0);
+    let p_settings = d.step(T + 5.0);
     assert_eq!(d.plan_generation, 6);
     assert!(p_settings.https_filter);
 
     // Freeze -> sets plan.frozen on next tick.
-    assert!(d.handle(Request::Freeze { minutes: 1 }, T + 6.0).ok);
-    let p_frozen = d.tick(T + 6.0, 1.0, 1.0);
+    d.ok(Request::Freeze { minutes: 1 }, T + 6.0);
+    let p_frozen = d.step(T + 6.0);
     assert_eq!(d.plan_generation, 7);
     assert!(p_frozen.frozen);
 
@@ -267,39 +246,23 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
     assert!(!p_thawed.frozen);
 
     // Unlock settings -> removes block from settings-locked set and prunes lock_order on next tick.
-    let challenge = d
-        .handle(Request::challenge(&id, UnlockScope::Settings), T + 71.0)
-        .data
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(
-        d.handle(
-            Request::unlock(&id, challenge, UnlockScope::Settings),
-            T + 80.0
-        )
-        .ok
+    let challenge = d.id(Request::challenge(&id, UnlockScope::Settings), T + 71.0);
+    d.ok(
+        Request::unlock(&id, challenge, UnlockScope::Settings),
+        T + 80.0,
     );
-    let _p_unlocked = d.tick(T + 80.0, 1.0, 1.0);
+    let _p_unlocked = d.step(T + 80.0);
     assert_eq!(d.plan_generation, 9);
     assert!(d.p.lock_order.is_empty());
 
     // Unlock session, then StopBlock -> stops enforcing on next tick.
-    let session_challenge = d
-        .handle(Request::challenge(&id, UnlockScope::Session), T + 81.0)
-        .data
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(
-        d.handle(
-            Request::unlock(&id, session_challenge, UnlockScope::Session),
-            T + 90.0
-        )
-        .ok
+    let session_challenge = d.id(Request::challenge(&id, UnlockScope::Session), T + 81.0);
+    d.ok(
+        Request::unlock(&id, session_challenge, UnlockScope::Session),
+        T + 90.0,
     );
-    assert!(d.handle(Request::stop(&id), T + 91.0).ok);
-    let p_stopped = d.tick(T + 91.0, 1.0, 1.0);
+    d.ok(Request::stop(&id), T + 91.0);
+    let p_stopped = d.step(T + 91.0);
     assert_eq!(d.plan_generation, 10);
     assert!(p_stopped.domains.is_empty());
 
@@ -310,25 +273,24 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
     );
     assert!(r.ok);
     let id2 = r.data.as_str().unwrap().to_string();
-    let _p_created = d.tick(T + 92.0, 1.0, 1.0);
+    let _p_created = d.step(T + 92.0);
     assert_eq!(d.plan_generation, 11);
 
     // DeleteBlock -> marks plan dirty and increments generation on next tick.
-    assert!(d.handle(Request::delete(id2), T + 93.0).ok);
-    let _p_deleted = d.tick(T + 93.0, 1.0, 1.0);
+    d.ok(Request::delete(id2), T + 93.0);
+    let _p_deleted = d.step(T + 93.0);
     assert_eq!(d.plan_generation, 12);
 
     // Scheduled window start and end transitions.
     let mut sched_d = Daemon::fresh();
-    let r = sched_d.handle(
+    sched_d.ok(
         Request::create(make!(
             BlockConfig, name: "Scheduled", websites: ["scheduled.example"],
             schedule: window_around_t(), schedule_enabled: true,
         )),
         T - 3700.0,
     );
-    assert!(r.ok);
-    let p_before = sched_d.tick(T - 3700.0, 1.0, 1.0);
+    let p_before = sched_d.step(T - 3700.0);
     assert!(p_before.domains.is_empty());
     let g1 = sched_d.plan_generation;
 
@@ -338,7 +300,7 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
     assert_eq!(sched_d.plan_generation, g1 + 1);
 
     // Steady tick inside scheduled window reuses cached plan.
-    let p_in2 = sched_d.tick(T + 1.0, 1.0, 1.0);
+    let p_in2 = sched_d.step(T + 1.0);
     assert!(Arc::ptr_eq(&p_in, &p_in2));
     assert_eq!(sched_d.plan_generation, g1 + 1);
 
@@ -348,12 +310,10 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
     assert_eq!(sched_d.plan_generation, g1 + 2);
 
     // Pomodoro break transitions (focus -> break -> focus).
-    let (mut pomo_d, pomo_id) = daemon_with(
-        make!(BlockConfig, ..sites(), break_every: 25, break_length: 5),
-        None,
-    );
-    assert!(pomo_d.handle(Request::start(pomo_id, 60), T).ok);
-    let p_focus1 = pomo_d.tick(T, 1.0, 1.0);
+    let (mut pomo_d, pomo_id) =
+        daemon(make!(BlockConfig, ..sites(), break_every: 25, break_length: 5));
+    pomo_d.ok(Request::start(pomo_id, 60), T);
+    let p_focus1 = pomo_d.step(T);
     assert!(p_focus1.domains.contains("reddit.com"));
     let g_focus1 = pomo_d.plan_generation;
 
@@ -363,41 +323,38 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
     assert_eq!(pomo_d.plan_generation, g_focus1);
 
     // Enter Pomodoro break at 25 min + 1s.
-    let p_pomo_break = pomo_d.tick(T + 25.0 * 60.0 + 1.0, 1.0, 1.0);
+    let p_pomo_break = pomo_d.step(T + 25.0 * 60.0 + 1.0);
     assert!(p_pomo_break.domains.is_empty());
     assert_eq!(pomo_d.plan_generation, g_focus1 + 1);
 
     // Return to focus at 30 min + 1s.
-    let p_focus2 = pomo_d.tick(T + 30.0 * 60.0 + 1.0, 1.0, 1.0);
+    let p_focus2 = pomo_d.step(T + 30.0 * 60.0 + 1.0);
     assert!(p_focus2.domains.contains("reddit.com"));
     assert_eq!(pomo_d.plan_generation, g_focus1 + 2);
 }
 
 #[test]
 fn locked_update_places_new_websites_after_existing_in_priority() {
-    let (mut d, id) = daemon_with(
-        make!(
-            BlockConfig, name: "Locked", websites: ["zeta.example", "middle.example"],
-            lock: LockKind::Strict,
-        ),
-        None,
-    );
-    assert!(d.handle(Request::start(&id, 60), T).ok);
+    let (mut d, id) = daemon(make!(
+        BlockConfig, name: "Locked", websites: ["zeta.example", "middle.example"],
+        lock: LockKind::Strict,
+    ));
+    d.ok(Request::start(&id, 60), T);
     let after_grace = T + STRICT_UNDO_GRACE + 1.0;
-    let p1 = d.tick(after_grace, 1.0, 1.0);
-    assert_eq!(p1.priority, vec!["middle.example", "zeta.example"]);
+    let p1 = d.step(after_grace);
+    assert_eq!(p1.priority, ["middle.example", "zeta.example"]);
     let gen1 = d.plan_generation;
 
     // Add websites that sort alphabetically before the existing locked ones.
     let mut cfg = (*d.p.blocks[0].config).clone();
     cfg.websites.push("beta.example".into());
     cfg.websites.push("alpha.example".into());
-    assert!(d.handle(Request::update(id, cfg), after_grace + 1.0).ok);
-    let p2 = d.tick(after_grace + 2.0, 1.0, 1.0);
+    d.ok(Request::update(id, cfg), after_grace + 1.0);
+    let p2 = d.step(after_grace + 2.0);
     assert_eq!(d.plan_generation, gen1 + 1);
     assert_eq!(
         p2.priority,
-        vec![
+        [
             "middle.example",
             "zeta.example",
             "alpha.example",
@@ -427,8 +384,8 @@ fn build_plan_attaches_block_metadata_per_domain() {
     let id2: String = serde_json::from_value(r2.data).unwrap();
 
     // Start only Morning Focus for 30 minutes: both domains have break_available = true.
-    assert!(d.handle(Request::start(&id1, 30), T).ok);
-    let plan = d.tick(T, 1.0, 1.0);
+    d.ok(Request::start(&id1, 30), T);
+    let plan = d.step(T);
     let reddit = plan.domain_meta.get("reddit.com").unwrap();
     assert_eq!(reddit.block_name, "Morning Focus");
     assert_eq!(reddit.unblock_at, Some(T + 1800.0));
@@ -439,8 +396,8 @@ fn build_plan_attaches_block_metadata_per_domain() {
 
     // Start Deep Sprint for 90 minutes (no allowance): reddit.com now takes the later
     // unblock timestamp and marks break_available = false, while news.ycombinator.com stays unaffected.
-    assert!(d.handle(Request::start(id2, 90), T + 1.0).ok);
-    let plan = d.tick(T + 1.0, 1.0, 1.0);
+    d.ok(Request::start(id2, 90), T + 1.0);
+    let plan = d.step(T + 1.0);
     let reddit = plan.domain_meta.get("reddit.com").unwrap();
     assert_eq!(reddit.block_name, "Deep Sprint");
     assert_eq!(reddit.unblock_at, Some(T + 1.0 + 5400.0));
@@ -494,7 +451,7 @@ fn website_allowlist_plan_intersection_and_network_protections() {
     .unwrap();
 
     for id in [&id1, &id2, &id3] {
-        assert!(d.handle(Request::start(id, 60), T).ok);
+        d.ok(Request::start(id, 60), T);
     }
 
     let plan = d.tick(T + STRICT_UNDO_GRACE + 1.0, 0.0, 0.0);
@@ -507,10 +464,7 @@ fn website_allowlist_plan_intersection_and_network_protections() {
     // - docs.rs is not permitted by Block 2 -> excluded
     // - sub.docs.rs is permitted by Block 1 (via docs.rs) and Block 2 -> included
     // - rust-lang.org is permitted by both -> included, and comes before unlocked sub.docs.rs!
-    assert_eq!(
-        plan.allowed_priority,
-        vec!["rust-lang.org".to_string(), "sub.docs.rs".to_string()]
-    );
+    assert_eq!(plan.allowed_priority, ["rust-lang.org", "sub.docs.rs"]);
 }
 
 #[test]
@@ -537,8 +491,7 @@ fn max_blocks_tick_and_status_wire_do_not_recompile_schedules() {
             break_every: if i % 2 == 0 {25 } else {0 },
             break_length: if i % 2 == 0 {5 } else {0 },
         );
-        let r = d.handle(Request::create(cfg), mon_1000);
-        assert!(r.ok, "{:?}", r.error);
+        d.ok(Request::create(cfg), mon_1000);
     }
     assert_eq!(d.p.blocks.len(), MAX_BLOCKS);
     assert_eq!(d.compiled_schedules.len(), MAX_BLOCKS);
@@ -551,7 +504,7 @@ fn max_blocks_tick_and_status_wire_do_not_recompile_schedules() {
     // Active pass: tick + status_wire must perform 0 schedule compilations and 1 minute_of_week_in each.
     let c0 = schedule_compile_count();
     let m0 = minute_of_week_call_count();
-    let plan = d.tick(mon_1000, 1.0, 1.0);
+    let plan = d.step(mon_1000);
     assert_eq!(schedule_compile_count(), c0);
     assert_eq!(minute_of_week_call_count(), m0 + 1);
     assert_eq!(plan.domains.len(), MAX_BLOCKS);
@@ -568,7 +521,7 @@ fn max_blocks_tick_and_status_wire_do_not_recompile_schedules() {
     // Inactive pass with advance warnings active for all 500 blocks: still 0 compilations and 1 minute_of_week_in.
     let c2 = schedule_compile_count();
     let m2 = minute_of_week_call_count();
-    let plan_off = d.tick(mon_0855, 1.0, 1.0);
+    let plan_off = d.step(mon_0855);
     assert_eq!(schedule_compile_count(), c2);
     assert_eq!(minute_of_week_call_count(), m2 + 1);
     assert!(plan_off.domains.is_empty());
@@ -577,7 +530,7 @@ fn max_blocks_tick_and_status_wire_do_not_recompile_schedules() {
     let c3 = schedule_compile_count();
     let bs = d.block_status(&d.p.blocks[0], mon_1000);
     assert_eq!(schedule_compile_count(), c3);
-    assert_eq!(bs.id, d.status(mon_1000).blocks[0].id);
+    assert_eq!(bs.id, d.block(mon_1000).id);
     assert!(bs.active && bs.enforcing && bs.locked);
 }
 
@@ -601,20 +554,18 @@ fn compiled_schedule_lifecycle_and_break_resume_warnings() {
 
     // Start enforcing at 09:00, then take a 10-minute manual break at 09:18 so
     // pause_until = 09:28 falls inside the 09:25-09:30 pomodoro break -> resumes at 09:30.
-    let _ = d.tick(mon_0900, 1.0, 1.0);
+    let _ = d.step(mon_0900);
     let mon_0918 = mon_0900 + 18.0 * 60.0;
-    let r = d.handle(
+    d.refuse(
         Request::take_break(&id, 10),
         mon_0918 - EXIT_COOLDOWN_SECONDS,
+        ErrorCode::Cooldown,
     );
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
-    let r = d.handle(Request::take_break(&id, 10), mon_0918);
-    assert!(r.ok, "{:?}", r.error);
+    d.ok(Request::take_break(&id, 10), mon_0918);
     // At 09:25 (5 minutes before 09:30), a BreakEnd warning should fire with 0 recompilations.
     let mon_0925 = mon_0900 + 25.0 * 60.0;
     let c0 = schedule_compile_count();
-    let _ = d.tick(mon_0925, 1.0, 1.0);
+    let _ = d.step(mon_0925);
     assert_eq!(schedule_compile_count(), c0);
     assert!(
         d.events
@@ -626,20 +577,22 @@ fn compiled_schedule_lifecycle_and_break_resume_warnings() {
     // Update schedule to 13:00-14:00: weakening an active unlocked block requires
     // the exit cooldown first, then updates the compiled schedule immediately.
     let updated = make!(BlockConfig, ..cfg, schedule: [[13 * 60, 14 * 60]]);
-    let r = d.handle(Request::update(&id, updated.clone()), mon_0925 + 1.0);
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
+    d.refuse(
+        Request::update(&id, updated.clone()),
+        mon_0925 + 1.0,
+        ErrorCode::Cooldown,
+    );
     let update_at = mon_0925 + 1.0 + EXIT_COOLDOWN_SECONDS;
-    assert!(d.handle(Request::update(&id, updated), update_at).ok);
+    d.ok(Request::update(&id, updated), update_at);
     let c1 = schedule_compile_count();
-    let _ = d.tick(update_at + 1.0, 1.0, 1.0);
+    let _ = d.step(update_at + 1.0);
     assert_eq!(schedule_compile_count(), c1);
-    assert!(!d.status(update_at + 1.0).blocks[0].active);
+    assert!(!d.block(update_at + 1.0).active);
     let mon_1330 = week_start + 13.5 * 3600.0;
-    assert!(d.status(mon_1330).blocks[0].active);
+    assert!(d.block(mon_1330).active);
 
     // Delete block: compiled schedule entry must be removed.
-    assert!(d.handle(Request::delete(&id), update_at + 2.0).ok);
+    d.ok(Request::delete(&id), update_at + 2.0);
     assert!(!d.compiled_schedules.contains_key(&id));
 }
 
@@ -664,8 +617,7 @@ fn bench_max_blocks_tick_and_status_wire() {
             break_every: if i % 2 == 0 {25 } else {0 },
             break_length: if i % 2 == 0 {5 } else {0 },
         );
-        let r = d.handle(Request::create(cfg), T);
-        assert!(r.ok, "{:?}", r.error);
+        d.ok(Request::create(cfg), T);
     }
     assert_eq!(d.p.blocks.len(), MAX_BLOCKS);
     assert_eq!(
@@ -681,7 +633,7 @@ fn bench_max_blocks_tick_and_status_wire() {
     // Warmup
     for step in 0..5 {
         let now = mon_1000 + step as f64;
-        let _ = d.tick(now, 1.0, 1.0);
+        let _ = d.step(now);
         let _ = d.handle_read_to_wire(&req, now);
     }
 
@@ -689,7 +641,7 @@ fn bench_max_blocks_tick_and_status_wire() {
     let t0 = Instant::now();
     for step in 0..iters {
         let now = mon_1000 + 10.0 + step as f64;
-        let _ = std::hint::black_box(d.tick(now, 1.0, 1.0));
+        let _ = std::hint::black_box(d.step(now));
     }
     let tick_elapsed = t0.elapsed();
 
@@ -755,52 +707,36 @@ fn visit_effective_websites_matches_effective_websites_across_modes_and_exceptio
 
 #[test]
 fn plan_priority_unlocked_empty_lock_order_is_alphabetical() {
-    let (mut d, id) = daemon_with(
-        make!(
-            BlockConfig, name: "Unlocked",
-            websites: ["z.example", "a.example", "m.example", "b.example"], lock: LockKind::None,
-        ),
-        None,
-    );
-    assert!(d.handle(Request::start(id, 60), T).ok);
-    let plan = d.tick(T + 1.0, 1.0, 1.0);
+    let (mut d, id) = daemon(make!(
+        BlockConfig, name: "Unlocked",
+        websites: ["z.example", "a.example", "m.example", "b.example"], lock: LockKind::None,
+    ));
+    d.ok(Request::start(id, 60), T);
+    let plan = d.step(T + 1.0);
     assert!(d.p.lock_order.is_empty());
     assert_eq!(
         plan.priority,
-        vec![
-            "a.example".to_string(),
-            "b.example".to_string(),
-            "m.example".to_string(),
-            "z.example".to_string()
-        ]
+        ["a.example", "b.example", "m.example", "z.example"]
     );
 }
 
 #[test]
 fn plan_priority_mixed_locked_unlocked_and_boundary_lock_order() {
-    let (mut d, locked_id) = daemon_with(
-        make!(
-            BlockConfig, name: "Locked",
-            websites: ["z.example", "m.example", "d.example", "b.example", "c.example"],
-            lock: LockKind::Strict,
-        ),
-        None,
+    let (mut d, locked_id) = daemon(make!(
+        BlockConfig, name: "Locked",
+        websites: ["z.example", "m.example", "d.example", "b.example", "c.example"],
+        lock: LockKind::Strict,
+    ));
+    let unlocked_id = d.id(
+        Request::create(make!(
+            BlockConfig, name: "Unlocked", websites: ["e.example", "a.example"],
+            lock: LockKind::None,
+        )),
+        T,
     );
-    let unlocked_id = d
-        .handle(
-            Request::create(make!(
-                BlockConfig, name: "Unlocked", websites: ["e.example", "a.example"],
-                lock: LockKind::None,
-            )),
-            T,
-        )
-        .data
-        .as_str()
-        .unwrap()
-        .to_string();
 
     for id in [&locked_id, &unlocked_id] {
-        assert!(d.handle(Request::start(id, 60), T).ok);
+        d.ok(Request::start(id, 60), T);
     }
 
     // Seed persisted lock_order with non-alphabetical order, duplicate keys,
@@ -814,19 +750,19 @@ fn plan_priority_mixed_locked_unlocked_and_boundary_lock_order() {
     ]));
     d.plan_dirty = true;
 
-    let plan = d.tick(T + STRICT_UNDO_GRACE + 1.0, 1.0, 1.0);
+    let plan = d.step(T + STRICT_UNDO_GRACE + 1.0);
     let mut expected: Vec<String> = plan.domains.iter().cloned().collect();
     expected.sort_by_key(|site| d.p.lock_order.get(site).copied().unwrap_or(u64::MAX));
     assert_eq!(
         expected,
-        vec![
-            "z.example".to_string(),
-            "m.example".to_string(),
-            "b.example".to_string(),
-            "d.example".to_string(),
-            "a.example".to_string(),
-            "c.example".to_string(),
-            "e.example".to_string()
+        [
+            "z.example",
+            "m.example",
+            "b.example",
+            "d.example",
+            "a.example",
+            "c.example",
+            "e.example"
         ]
     );
     assert_eq!(plan.priority, expected);
@@ -835,65 +771,50 @@ fn plan_priority_mixed_locked_unlocked_and_boundary_lock_order() {
 #[test]
 fn allowed_priority_empty_mixed_and_boundary_lock_order() {
     // 1. Empty lock_order: unlocked allowlist stays alphabetical without sorting.
-    let (mut d, id) = daemon_with(
-        make!(
-            BlockConfig, name: "AllowUnlocked", website_mode: WebsiteMode::Allow,
-            websites: ["z.example", "a.example", "m.example"], lock: LockKind::None,
-        ),
-        None,
-    );
-    assert!(d.handle(Request::start(id, 60), T).ok);
-    let plan = d.tick(T + 1.0, 1.0, 1.0);
+    let (mut d, id) = daemon(make!(
+        BlockConfig, name: "AllowUnlocked", website_mode: WebsiteMode::Allow,
+        websites: ["z.example", "a.example", "m.example"], lock: LockKind::None,
+    ));
+    d.ok(Request::start(id, 60), T);
+    let plan = d.step(T + 1.0);
     assert!(d.p.lock_order.is_empty());
     assert_eq!(
         plan.allowed_priority,
-        vec![
-            "a.example".to_string(),
-            "m.example".to_string(),
-            "z.example".to_string()
-        ]
+        ["a.example", "m.example", "z.example"]
     );
 
     // 2. Mixed locked/unlocked allowlist domains with duplicate and u64::MAX keys.
-    let (mut d, locked_id) = daemon_with(
-        make!(
-            BlockConfig, name: "AllowLocked", website_mode: WebsiteMode::Allow,
-            websites: ["z.example", "m.example", "d.example", "b.example", "c.example", "parent.example"],
-            lock: LockKind::Strict,
-        ),
-        None,
-    );
-    let unlocked_allow_id = d
-        .handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "AllowUnlocked".into(),
-                    website_mode: WebsiteMode::Allow,
-                    websites: vec![
-                        "z.example".into(),
-                        "m.example".into(),
-                        "d.example".into(),
-                        "b.example".into(),
-                        "c.example".into(),
-                        // Subdomains of locked `parent.example` are permitted by both blocks
-                        // while remaining absent from `lock_order`.
-                        "a.parent.example".into(),
-                        "e.parent.example".into(),
-                    ],
-                    lock: LockKind::None,
-                    ..Default::default()
-                },
-                password: None,
+    let (mut d, locked_id) = daemon(make!(
+        BlockConfig, name: "AllowLocked", website_mode: WebsiteMode::Allow,
+        websites: ["z.example", "m.example", "d.example", "b.example", "c.example", "parent.example"],
+        lock: LockKind::Strict,
+    ));
+    let unlocked_allow_id = d.id(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "AllowUnlocked".into(),
+                website_mode: WebsiteMode::Allow,
+                websites: vec![
+                    "z.example".into(),
+                    "m.example".into(),
+                    "d.example".into(),
+                    "b.example".into(),
+                    "c.example".into(),
+                    // Subdomains of locked `parent.example` are permitted by both blocks
+                    // while remaining absent from `lock_order`.
+                    "a.parent.example".into(),
+                    "e.parent.example".into(),
+                ],
+                lock: LockKind::None,
+                ..Default::default()
             },
-            T,
-        )
-        .data
-        .as_str()
-        .unwrap()
-        .to_string();
+            password: None,
+        },
+        T,
+    );
 
     for id in [&locked_id, &unlocked_allow_id] {
-        assert!(d.handle(Request::start(id, 60), T).ok);
+        d.ok(Request::start(id, 60), T);
     }
 
     let after_grace = T + STRICT_UNDO_GRACE + 1.0;
@@ -907,7 +828,7 @@ fn allowed_priority_empty_mixed_and_boundary_lock_order() {
     ]));
     d.plan_dirty = true;
 
-    let plan = d.tick(after_grace, 1.0, 1.0);
+    let plan = d.step(after_grace);
     assert!(!d.p.lock_order.contains_key("a.parent.example"));
     assert!(!d.p.lock_order.contains_key("e.parent.example"));
     let mut expected = vec![
@@ -922,14 +843,14 @@ fn allowed_priority_empty_mixed_and_boundary_lock_order() {
     expected.sort_by_key(|site| d.p.lock_order.get(site).copied().unwrap_or(u64::MAX));
     assert_eq!(
         expected,
-        vec![
-            "z.example".to_string(),
-            "m.example".to_string(),
-            "b.example".to_string(),
-            "d.example".to_string(),
-            "a.parent.example".to_string(),
-            "c.example".to_string(),
-            "e.parent.example".to_string()
+        [
+            "z.example",
+            "m.example",
+            "b.example",
+            "d.example",
+            "a.parent.example",
+            "c.example",
+            "e.parent.example"
         ]
     );
     assert_eq!(plan.allowed_priority, expected);
@@ -967,16 +888,13 @@ fn website_allowlist_parent_with_denied_subdomain_enforces_deny_precedence() {
     .unwrap();
 
     for id in [&id1, &id2] {
-        assert!(d.handle(Request::start(id, 60), T).ok);
+        d.ok(Request::start(id, 60), T);
     }
 
     let plan = d.tick(T + 1.0, 0.0, 0.0);
     assert!(plan.domains.contains("bad.example.com"));
-    assert_eq!(plan.priority, vec!["bad.example.com".to_string()]);
-    assert_eq!(
-        plan.allowed_priority,
-        vec!["docs.rs".to_string(), "example.com".to_string()]
-    );
+    assert_eq!(plan.priority, ["bad.example.com"]);
+    assert_eq!(plan.allowed_priority, ["docs.rs", "example.com"]);
 
     // Linux WebRules evaluates blocked before allowlists.
     let rules = crate::webfilter::WebRules {
@@ -1086,19 +1004,18 @@ fn block_blocks_nothing_handles_empty_allowlists_exceptions_and_cache_fallback()
     assert!(d.block_blocks_nothing(&d.p.blocks[2]));
 
     // 4. Hardcore block whose own websites are all excepted -> still blocks HARDCORE_LIST.
-    let r = d.handle(
+    let r = d.ok(
         Request::create(make!(
             BlockConfig, name: "Hardcore Excepted", lock: LockKind::Hardcore,
             websites: ["example.com"], website_exceptions: ["example.com"],
         )),
         start - 600.0,
     );
-    assert!(r.ok);
-    let hardcore_id: String = serde_json::from_value(r.data).unwrap();
+    let hardcore_id: String = serde_json::from_value(r).unwrap();
     assert!(!d.block_blocks_nothing(&d.p.blocks[3]));
 
     // Scheduled warnings fire for both empty allowlists, never for the all-excepted block.
-    d.tick(start - 300.0, 1.0, 1.0);
+    d.step(start - 300.0);
     let warnings = warning_events(&d);
     assert_eq!(warnings.len(), 2);
     assert!(
@@ -1114,15 +1031,9 @@ fn block_blocks_nothing_handles_empty_allowlists_exceptions_and_cache_fallback()
     assert!(!warnings.iter().any(|e| e.title.contains("All Excepted")));
 
     // Starting empty allowlist and hardcore blocks succeeds; starting all-excepted fails.
-    assert!(
-        d.handle(Request::start(&web_allow_id, 10), start - 250.0)
-            .ok
-    );
-    assert!(
-        d.handle(Request::start(&app_allow_id, 10), start - 250.0)
-            .ok
-    );
-    assert!(d.handle(Request::start(&hardcore_id, 10), start - 250.0).ok);
+    d.ok(Request::start(&web_allow_id, 10), start - 250.0);
+    d.ok(Request::start(&app_allow_id, 10), start - 250.0);
+    d.ok(Request::start(&hardcore_id, 10), start - 250.0);
     assert!(!d.handle(Request::start(&excepted_id, 10), start - 250.0).ok);
 
     // Fallback when block_counts lacks an entry still returns exact results.
@@ -1142,38 +1053,36 @@ fn steady_state_tick_stays_fast_with_large_website_lists() {
         let websites: Vec<String> = (0..5_000)
             .map(|j| format!("site-{i}-{j}.example.com"))
             .collect();
-        let r = d.handle(
+        let r = d.ok(
             Request::create(make!(
                 BlockConfig, name: format!("Large Active {i}"), websites: websites,
                 website_exceptions: ["allowed.example.com"],
             )),
             T,
         );
-        assert!(r.ok);
-        let id: String = serde_json::from_value(r.data).unwrap();
-        assert!(d.handle(Request::start(id, 60), T).ok);
+        let id: String = serde_json::from_value(r).unwrap();
+        d.ok(Request::start(id, 60), T);
     }
 
     let idle_websites: Vec<String> = (0..2_000)
         .map(|j| format!("idle-{j}.example.org"))
         .collect();
-    let r = d.handle(
+    d.ok(
         Request::create(make!(
             BlockConfig, name: "Large Idle", websites: idle_websites,
             website_exceptions: ["allowed.example.org"],
         )),
         T,
     );
-    assert!(r.ok);
 
     // Warm up plan cache.
-    let first_plan = d.tick(T + 1.0, 1.0, 1.0);
-    let second_plan = d.tick(T + 2.0, 1.0, 1.0);
+    let first_plan = d.step(T + 1.0);
+    let second_plan = d.step(T + 2.0);
     assert!(std::sync::Arc::ptr_eq(&first_plan, &second_plan));
 
     let started = std::time::Instant::now();
     for step in 0..50 {
-        let plan = d.tick(T + 3.0 + step as f64, 1.0, 1.0);
+        let plan = d.step(T + 3.0 + step as f64);
         assert!(std::sync::Arc::ptr_eq(&first_plan, &plan));
     }
     let elapsed = started.elapsed();
@@ -1201,9 +1110,9 @@ fn plan_partitions_path_rules_and_path_exceptions_from_network_domains() {
     );
     assert!(r.ok, "create failed: {:?}", r.error);
     let id: String = serde_json::from_value(r.data).unwrap();
-    assert!(d.handle(Request::start(id, 60), T).ok);
+    d.ok(Request::start(id, 60), T);
 
-    let plan = d.tick(T + 1.0, 1.0, 1.0);
+    let plan = d.step(T + 1.0);
 
     // Only bare domains WITHOUT path exceptions go to /etc/hosts and the Linux SNI proxy.
     assert!(plan.domains.contains("news.ycombinator.com"));
@@ -1225,7 +1134,7 @@ fn plan_partitions_path_rules_and_path_exceptions_from_network_domains() {
         plan.browser_priority
             .contains(&"reddit.com/r/*/top".to_string())
     );
-    assert_eq!(plan.browser_exceptions, vec!["youtube.com/@mitocw"]);
+    assert_eq!(plan.browser_exceptions, ["youtube.com/@mitocw"]);
 
     // Verify translated Chromium and Firefox policies.
     let chrome =
@@ -1289,9 +1198,9 @@ fn hardcore_list_is_immune_to_path_exceptions_and_user_paths_stay_in_browser_bud
     );
     assert!(r.ok, "create failed: {:?}", r.error);
     let id: String = serde_json::from_value(r.data).unwrap();
-    assert!(d.handle(Request::start(id, 30), T).ok);
+    d.ok(Request::start(id, 30), T);
 
-    let plan = d.tick(T + 1.0, 1.0, 1.0);
+    let plan = d.step(T + 1.0);
 
     // HARDCORE_LIST domain remains in network domains and its path exception is ignored.
     assert!(plan.domains.contains(vpn_domain));
@@ -1314,28 +1223,26 @@ fn hardcore_list_is_immune_to_path_exceptions_and_user_paths_stay_in_browser_bud
 fn build_plan_attaches_block_id_and_metadata_to_single_and_overlapping_allowlists() {
     let mut d = Daemon::booted("b", Default::default());
 
-    let r1 = d.handle(
+    let r1 = d.ok(
         Request::create(make!(
             BlockConfig, name: "Docs Focus", website_mode: WebsiteMode::Allow,
             websites: ["docs.rs", "rust-lang.org"], allowance_minutes: 10,
         )),
         T,
     );
-    assert!(r1.ok);
-    let id1: String = serde_json::from_value(r1.data).unwrap();
+    let id1: String = serde_json::from_value(r1).unwrap();
 
-    let r2 = d.handle(
+    let r2 = d.ok(
         Request::create(make!(
             BlockConfig, name: "Strict Research", website_mode: WebsiteMode::Allow,
             websites: ["rust-lang.org"], allowance_minutes: 0,
         )),
         T,
     );
-    assert!(r2.ok);
-    let id2: String = serde_json::from_value(r2.data).unwrap();
+    let id2: String = serde_json::from_value(r2).unwrap();
 
     // Start single allowlist block first.
-    assert!(d.handle(Request::start(&id1, 30), T).ok);
+    d.ok(Request::start(&id1, 30), T);
     let plan = d.tick(T + 1.0, 0.0, 0.0);
     assert_eq!(plan.allow_domains.len(), 1);
     assert_eq!(plan.allow_domains[0].block_id, id1);
@@ -1352,7 +1259,7 @@ fn build_plan_attaches_block_id_and_metadata_to_single_and_overlapping_allowlist
     );
 
     // Start second overlapping allowlist block with longer duration and no break allowance.
-    assert!(d.handle(Request::start(&id2, 60), T).ok);
+    d.ok(Request::start(&id2, 60), T);
     let plan = d.tick(T + 2.0, 0.0, 0.0);
     assert_eq!(plan.allow_domains.len(), 2);
     assert_eq!(plan.allow_domains[0].block_id, id1);
@@ -1375,23 +1282,19 @@ fn plan_resolves_per_block_message_redirect_global_defaults_and_rotating_quotes(
     let mut d = Daemon::booted("b", Default::default());
 
     // Configure global quotes + global redirect URL (no global block_message).
-    assert!(
-        d.handle(
-            Request::SetSettings {
-                settings: make!(
-                    Settings, block_quotes: ["Quote One", "Quote Two"],
-                    redirect_url: "https://tasks.example.com"
-                ),
-            },
-            T
-        )
-        .ok
+    d.ok(
+        Request::SetSettings {
+            settings: make!(
+                Settings, block_quotes: ["Quote One", "Quote Two"],
+                redirect_url: "https://tasks.example.com"
+            ),
+        },
+        T,
     );
 
     let create = |d: &mut Daemon, config: BlockConfig| -> String {
-        let r = d.handle(Request::create(config), T);
-        assert!(r.ok, "{:?}", r.error);
-        r.data.as_str().unwrap().to_string()
+        let r = d.ok(Request::create(config), T);
+        r.as_str().unwrap().to_string()
     };
 
     // Block 0: no per-block message or redirect -> gets Quote One + global redirect.
@@ -1414,7 +1317,7 @@ fn plan_resolves_per_block_message_redirect_global_defaults_and_rotating_quotes(
     );
 
     for id in [&id0, &id1, &id2] {
-        assert!(d.handle(Request::start(id, 30), T).ok);
+        d.ok(Request::start(id, 30), T);
     }
 
     let plan = d.tick(T + 1.0, 0.0, 0.0);
@@ -1442,21 +1345,18 @@ fn plan_resolves_per_block_message_redirect_global_defaults_and_rotating_quotes(
     // Setting a global block_message takes precedence over quotes for blocks without per-block text.
     // Global block-page settings can only be changed when no block is active.
     let t_after = T + 31.0 * 60.0;
-    assert!(
-        d.handle(
-            Request::SetSettings {
-                settings: make!(
-                    Settings, block_message: "Global reminder",
-                    block_quotes: ["Quote One", "Quote Two"],
-                    redirect_url: "https://tasks.example.com"
-                ),
-            },
-            t_after
-        )
-        .ok
+    d.ok(
+        Request::SetSettings {
+            settings: make!(
+                Settings, block_message: "Global reminder",
+                block_quotes: ["Quote One", "Quote Two"],
+                redirect_url: "https://tasks.example.com"
+            ),
+        },
+        t_after,
     );
     for id in [&id0, &id1, &id2] {
-        assert!(d.handle(Request::start(id, 30), t_after).ok);
+        d.ok(Request::start(id, 30), t_after);
     }
     let plan2 = d.tick(t_after + 1.0, 0.0, 0.0);
     assert_eq!(
@@ -1492,41 +1392,39 @@ fn resolve_active_path_exceptions_rejects_unconditional_cross_block_denial() {
     // youtube.com/@mitocw is rejected because Strict denies youtube.com unconditionally;
     // unblocked.example/path is rejected because no active block denies it;
     // reddit.com/r/rust remains active.
-    assert_eq!(active, vec!["reddit.com/r/rust"]);
+    assert_eq!(active, ["reddit.com/r/rust"]);
 }
 
 #[test]
 fn plan_keeps_domain_and_meta_when_other_active_block_denies_unconditionally() {
     let mut d = Daemon::booted("boot", Default::default());
 
-    let r1 = d.handle(
+    let r1 = d.ok(
         Request::create(make!(
             BlockConfig, name: "Study", websites: ["youtube.com"],
             website_exceptions: ["youtube.com/@mitocw"],
         )),
         T,
     );
-    assert!(r1.ok, "create failed: {:?}", r1.error);
-    let id1: String = serde_json::from_value(r1.data).unwrap();
+    let id1: String = serde_json::from_value(r1).unwrap();
 
-    let r2 = d.handle(
+    let r2 = d.ok(
         Request::create(make!(BlockConfig, name: "Hard Focus", websites: ["youtube.com"])),
         T,
     );
-    assert!(r2.ok, "create failed: {:?}", r2.error);
-    let id2: String = serde_json::from_value(r2.data).unwrap();
+    let id2: String = serde_json::from_value(r2).unwrap();
 
     // Start only Study first: youtube.com is demoted from network domains and domain_meta.
-    assert!(d.handle(Request::start(id1, 60), T).ok);
-    let plan_single = d.tick(T + 1.0, 1.0, 1.0);
+    d.ok(Request::start(id1, 60), T);
+    let plan_single = d.step(T + 1.0);
     assert!(!plan_single.domains.contains("youtube.com"));
     assert!(!plan_single.domain_meta.contains_key("youtube.com"));
-    assert_eq!(plan_single.browser_exceptions, vec!["youtube.com/@mitocw"]);
+    assert_eq!(plan_single.browser_exceptions, ["youtube.com/@mitocw"]);
 
     // Now start Hard Focus, which denies youtube.com unconditionally:
     // the exception is dropped and youtube.com returns to network domains + domain_meta.
-    assert!(d.handle(Request::start(id2, 60), T + 2.0).ok);
-    let plan_both = d.tick(T + 3.0, 1.0, 1.0);
+    d.ok(Request::start(id2, 60), T + 2.0);
+    let plan_both = d.step(T + 3.0);
     assert!(plan_both.domains.contains("youtube.com"));
     assert!(plan_both.domain_meta.contains_key("youtube.com"));
     assert!(plan_both.browser_exceptions.is_empty());
@@ -1564,17 +1462,14 @@ fn demote_excepted_domains_to_browser_removes_domain_meta_and_promotes_rule() {
 
 #[test]
 fn indexed_path_exception_handles_subdomain_bare_domain_denial() {
-    let (mut d, id) = daemon_with(
-        make!(
-            BlockConfig, name: "Study", websites: ["example.com", "docs.example.com"],
-            website_exceptions: ["docs.example.com/a"],
-        ),
-        None,
-    );
-    assert!(d.handle(Request::start(id, 60), T).ok);
+    let (mut d, id) = daemon(make!(
+        BlockConfig, name: "Study", websites: ["example.com", "docs.example.com"],
+        website_exceptions: ["docs.example.com/a"],
+    ));
+    d.ok(Request::start(id, 60), T);
 
-    let plan = d.tick(T + 1.0, 1.0, 1.0);
-    assert_eq!(plan.browser_exceptions, vec!["docs.example.com/a"]);
+    let plan = d.step(T + 1.0);
+    assert_eq!(plan.browser_exceptions, ["docs.example.com/a"]);
     assert!(!plan.domains.contains("docs.example.com"));
     assert!(!plan.domains.contains("example.com"));
     assert!(!plan.domain_meta.contains_key("docs.example.com"));
@@ -1607,7 +1502,7 @@ fn indexed_path_exception_handles_subdomain_path_rule_denial() {
     );
     assert_eq!(
         active,
-        vec![
+        [
             "old.reddit.com/r/rust/top/week",
             "sub.example.com/docs/guide"
         ]
@@ -1626,7 +1521,7 @@ fn indexed_path_exception_handles_subdomain_path_rule_denial() {
     );
     assert_eq!(
         active_with_broader_ex,
-        vec![
+        [
             "old.reddit.com/r/rust/top/week",
             "sub.example.com/docs/guide"
         ]
@@ -1642,7 +1537,7 @@ fn indexed_path_exception_handles_subdomain_path_rule_denial() {
         &[&block_a, &block_b_unconditional],
         &[],
     );
-    assert_eq!(active_unconditional, vec!["old.reddit.com/r/rust/top/week"]);
+    assert_eq!(active_unconditional, ["old.reddit.com/r/rust/top/week"]);
 }
 
 #[test]
@@ -1674,10 +1569,7 @@ fn indexed_path_exception_multi_block_unconditional_denial_and_custom_lists() {
     // docs.example.com/a is unconditionally denied by block_b;
     // blog.example.com/post is covered by block_b's bare-domain exception blog.example.com;
     // news.example.org/tech is denied via block_a's custom list and excepted by block_a.
-    assert_eq!(
-        active,
-        vec!["blog.example.com/post", "news.example.org/tech"]
-    );
+    assert_eq!(active, ["blog.example.com/post", "news.example.org/tech"]);
 }
 
 #[test]
@@ -1687,17 +1579,14 @@ fn indexed_path_exception_preserves_hardcore_list_immunity() {
     let exact_ex = format!("{hc_domain}/allowed");
     let sub_ex = format!("sub.{hc_domain}/allowed");
 
-    let (mut d, id) = daemon_with(
-        make!(
-            BlockConfig, name: "Hardcore", lock: LockKind::Hardcore, websites: ["example.com"],
-            website_exceptions: vec![ exact_ex.clone(), sub_ex.clone(), "example.com/allowed".into(), ],
-        ),
-        None,
-    );
-    assert!(d.handle(Request::start(id, 60), T).ok);
+    let (mut d, id) = daemon(make!(
+        BlockConfig, name: "Hardcore", lock: LockKind::Hardcore, websites: ["example.com"],
+        website_exceptions: vec![ exact_ex.clone(), sub_ex.clone(), "example.com/allowed".into(), ],
+    ));
+    d.ok(Request::start(id, 60), T);
 
-    let plan = d.tick(T + 1.0, 1.0, 1.0);
-    assert_eq!(plan.browser_exceptions, vec!["example.com/allowed"]);
+    let plan = d.step(T + 1.0);
+    assert_eq!(plan.browser_exceptions, ["example.com/allowed"]);
     assert!(!plan.browser_exceptions.contains(&exact_ex));
     assert!(!plan.browser_exceptions.contains(&sub_ex));
     assert!(plan.domains.contains(hc_domain));
@@ -1792,14 +1681,13 @@ fn bench_path_exception_plan_rebuild() {
                 BlockConfig, name: format!("Block {b}"), websites: websites,
                 website_exceptions: website_exceptions,
             );
-            let r = d.handle(Request::create(cfg), T);
-            assert!(r.ok, "{:?}", r.error);
-            let id: String = serde_json::from_value(r.data).unwrap();
-            assert!(d.handle(Request::start(id, 60), T).ok);
+            let r = d.ok(Request::create(cfg), T);
+            let id: String = serde_json::from_value(r).unwrap();
+            d.ok(Request::start(id, 60), T);
         }
 
         // Warmup rebuild.
-        let plan = d.tick(T + 1.0, 1.0, 1.0);
+        let plan = d.step(T + 1.0);
         assert_eq!(plan.browser_exceptions.len(), num_exceptions);
 
         let iters = 5;
@@ -1807,7 +1695,7 @@ fn bench_path_exception_plan_rebuild() {
         for i in 0..iters {
             d.plan_dirty = true;
             let t0 = Instant::now();
-            let p = d.tick(T + 2.0 + i as f64, 1.0, 1.0);
+            let p = d.step(T + 2.0 + i as f64);
             times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
             assert_eq!(p.browser_exceptions.len(), num_exceptions);
         }
@@ -1834,7 +1722,7 @@ fn website_metering_enables_block_doh_when_setting_enabled() {
     assert!(r.ok, "{:?}", r.error);
     let id = r.data.as_str().unwrap().to_string();
 
-    let plan = d.tick(T, 1.0, 1.0);
+    let plan = d.step(T);
     assert!(plan.domains.is_empty());
     assert!(plan.allow_domains.is_empty());
     assert!(plan.meter_websites.contains_key(&id));
@@ -1844,23 +1732,22 @@ fn website_metering_enables_block_doh_when_setting_enabled() {
     // 2. When settings.block_doh is explicitly disabled and no tunnel/allowlist
     //    block is active, plan.block_doh stays false while plan.https_filter stays true.
     let off = make!(Settings, ..d.p.settings.clone(), block_doh: false);
-    assert!(d.handle(Request::set_settings(off), T + 1.0).ok);
-    let plan = d.tick(T + 1.0, 1.0, 1.0);
+    d.ok(Request::set_settings(off), T + 1.0);
+    let plan = d.step(T + 1.0);
     assert!(plan.meter_websites.contains_key(&id));
     assert!(plan.https_filter);
     assert!(!plan.block_doh);
 
     // 3. App-only usage metering does not enable plan.block_doh or plan.https_filter.
     let mut d_apps = Daemon::fresh();
-    let r = d_apps.handle(
+    d_apps.ok(
         Request::create(make!(
             BlockConfig, name: "AppMetered", apps: ["discord"], usage_limit_enabled: true,
             usage_limit_minutes: 10,
         )),
         T,
     );
-    assert!(r.ok, "{:?}", r.error);
-    let plan = d_apps.tick(T, 1.0, 1.0);
+    let plan = d_apps.step(T);
     assert!(plan.meter_websites.is_empty());
     assert!(!plan.https_filter);
     assert!(!plan.block_doh);

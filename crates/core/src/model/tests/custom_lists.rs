@@ -26,7 +26,7 @@ fn custom_list_validation_normalizes_and_checks_constraints() {
     assert!(is_custom_list_id(&raw.id));
     let clean = validate_custom_list(raw).unwrap();
     assert_eq!(clean.name, "News & Feeds");
-    assert_eq!(clean.websites, vec!["example.com", "news.ycombinator.com"]);
+    assert_eq!(clean.websites, ["example.com", "news.ycombinator.com"]);
     assert_eq!(
         clean.source_url.as_deref(),
         Some("https://example.com/list.txt")

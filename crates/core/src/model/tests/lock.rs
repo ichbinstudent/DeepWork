@@ -162,7 +162,7 @@ fn cooldown_config_validation_weakening_and_serde_defaults() {
     assert!(weakening_reasons(&low, &longer, false).is_empty());
     assert_eq!(
         weakening_reasons(&longer, &low, false),
-        vec!["shorten the cooldown delay"]
+        ["shorten the cooldown delay"]
     );
     assert!(!LockKind::Cooldown.is_strict());
 }

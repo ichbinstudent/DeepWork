@@ -312,7 +312,7 @@ mod unix_tests {
             let s = store.status().unwrap();
             assert_eq!(s.config_version, 9);
             assert!(!s.configs_omitted);
-            assert_eq!(s.blocks[0].config.websites, vec!["reddit.com"]);
+            assert_eq!(s.blocks[0].config.websites, ["reddit.com"]);
         });
     }
 
@@ -365,7 +365,7 @@ mod unix_tests {
             let s = store.status().unwrap();
             assert_eq!(store.applied_generation.get(), newer_gen);
             assert_eq!(s.config_version, 10);
-            assert_eq!(s.blocks[0].config.websites, vec!["fresh.example.com"]);
+            assert_eq!(s.blocks[0].config.websites, ["fresh.example.com"]);
         });
     }
 

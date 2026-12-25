@@ -117,7 +117,7 @@ fn active_user_session_filter_skips_session_zero_and_inactive() {
         (3, WTSActive),
         (65536, WTSListen),
     ];
-    assert_eq!(filter_active_user_sessions(&sessions), vec![1, 3]);
+    assert_eq!(filter_active_user_sessions(&sessions), [1, 3]);
 }
 
 #[test]

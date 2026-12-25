@@ -36,13 +36,13 @@ fn ttl_guards_refresh_and_marks_stale_entries() {
 
     // Within TTL: fresh and no refresh allowed.
     let (entries, stale) = cache.get_cached(t0 + Duration::from_secs(29), ttl).unwrap();
-    assert_eq!(entries, vec!["Firefox"]);
+    assert_eq!(entries, ["Firefox"]);
     assert!(!stale);
     assert!(!cache.begin_refresh(t0 + Duration::from_secs(29), ttl));
 
     // At/after TTL: returns cached entries marked stale and allows a single refresh.
     let (entries, stale) = cache.get_cached(t0 + Duration::from_secs(30), ttl).unwrap();
-    assert_eq!(entries, vec!["Firefox"]);
+    assert_eq!(entries, ["Firefox"]);
     assert!(stale);
     assert!(cache.begin_refresh(t0 + Duration::from_secs(30), ttl));
     assert!(!cache.begin_refresh(t0 + Duration::from_secs(30), ttl));
@@ -110,7 +110,7 @@ fn concurrent_preload_and_scan_never_overlap() {
     release.wait();
 
     let result = waiter.join().unwrap();
-    assert_eq!(result, vec!["AppA", "AppB"]);
+    assert_eq!(result, ["AppA", "AppB"]);
     assert_eq!(total_scans.load(Ordering::SeqCst), 1);
     assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
     assert!(!extra_preload_ran.load(Ordering::SeqCst));
@@ -121,6 +121,6 @@ fn concurrent_preload_and_scan_never_overlap() {
     let cached = cache
         .cached_installed(|| stale_called.store(true, Ordering::SeqCst))
         .unwrap();
-    assert_eq!(cached, vec!["AppA", "AppB"]);
+    assert_eq!(cached, ["AppA", "AppB"]);
     assert!(!stale_called.load(Ordering::SeqCst));
 }

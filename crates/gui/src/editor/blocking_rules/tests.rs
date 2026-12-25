@@ -47,13 +47,10 @@ fn import_file_async_reads_and_parses_off_main_thread() {
     let _ = fs::remove_file(&path);
 
     let parsed = result.expect("import should succeed");
-    assert_eq!(
-        parsed.domains,
-        vec!["ads.example.com", "tracker.example.org"]
-    );
+    assert_eq!(parsed.domains, ["ads.example.com", "tracker.example.org"]);
     assert_eq!(
         parsed.exceptions,
-        vec!["docs.example.org", "allowed.example.com"]
+        ["docs.example.org", "allowed.example.com"]
     );
     assert_eq!(parsed.skipped, 1);
 }
@@ -73,9 +70,9 @@ fn import_file_async_parses_cold_turkey_ctb_files() {
     let _ = fs::remove_file(&path);
 
     let parsed = result.expect("ctb import should succeed");
-    assert_eq!(parsed.domains, vec!["reddit.com", "youtube.com/shorts"]);
-    assert_eq!(parsed.exceptions, vec!["docs.reddit.com"]);
-    assert_eq!(parsed.url_patterns, vec!["/regex/"]);
+    assert_eq!(parsed.domains, ["reddit.com", "youtube.com/shorts"]);
+    assert_eq!(parsed.exceptions, ["docs.reddit.com"]);
+    assert_eq!(parsed.url_patterns, ["/regex/"]);
     assert_eq!(parsed.skipped, 0);
     assert_eq!(parsed.ignored_window_titles, 1);
     assert_eq!(parsed.ignored_apps, 1);
@@ -398,7 +395,7 @@ fn filter_and_paginate_handles_pagination_search_and_20k_domains() {
     assert!(found.filtering);
     assert_eq!(found.total, 20_000);
     assert_eq!(found.matched, 1);
-    assert_eq!(found.visible, vec!["example.org"]);
+    assert_eq!(found.visible, ["example.org"]);
     assert_eq!(found.remaining, 0);
 
     // Broad search paginates matching subset without exceeding the page limit.

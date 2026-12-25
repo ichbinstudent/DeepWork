@@ -4,7 +4,7 @@ use super::*;
 fn list_app_names_filters_by_os_and_prefers_installed_names() {
     let social = lists::get("social").expect("social list");
     let linux_names = list_app_names_for(social, lists::TargetOs::Linux, &[]);
-    assert_eq!(linux_names, vec!["Tokodon", "Tuba"]);
+    assert_eq!(linux_names, ["Tokodon", "Tuba"]);
 
     let mac_names = list_app_names_for(social, lists::TargetOs::MacOs, &[]);
     assert!(mac_names.is_empty());
@@ -12,7 +12,7 @@ fn list_app_names_filters_by_os_and_prefers_installed_names() {
     let win_names = list_app_names_for(social, lists::TargetOs::Windows, &[]);
     assert_eq!(
         win_names,
-        vec!["Facebook", "Instagram", "LinkedIn", "TikTok", "X (Twitter)"]
+        ["Facebook", "Instagram", "LinkedIn", "TikTok", "X (Twitter)"]
     );
     assert!(
         win_names.iter().all(|n| !n.contains('_')),
@@ -27,5 +27,5 @@ fn list_app_names_filters_by_os_and_prefers_installed_names() {
         detail: "org.kde.tokodon".into(),
     }];
     let resolved = list_app_names_for(social, lists::TargetOs::Linux, &installed);
-    assert_eq!(resolved, vec!["Tokodon (Custom)", "Tuba"]);
+    assert_eq!(resolved, ["Tokodon (Custom)", "Tuba"]);
 }

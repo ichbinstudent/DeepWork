@@ -2,25 +2,24 @@ use super::*;
 
 #[test]
 fn refusals_report_machine_readable_codes() {
-    let (mut d, id) = daemon_with(
+    let (mut d, id) = daemon(
         make!(BlockConfig, name: "Focus", websites: ["example.com"], lock: LockKind::Strict),
-        None,
     );
-    let invalid = d.handle(Request::start(&id, 0), T);
-    assert_eq!(invalid.error_code, Some(ErrorCode::InvalidInput));
+    d.refuse(Request::start(&id, 0), T, ErrorCode::InvalidInput);
 
     let started = d.handle(Request::start(&id, 10), T);
     assert!(started.ok);
     assert_eq!(started.error_code, None);
-    let locked = d.handle(Request::stop(id), T + STRICT_UNDO_GRACE + 1.0);
-    assert_eq!(locked.error_code, Some(ErrorCode::Locked));
+    d.refuse(
+        Request::stop(id),
+        T + STRICT_UNDO_GRACE + 1.0,
+        ErrorCode::Locked,
+    );
 
     d.caps.freeze = false;
-    let unsupported = d.handle(Request::Freeze { minutes: 10 }, T);
-    assert_eq!(unsupported.error_code, Some(ErrorCode::Unsupported));
+    d.refuse(Request::Freeze { minutes: 10 }, T, ErrorCode::Unsupported);
 
-    let missing = d.handle(Request::delete("missing"), T);
-    assert_eq!(missing.error_code, Some(ErrorCode::NotFound));
+    d.refuse(Request::delete("missing"), T, ErrorCode::NotFound);
 }
 
 #[test]
@@ -30,30 +29,26 @@ fn config_version_increments_on_config_and_settings_mutations() {
     assert_eq!(v0, 1);
 
     // CreateBlock bumps version.
-    let r = d.handle(
+    let r = d.ok(
         Request::create(make!(BlockConfig, ..sites(), lock: LockKind::None)),
         T,
     );
-    assert!(r.ok);
-    let id = r.data.as_str().unwrap().to_string();
+    let id = r.as_str().unwrap().to_string();
     let v1 = d.status(T).config_version;
     assert_eq!(v1, v0 + 1);
 
     // Runtime-only operations do not bump config_version.
-    assert!(d.handle(Request::start(&id, 10), T).ok);
+    d.ok(Request::start(&id, 10), T);
     assert_eq!(d.status(T).config_version, v1);
-    assert_eq!(
-        d.handle(Request::stop(&id), T).error_code,
-        Some(ErrorCode::Cooldown)
-    );
+    d.refuse(Request::stop(&id), T, ErrorCode::Cooldown);
     assert_eq!(d.status(T).config_version, v1);
-    assert!(d.handle(Request::stop(&id), T + EXIT_COOLDOWN_SECONDS).ok);
+    d.ok(Request::stop(&id), T + EXIT_COOLDOWN_SECONDS);
     assert_eq!(d.status(T + EXIT_COOLDOWN_SECONDS).config_version, v1);
 
     // UpdateBlock bumps version.
     let mut updated = sites();
     updated.websites.push("example.com".into());
-    assert!(d.handle(Request::update(&id, updated), T).ok);
+    d.ok(Request::update(&id, updated), T);
     let v2 = d.status(T).config_version;
     assert_eq!(v2, v1 + 1);
 
@@ -62,32 +57,26 @@ fn config_version_increments_on_config_and_settings_mutations() {
     assert_eq!(d.status(T).config_version, v2);
 
     // SetSettings bumps version.
-    assert!(
-        d.handle(
-            Request::set_settings(make!(Settings, block_doh: true, https_filter: true)),
-            T
-        )
-        .ok
+    d.ok(
+        Request::set_settings(make!(Settings, block_doh: true, https_filter: true)),
+        T,
     );
     let v3 = d.status(T).config_version;
     assert_eq!(v3, v2 + 1);
 
     // DeleteBlock bumps version.
-    assert!(d.handle(Request::delete(id), T).ok);
+    d.ok(Request::delete(id), T);
     let v4 = d.status(T).config_version;
     assert_eq!(v4, v3 + 1);
 }
 
 #[test]
 fn status_omits_configs_only_when_known_version_matches() {
-    let (mut d, id) = daemon_with(
-        make!(
-            BlockConfig, name: "Work", websites: ["reddit.com", "news.ycombinator.com"],
-            apps: ["steam"],
-        ),
-        None,
-    );
-    assert!(d.handle(Request::start(&id, 30), T).ok);
+    let (mut d, id) = daemon(make!(
+        BlockConfig, name: "Work", websites: ["reddit.com", "news.ycombinator.com"],
+        apps: ["steam"],
+    ));
+    d.ok(Request::start(&id, 30), T);
     let ver = d.config_version;
 
     // Omitted version returns full configs.
@@ -152,9 +141,9 @@ fn status_wire_matches_status_across_lock_cooldown_grace_and_count_fields() {
         .data,
     )
     .unwrap();
-    assert!(d.handle(Request::start(&strict_id, 60), T).ok);
-    assert!(d.handle(Request::take_break(&strict_id, 2), T + 1.0).ok);
-    assert!(d.handle(Request::end_break(&strict_id), T + 2.0).ok);
+    d.ok(Request::start(&strict_id, 60), T);
+    d.ok(Request::take_break(&strict_id, 2), T + 1.0);
+    d.ok(Request::end_break(&strict_id), T + 2.0);
 
     // 2. Cooldown-locked block with an active claim window -> cooldown_unlock_at
     //    and cooldown_claim_until populated.
@@ -169,8 +158,8 @@ fn status_wire_matches_status_across_lock_cooldown_grace_and_count_fields() {
         .data,
     )
     .unwrap();
-    assert!(d.handle(Request::start(&cooldown_id, 60), T).ok);
-    assert!(d.handle(Request::cooldown(&cooldown_id), T + 2.0).ok);
+    d.ok(Request::start(&cooldown_id, 60), T);
+    d.ok(Request::cooldown(&cooldown_id), T + 2.0);
 
     // 3. Unlocked block with pending exit cooldown -> exit_cooldown_until populated.
     let exit_id: String = serde_json::from_value(
@@ -184,12 +173,9 @@ fn status_wire_matches_status_across_lock_cooldown_grace_and_count_fields() {
         .data,
     )
     .unwrap();
-    assert!(d.handle(Request::start(&exit_id, 60), T).ok);
+    d.ok(Request::start(&exit_id, 60), T);
     // First stop triggers the exit cooldown instead of stopping immediately.
-    assert_eq!(
-        d.handle(Request::stop(exit_id), T + 2.0).error_code,
-        Some(ErrorCode::Cooldown)
-    );
+    d.refuse(Request::stop(exit_id), T + 2.0, ErrorCode::Cooldown);
 
     // At T + 3.0: strict block still in undo grace & break cooldown, cooldown block
     // has pending cooldown_unlock_at, unlocked block has active exit_cooldown_until.
@@ -278,8 +264,7 @@ fn state_recovery_is_exposed_in_status_and_cleared_by_dismiss_request() {
     // Dismissing clears the active notice without dirtying persisted files.
     d.config_dirty = false;
     d.runtime_dirty = false;
-    let dismiss = d.handle(Request::DismissStateRecovery, T);
-    assert!(dismiss.ok);
+    d.ok(Request::DismissStateRecovery, T);
     assert!(!d.config_dirty);
     assert!(!d.runtime_dirty);
     assert!(d.status(T).state_recovery.is_none());

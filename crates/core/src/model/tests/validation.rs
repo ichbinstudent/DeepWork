@@ -149,32 +149,26 @@ fn weakening_detection() {
 
     let mut w = old.clone();
     w.websites.pop();
-    assert_eq!(weakening_reasons(&old, &w, false), vec!["remove websites"]);
+    assert_eq!(weakening_reasons(&old, &w, false), ["remove websites"]);
     let mut w = old.clone();
     w.schedule = vec![[60, 600]];
-    assert_eq!(
-        weakening_reasons(&old, &w, false),
-        vec!["shrink the schedule"]
-    );
+    assert_eq!(weakening_reasons(&old, &w, false), ["shrink the schedule"]);
     let mut w = old.clone();
     w.schedule_enabled = false;
     assert_eq!(
         weakening_reasons(&old, &w, false),
-        vec!["turn off the schedule"]
+        ["turn off the schedule"]
     );
     let mut w = old.clone();
     w.lock = LockKind::None;
-    assert_eq!(
-        weakening_reasons(&old, &w, false),
-        vec!["change the lock type"]
-    );
+    assert_eq!(weakening_reasons(&old, &w, false), ["change the lock type"]);
     let mut w = old.clone();
     w.allowance_minutes = 30;
     w.break_every = 25;
     w.break_length = 5;
     assert_eq!(
         weakening_reasons(&old, &w, false),
-        vec!["increase the allowance", "add or lengthen breaks"]
+        ["increase the allowance", "add or lengthen breaks"]
     );
 }
 
@@ -216,7 +210,7 @@ fn allow_only_apps() {
     more.apps.push(ALLOWED_3.into());
     assert_eq!(
         weakening_reasons(&old, &more, false),
-        vec!["allow more applications"]
+        ["allow more applications"]
     );
     let mut block = old.clone();
     block.app_mode = AppMode::Block;
@@ -542,7 +536,7 @@ fn website_exceptions_validation_and_weakening_reasons() {
     .unwrap();
     assert_eq!(
         cfg.website_exceptions,
-        vec!["linkedin.com/feed", "linkedin.com"]
+        ["linkedin.com/feed", "linkedin.com"]
     );
 
     // Rejects invalid domain in website_exceptions.
@@ -694,10 +688,7 @@ fn upgrading_from_no_lock_is_not_weakening() {
     let mut mixed = old.clone();
     mixed.lock = LockKind::Hardcore;
     mixed.websites.clear();
-    assert_eq!(
-        weakening_reasons(&old, &mixed, false),
-        vec!["remove websites"]
-    );
+    assert_eq!(weakening_reasons(&old, &mixed, false), ["remove websites"]);
 }
 
 #[test]
@@ -838,7 +829,7 @@ fn usage_limit_validation_and_anti_weakening() {
     higher.usage_limit_minutes = 45;
     assert_eq!(
         weakening_reasons(&old, &higher, false),
-        vec!["increase the usage limit"]
+        ["increase the usage limit"]
     );
 
     // Disabling an active daily usage limit is weakening.
@@ -846,7 +837,7 @@ fn usage_limit_validation_and_anti_weakening() {
     disabled.usage_limit_enabled = false;
     assert_eq!(
         weakening_reasons(&old, &disabled, false),
-        vec!["turn off the usage limit"]
+        ["turn off the usage limit"]
     );
 
     // Enabling a daily usage limit when none was configured is strengthening.
@@ -890,7 +881,7 @@ fn window_title_normalization_and_validation() {
         BlockConfig, window_titles: ["  *Sports*  ", "*sports*", "   ", "**Reddit**"],
     ))
     .unwrap();
-    assert_eq!(cfg.window_titles, vec!["*Sports*", "*Reddit*"]);
+    assert_eq!(cfg.window_titles, ["*Sports*", "*Reddit*"]);
 
     let too_many = make!(
         BlockConfig,
@@ -958,7 +949,7 @@ fn weakening_reasons_detects_removed_window_titles() {
     weaker.window_titles.pop();
     assert_eq!(
         weakening_reasons(&old, &weaker, false),
-        vec!["remove window titles"]
+        ["remove window titles"]
     );
 }
 
@@ -1291,10 +1282,7 @@ fn validates_custom_block_messages_quotes_and_redirect_urls() {
     assert_eq!(settings.block_message, "Stay on track");
     assert_eq!(
         settings.block_quotes,
-        vec![
-            "Deep work compounds.".to_string(),
-            "Protect your attention.".to_string()
-        ]
+        ["Deep work compounds.", "Protect your attention."]
     );
     assert_eq!(settings.redirect_url, "http://localhost:8080/tasks");
 
@@ -1352,7 +1340,7 @@ fn validates_custom_block_messages_quotes_and_redirect_urls() {
     );
     assert_eq!(
         settings_weakening(&old, &new),
-        vec![
+        [
             "change the block message",
             "change the block quotes",
             "change the redirect URL"
@@ -1360,7 +1348,7 @@ fn validates_custom_block_messages_quotes_and_redirect_urls() {
     );
     assert_eq!(
         settings_weakening(&new, &old),
-        vec![
+        [
             "change the block message",
             "change the block quotes",
             "change the redirect URL"
@@ -1882,7 +1870,7 @@ fn periodic_usage_limit_validation_weakening_and_legacy_deserialization() {
     shorter_period.usage_limit_period_minutes = 60;
     assert_eq!(
         weakening_reasons(&old, &shorter_period, false),
-        vec!["shorten the usage limit reset period"]
+        ["shorten the usage limit reset period"]
     );
 
     // Lengthening period from 120m to 240m -> stricter (allowed).
@@ -1895,7 +1883,7 @@ fn periodic_usage_limit_validation_weakening_and_legacy_deserialization() {
     removed_pat.url_patterns.pop();
     assert_eq!(
         weakening_reasons(&old, &removed_pat, false),
-        vec!["remove URL patterns"]
+        ["remove URL patterns"]
     );
 
     // Adding a url_pattern_exception -> weakening.
@@ -1905,7 +1893,7 @@ fn periodic_usage_limit_validation_weakening_and_legacy_deserialization() {
         .push("*another-allow*".into());
     assert_eq!(
         weakening_reasons(&old, &added_exc, false),
-        vec!["add URL pattern exceptions"]
+        ["add URL pattern exceptions"]
     );
 
     // Adding a url_pattern and removing a url_pattern_exception -> stricter.

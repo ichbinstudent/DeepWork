@@ -119,10 +119,10 @@ fn resolve_running_reuses_passed_installed_slice_and_sorts_and_dedups() {
 
     let resolved = resolve_running(scanned, &installed);
     let names: Vec<&str> = resolved.iter().map(|a| a.name.as_str()).collect();
-    assert_eq!(names, vec!["alacritty", "Discord", "Firefox"]);
+    assert_eq!(names, ["alacritty", "Discord", "Firefox"]);
 
     // Unknown process fallback formatting and allow_path preservation across dedup.
-    assert_eq!(resolved[0].rules, vec!["alacritty"]);
+    assert_eq!(resolved[0].rules, ["alacritty"]);
     assert_eq!(resolved[0].detail, "process “alacritty”");
     assert!(resolved[0].icon().is_none());
     assert_eq!(
@@ -131,10 +131,10 @@ fn resolve_running_reuses_passed_installed_slice_and_sorts_and_dedups() {
     );
 
     // Known entries reuse the exact rules, detail, and icon from the passed installed slice.
-    assert_eq!(resolved[1].rules, vec!["com.discordapp.Discord", "Discord"]);
+    assert_eq!(resolved[1].rules, ["com.discordapp.Discord", "Discord"]);
     assert!(resolved[1].icon().is_some());
     assert_eq!(resolved[1].allow_path, None);
-    assert_eq!(resolved[2].rules, vec!["org.mozilla.firefox", "firefox"]);
+    assert_eq!(resolved[2].rules, ["org.mozilla.firefox", "firefox"]);
     assert!(resolved[2].icon().is_some());
     assert_eq!(
         resolved[2].allow_path.as_deref(),
@@ -162,7 +162,7 @@ fn resolve_running_populates_allow_path_from_proc_when_installed_has_none() {
 
     let resolved = resolve_running(scanned, &installed);
     let names: Vec<&str> = resolved.iter().map(|a| a.name.as_str()).collect();
-    assert_eq!(names, vec!["Firefox", "my-tool"]);
+    assert_eq!(names, ["Firefox", "my-tool"]);
 
     assert_eq!(
         resolved[0].allow_path.as_deref(),
@@ -258,7 +258,7 @@ fn rules_for_command_unwraps_env_for_elf_flatpak_and_snap() {
         |rule| rule == "flatpak:org.mozilla.firefox",
         |_| false,
     );
-    assert_eq!(fp_rules, vec!["org.mozilla.firefox".to_string()]);
+    assert_eq!(fp_rules, ["org.mozilla.firefox"]);
     assert_eq!(fp_allow.as_deref(), Some("flatpak:org.mozilla.firefox"));
 
     // Snap launched through `env` with `/snap/bin/...` preserves Snap verification.
@@ -271,7 +271,7 @@ fn rules_for_command_unwraps_env_for_elf_flatpak_and_snap() {
         |rule| rule == "snap:obsidian_obsidian",
         |_| false,
     );
-    assert_eq!(snap_bin_rules, vec!["obsidian_obsidian".to_string()]);
+    assert_eq!(snap_bin_rules, ["obsidian_obsidian"]);
     assert_eq!(snap_bin_allow.as_deref(), Some("snap:obsidian_obsidian"));
 
     // Snap launched through `env` with `snap run ...` preserves Snap verification.
@@ -282,7 +282,7 @@ fn rules_for_command_unwraps_env_for_elf_flatpak_and_snap() {
         |rule| rule == "snap:obsidian_obsidian",
         |_| false,
     );
-    assert_eq!(snap_cmd_rules, vec!["obsidian_obsidian".to_string()]);
+    assert_eq!(snap_cmd_rules, ["obsidian_obsidian"]);
     assert_eq!(snap_cmd_allow.as_deref(), Some("snap:obsidian_obsidian"));
 
     // `env` with no target command does not grant an allow_path.
@@ -293,6 +293,6 @@ fn rules_for_command_unwraps_env_for_elf_flatpak_and_snap() {
         |_| true,
         |_| true,
     );
-    assert_eq!(empty_rules, vec!["com.example.Broken".to_string()]);
+    assert_eq!(empty_rules, ["com.example.Broken"]);
     assert_eq!(empty_allow, None);
 }

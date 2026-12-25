@@ -44,7 +44,7 @@ fn resolve_installed_sorts_case_insensitively_and_defers_icons() {
         ];
         let entries = resolve_installed(snapshot);
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, vec!["Alacritty", "firefox", "zed"]);
+        assert_eq!(names, ["Alacritty", "firefox", "zed"]);
         // Icons are not constructed eagerly during resolve_installed().
         assert!(!entries[0].icon.is_resolved());
         assert!(entries[0].icon().is_some());

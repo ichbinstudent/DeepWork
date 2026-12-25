@@ -1197,7 +1197,7 @@ fn title_first_skips_pid_queries_for_non_matching_windows_but_protects_matching(
     assert_eq!(closed[0].title, "ESPN Sports Live - Firefox");
     assert_eq!(
         *checked_pids.lock().unwrap(),
-        vec![9999, 2003],
+        [9999, 2003],
         "is_pid_protected must only be called for title-matching windows"
     );
 

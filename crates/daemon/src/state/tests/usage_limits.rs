@@ -3,19 +3,18 @@ use super::*;
 #[test]
 fn usage_limit_metering_activates_enforcement_and_emits_events() {
     let mut d = Daemon::fresh();
-    let r = d.handle(
+    let r = d.ok(
         Request::create(make!(
             BlockConfig, name: "Social", websites: ["reddit.com"], apps: ["discord"],
             usage_limit_enabled: true, usage_limit_minutes: 15, lock: LockKind::Random,
         )),
         T,
     );
-    assert!(r.ok, "{:?}", r.error);
-    let id = r.data.as_str().unwrap().to_string();
+    let id = r.as_str().unwrap().to_string();
 
     // Before exhaustion, the block is not enforcing, but its app & website
     // targets are metered and the HTTPS filter is enabled for observation.
-    let plan = d.tick(T, 1.0, 1.0);
+    let plan = d.step(T);
     assert!(plan.domains.is_empty());
     assert!(plan.apps.is_empty());
     assert!(plan.https_filter);
@@ -51,7 +50,7 @@ fn usage_limit_metering_activates_enforcement_and_emits_events() {
     assert!(d.p.blocks[0].usage_exhausted(t));
 
     // Next tick enforces immediately (within 1 tick) and emits usage_limit_reached.
-    let plan = d.tick(t + 1.0, 1.0, 1.0);
+    let plan = d.step(t + 1.0);
     assert!(plan.domains.contains("reddit.com"));
     assert!(plan.apps.block.iter().any(|(a, _)| a == "discord"));
     assert!(plan.meter_apps.is_empty());
@@ -97,7 +96,7 @@ fn usage_limit_rolls_over_at_local_midnight() {
     d.p.blocks[0].rt.usage_used.insert(today_key(late), 600.0);
     d.plan_dirty = true;
 
-    let plan = d.tick(late, 1.0, 1.0);
+    let plan = d.step(late);
     assert!(plan.apps.block.iter().any(|(a, _)| a == "discord"));
     assert!(d.block_status(&d.p.blocks[0], late).usage_exhausted);
 
@@ -128,7 +127,7 @@ fn usage_limit_clock_jump_and_monotonic_delta_safety() {
         T,
     );
     let id = r.data.as_str().unwrap().to_string();
-    d.tick(T, 1.0, 1.0);
+    d.step(T);
 
     // Huge monotonic delta (e.g. system sleep) is clamped to 5 seconds.
     d.record_metered_usage(T + 3600.0, 3600.0, HashSet::from([id.clone()]));
@@ -154,7 +153,7 @@ fn usage_limit_persists_across_restart() {
         T,
     );
     let id = r.data.as_str().unwrap().to_string();
-    d.tick(T, 1.0, 1.0);
+    d.step(T);
     d.record_metered_usage(T + 5.0, 5.0, HashSet::from([id.clone()]));
     d.record_metered_usage(T + 10.0, 5.0, HashSet::from([id.clone()]));
     assert!(d.runtime_dirty);
@@ -169,33 +168,25 @@ fn usage_limit_persists_across_restart() {
 
 #[test]
 fn locked_usage_limited_block_rejects_disabling_or_raising_limit() {
-    let (mut d, id) = daemon_with(
-        make!(
-            BlockConfig, name: "Social", websites: ["reddit.com"], usage_limit_enabled: true,
-            usage_limit_minutes: 30, lock: LockKind::Random, protect_until: T + DAY,
-        ),
-        None,
-    );
+    let (mut d, id) = daemon(make!(
+        BlockConfig, name: "Social", websites: ["reddit.com"], usage_limit_enabled: true,
+        usage_limit_minutes: 30, lock: LockKind::Random, protect_until: T + DAY,
+    ));
 
     // Disabling returns ErrorCode::Locked.
     let mut disabled = (*d.p.blocks[0].config).clone();
     disabled.usage_limit_enabled = false;
-    let r = d.handle(Request::update(&id, disabled), T);
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Locked));
+    d.refuse(Request::update(&id, disabled), T, ErrorCode::Locked);
 
     // Raising daily minutes returns ErrorCode::Locked.
     let mut raised = (*d.p.blocks[0].config).clone();
     raised.usage_limit_minutes = 60;
-    let r = d.handle(Request::update(&id, raised), T);
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Locked));
+    d.refuse(Request::update(&id, raised), T, ErrorCode::Locked);
 
     // Lowering daily minutes is allowed while locked.
     let mut lowered = (*d.p.blocks[0].config).clone();
     lowered.usage_limit_minutes = 15;
-    let r = d.handle(Request::update(id, lowered), T);
-    assert!(r.ok, "{:?}", r.error);
+    d.ok(Request::update(id, lowered), T);
     assert_eq!(d.p.blocks[0].config.usage_limit_minutes, 15);
 }
 
@@ -208,25 +199,23 @@ fn platform_capability_checks_for_usage_limits() {
     let mut d_win = Daemon::new(Persisted::default(), "boot-1".into(), win_caps);
 
     // Website-only usage limit is refused with ErrorCode::Unsupported.
-    let r = d_win.handle(
+    d_win.refuse(
         Request::create(make!(
             BlockConfig, name: "WebOnly", websites: ["reddit.com"], usage_limit_enabled: true,
             usage_limit_minutes: 15,
         )),
         T,
+        ErrorCode::Unsupported,
     );
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Unsupported));
 
     // App usage limit is allowed on Windows.
-    let r = d_win.handle(
+    d_win.ok(
         Request::create(make!(
             BlockConfig, name: "AppsOnly", apps: ["discord"], usage_limit_enabled: true,
             usage_limit_minutes: 15,
         )),
         T,
     );
-    assert!(r.ok, "{:?}", r.error);
 
     // macOS: apps=false, https_filter=false
     let mut mac_caps = Capabilities::all("macOS");
@@ -236,27 +225,23 @@ fn platform_capability_checks_for_usage_limits() {
     mac_caps.usage_limit_websites = false;
     let mut d_mac = Daemon::new(Persisted::default(), "boot-1".into(), mac_caps);
 
-    let r = d_mac.handle(
+    d_mac.refuse(
         Request::create(make!(
             BlockConfig, name: "MacBlock", websites: ["reddit.com"], usage_limit_enabled: true,
             usage_limit_minutes: 15,
         )),
         T,
+        ErrorCode::Unsupported,
     );
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Unsupported));
 }
 
 #[test]
 fn metering_usage_limit_locks_edits_delete_and_import_without_protect_until() {
-    let (mut d, id) = daemon_with(
-        make!(
-            BlockConfig, name: "Social", websites: ["reddit.com"], usage_limit_enabled: true,
-            usage_limit_minutes: 30, lock: LockKind::Random, protect_until: 0.0,
-        ),
-        None,
-    );
-    d.tick(T, 1.0, 1.0);
+    let (mut d, id) = daemon(make!(
+        BlockConfig, name: "Social", websites: ["reddit.com"], usage_limit_enabled: true,
+        usage_limit_minutes: 30, lock: LockKind::Random, protect_until: 0.0,
+    ));
+    d.step(T);
     assert!(!d.block_status(&d.p.blocks[0], T).settings_locked);
 
     // Record 5 seconds of metered usage today (far below 30m limit).
@@ -273,54 +258,45 @@ fn metering_usage_limit_locks_edits_delete_and_import_without_protect_until() {
     // Disabling returns ErrorCode::Locked.
     let mut disabled = (*d.p.blocks[0].config).clone();
     disabled.usage_limit_enabled = false;
-    let r = d.handle(Request::update(&id, disabled.clone()), t);
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Locked));
+    d.refuse(Request::update(&id, disabled.clone()), t, ErrorCode::Locked);
 
     // Raising daily minutes returns ErrorCode::Locked.
     let mut raised = (*d.p.blocks[0].config).clone();
     raised.usage_limit_minutes = 60;
-    let r = d.handle(Request::update(&id, raised), t);
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Locked));
+    d.refuse(Request::update(&id, raised), t, ErrorCode::Locked);
 
     // Deleting returns ErrorCode::Locked.
-    let r = d.handle(Request::delete(&id), t);
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Locked));
+    d.refuse(Request::delete(&id), t, ErrorCode::Locked);
 
     // Importing a weakened config returns ErrorCode::Locked.
-    let exported = d.handle(
+    let exported = d.ok(
         Request::ExportConfig {
             include_stats: false,
         },
         t,
     );
-    assert!(exported.ok);
-    let mut bundle: ExportBundle = serde_json::from_value(exported.data).unwrap();
+    let mut bundle: ExportBundle = serde_json::from_value(exported).unwrap();
     bundle.blocks[0].config.usage_limit_minutes = 60;
-    let r = d.handle(Request::import(bundle, ImportMode::Merge, false), t);
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Locked));
+    d.refuse(
+        Request::import(bundle, ImportMode::Merge, false),
+        t,
+        ErrorCode::Locked,
+    );
 
     // Lowering daily minutes is still allowed while metering is locked.
     let mut lowered = (*d.p.blocks[0].config).clone();
     lowered.usage_limit_minutes = 20;
-    let r = d.handle(Request::update(&id, lowered), t);
-    assert!(r.ok, "{:?}", r.error);
+    d.ok(Request::update(&id, lowered), t);
     assert_eq!(d.p.blocks[0].config.usage_limit_minutes, 20);
 
     // Unlocking settings via Random challenge temporarily allows weakening edits.
-    let ch = d.handle(Request::challenge(&id, UnlockScope::Settings), t);
-    assert!(ch.ok, "{:?}", ch.error);
-    let text = ch.data.as_str().unwrap().to_string();
+    let ch = d.ok(Request::challenge(&id, UnlockScope::Settings), t);
+    let text = ch.as_str().unwrap().to_string();
     let unlock_t = t + 30.0;
-    let u = d.handle(Request::unlock(&id, text, UnlockScope::Settings), unlock_t);
-    assert!(u.ok, "{:?}", u.error);
+    d.ok(Request::unlock(&id, text, UnlockScope::Settings), unlock_t);
     assert!(!d.block_status(&d.p.blocks[0], unlock_t).settings_locked);
 
-    let r = d.handle(Request::update(id, disabled), unlock_t);
-    assert!(r.ok, "{:?}", r.error);
+    d.ok(Request::update(id, disabled), unlock_t);
 }
 
 #[test]
@@ -332,20 +308,19 @@ fn strict_and_hardcore_metering_blocks_lock_today_and_unlock_at_midnight() {
             Capabilities::all("Linux"),
             T,
         );
-        let r = d.handle(
+        let r = d.ok(
             Request::create(make!(
                 BlockConfig, name: "Focus", websites: ["reddit.com"], usage_limit_enabled: true,
                 usage_limit_minutes: 30, lock: lock, protect_until: 0.0,
             )),
             T,
         );
-        assert!(r.ok, "{:?}", r.error);
-        let id = r.data.as_str().unwrap().to_string();
+        let id = r.as_str().unwrap().to_string();
 
         // 23:55:00 local time on the current day.
         let (_, midnight) = deepwork_core::model::local_day_bounds_in(T, &current_zone()).unwrap();
         let late = midnight - 300.0;
-        d.tick(late, 1.0, 1.0);
+        d.step(late);
         d.record_metered_usage(late + 5.0, 5.0, HashSet::from([id.clone()]));
         let t = late + 5.0;
 
@@ -356,14 +331,12 @@ fn strict_and_hardcore_metering_blocks_lock_today_and_unlock_at_midnight() {
         assert!(!st.enforcing, "{lock:?}");
         assert!(!st.session_locked, "{lock:?}");
         assert!(d.p.blocks[0].hardcore_until(t).is_none(), "{lock:?}");
-        let plan = d.tick(t + 1.0, 1.0, 1.0);
+        let plan = d.step(t + 1.0);
         assert!(plan.domains.is_empty(), "{lock:?}");
         assert_eq!(plan.hardcore_until, 0.0, "{lock:?}");
 
         // Delete is rejected with ErrorCode::Locked.
-        let del = d.handle(Request::delete(&id), t + 1.0);
-        assert!(!del.ok, "{lock:?}");
-        assert_eq!(del.error_code, Some(ErrorCode::Locked), "{lock:?}");
+        d.refuse(Request::delete(&id), t + 1.0, ErrorCode::Locked);
 
         // UnlockChallenge returns a clear usage-limit message instead of formatting protect_until = 0.
         let ch = d.handle(Request::challenge(&id, UnlockScope::Settings), t + 1.0);
@@ -388,21 +361,17 @@ fn strict_and_hardcore_metering_blocks_lock_today_and_unlock_at_midnight() {
         );
         let st_after = d.block_status(&d.p.blocks[0], after_midnight);
         assert!(!st_after.settings_locked, "{lock:?}");
-        let del_after = d.handle(Request::delete(id), after_midnight);
-        assert!(del_after.ok, "{lock:?}: {:?}", del_after.error);
+        d.ok(Request::delete(id), after_midnight);
     }
 }
 
 #[test]
 fn restart_lock_initializes_boot_id_on_first_metered_usage_and_lifts_after_reboot() {
-    let (mut d, id) = daemon_with(
-        make!(
-            BlockConfig, name: "Social", websites: ["reddit.com"], usage_limit_enabled: true,
-            usage_limit_minutes: 30, lock: LockKind::Restart, protect_until: 0.0,
-        ),
-        None,
-    );
-    d.tick(T, 1.0, 1.0);
+    let (mut d, id) = daemon(make!(
+        BlockConfig, name: "Social", websites: ["reddit.com"], usage_limit_enabled: true,
+        usage_limit_minutes: 30, lock: LockKind::Restart, protect_until: 0.0,
+    ));
+    d.step(T);
     assert!(d.p.blocks[0].rt.lock_boot_id.is_empty());
 
     // First metered usage binds lock_boot_id to boot-1 and survives ticks.
@@ -410,14 +379,12 @@ fn restart_lock_initializes_boot_id_on_first_metered_usage_and_lifts_after_reboo
     d.record_metered_usage(t, 5.0, HashSet::from([id.clone()]));
     assert_eq!(d.p.blocks[0].rt.lock_boot_id, "boot-1");
     assert!(d.runtime_dirty);
-    d.tick(t + 1.0, 1.0, 1.0);
+    d.step(t + 1.0);
     assert_eq!(d.p.blocks[0].rt.lock_boot_id, "boot-1");
     assert!(d.block_status(&d.p.blocks[0], t + 1.0).settings_locked);
 
     // Deleting fails on the same boot.
-    let r = d.handle(Request::delete(&id), t + 1.0);
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Locked));
+    d.refuse(Request::delete(&id), t + 1.0, ErrorCode::Locked);
 
     // After rebooting into boot-2, metering protection is lifted and stays lifted across ticks.
     let saved = serde_json::to_string(&d.p).unwrap();
@@ -426,20 +393,16 @@ fn restart_lock_initializes_boot_id_on_first_metered_usage_and_lifts_after_reboo
     d2.tick(t + 10.0, 9.0, 9.0);
     assert_eq!(d2.p.blocks[0].rt.lock_boot_id, "boot-1");
     assert!(!d2.block_status(&d2.p.blocks[0], t + 10.0).settings_locked);
-    let r = d2.handle(Request::delete(id), t + 10.0);
-    assert!(r.ok, "{:?}", r.error);
+    d2.ok(Request::delete(id), t + 10.0);
 }
 
 #[test]
 fn unlocked_metering_block_enforces_exit_cooldown_for_weakening_and_delete() {
-    let (mut d, id) = daemon_with(
-        make!(
-            BlockConfig, name: "Social", websites: ["reddit.com"], usage_limit_enabled: true,
-            usage_limit_minutes: 30, lock: LockKind::None, protect_until: 0.0,
-        ),
-        None,
-    );
-    d.tick(T, 1.0, 1.0);
+    let (mut d, id) = daemon(make!(
+        BlockConfig, name: "Social", websites: ["reddit.com"], usage_limit_enabled: true,
+        usage_limit_minutes: 30, lock: LockKind::None, protect_until: 0.0,
+    ));
+    d.step(T);
     let t = T + 5.0;
     d.record_metered_usage(t, 5.0, HashSet::from([id.clone()]));
     assert!(!d.block_status(&d.p.blocks[0], t).settings_locked);
@@ -447,42 +410,34 @@ fn unlocked_metering_block_enforces_exit_cooldown_for_weakening_and_delete() {
     // Strengthening (lowering limit) succeeds immediately with no cooldown.
     let mut lowered = (*d.p.blocks[0].config).clone();
     lowered.usage_limit_minutes = 20;
-    let r = d.handle(Request::update(&id, lowered), t);
-    assert!(r.ok, "{:?}", r.error);
+    d.ok(Request::update(&id, lowered), t);
 
     // Weakening (raising limit) requires exit cooldown.
     let mut raised = (*d.p.blocks[0].config).clone();
     raised.usage_limit_minutes = 45;
-    let r = d.handle(Request::update(&id, raised.clone()), t);
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
+    d.refuse(Request::update(&id, raised.clone()), t, ErrorCode::Cooldown);
 
     // Cooldown survives ticks and is surfaced in BlockStatus while metering.
-    d.tick(t + 1.0, 1.0, 1.0);
+    d.step(t + 1.0);
     let st = d.block_status(&d.p.blocks[0], t + 1.0);
     assert!(st.exit_cooldown_until > t + 1.0);
     assert_eq!(st.exit_cooldown_action, Some(ExitCooldownAction::Update));
 
     // Once cooldown elapses, extend_exit works and the weakening update succeeds.
     let ready = t + EXIT_COOLDOWN_SECONDS;
-    let ext = d.handle(Request::extend_exit(&id), ready);
-    assert!(ext.ok, "{:?}", ext.error);
-    let r = d.handle(Request::update(&id, raised), ready + 1.0);
-    assert!(r.ok, "{:?}", r.error);
+    d.ok(Request::extend_exit(&id), ready);
+    d.ok(Request::update(&id, raised), ready + 1.0);
 
     // Deleting a metering LockKind::None block also enforces exit cooldown.
     let del_t = ready + 2.0;
-    let del1 = d.handle(Request::delete(&id), del_t);
-    assert!(!del1.ok);
-    assert_eq!(del1.error_code, Some(ErrorCode::Cooldown));
-    d.tick(del_t + 1.0, 1.0, 1.0);
+    d.refuse(Request::delete(&id), del_t, ErrorCode::Cooldown);
+    d.step(del_t + 1.0);
     let st_del = d.block_status(&d.p.blocks[0], del_t + 1.0);
     assert_eq!(
         st_del.exit_cooldown_action,
         Some(ExitCooldownAction::Delete)
     );
-    let del2 = d.handle(Request::delete(id), del_t + EXIT_COOLDOWN_SECONDS);
-    assert!(del2.ok, "{:?}", del2.error);
+    d.ok(Request::delete(id), del_t + EXIT_COOLDOWN_SECONDS);
 }
 
 #[test]
@@ -521,42 +476,27 @@ fn idle_and_locked_ticks_pause_focus_stats_and_metered_usage() {
     d.p.settings.idle_timeout_minutes = 3;
 
     // Create one enforcing focus block and two usage-limited blocks (app + website).
-    let focus_id = d
-        .handle(
-            Request::create(make!(BlockConfig, name: "Focus", websites: ["news.example"])),
-            T,
-        )
-        .data
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(d.handle(Request::start(focus_id, 30), T).ok);
+    let focus_id = d.id(
+        Request::create(make!(BlockConfig, name: "Focus", websites: ["news.example"])),
+        T,
+    );
+    d.ok(Request::start(focus_id, 30), T);
 
-    let app_limit_id = d
-        .handle(
-            Request::create(make!(
-                BlockConfig, name: "Chat", apps: ["discord"], usage_limit_enabled: true,
-                usage_limit_minutes: 10,
-            )),
-            T,
-        )
-        .data
-        .as_str()
-        .unwrap()
-        .to_string();
+    let app_limit_id = d.id(
+        Request::create(make!(
+            BlockConfig, name: "Chat", apps: ["discord"], usage_limit_enabled: true,
+            usage_limit_minutes: 10,
+        )),
+        T,
+    );
 
-    let web_limit_id = d
-        .handle(
-            Request::create(make!(
-                BlockConfig, name: "SocialWeb", websites: ["reddit.com"],
-                usage_limit_enabled: true, usage_limit_minutes: 10,
-            )),
-            T,
-        )
-        .data
-        .as_str()
-        .unwrap()
-        .to_string();
+    let web_limit_id = d.id(
+        Request::create(make!(
+            BlockConfig, name: "SocialWeb", websites: ["reddit.com"],
+            usage_limit_enabled: true, usage_limit_minutes: 10,
+        )),
+        T,
+    );
 
     let metered = HashSet::from([app_limit_id.clone(), web_limit_id.clone()]);
 
@@ -595,13 +535,10 @@ fn locked_usage_limit_fails_closed_when_input_unavailable_and_tracks_kernel_idle
 
     use crate::platform::UserActivity;
 
-    let (mut d, id) = daemon_with(
-        make!(
-            BlockConfig, name: "StrictChat", apps: ["discord"], usage_limit_enabled: true,
-            usage_limit_minutes: 10, lock: LockKind::Strict,
-        ),
-        None,
-    );
+    let (mut d, id) = daemon(make!(
+        BlockConfig, name: "StrictChat", apps: ["discord"], usage_limit_enabled: true,
+        usage_limit_minutes: 10, lock: LockKind::Strict,
+    ));
     let metered = HashSet::from([id]);
 
     // When trusted input tracking is unavailable (None), Daemon::is_user_active
@@ -710,15 +647,14 @@ fn rule_aware_usage_limit_validation_across_platforms() {
     }
 
     // Enabling usage limit on an existing path-only block via UpdateBlock also fails.
-    let create_path = d_linux.handle(
+    let create_path = d_linux.ok(
         Request::create(make!(
             BlockConfig, name: "ExistingPath", websites: ["youtube.com/shorts"],
         )),
         T,
     );
-    assert!(create_path.ok, "{:?}", create_path.error);
-    let path_id = create_path.data.as_str().unwrap().to_string();
-    let enable_r = d_linux.handle(
+    let path_id = create_path.as_str().unwrap().to_string();
+    d_linux.refuse(
         Request::update(
             path_id,
             make!(
@@ -727,17 +663,15 @@ fn rule_aware_usage_limit_validation_across_platforms() {
             ),
         ),
         T,
+        ErrorCode::Unsupported,
     );
-    assert!(!enable_r.ok);
-    assert_eq!(enable_r.error_code, Some(ErrorCode::Unsupported));
 
     // Mixed bare domain + URL path: succeeds on Linux, rejected on Windows and macOS.
     let mixed_web = make!(
         BlockConfig, name: "MixedWeb", websites: ["reddit.com", "youtube.com/shorts"],
         usage_limit_enabled: true, usage_limit_minutes: 20,
     );
-    let r_linux = d_linux.handle(Request::create(mixed_web.clone()), T);
-    assert!(r_linux.ok, "{:?}", r_linux.error);
+    d_linux.ok(Request::create(mixed_web.clone()), T);
     for (os_label, daemon) in [("Windows", &mut d_win), ("macOS", &mut d_mac)] {
         let r = daemon.handle(Request::create(mixed_web.clone()), T);
         assert!(
@@ -752,11 +686,9 @@ fn rule_aware_usage_limit_validation_across_platforms() {
         websites: ["youtube.com/shorts", "reddit.com"], window_titles: ["*sports*"],
         usage_limit_enabled: true, usage_limit_minutes: 20,
     );
-    assert!(d_linux.handle(Request::create(mixed_app_web.clone()), T).ok);
-    assert!(d_win.handle(Request::create(mixed_app_web.clone()), T).ok);
-    let r_mac = d_mac.handle(Request::create(mixed_app_web), T);
-    assert!(!r_mac.ok);
-    assert_eq!(r_mac.error_code, Some(ErrorCode::Unsupported));
+    d_linux.ok(Request::create(mixed_app_web.clone()), T);
+    d_win.ok(Request::create(mixed_app_web.clone()), T);
+    d_mac.refuse(Request::create(mixed_app_web), T, ErrorCode::Unsupported);
 }
 
 #[test]
@@ -771,12 +703,7 @@ fn persisted_block_with_existing_usage_limit_remains_editable_without_meterable_
 
     let mut edited = (*d.p.blocks[0].config).clone();
     edited.name = "LegacyPathLimit Renamed".into();
-    let r = d.handle(Request::update(id, edited), T);
-    assert!(
-        r.ok,
-        "existing persisted usage limit should stay editable: {:?}",
-        r.error
-    );
+    d.ok(Request::update(id, edited), T);
     assert_eq!(d.p.blocks[0].config.name, "LegacyPathLimit Renamed");
     assert!(d.p.blocks[0].config.usage_limit_enabled);
     assert_eq!(d.p.blocks[0].config.usage_limit_minutes, 30);
@@ -798,17 +725,16 @@ fn periodic_usage_limit_exhausts_and_resets_at_next_local_hour() {
         start_t,
     );
     d.follow_zone_with(zone.clone(), start_t);
-    let r = d.handle(
+    let r = d.ok(
         Request::create(make!(
             BlockConfig, name: "Hourly", apps: ["discord"], usage_limit_enabled: true,
             usage_limit_minutes: 10, usage_limit_period_minutes: 60,
         )),
         start_t,
     );
-    assert!(r.ok, "{:?}", r.error);
-    let id = r.data.as_str().unwrap().to_string();
+    let id = r.as_str().unwrap().to_string();
 
-    d.tick(start_t, 1.0, 1.0);
+    d.step(start_t);
     // Record 10 minutes (600s) of usage in 5s increments.
     let mut t = start_t;
     for _ in 0..120 {
@@ -816,7 +742,7 @@ fn periodic_usage_limit_exhausts_and_resets_at_next_local_hour() {
         d.record_metered_usage(t, 5.0, HashSet::from([id.clone()]));
     }
     let before_reset = next_hour - 10.0;
-    let plan = d.tick(before_reset, 1.0, 1.0);
+    let plan = d.step(before_reset);
     assert!(plan.apps.block.iter().any(|(a, _)| a == "discord"));
     let st = d.block_status(&d.p.blocks[0], before_reset);
     assert!(st.usage_exhausted);
@@ -857,9 +783,7 @@ fn periodic_usage_limit_carries_over_across_clock_jump_and_locks_period() {
     // Shortening period from 120m to 60m while locked is rejected.
     let mut shorter = (*d.p.blocks[0].config).clone();
     shorter.usage_limit_period_minutes = 60;
-    let r = d.handle(Request::update(&id, shorter), T);
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Locked));
+    d.refuse(Request::update(&id, shorter), T, ErrorCode::Locked);
 
     // Exhaust quota in the current 2h bucket, then jump wall clock forward 6h without
     // monotonic time advancing: usage must carry over into the new bucket.

@@ -2,14 +2,14 @@ use super::super::*;
 
 #[test]
 fn warning_minutes_validation_parsing_and_serde() {
-    assert_eq!(Settings::default().warning_minutes, vec![5, 1]);
+    assert_eq!(Settings::default().warning_minutes, [5, 1]);
 
     // Backward compatibility: older JSON without warning_minutes uses default [5, 1].
     let legacy: Settings =
         serde_json::from_str(r#"{"block_doh":false,"https_filter":true}"#).unwrap();
     assert!(!legacy.block_doh);
     assert!(legacy.https_filter);
-    assert_eq!(legacy.warning_minutes, vec![5, 1]);
+    assert_eq!(legacy.warning_minutes, [5, 1]);
 
     // Explicit empty array disables warnings.
     let disabled: Settings =
@@ -20,13 +20,10 @@ fn warning_minutes_validation_parsing_and_serde() {
     // Normalization: deduplicated and sorted descending.
     assert_eq!(
         validate_warning_minutes(&[1, 5, 5, 10]).unwrap(),
-        vec![10, 5, 1]
+        [10, 5, 1]
     );
     assert_eq!(validate_warning_minutes(&[]).unwrap(), Vec::<u32>::new());
-    assert_eq!(
-        parse_warning_minutes(" 1 , 15, 5, 5 ").unwrap(),
-        vec![15, 5, 1]
-    );
+    assert_eq!(parse_warning_minutes(" 1 , 15, 5, 5 ").unwrap(), [15, 5, 1]);
     assert_eq!(parse_warning_minutes("   ").unwrap(), Vec::<u32>::new());
     assert_eq!(format_warning_minutes(&[15, 5, 1]), "15, 5, 1");
     assert_eq!(format_warning_minutes(&[]), "");
@@ -148,16 +145,16 @@ fn idle_timeout_and_foreground_metering_defaults_serde_and_validation() {
     let enabled_idle = make!(Settings, ..stricter.clone(), idle_timeout_minutes: 5);
     assert_eq!(
         settings_weakening(&stricter, &enabled_idle),
-        vec!["enable the idle timeout"]
+        ["enable the idle timeout"]
     );
     let shorter_idle = make!(Settings, ..defaults.clone(), idle_timeout_minutes: 1);
     assert_eq!(
         settings_weakening(&defaults, &shorter_idle),
-        vec!["shorten the idle timeout"]
+        ["shorten the idle timeout"]
     );
     let enabled_foreground = make!(Settings, ..stricter.clone(), foreground_app_metering: true);
     assert_eq!(
         settings_weakening(&stricter, &enabled_foreground),
-        vec!["turn on foreground-only app metering"]
+        ["turn on foreground-only app metering"]
     );
 }

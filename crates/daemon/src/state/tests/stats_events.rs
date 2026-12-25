@@ -20,21 +20,21 @@ fn kills_are_counted() {
 
 #[test]
 fn update_stats_tracks_stats_dirty() {
-    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::None), None);
+    let (mut d, id) = daemon(make!(BlockConfig, ..sites(), lock: LockKind::None));
     d.config_dirty = false;
     d.runtime_dirty = false;
     d.stats_dirty = false;
 
     // Idle tick does not mark stats_dirty.
-    d.tick(T, 1.0, 1.0);
+    d.step(T);
     assert!(!d.stats_dirty);
 
     // Active enforcing tick increments focus_seconds and marks stats_dirty.
-    assert!(d.handle(Request::start(id, 10), T).ok);
+    d.ok(Request::start(id, 10), T);
     d.config_dirty = false;
     d.runtime_dirty = false;
     d.stats_dirty = false;
-    d.tick(T + 1.0, 1.0, 1.0);
+    d.step(T + 1.0);
     assert!(d.stats_dirty);
     assert!(!d.config_dirty);
     assert!(!d.runtime_dirty);
@@ -46,7 +46,7 @@ fn update_stats_tracks_stats_dirty() {
             .stats
             .insert(today_key(T - (i as f64) * DAY), DayStats::default());
     }
-    idle.tick(T, 1.0, 1.0);
+    idle.step(T);
     assert!(idle.stats_dirty);
 }
 
@@ -158,11 +158,9 @@ fn website_blocks_overflow_updates_totals_and_dirty_flag() {
     assert_eq!(day.websites.len(), MAX_STATS_WEBSITES_PER_DAY);
 
     // Attributed overflow increments per-block totals and open session count.
-    let (mut d_attr, id) = daemon_with(
-        make!(BlockConfig, ..sites(), name: "Allowlist", lock: LockKind::None),
-        None,
-    );
-    assert!(d_attr.handle(Request::start(&id, 30), T).ok);
+    let (mut d_attr, id) =
+        daemon(make!(BlockConfig, ..sites(), name: "Allowlist", lock: LockKind::None));
+    d_attr.ok(Request::start(&id, 30), T);
     d_attr.tick(T, 0.0, 0.0);
     d_attr.stats_dirty = false;
     d_attr.record_website_blocks_attributed(
@@ -188,9 +186,9 @@ fn concurrent_block_transitions_emit_distinct_sequence_numbers() {
     let id1 = b1.id.clone();
     let id2 = b2.id.clone();
     let mut d = Daemon::booted("boot-1", make!(Persisted, blocks: [b1, b2]));
-    assert!(d.handle(Request::start(id1, 10), T).ok);
-    assert!(d.handle(Request::start(id2, 10), T).ok);
-    d.tick(T, 1.0, 1.0);
+    d.ok(Request::start(id1, 10), T);
+    d.ok(Request::start(id2, 10), T);
+    d.step(T);
     assert_eq!(d.events.len(), 2);
     assert_eq!(d.events[0].kind, "block_started");
     assert_eq!(d.events[1].kind, "block_started");
@@ -321,28 +319,25 @@ fn record_site_blocks_includes_custom_message_in_notification_body() {
 
 #[test]
 fn transition_events_include_block_id_and_block_name() {
-    let (mut d, id) = daemon_with(
-        make!(
-            BlockConfig, ..sites(), name: "Deep Work", lock: LockKind::Strict,
-            allowance_minutes: 30,
-        ),
-        None,
-    );
+    let (mut d, id) = daemon(make!(
+        BlockConfig, ..sites(), name: "Deep Work", lock: LockKind::Strict,
+        allowance_minutes: 30,
+    ));
 
     // Start block -> block_started
-    assert!(d.handle(Request::start(&id, 20), T).ok);
-    d.tick(T + 1.0, 1.0, 1.0);
+    d.ok(Request::start(&id, 20), T);
+    d.step(T + 1.0);
 
     // Take manual break -> break_started
-    assert!(d.handle(Request::take_break(&id, 5), T + 2.0).ok);
-    d.tick(T + 3.0, 1.0, 1.0);
+    d.ok(Request::take_break(&id, 5), T + 2.0);
+    d.step(T + 3.0);
 
     // End break -> break_ended
-    assert!(d.handle(Request::end_break(&id), T + 4.0).ok);
-    d.tick(T + 5.0, 1.0, 1.0);
+    d.ok(Request::end_break(&id), T + 4.0);
+    d.step(T + 5.0);
 
     // Session expires -> block_ended
-    d.tick(T + 25.0 * 60.0, 1.0, 1.0);
+    d.step(T + 25.0 * 60.0);
 
     let events: Vec<Event> =
         serde_json::from_value(d.handle(Request::Events { since: 0 }, T + 25.0 * 60.0).data)
@@ -369,16 +364,13 @@ fn transition_events_include_block_id_and_block_name() {
     );
 
     // Usage limit reached -> usage_limit_reached
-    let (mut d_usage, usage_id) = daemon_with(
-        make!(
-            BlockConfig, ..sites(), name: "Social Quota", lock: LockKind::None,
-            usage_limit_enabled: true, usage_limit_minutes: 1,
-        ),
-        None,
-    );
+    let (mut d_usage, usage_id) = daemon(make!(
+        BlockConfig, ..sites(), name: "Social Quota", lock: LockKind::None,
+        usage_limit_enabled: true, usage_limit_minutes: 1,
+    ));
     // Exhaust daily quota directly on the block runtime state, then tick.
     d_usage.p.blocks[0].rt.usage_used.insert(today_key(T), 60.0);
-    d_usage.tick(T + 1.0, 1.0, 1.0);
+    d_usage.step(T + 1.0);
 
     let usage_events: Vec<Event> =
         serde_json::from_value(d_usage.handle(Request::Events { since: 0 }, T + 1.0).data).unwrap();

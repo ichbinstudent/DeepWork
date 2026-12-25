@@ -11,7 +11,7 @@ fn extension_state_exposes_rules_meta_and_updates_connection_status() {
     );
     cfg.website_exceptions = vec!["reddit.com/r/rust".into()];
 
-    let (mut d, id) = daemon_with(cfg, None);
+    let (mut d, id) = daemon(cfg);
     let r = d.handle(Request::start(id, 30), T);
     assert!(r.ok);
     let plan = d.tick(T, 0.0, 0.0);
@@ -35,7 +35,7 @@ fn extension_state_exposes_rules_meta_and_updates_connection_status() {
             .blocked_rules
             .contains(&"youtube.com/shorts".to_string())
     );
-    assert_eq!(state.exceptions, vec!["reddit.com/r/rust".to_string()]);
+    assert_eq!(state.exceptions, ["reddit.com/r/rust"]);
     let meta = state.domain_meta.get("reddit.com").unwrap();
     assert_eq!(meta.block_name, "Deep Focus");
     assert_eq!(meta.message.as_deref(), Some("Back to work!"));
@@ -47,7 +47,7 @@ fn extension_state_exposes_rules_meta_and_updates_connection_status() {
     // Status reflects the connected Chromium extension; Firefox's filter stays.
     let status = d.status(T + 2.0);
     assert!(status.extension.connected);
-    assert_eq!(status.extension.browsers, vec!["Chromium".to_string()]);
+    assert_eq!(status.extension.browsers, ["Chromium"]);
     assert_eq!(status.extension.version.as_deref(), Some("0.4.0"));
 
     let plan2 = d.tick(T + 2.0, 0.0, 0.0);
@@ -60,26 +60,25 @@ fn extension_state_exposes_rules_meta_and_updates_connection_status() {
     assert!(status_expired.extension.browsers.is_empty());
     let plan3 = d.tick(expired, 0.0, 0.0);
     assert!(!plan3.defer_firefox_url_filter);
-    let resp = d.handle(
+    d.ok(
         Request::ExtensionState {
             browser: Some("firefox".into()),
             version: None,
         },
         expired,
     );
-    assert!(resp.ok);
     assert!(d.tick(expired, 0.0, 0.0).defer_firefox_url_filter);
 }
 
 #[test]
 fn extension_status_names_each_connected_browser() {
-    let (mut d, _) = daemon_with(BlockConfig::default(), None);
+    let (mut d, _) = daemon(BlockConfig::default());
     let mut report = |browser: Option<&str>, at: f64| {
         let request = Request::ExtensionState {
             browser: browser.map(Into::into),
             version: None,
         };
-        assert!(d.handle(request, at).ok);
+        d.ok(request, at);
         d.status(at).extension
     };
     // An unknown browser is connected, but has no name to show.
@@ -96,13 +95,12 @@ fn extension_status_names_each_connected_browser() {
 #[test]
 fn extension_block_rendered_suppresses_duplicate_site_block_notifications() {
     let cfg = make!(BlockConfig, name: "Social", websites: ["reddit.com"]);
-    let (mut d, id) = daemon_with(cfg, None);
-    let r = d.handle(Request::start(id, 15), T);
-    assert!(r.ok);
+    let (mut d, id) = daemon(cfg);
+    d.ok(Request::start(id, 15), T);
     d.tick(T, 0.0, 0.0);
 
     // Extension reports rendering an in-tab block page for www.reddit.com.
-    let ack = d.handle(
+    d.ok(
         Request::ExtensionBlockRendered {
             host: "www.reddit.com".into(),
             browser: Some("firefox".into()),
@@ -110,7 +108,6 @@ fn extension_block_rendered_suppresses_duplicate_site_block_notifications() {
         },
         T + 1.0,
     );
-    assert!(ack.ok);
 
     // Proxy refusal for reddit.com (and www.reddit.com) within the dedup window is suppressed.
     let before_events = d.events.len();
@@ -153,7 +150,7 @@ fn url_patterns_export_to_extension_state_without_leaking_to_hosts_sni_or_browse
         url_pattern_exceptions: vec![r"/reddit\.com\/r\/news\/wiki/".into()],
         block_message: "Pattern blocked",
     );
-    let (mut d, id) = daemon_with(cfg, None);
+    let (mut d, id) = daemon(cfg);
     let r = d.handle(Request::start(id, 20), T);
     assert!(r.ok, "{:?}", r.error);
 
@@ -178,15 +175,14 @@ fn url_patterns_export_to_extension_state_without_leaking_to_hosts_sni_or_browse
         vec![r"/reddit\.com\/r\/news\/wiki/".to_string()]
     );
 
-    let resp = d.handle(
+    let resp = d.ok(
         Request::ExtensionState {
             browser: Some("chromium".into()),
             version: Some("0.4.3".into()),
         },
         T + 1.0,
     );
-    assert!(resp.ok);
-    let state: ExtensionState = serde_json::from_value(resp.data).unwrap();
+    let state: ExtensionState = serde_json::from_value(resp).unwrap();
     assert!(state.active);
     assert!(state.blocked_rules.is_empty());
     assert_eq!(state.url_patterns, plan.extension_url_patterns);

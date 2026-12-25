@@ -23,8 +23,8 @@ fn overlapping_blocks_do_not_double_count_union_focus_seconds() {
     );
     let id2 = r2.data.as_str().unwrap().to_string();
 
-    assert!(d.handle(Request::start(&id1, 30), T).ok);
-    assert!(d.handle(Request::start(&id2, 30), T).ok);
+    d.ok(Request::start(&id1, 30), T);
+    d.ok(Request::start(&id2, 30), T);
 
     // First tick initializes enforcement; advance 60s in 5s ticks (under single-tick clamp).
     d.tick(T, 0.0, 0.0);
@@ -39,7 +39,7 @@ fn overlapping_blocks_do_not_double_count_union_focus_seconds() {
     assert!((day.blocks[&id2].focus_seconds - 60.0).abs() < 0.01);
 
     // Querying filtered stats for id1 projects id1's per-block data into DayStats.
-    let res = d.handle(
+    let res = d.ok(
         Request::Stats {
             days: 7,
             start_date: None,
@@ -48,39 +48,28 @@ fn overlapping_blocks_do_not_double_count_union_focus_seconds() {
         },
         T + 60.0,
     );
-    assert!(res.ok);
-    let stats: BTreeMap<String, DayStats> = serde_json::from_value(res.data).unwrap();
+    let stats: BTreeMap<String, DayStats> = serde_json::from_value(res).unwrap();
     assert!((stats[&key].focus_seconds - 60.0).abs() < 0.01);
 }
 
 #[test]
 fn per_block_app_kills_and_website_blocks_are_attributed_and_capped() {
     let mut d = Daemon::fresh();
-    let id1 = d
-        .handle(
-            Request::create(make!(
-                BlockConfig, name: "Social", websites: ["reddit.com"], apps: ["discord"],
-            )),
-            T,
-        )
-        .data
-        .as_str()
-        .unwrap()
-        .to_string();
-    let id2 = d
-        .handle(
-            Request::create(make!(
-                BlockConfig, name: "Games", websites: ["twitch.tv"], apps: ["steam"],
-            )),
-            T,
-        )
-        .data
-        .as_str()
-        .unwrap()
-        .to_string();
+    let id1 = d.id(
+        Request::create(make!(
+            BlockConfig, name: "Social", websites: ["reddit.com"], apps: ["discord"],
+        )),
+        T,
+    );
+    let id2 = d.id(
+        Request::create(make!(
+            BlockConfig, name: "Games", websites: ["twitch.tv"], apps: ["steam"],
+        )),
+        T,
+    );
 
-    assert!(d.handle(Request::start(&id1, 30), T).ok);
-    assert!(d.handle(Request::start(&id2, 30), T).ok);
+    d.ok(Request::start(&id1, 30), T);
+    d.ok(Request::start(&id2, 30), T);
     d.tick(T, 0.0, 0.0);
 
     d.record_kills(
@@ -133,31 +122,26 @@ fn per_block_app_kills_and_website_blocks_are_attributed_and_capped() {
 #[test]
 fn session_lifecycle_notes_search_pagination_and_delete_preservation() {
     let mut d = Daemon::fresh();
-    let id = d
-        .handle(
-            Request::create(make!(BlockConfig, name: "Deep Focus", websites: ["reddit.com"])),
-            T,
-        )
-        .data
-        .as_str()
-        .unwrap()
-        .to_string();
+    let id = d.id(
+        Request::create(make!(BlockConfig, name: "Deep Focus", websites: ["reddit.com"])),
+        T,
+    );
 
     // 1. Manual session start, focus, and natural completion after 1 minute.
-    assert!(d.handle(Request::start(&id, 1), T).ok);
+    d.ok(Request::start(&id, 1), T);
     d.tick(T, 0.0, 0.0);
     for i in 1..=6 {
         d.tick(T + i as f64 * 5.0, 5.0, 5.0);
     }
-    d.tick(T + 61.0, 1.0, 1.0);
+    d.step(T + 61.0);
 
     // 2. Freeze session start & end.
-    assert!(d.handle(Request::Freeze { minutes: 5 }, T + 200.0).ok);
-    d.tick(T + 200.0, 1.0, 1.0);
+    d.ok(Request::Freeze { minutes: 5 }, T + 200.0);
+    d.step(T + 200.0);
     d.tick(T + 260.0, 60.0, 60.0);
     d.tick(T + 600.0, 340.0, 340.0);
 
-    let hist_res = d.handle(
+    let hist_res = d.ok(
         Request::SessionHistory {
             limit: 10,
             offset: 0,
@@ -168,8 +152,7 @@ fn session_lifecycle_notes_search_pagination_and_delete_preservation() {
         },
         T + 600.0,
     );
-    assert!(hist_res.ok);
-    let page: SessionHistoryPage = serde_json::from_value(hist_res.data).unwrap();
+    let page: SessionHistoryPage = serde_json::from_value(hist_res).unwrap();
     assert_eq!(page.total, 2);
     assert!(!page.has_more);
     // Newest first: freeze session first, then manual block session.
@@ -182,12 +165,9 @@ fn session_lifecycle_notes_search_pagination_and_delete_preservation() {
 
     // Update note on manual session and verify search matches it.
     let manual_id = page.sessions[1].id.clone();
-    assert!(
-        d.handle(
-            Request::note(&manual_id, "  Shipped RFC draft  "),
-            T + 605.0
-        )
-        .ok
+    d.ok(
+        Request::note(&manual_id, "  Shipped RFC draft  "),
+        T + 605.0,
     );
     // Overly long note is rejected.
     assert!(
@@ -215,7 +195,7 @@ fn session_lifecycle_notes_search_pagination_and_delete_preservation() {
     assert_eq!(searched.sessions[0].note, "Shipped RFC draft");
 
     // Deleting the block preserves its historical stats and session records.
-    assert!(d.handle(Request::delete(&id), T + 610.0).ok);
+    d.ok(Request::delete(&id), T + 610.0);
     let after_del: SessionHistoryPage = serde_json::from_value(
         d.handle(
             Request::SessionHistory {
@@ -278,27 +258,27 @@ fn a_service_restart_does_not_split_a_session() {
             now,
         )
     };
-    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), allowance_minutes: 10), None);
-    assert!(d.handle(Request::start(&id, 60), T).ok);
-    d.tick(T + 1.0, 1.0, 1.0);
-    d.tick(T + 2.0, 1.0, 1.0);
+    let (mut d, id) = daemon(make!(BlockConfig, ..sites(), allowance_minutes: 10));
+    d.ok(Request::start(&id, 60), T);
+    d.step(T + 1.0);
+    d.step(T + 2.0);
     assert_eq!(events(&d), ["block_started"]);
     assert_eq!(d.sessions.len(), 1);
 
     // An update: the record goes on, and nothing is announced again.
     d.finalize_open_sessions(T + 10.0);
     let mut d = restart(&d, T + 12.0);
-    d.tick(T + 12.0, 1.0, 1.0);
+    d.step(T + 12.0);
     assert_eq!(d.sessions.len(), 1);
     assert_eq!(d.sessions[0].end_ts, None);
     assert!(events(&d).is_empty(), "{:?}", events(&d));
 
     // The same during a break.
-    assert!(d.handle(Request::take_break(&id, 10), T + 20.0).ok);
-    d.tick(T + 20.0, 1.0, 1.0);
+    d.ok(Request::take_break(&id, 10), T + 20.0);
+    d.step(T + 20.0);
     d.finalize_open_sessions(T + 30.0);
     let mut d = restart(&d, T + 31.0);
-    d.tick(T + 31.0, 1.0, 1.0);
+    d.step(T + 31.0);
     assert_eq!(d.sessions.len(), 1);
     assert_eq!(d.sessions[0].end_ts, None);
     assert!(events(&d).is_empty(), "{:?}", events(&d));
@@ -306,7 +286,7 @@ fn a_service_restart_does_not_split_a_session() {
     // The computer was off for longer: a new session, also during a break.
     d.finalize_open_sessions(T + 40.0);
     let mut d = restart(&d, T + 140.0);
-    d.tick(T + 140.0, 1.0, 1.0);
+    d.step(T + 140.0);
     assert_eq!(d.sessions.len(), 2);
     assert_eq!(d.sessions[0].end_ts, Some(T + 40.0));
     assert_eq!(d.sessions[1].end_ts, None);
@@ -382,9 +362,8 @@ fn session_history_enforces_1000_entry_cap_and_export_import_roundtrips() {
     );
 
     let mut d2 = Daemon::fresh();
-    let imp = d2.handle(Request::import(exported, ImportMode::Replace, true), T);
-    assert!(imp.ok, "{:?}", imp.error);
-    let report: ImportReport = serde_json::from_value(imp.data).unwrap();
+    let imp = d2.ok(Request::import(exported, ImportMode::Replace, true), T);
+    let report: ImportReport = serde_json::from_value(imp).unwrap();
     assert_eq!(report.sessions_merged, 1_000);
     assert_eq!(d2.sessions.len(), 1_000);
     assert_eq!(d2.p.stats[&key].blocks["b1"].blocked_websites, 3);
@@ -393,18 +372,13 @@ fn session_history_enforces_1000_entry_cap_and_export_import_roundtrips() {
 #[test]
 fn freeze_ticks_populate_day_blocks_without_double_counting_total_focus() {
     let mut d = Daemon::fresh();
-    let block_id = d
-        .handle(
-            Request::create(make!(BlockConfig, name: "Work", websites: ["reddit.com"])),
-            T,
-        )
-        .data
-        .as_str()
-        .unwrap()
-        .to_string();
+    let block_id = d.id(
+        Request::create(make!(BlockConfig, name: "Work", websites: ["reddit.com"])),
+        T,
+    );
 
     // 1. Freeze alone for 20s (4 ticks of 5s).
-    assert!(d.handle(Request::Freeze { minutes: 5 }, T).ok);
+    d.ok(Request::Freeze { minutes: 5 }, T);
     d.tick(T, 0.0, 0.0);
     for i in 1..=4 {
         d.tick(T + i as f64 * 5.0, 5.0, 5.0);
@@ -421,7 +395,7 @@ fn freeze_ticks_populate_day_blocks_without_double_counting_total_focus() {
     // 2. Start a regular block while still frozen for 15s (3 ticks of 5s).
     // Total day.focus_seconds must advance by 15s (not 30s), while both
     // block_id and FREEZE_SESSION_BLOCK_ID record 15s each.
-    assert!(d.handle(Request::start(&block_id, 5), T + 25.0).ok);
+    d.ok(Request::start(&block_id, 5), T + 25.0);
     d.tick(T + 25.0, 0.0, 0.0);
     for i in 1..=3 {
         d.tick(T + 25.0 + i as f64 * 5.0, 5.0, 5.0);
@@ -436,7 +410,7 @@ fn freeze_ticks_populate_day_blocks_without_double_counting_total_focus() {
     assert!((day.blocks[FREEZE_SESSION_BLOCK_ID].focus_seconds - 35.0).abs() < 0.01);
 
     // 3. query_stats filtered by Freeze returns non-zero Freeze totals.
-    let res = d.handle(
+    let res = d.ok(
         Request::Stats {
             days: 14,
             start_date: None,
@@ -445,8 +419,7 @@ fn freeze_ticks_populate_day_blocks_without_double_counting_total_focus() {
         },
         T + 40.0,
     );
-    assert!(res.ok);
-    let stats: Stats = serde_json::from_value(res.data).unwrap();
+    let stats: Stats = serde_json::from_value(res).unwrap();
     assert!((stats[&key].focus_seconds - 35.0).abs() < 0.01);
 }
 
@@ -568,7 +541,7 @@ fn startup_backfills_missing_freeze_block_stats_from_sessions() {
     assert!(!d.p.stats.contains_key(&too_old));
 
     // query_stats filtered by Freeze returns all three historical Freeze days.
-    let res = d.handle(
+    let res = d.ok(
         Request::Stats {
             days: 14,
             start_date: None,
@@ -577,8 +550,7 @@ fn startup_backfills_missing_freeze_block_stats_from_sessions() {
         },
         T,
     );
-    assert!(res.ok);
-    let stats: Stats = serde_json::from_value(res.data).unwrap();
+    let stats: Stats = serde_json::from_value(res).unwrap();
     assert!((stats[&day1].focus_seconds - 1_200.0).abs() < 0.01);
     assert!((stats[&day2].focus_seconds - 1_800.0).abs() < 0.01);
     assert!((stats[&day3].focus_seconds - 900.0).abs() < 0.01);

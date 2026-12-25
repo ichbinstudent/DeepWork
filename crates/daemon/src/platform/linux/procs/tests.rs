@@ -1541,7 +1541,7 @@ fn killer_enforce_terminates_flatpak_and_snap_spoofs_and_unverified_siblings() {
         allow_only: vec![( vec![ "flatpak:org.mozilla.firefox".into(), "snap:obsidian_obsidian".into(), ], "Focus".into(), )],
     );
     killer.enforce(&rules);
-    assert_eq!(*killed.lock().unwrap(), vec![5001, 5002, 6001]);
+    assert_eq!(*killed.lock().unwrap(), [5001, 5002, 6001]);
 
     let _ = fs::remove_dir_all(&base);
 }

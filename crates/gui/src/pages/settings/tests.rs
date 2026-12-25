@@ -692,7 +692,7 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
 
         assert_eq!(
             group_titles(&general),
-            vec![
+            [
                 "Notifications",
                 "Sound and ambience",
                 "Activity and focus tracking",
@@ -701,18 +701,15 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
         );
         assert_eq!(
             group_titles(&protection),
-            vec![
+            [
                 "Hardcore mode",
                 "Website blocking",
                 "Browser protection",
                 "Block page"
             ]
         );
-        assert_eq!(
-            group_titles(&backup_help),
-            vec!["Backup and transfer", "Help"]
-        );
-        assert_eq!(group_titles(&advanced), vec!["Automation hooks"]);
+        assert_eq!(group_titles(&backup_help), ["Backup and transfer", "Help"]);
+        assert_eq!(group_titles(&advanced), ["Automation hooks"]);
 
         // Top-level Settings descriptions and row labels/subtitles must not expose developer jargon.
         let forbidden = [

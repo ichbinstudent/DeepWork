@@ -243,8 +243,8 @@ fn restart_on_same_boot_reconciles_clock_and_timezone_changes() {
         .data,
     )
     .unwrap();
-    assert!(d1.handle(Request::start(&id, 60), t0).ok);
-    assert!(d1.handle(Request::take_break(&id, 10), t0).ok);
+    d1.ok(Request::start(&id, 60), t0);
+    d1.ok(Request::take_break(&id, 10), t0);
     assert_eq!(d1.p.blocks[0].allowance_left(t0), 0.0);
 
     // Advance past the 60s Strict undo grace window before saving so the block is armed and locked.
@@ -326,21 +326,18 @@ fn restart_on_different_boot_backward_clock_jump_preserves_scheduled_block_and_f
         .data,
     )
     .unwrap();
-    assert!(
-        d1.handle(
-            Request::set_settings(make!(
-                Settings, freeze_schedule: window, freeze_schedule_enabled: true
-            )),
-            base
-        )
-        .ok
+    d1.ok(
+        Request::set_settings(make!(
+            Settings, freeze_schedule: window, freeze_schedule_enabled: true
+        )),
+        base,
     );
 
     // Advance past undo grace so the block is armed and both schedules are active before saving.
     let t_save = base + STRICT_UNDO_GRACE + 5.0;
     let mono_save = mono0 + STRICT_UNDO_GRACE + 5.0;
     d1.sync_clock_and_zone(t_save, mono_save, utc.clone());
-    let plan_before = d1.tick(t_save, 1.0, 1.0);
+    let plan_before = d1.step(t_save);
     assert!(plan_before.domains.contains("reddit.com"));
     assert!(plan_before.frozen);
     let expected_rem = (base + 60.0 * 60.0) - t_save;
@@ -355,7 +352,7 @@ fn restart_on_different_boot_backward_clock_jump_preserves_scheduled_block_and_f
     let mut d2 = Daemon::booted("boot-99", loaded);
     d2.sync_clock_and_zone(t_restart, 10.0, utc);
 
-    let plan_after = d2.tick(t_restart, 1.0, 1.0);
+    let plan_after = d2.step(t_restart);
     assert!(
         plan_after.domains.contains("reddit.com"),
         "scheduled block must remain enforcing after cross-restart backward jump"
@@ -384,7 +381,7 @@ fn restart_on_different_boot_backward_clock_jump_preserves_scheduled_block_and_f
     let plan_expired = d2.tick(t_expired, expected_rem + 60.0, expected_rem + 60.0);
     assert!(plan_expired.domains.is_empty());
     assert!(!plan_expired.frozen);
-    assert!(d2.handle(Request::stop(id), t_expired).ok);
+    d2.ok(Request::stop(id), t_expired);
 
     pin_zone(system_zone());
 }
@@ -509,9 +506,8 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
     let created = daemon
         .write()
         .unwrap()
-        .handle(Request::create(cfg.clone()), now);
-    assert!(created.ok, "{:?}", created.error);
-    let id = created.data.as_str().unwrap().to_string();
+        .ok(Request::create(cfg.clone()), now);
+    let id = created.as_str().unwrap().to_string();
     saver.save_sync(&daemon).unwrap();
     assert!(cfg_file.exists(), "CreateBlock must write config.json");
     assert!(
@@ -522,13 +518,10 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
     // UpdateBlock updates config.json only.
     let mut updated_cfg = cfg;
     updated_cfg.websites.push("news.ycombinator.com".into());
-    assert!(
-        daemon
-            .write()
-            .unwrap()
-            .handle(Request::update(&id, updated_cfg), now)
-            .ok
-    );
+    daemon
+        .write()
+        .unwrap()
+        .ok(Request::update(&id, updated_cfg), now);
     saver.save_sync(&daemon).unwrap();
     assert!(!rt_file.exists());
     let cfg_seq_after_update = daemon.read().unwrap().config_save_seq;
@@ -541,13 +534,7 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
 
     // StartBlock, TakeBreak, StopBlock (after exit cooldown), Freeze, and update_stats
     // must update ONLY runtime.json and never rewrite config.json.
-    assert!(
-        daemon
-            .write()
-            .unwrap()
-            .handle(Request::start(&id, 30), now)
-            .ok
-    );
+    daemon.write().unwrap().ok(Request::start(&id, 30), now);
     saver.save_sync(&daemon).unwrap();
     assert!(rt_file.exists());
 
@@ -557,13 +544,10 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
         .unwrap()
         .handle(Request::take_break(&id, 2), now + 1.0);
     saver.save_sync(&daemon).unwrap();
-    assert!(
-        daemon
-            .write()
-            .unwrap()
-            .handle(Request::take_break(&id, 2), now + 32.0)
-            .ok
-    );
+    daemon
+        .write()
+        .unwrap()
+        .ok(Request::take_break(&id, 2), now + 32.0);
     saver.save_sync(&daemon).unwrap();
 
     // StopBlock (two calls because LockKind::None has a 30s per-action exit cooldown).
@@ -572,26 +556,17 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
         .unwrap()
         .handle(Request::stop(&id), now + 33.0);
     saver.save_sync(&daemon).unwrap();
-    assert!(
-        daemon
-            .write()
-            .unwrap()
-            .handle(Request::stop(&id), now + 64.0)
-            .ok
-    );
+    daemon.write().unwrap().ok(Request::stop(&id), now + 64.0);
     saver.save_sync(&daemon).unwrap();
 
-    assert!(
-        daemon
-            .write()
-            .unwrap()
-            .handle(Request::Freeze { minutes: 5 }, now + 65.0)
-            .ok
-    );
+    daemon
+        .write()
+        .unwrap()
+        .ok(Request::Freeze { minutes: 5 }, now + 65.0);
     saver.save_sync(&daemon).unwrap();
 
     // Advance stats via tick (enforcing or frozen) and flush after 30s.
-    daemon.write().unwrap().tick(now + 66.0, 1.0, 1.0);
+    daemon.write().unwrap().step(now + 66.0);
     assert!(daemon.read().unwrap().stats_dirty);
     assert!(!daemon.read().unwrap().config_dirty);
     let mut old_last = Instant::now() - Duration::from_secs(31);
@@ -642,13 +617,7 @@ fn split_files_recover_from_corrupt_or_missing_primary_and_refuse_newer_format()
         now,
     );
     let id = created.data.as_str().unwrap().to_string();
-    assert!(
-        daemon
-            .write()
-            .unwrap()
-            .handle(Request::start(id, 20), now)
-            .ok
-    );
+    daemon.write().unwrap().ok(Request::start(id, 20), now);
     saver.save_sync(&daemon).unwrap();
     let good_cfg = fs::read(&cfg_file).unwrap();
     let good_rt = fs::read(&rt_file).unwrap();
@@ -805,13 +774,10 @@ fn partial_migration_from_legacy_state_preserves_both_halves() {
     // Perform a runtime-only mutation (Freeze) and commit: only runtime.json is written.
     let daemon = Arc::new(RwLock::new(Daemon::booted("boot-1", loaded)));
     let saver = Saver::new(path.clone(), daemon.clone());
-    assert!(
-        daemon
-            .write()
-            .unwrap()
-            .handle(Request::Freeze { minutes: 5 }, 1_800_000_000.0)
-            .ok
-    );
+    daemon
+        .write()
+        .unwrap()
+        .ok(Request::Freeze { minutes: 5 }, 1_800_000_000.0);
     saver.save_sync(&daemon).unwrap();
     assert!(!config_path(&path).exists());
     assert!(runtime_path(&path).exists());
@@ -857,7 +823,7 @@ fn large_blocklist_50k_domains_runtime_and_stats_saves_stay_compact_and_share_ar
     )));
 
     // Populate lock_order with all 50,000 locked domains.
-    daemon.write().unwrap().tick(now + 1.0, 1.0, 1.0);
+    daemon.write().unwrap().step(now + 1.0);
     {
         let d = daemon.read().unwrap();
         assert_eq!(d.p.lock_order.len(), 50_000);
@@ -881,7 +847,7 @@ fn large_blocklist_50k_domains_runtime_and_stats_saves_stay_compact_and_share_ar
 
     // 30-second stats_dirty flush must write < 64 KiB total across runtime.json + .bak
     // and must not touch config.json.
-    daemon.write().unwrap().tick(now + 2.0, 1.0, 1.0);
+    daemon.write().unwrap().step(now + 2.0);
     let mut old_last = Instant::now() - Duration::from_secs(31);
     save_if_needed(&path, &daemon, &mut old_last).unwrap();
     let rt_total_bytes =
@@ -894,29 +860,20 @@ fn large_blocklist_50k_domains_runtime_and_stats_saves_stay_compact_and_share_ar
 
     // Runtime save_sync mutations (StartBlock, TakeBreak, Freeze) must write < 64 KiB
     // and must not trigger config.json writes.
-    assert!(
-        daemon
-            .write()
-            .unwrap()
-            .handle(Request::start(&first_id, 90), now + 3.0)
-            .ok
-    );
+    daemon
+        .write()
+        .unwrap()
+        .ok(Request::start(&first_id, 90), now + 3.0);
     saver.save_sync(&daemon).unwrap();
-    assert!(
-        daemon
-            .write()
-            .unwrap()
-            .handle(Request::take_break(first_id, 2), now + 4.0)
-            .ok
-    );
+    daemon
+        .write()
+        .unwrap()
+        .ok(Request::take_break(first_id, 2), now + 4.0);
     saver.save_sync(&daemon).unwrap();
-    assert!(
-        daemon
-            .write()
-            .unwrap()
-            .handle(Request::Freeze { minutes: 5 }, now + 5.0)
-            .ok
-    );
+    daemon
+        .write()
+        .unwrap()
+        .ok(Request::Freeze { minutes: 5 }, now + 5.0);
     saver.save_sync(&daemon).unwrap();
 
     let rt_total_bytes =

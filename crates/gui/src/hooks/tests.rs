@@ -44,17 +44,17 @@ fn matching_commands_collects_global_then_per_block() {
     let ev_start = sample_event("block_started", Some("b-work"), Some("Deep Work"));
     assert_eq!(
         matching_commands(&ev_start, &hooks),
-        vec!["echo global-start", "echo block-start"]
+        ["echo global-start", "echo block-start"]
     );
 
     let ev_other_block = sample_event("block_started", Some("b-other"), Some("Other"));
     assert_eq!(
         matching_commands(&ev_other_block, &hooks),
-        vec!["echo global-start"]
+        ["echo global-start"]
     );
 
     let ev_end = sample_event("block_ended", Some("b-work"), Some("Deep Work"));
-    assert_eq!(matching_commands(&ev_end, &hooks), vec!["echo block-end"]);
+    assert_eq!(matching_commands(&ev_end, &hooks), ["echo block-end"]);
 
     let ev_unrelated = sample_event("app_blocked", Some("b-work"), Some("Deep Work"));
     assert!(matching_commands(&ev_unrelated, &hooks).is_empty());

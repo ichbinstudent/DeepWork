@@ -8,7 +8,7 @@ fn export_redacts_password_hash_and_runtime_and_serves_under_read_lock() {
         make!(BlockConfig, name: "Secret", websites: ["reddit.com"], lock: LockKind::Password),
         Some(&password),
     );
-    assert!(d.handle(Request::start(&id, 30), T).ok);
+    d.ok(Request::start(&id, 30), T);
     d.p.stats.insert(
         "2026-01-01".into(),
         make!(
@@ -60,20 +60,16 @@ fn export_redacts_password_hash_and_runtime_and_serves_under_read_lock() {
 #[test]
 fn import_into_empty_daemon_restores_blocks_settings_and_stats() {
     let mut src = Daemon::fresh();
-    let r = src.handle(
+    src.ok(
         Request::create(make!(
             BlockConfig, name: "Work", websites: ["youtube.com"], lists: ["social"],
             schedule: [[540, 1020]], schedule_enabled: true, lock: LockKind::Random,
         )),
         T,
     );
-    assert!(r.ok);
-    assert!(
-        src.handle(
-            Request::set_settings(make!(Settings, block_doh: true, https_filter: true)),
-            T
-        )
-        .ok
+    src.ok(
+        Request::set_settings(make!(Settings, block_doh: true, https_filter: true)),
+        T,
     );
     src.p.stats.insert(
         "2026-02-10".into(),
@@ -97,9 +93,8 @@ fn import_into_empty_daemon_restores_blocks_settings_and_stats() {
 
     let mut dst = Daemon::booted("boot-2", Default::default());
     let v_before = dst.config_version;
-    let resp = dst.handle(Request::import(bundle, ImportMode::Replace, true), T + 2.0);
-    assert!(resp.ok, "{:?}", resp.error);
-    let report: ImportReport = serde_json::from_value(resp.data).unwrap();
+    let resp = dst.ok(Request::import(bundle, ImportMode::Replace, true), T + 2.0);
+    let report: ImportReport = serde_json::from_value(resp).unwrap();
     assert_eq!(report.blocks_added, 1);
     assert_eq!(report.blocks_updated, 0);
     assert_eq!(report.blocks_skipped, 0);
@@ -112,8 +107,8 @@ fn import_into_empty_daemon_restores_blocks_settings_and_stats() {
     assert!(dst.runtime_dirty);
     assert_eq!(dst.p.blocks.len(), 1);
     assert_eq!(dst.p.blocks[0].config.name, "Work");
-    assert_eq!(dst.p.blocks[0].config.websites, vec!["youtube.com"]);
-    assert_eq!(dst.p.blocks[0].config.lists, vec!["social"]);
+    assert_eq!(dst.p.blocks[0].config.websites, ["youtube.com"]);
+    assert_eq!(dst.p.blocks[0].config.lists, ["social"]);
     assert_eq!(dst.p.blocks[0].config.schedule, vec![[540, 1020]]);
     assert!(dst.p.settings.https_filter);
     assert_eq!(dst.p.stats.get("2026-02-10").unwrap().focus_seconds, 3600.0);
@@ -121,17 +116,13 @@ fn import_into_empty_daemon_restores_blocks_settings_and_stats() {
 
 #[test]
 fn import_merge_and_stats_keep_higher_daily_totals() {
-    let (mut d, existing_id) = daemon_with(
-        make!(BlockConfig, name: "Social", websites: ["reddit.com"]),
-        None,
-    );
-    let r2 = d.handle(
+    let (mut d, existing_id) = daemon(make!(BlockConfig, name: "Social", websites: ["reddit.com"]));
+    d.ok(
         Request::create(make!(
             BlockConfig, name: "Untouched", websites: ["news.ycombinator.com"],
         )),
         T,
     );
-    assert!(r2.ok);
     d.p.stats.insert(
         "2026-03-01".into(),
         DayStats {
@@ -192,9 +183,8 @@ fn import_merge_and_stats_keep_higher_daily_totals() {
         sessions: None,
     };
 
-    let resp = d.handle(Request::import(bundle, ImportMode::Merge, true), T + 1.0);
-    assert!(resp.ok, "{:?}", resp.error);
-    let report: ImportReport = serde_json::from_value(resp.data).unwrap();
+    let resp = d.ok(Request::import(bundle, ImportMode::Merge, true), T + 1.0);
+    let report: ImportReport = serde_json::from_value(resp).unwrap();
     assert_eq!(report.blocks_added, 1);
     assert_eq!(report.blocks_updated, 1);
     assert_eq!(report.blocks_skipped, 1);
@@ -202,7 +192,7 @@ fn import_merge_and_stats_keep_higher_daily_totals() {
 
     assert_eq!(d.p.blocks.len(), 3);
     let social = d.p.blocks.iter().find(|b| b.id == existing_id).unwrap();
-    assert_eq!(social.config.websites, vec!["reddit.com", "x.com"]);
+    assert_eq!(social.config.websites, ["reddit.com", "x.com"]);
     let day1 = d.p.stats.get("2026-03-01").unwrap();
     assert_eq!(day1.focus_seconds, 2400.0);
     assert_eq!(day1.blocked_apps, 5);
@@ -216,21 +206,15 @@ fn import_merge_and_stats_keep_higher_daily_totals() {
 
 #[test]
 fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
-    let (mut d, id) = daemon_with(
-        make!(
-            BlockConfig, name: "Locked", websites: ["reddit.com", "x.com"],
-            lock: LockKind::Strict,
-        ),
-        None,
+    let (mut d, id) = daemon(make!(
+        BlockConfig, name: "Locked", websites: ["reddit.com", "x.com"],
+        lock: LockKind::Strict,
+    ));
+    d.ok(
+        Request::set_settings(make!(Settings, block_doh: true, https_filter: true)),
+        T,
     );
-    assert!(
-        d.handle(
-            Request::set_settings(make!(Settings, block_doh: true, https_filter: true)),
-            T
-        )
-        .ok
-    );
-    assert!(d.handle(Request::start(&id, 30), T).ok);
+    d.ok(Request::start(&id, 30), T);
 
     let snapshot_blocks = d.p.blocks.clone();
     let snapshot_settings = d.p.settings.clone();
@@ -248,12 +232,11 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
         stats: None,
         sessions: None,
     };
-    let r = d.handle(
+    d.refuse(
         Request::import(replace_bundle.clone(), ImportMode::Replace, false),
         after_grace,
+        ErrorCode::Locked,
     );
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Locked));
     assert_eq!(d.p.blocks, snapshot_blocks);
     assert_eq!(d.config_version, ver_before);
 
@@ -268,12 +251,11 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
         stats: None,
         sessions: None,
     };
-    let r = d.handle(
+    d.refuse(
         Request::import(weak_settings_bundle, ImportMode::Merge, false),
         after_grace,
+        ErrorCode::Locked,
     );
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Locked));
     assert_eq!(d.p.settings, snapshot_settings);
     assert_eq!(d.config_version, ver_before);
 
@@ -297,12 +279,11 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
         stats: None,
         sessions: None,
     };
-    let r = d.handle(
+    d.refuse(
         Request::import(weak_block_bundle, ImportMode::Merge, false),
         after_grace,
+        ErrorCode::Locked,
     );
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Locked));
     assert_eq!(d.p.blocks, snapshot_blocks);
 
     // 4. Non-weakening Merge update to locked block (adding a site) succeeds.
@@ -323,22 +304,20 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
         stats: None,
         sessions: None,
     };
-    let r = d.handle(
+    d.ok(
         Request::import(stronger_bundle, ImportMode::Merge, false),
         after_grace,
     );
-    assert!(r.ok, "{:?}", r.error);
     assert_eq!(d.p.blocks[0].config.websites.len(), 3);
 
     // 5. Replace mode during an active freeze -> ErrorCode::Locked.
     let mut frozen_d = Daemon::fresh();
-    assert!(frozen_d.handle(Request::Freeze { minutes: 10 }, T).ok);
-    let r = frozen_d.handle(
+    frozen_d.ok(Request::Freeze { minutes: 10 }, T);
+    frozen_d.refuse(
         Request::import(replace_bundle, ImportMode::Replace, false),
         T + 1.0,
+        ErrorCode::Locked,
     );
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Locked));
 }
 
 #[test]
@@ -361,9 +340,8 @@ fn import_downgrades_password_lock_and_warns() {
         stats: None,
         sessions: None,
     };
-    let r = d.handle(Request::import(bundle, ImportMode::Merge, false), T);
-    assert!(r.ok, "{:?}", r.error);
-    let report: ImportReport = serde_json::from_value(r.data).unwrap();
+    let r = d.ok(Request::import(bundle, ImportMode::Merge, false), T);
+    let report: ImportReport = serde_json::from_value(r).unwrap();
     assert_eq!(report.blocks_added, 1);
     assert_eq!(report.warnings.len(), 1);
     assert!(report.warnings[0].contains("password"));
@@ -374,7 +352,7 @@ fn import_downgrades_password_lock_and_warns() {
 
 #[test]
 fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
-    let (mut d, _id) = daemon_with(sites(), None);
+    let (mut d, _id) = daemon(sites());
     let orig_blocks = d.p.blocks.clone();
     let orig_settings = d.p.settings.clone();
     let orig_ver = d.config_version;
@@ -390,9 +368,11 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
         stats: None,
         sessions: None,
     };
-    let r = d.handle(Request::import(future, ImportMode::Merge, false), T);
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::InvalidInput));
+    d.refuse(
+        Request::import(future, ImportMode::Merge, false),
+        T,
+        ErrorCode::InvalidInput,
+    );
     assert_eq!(d.p.blocks, orig_blocks);
     assert_eq!(d.config_version, orig_ver);
 
@@ -420,8 +400,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
         stats: None,
         sessions: None,
     };
-    let r = d.handle(Request::import(partial, ImportMode::Merge, false), T);
-    assert!(!r.ok);
+    d.refuse(Request::import(partial, ImportMode::Merge, false), T, ());
     assert_eq!(d.p.blocks, orig_blocks);
     assert_eq!(d.p.settings, orig_settings);
     assert_eq!(d.config_version, orig_ver);
@@ -443,8 +422,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
         stats: None,
         sessions: None,
     };
-    let r = d.handle(Request::import(too_many, ImportMode::Merge, false), T);
-    assert!(!r.ok);
+    d.refuse(Request::import(too_many, ImportMode::Merge, false), T, ());
     assert_eq!(d.p.blocks, orig_blocks);
 
     // Exceeding MAX_TOTAL_WEBSITES across 3 blocks of 20_000 sites each (60_000 > 50_000)
@@ -467,11 +445,11 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
         stats: None,
         sessions: None,
     };
-    let r = d.handle(
+    d.refuse(
         Request::import(too_many_sites, ImportMode::Replace, false),
         T,
+        (),
     );
-    assert!(!r.ok);
     assert_eq!(d.p.blocks, orig_blocks);
 
     // Full-week hardcore schedule rejected atomically
@@ -502,11 +480,11 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
         stats: None,
         sessions: None,
     };
-    let r = d.handle(
+    d.refuse(
         Request::import(full_week_hardcore, ImportMode::Merge, false),
         T,
+        (),
     );
-    assert!(!r.ok);
     assert_eq!(d.p.blocks, orig_blocks);
 
     // Unsupported OS capability rejected atomically
@@ -529,20 +507,19 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
         stats: None,
         sessions: None,
     };
-    let r = limited.handle(Request::import(unsupported, ImportMode::Merge, false), T);
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Unsupported));
+    limited.refuse(
+        Request::import(unsupported, ImportMode::Merge, false),
+        T,
+        ErrorCode::Unsupported,
+    );
     assert!(limited.p.blocks.is_empty());
 }
 
 #[test]
 fn import_merge_refuses_block_edits_during_manual_freeze_but_allows_add_skip_and_tighter_settings()
 {
-    let (mut d, id) = daemon_with(
-        make!(BlockConfig, name: "Social", websites: ["reddit.com"]),
-        None,
-    );
-    assert!(d.handle(Request::Freeze { minutes: 10 }, T).ok);
+    let (mut d, id) = daemon(make!(BlockConfig, name: "Social", websites: ["reddit.com"]));
+    d.ok(Request::Freeze { minutes: 10 }, T);
     let frozen_now = T + 1.0;
     let snapshot_blocks = d.p.blocks.clone();
     let ver_before = d.config_version;
@@ -562,12 +539,11 @@ fn import_merge_refuses_block_edits_during_manual_freeze_but_allows_add_skip_and
         stats: None,
         sessions: None,
     };
-    let r = d.handle(
+    d.refuse(
         Request::import(edit_bundle, ImportMode::Merge, false),
         frozen_now,
+        ErrorCode::Locked,
     );
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Locked));
     assert_eq!(d.p.blocks, snapshot_blocks);
     assert_eq!(d.config_version, ver_before);
 
@@ -593,12 +569,11 @@ fn import_merge_refuses_block_edits_during_manual_freeze_but_allows_add_skip_and
         stats: None,
         sessions: None,
     };
-    let r = d.handle(
+    let r = d.ok(
         Request::import(add_skip_bundle, ImportMode::Merge, false),
         frozen_now,
     );
-    assert!(r.ok, "{:?}", r.error);
-    let report: ImportReport = serde_json::from_value(r.data).unwrap();
+    let report: ImportReport = serde_json::from_value(r).unwrap();
     assert_eq!(report.blocks_added, 1);
     assert_eq!(report.blocks_skipped, 1);
     assert_eq!(report.blocks_updated, 0);
@@ -608,13 +583,10 @@ fn import_merge_refuses_block_edits_during_manual_freeze_but_allows_add_skip_and
 
 #[test]
 fn import_replace_refuses_active_unlocked_block() {
-    let (mut d, id) = daemon_with(
-        make!(
-            BlockConfig, name: "UnlockedActive", websites: ["reddit.com"], lock: LockKind::None,
-        ),
-        None,
-    );
-    assert!(d.handle(Request::start(id, 30), T).ok);
+    let (mut d, id) = daemon(make!(
+        BlockConfig, name: "UnlockedActive", websites: ["reddit.com"], lock: LockKind::None,
+    ));
+    d.ok(Request::start(id, 30), T);
     let snapshot_blocks = d.p.blocks.clone();
     let ver_before = d.config_version;
 
@@ -628,25 +600,21 @@ fn import_replace_refuses_active_unlocked_block() {
         stats: None,
         sessions: None,
     };
-    let r = d.handle(
+    d.refuse(
         Request::import(replace_bundle, ImportMode::Replace, false),
         T + 1.0,
+        ErrorCode::Locked,
     );
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Locked));
     assert_eq!(d.p.blocks, snapshot_blocks);
     assert_eq!(d.config_version, ver_before);
 }
 
 #[test]
 fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
-    let (mut d, id) = daemon_with(
-        make!(
-            BlockConfig, name: "Social", websites: ["reddit.com", "x.com"], lock: LockKind::None,
-        ),
-        None,
-    );
-    assert!(d.handle(Request::start(&id, 30), T).ok);
+    let (mut d, id) = daemon(make!(
+        BlockConfig, name: "Social", websites: ["reddit.com", "x.com"], lock: LockKind::None,
+    ));
+    d.ok(Request::start(&id, 30), T);
 
     // Non-weakening merge update (adding a site) succeeds immediately without cooldown.
     let strengthen_bundle = ExportBundle {
@@ -666,11 +634,10 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
         stats: None,
         sessions: None,
     };
-    let r = d.handle(
+    d.ok(
         Request::import(strengthen_bundle, ImportMode::Merge, false),
         T + 1.0,
     );
-    assert!(r.ok, "{:?}", r.error);
     assert_eq!(d.p.blocks[0].config.websites.len(), 3);
 
     // Invalid bundle (bad stats) that also weakens the active unlocked block must not start cooldown.
@@ -694,12 +661,11 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
         )])),
         sessions: None,
     };
-    let r = d.handle(
+    d.refuse(
         Request::import(invalid_weak_bundle, ImportMode::Merge, true),
         T + 2.0,
+        ErrorCode::InvalidInput,
     );
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::InvalidInput));
     assert!(d.p.blocks[0].rt.exit_cooldowns.is_empty());
     assert!(!d.runtime_dirty);
 
@@ -722,12 +688,11 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
         sessions: None,
     };
     let t_arm = T + 5.0;
-    let r = d.handle(
+    d.refuse(
         Request::import(weak_bundle.clone(), ImportMode::Merge, false),
         t_arm,
+        ErrorCode::Cooldown,
     );
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
     assert_eq!(
         d.p.blocks[0]
             .rt
@@ -739,22 +704,20 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
     assert_eq!(d.p.blocks[0].config.websites.len(), 3);
 
     // Retrying before 30 seconds stays refused with Cooldown.
-    let r = d.handle(
+    d.refuse(
         Request::import(weak_bundle.clone(), ImportMode::Merge, false),
         t_arm + 10.0,
+        ErrorCode::Cooldown,
     );
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
     assert_eq!(d.p.blocks[0].config.websites.len(), 3);
 
     // Retrying at 30 seconds succeeds and consumes the cooldown window.
     let t_ready = t_arm + EXIT_COOLDOWN_SECONDS;
-    let r = d.handle(
+    d.ok(
         Request::import(weak_bundle, ImportMode::Merge, false),
         t_ready,
     );
-    assert!(r.ok, "{:?}", r.error);
-    assert_eq!(d.p.blocks[0].config.websites, vec!["reddit.com", "x.com"]);
+    assert_eq!(d.p.blocks[0].config.websites, ["reddit.com", "x.com"]);
     assert!(
         !d.p.blocks[0]
             .rt
@@ -779,36 +742,33 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
         stats: None,
         sessions: None,
     };
-    let r = d.handle(
+    d.refuse(
         Request::import(weaker_bundle, ImportMode::Merge, false),
         t_ready + 1.0,
+        ErrorCode::Cooldown,
     );
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
-    assert_eq!(d.p.blocks[0].config.websites, vec!["reddit.com", "x.com"]);
+    assert_eq!(d.p.blocks[0].config.websites, ["reddit.com", "x.com"]);
 }
 
 #[test]
 fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
-    let (mut d, id1) = daemon_with(
+    let (mut d, id1) = daemon(
         make!(BlockConfig, name: "First", websites: ["a.com", "b.com"], lock: LockKind::None),
-        None,
     );
-    let r2 = d.handle(
+    let r2 = d.ok(
         Request::create(make!(
             BlockConfig, name: "Second", websites: ["c.com", "d.com"], lock: LockKind::None,
         )),
         T,
     );
-    assert!(r2.ok);
-    let id2 = r2.data.as_str().unwrap().to_string();
+    let id2 = r2.as_str().unwrap().to_string();
 
-    assert!(d.handle(Request::start(&id1, 30), T).ok);
-    assert!(d.handle(Request::start(&id2, 30), T).ok);
+    d.ok(Request::start(&id1, 30), T);
+    d.ok(Request::start(&id2, 30), T);
 
     // Arm only First's Update cooldown at t1.
     let t1 = T + 5.0;
-    let r = d.handle(
+    d.refuse(
         Request::import(
             ExportBundle {
                 format_version: EXPORT_FORMAT_VERSION,
@@ -830,8 +790,8 @@ fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
             false,
         ),
         t1,
+        ErrorCode::Cooldown,
     );
-    assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
 
     // At t2 = t1 + 30s, First is ready while Second has no cooldown yet.
     // A combined weakening merge must fail for Second WITHOUT consuming First's ready window.
@@ -861,12 +821,11 @@ fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
         stats: None,
         sessions: None,
     };
-    let r = d.handle(
+    d.refuse(
         Request::import(combined_bundle.clone(), ImportMode::Merge, false),
         t2,
+        ErrorCode::Cooldown,
     );
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
     let b1 = d.p.blocks.iter().find(|b| b.id == id1).unwrap();
     let b2 = d.p.blocks.iter().find(|b| b.id == id2).unwrap();
     assert_eq!(
@@ -888,15 +847,14 @@ fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
     // At t3 = t2 + 30s (still inside First's 60s grace window, and Second is now ready),
     // retrying the combined merge succeeds and consumes both windows.
     let t3 = t2 + EXIT_COOLDOWN_SECONDS;
-    let r = d.handle(
+    d.ok(
         Request::import(combined_bundle, ImportMode::Merge, false),
         t3,
     );
-    assert!(r.ok, "{:?}", r.error);
     let b1 = d.p.blocks.iter().find(|b| b.id == id1).unwrap();
     let b2 = d.p.blocks.iter().find(|b| b.id == id2).unwrap();
-    assert_eq!(b1.config.websites, vec!["a.com"]);
-    assert_eq!(b2.config.websites, vec!["c.com"]);
+    assert_eq!(b1.config.websites, ["a.com"]);
+    assert_eq!(b2.config.websites, ["c.com"]);
     assert!(b1.rt.exit_cooldowns.is_empty());
     assert!(b2.rt.exit_cooldowns.is_empty());
 }
@@ -904,20 +862,16 @@ fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
 #[test]
 fn import_clears_stale_lock_and_challenge_runtime_state() {
     // 1. Merge increasing random_length invalidates stale challenge while preserving backoff.
-    let (mut d, rand_id) = daemon_with(
-        make!(
-            BlockConfig, name: "RandomBlock", websites: ["reddit.com"], lock: LockKind::Random,
-            random_length: 20,
-        ),
-        None,
-    );
-    assert!(d.handle(Request::start(&rand_id, 30), T).ok);
+    let (mut d, rand_id) = daemon(make!(
+        BlockConfig, name: "RandomBlock", websites: ["reddit.com"], lock: LockKind::Random,
+        random_length: 20,
+    ));
+    d.ok(Request::start(&rand_id, 30), T);
     let after_grace = T + STRICT_UNDO_GRACE + 1.0;
-    let ch = d.handle(
+    d.ok(
         Request::challenge(&rand_id, UnlockScope::Session),
         after_grace,
     );
-    assert!(ch.ok, "{:?}", ch.error);
     d.random_backoff
         .insert(rand_id.clone(), (2, after_grace + 10.0));
     assert!(d.challenges.contains_key(&rand_id));
@@ -940,11 +894,10 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
         stats: None,
         sessions: None,
     };
-    let r = d.handle(
+    d.ok(
         Request::import(longer_random_bundle, ImportMode::Merge, false),
         after_grace + 1.0,
     );
-    assert!(r.ok, "{:?}", r.error);
     assert!(
         !d.challenges.contains_key(&rand_id),
         "stale shorter challenge must be removed when random_length changes"
@@ -953,44 +906,30 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
     assert!(d.challenge_requests.contains_key(&rand_id));
 
     // 2. Merge changing lock away from Random, Cooldown, and None clears all stale lock state.
-    let (mut d2, rand_id2) = daemon_with(
-        make!(
-            BlockConfig, name: "Rand", websites: ["reddit.com"], lock: LockKind::Random,
-            random_length: 20,
-        ),
-        None,
+    let (mut d2, rand_id2) = daemon(make!(
+        BlockConfig, name: "Rand", websites: ["reddit.com"], lock: LockKind::Random,
+        random_length: 20,
+    ));
+    let cool_id = d2.id(
+        Request::create(make!(
+            BlockConfig, name: "Cool", websites: ["x.com"], lock: LockKind::Cooldown,
+            cooldown_minutes: 5,
+        )),
+        T,
     );
-    let cool_id = d2
-        .handle(
-            Request::create(make!(
-                BlockConfig, name: "Cool", websites: ["x.com"], lock: LockKind::Cooldown,
-                cooldown_minutes: 5,
-            )),
-            T,
-        )
-        .data
-        .as_str()
-        .unwrap()
-        .to_string();
-    let none_id = d2
-        .handle(
-            Request::create(make!(
-                BlockConfig, name: "NoneBlock", websites: ["youtube.com"], lock: LockKind::None,
-            )),
-            T,
-        )
-        .data
-        .as_str()
-        .unwrap()
-        .to_string();
+    let none_id = d2.id(
+        Request::create(make!(
+            BlockConfig, name: "NoneBlock", websites: ["youtube.com"], lock: LockKind::None,
+        )),
+        T,
+    );
 
     // Start Rand briefly to issue a real RandomChallenge, then let the session end.
-    assert!(d2.handle(Request::start(&rand_id2, 10), T).ok);
-    let ch2 = d2.handle(
+    d2.ok(Request::start(&rand_id2, 10), T);
+    d2.ok(
         Request::challenge(&rand_id2, UnlockScope::Session),
         after_grace,
     );
-    assert!(ch2.ok, "{:?}", ch2.error);
     d2.random_backoff
         .insert(rand_id2.clone(), (1, after_grace + 30.0));
     d2.p.blocks
@@ -1046,11 +985,10 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
         stats: None,
         sessions: None,
     };
-    let r = d2.handle(
+    d2.ok(
         Request::import(switch_locks_bundle, ImportMode::Merge, false),
         after_session,
     );
-    assert!(r.ok, "{:?}", r.error);
     assert!(!d2.challenges.contains_key(&rand_id2));
     assert!(!d2.random_backoff.contains_key(&rand_id2));
     assert!(!d2.challenge_requests.contains_key(&rand_id2));
@@ -1075,19 +1013,15 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
     );
 
     // 3. ImportMode::Replace clears all four runtime maps.
-    let (mut d3, replace_rand_id) = daemon_with(
-        make!(
-            BlockConfig, name: "ReplaceRand", websites: ["reddit.com"], lock: LockKind::Random,
-            random_length: 20,
-        ),
-        None,
-    );
-    assert!(d3.handle(Request::start(&replace_rand_id, 10), T).ok);
-    let ch3 = d3.handle(
+    let (mut d3, replace_rand_id) = daemon(make!(
+        BlockConfig, name: "ReplaceRand", websites: ["reddit.com"], lock: LockKind::Random,
+        random_length: 20,
+    ));
+    d3.ok(Request::start(&replace_rand_id, 10), T);
+    d3.ok(
         Request::challenge(&replace_rand_id, UnlockScope::Session),
         after_grace,
     );
-    assert!(ch3.ok, "{:?}", ch3.error);
     d3.random_backoff
         .insert(replace_rand_id.clone(), (1, after_grace + 30.0));
     d3.announced_cooldowns.insert("stale".into(), T as i64);
@@ -1096,7 +1030,7 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
     assert!(!d3.challenge_requests.is_empty());
     assert!(!d3.announced_cooldowns.is_empty());
 
-    let r = d3.handle(
+    d3.ok(
         Request::import(
             make!(ExportBundle, format_version: EXPORT_FORMAT_VERSION),
             ImportMode::Replace,
@@ -1104,7 +1038,6 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
         ),
         after_session,
     );
-    assert!(r.ok, "{:?}", r.error);
     assert!(d3.challenges.is_empty());
     assert!(d3.random_backoff.is_empty());
     assert!(d3.challenge_requests.is_empty());
@@ -1138,7 +1071,7 @@ fn import_password_preserve_on_merge_and_downgrade_on_replace_and_expired_protec
     assert_eq!(d.p.blocks[0].id, id);
     assert_eq!(d.p.blocks[0].config.lock, LockKind::Password);
     assert_eq!(d.p.blocks[0].password_hash, original_hash);
-    assert_eq!(d.p.blocks[0].config.websites, vec!["reddit.com", "x.com"]);
+    assert_eq!(d.p.blocks[0].config.websites, ["reddit.com", "x.com"]);
 
     // 2. Merge changing lock away from Password clears password_hash and stale guesses,
     // and expired protect_until is normalized to 0.0.
@@ -1148,11 +1081,10 @@ fn import_password_preserve_on_merge_and_downgrade_on_replace_and_expired_protec
         blocks: [ExportBlock { id: Some(id.clone()), config: make!( BlockConfig, name: "Vault", websites: ["reddit.com", "x.com"], lock: LockKind::Strict, protect_until: T - 10.0, ), had_password: false, }],
         settings: d.p.settings.clone(),
     );
-    let r = d.handle(
+    d.ok(
         Request::import(merge_leave_pw, ImportMode::Merge, false),
         T + 2.0,
     );
-    assert!(r.ok, "{:?}", r.error);
     assert_eq!(d.p.blocks[0].config.lock, LockKind::Strict);
     assert_eq!(d.p.blocks[0].config.protect_until, 0.0);
     assert!(d.p.blocks[0].password_hash.is_empty());
@@ -1164,12 +1096,11 @@ fn import_password_preserve_on_merge_and_downgrade_on_replace_and_expired_protec
         blocks: [ExportBlock { id: Some(id), config: make!( BlockConfig, name: "Vault", websites: ["reddit.com"], lock: LockKind::Password, protect_until: T + DAY, ), had_password: true, }],
         settings: d.p.settings.clone(),
     );
-    let r = d.handle(
+    let r = d.ok(
         Request::import(replace_pw, ImportMode::Replace, false),
         T + 3.0,
     );
-    assert!(r.ok, "{:?}", r.error);
-    let report: ImportReport = serde_json::from_value(r.data).unwrap();
+    let report: ImportReport = serde_json::from_value(r).unwrap();
     assert_eq!(report.blocks_added, 1);
     assert_eq!(report.warnings.len(), 1);
     assert!(report.warnings[0].contains("Vault"));
@@ -1182,18 +1113,13 @@ fn import_password_preserve_on_merge_and_downgrade_on_replace_and_expired_protec
 fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
     // 1. Merge: protect_boot_id refreshes only when protect_until changes to a future timestamp.
     let mut d = Daemon::booted("boot-new", Default::default());
-    let prot_id = d
-        .handle(
-            Request::create(make!(
-                BlockConfig, name: "Protected", websites: ["reddit.com"], lock: LockKind::Restart,
-                protect_until: T + DAY,
-            )),
-            T,
-        )
-        .data
-        .as_str()
-        .unwrap()
-        .to_string();
+    let prot_id = d.id(
+        Request::create(make!(
+            BlockConfig, name: "Protected", websites: ["reddit.com"], lock: LockKind::Restart,
+            protect_until: T + DAY,
+        )),
+        T,
+    );
     d.p.blocks[0].rt.protect_boot_id = "boot-old".into();
 
     let same_protect = make!(
@@ -1201,11 +1127,10 @@ fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
         blocks: [ExportBlock { id: Some(prot_id.clone()), config: make!( BlockConfig, name: "Protected", websites: ["reddit.com", "x.com"], lock: LockKind::Restart, protect_until: T + DAY, ), had_password: false, }],
         settings: d.p.settings.clone(),
     );
-    let r = d.handle(
+    d.ok(
         Request::import(same_protect, ImportMode::Merge, false),
         T + 5.0,
     );
-    assert!(r.ok, "{:?}", r.error);
     assert_eq!(d.p.blocks[0].rt.protect_boot_id, "boot-old");
 
     let extended_protect = make!(
@@ -1213,22 +1138,18 @@ fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
         blocks: [ExportBlock { id: Some(prot_id), config: make!( BlockConfig, name: "Protected", websites: ["reddit.com", "x.com"], lock: LockKind::Restart, protect_until: T + 2.0 * DAY, ), had_password: false, }],
         settings: d.p.settings.clone(),
     );
-    let r = d.handle(
+    d.ok(
         Request::import(extended_protect, ImportMode::Merge, false),
         T + 10.0,
     );
-    assert!(r.ok, "{:?}", r.error);
     assert_eq!(d.p.blocks[0].rt.protect_boot_id, "boot-new");
 
     // 2. Merge: Pomodoro cycle_start is preserved when config is unchanged and reset when changed.
-    let (mut dp, pomo_id) = daemon_with(
-        make!(
-            BlockConfig, name: "Focus", websites: ["reddit.com"], lock: LockKind::None,
-            break_every: 25, break_length: 5,
-        ),
-        None,
-    );
-    assert!(dp.handle(Request::start(&pomo_id, 60), T).ok);
+    let (mut dp, pomo_id) = daemon(make!(
+        BlockConfig, name: "Focus", websites: ["reddit.com"], lock: LockKind::None,
+        break_every: 25, break_length: 5,
+    ));
+    dp.ok(Request::start(&pomo_id, 60), T);
     let initial_cycle_start = dp.p.blocks[0].rt.cycle_start;
     assert_eq!(initial_cycle_start, T);
 
@@ -1237,11 +1158,10 @@ fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
         blocks: [ExportBlock { id: Some(pomo_id.clone()), config: make!( BlockConfig, name: "Focus", websites: ["reddit.com", "x.com"], lock: LockKind::None, break_every: 25, break_length: 5, ), had_password: false, }],
         settings: dp.p.settings.clone(),
     );
-    let r = dp.handle(
+    dp.ok(
         Request::import(same_pomo, ImportMode::Merge, false),
         T + 120.0,
     );
-    assert!(r.ok, "{:?}", r.error);
     assert_eq!(dp.p.blocks[0].rt.cycle_start, initial_cycle_start);
 
     let changed_pomo = make!(
@@ -1249,27 +1169,22 @@ fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
         blocks: [ExportBlock { id: Some(pomo_id), config: make!( BlockConfig, name: "Focus", websites: ["reddit.com", "x.com"], lock: LockKind::None, break_every: 30, break_length: 5, ), had_password: false, }],
         settings: dp.p.settings.clone(),
     );
-    let r = dp.handle(
+    dp.ok(
         Request::import(changed_pomo, ImportMode::Merge, false),
         T + 180.0,
     );
-    assert!(r.ok, "{:?}", r.error);
     assert_eq!(dp.p.blocks[0].rt.cycle_start, T + 180.0);
 
     // 3. Replace sets protect_boot_id for newly added protected blocks.
     let mut dr = Daemon::booted("boot-replace", Default::default());
-    let r = dr.handle(
-        Request::import(
+    dr.ok(Request::import(
             make!(
                 ExportBundle, format_version: EXPORT_FORMAT_VERSION,
                 blocks: [ExportBlock { id: None, config: make!( BlockConfig, name: "Replaced", websites: ["reddit.com"], lock: LockKind::Restart, protect_until: T + DAY, ), had_password: false, }],
             ),
             ImportMode::Replace,
             false,
-        ),
-        T,
-    );
-    assert!(r.ok, "{:?}", r.error);
+        ), T);
     assert_eq!(dr.p.blocks[0].rt.protect_boot_id, "boot-replace");
 }
 
@@ -1288,7 +1203,7 @@ fn import_merge_skips_unlocked_weakening_for_same_bundle_duplicates_and_refuses_
     assert_eq!(report.blocks_added, 1);
     assert_eq!(report.blocks_updated, 1);
     assert_eq!(d.p.blocks.len(), 1);
-    assert_eq!(d.p.blocks[0].config.websites, vec!["a.com"]);
+    assert_eq!(d.p.blocks[0].config.websites, ["a.com"]);
 
     // 2. Commitment-locked block refuses weakening during Merge import.
     let now_mow = deepwork_core::model::minute_of_week(T) as u32;
@@ -1299,32 +1214,26 @@ fn import_merge_skips_unlocked_weakening_for_same_bundle_duplicates_and_refuses_
     } else {
         vec![[start_mow, WEEK_MINUTES], [0, end_mow]]
     };
-    let (mut dc, cid) = daemon_with(
-        make!(
-            BlockConfig, name: "Committed", websites: ["reddit.com", "x.com"],
-            lock: LockKind::Strict, schedule_enabled: true, schedule: committed_schedule.clone(),
-        ),
-        None,
-    );
+    let (mut dc, cid) = daemon(make!(
+        BlockConfig, name: "Committed", websites: ["reddit.com", "x.com"],
+        lock: LockKind::Strict, schedule_enabled: true, schedule: committed_schedule.clone(),
+    ));
     let weak_committed = make!(
         ExportBundle, format_version: EXPORT_FORMAT_VERSION,
         blocks: [ExportBlock { id: Some(cid), config: make!( BlockConfig, name: "Committed", websites: ["reddit.com"], lock: LockKind::Strict, schedule_enabled: true, schedule: committed_schedule, ), had_password: false, }],
         settings: dc.p.settings.clone(),
     );
-    let r = dc.handle(Request::import(weak_committed, ImportMode::Merge, false), T);
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::Locked));
-    assert!(
-        r.error.as_deref().unwrap_or("").contains("committed"),
-        "{:?}",
-        r.error
+    dc.refuse(
+        Request::import(weak_committed, ImportMode::Merge, false),
+        T,
+        (ErrorCode::Locked, "committed"),
     );
 }
 
 #[test]
 fn import_replace_and_merge_protect_usage_metering_unlocked_blocks() {
     let mut d = Daemon::fresh();
-    let list_r = d.handle(
+    let list_r = d.ok(
         Request::create_list(CustomList {
             id: String::new(),
             name: "Distractions".into(),
@@ -1334,18 +1243,16 @@ fn import_replace_and_merge_protect_usage_metering_unlocked_blocks() {
         }),
         T,
     );
-    assert!(list_r.ok, "{:?}", list_r.error);
-    let list_id = list_r.data.as_str().unwrap().to_string();
+    let list_id = list_r.as_str().unwrap().to_string();
 
-    let b_r = d.handle(
+    let b_r = d.ok(
         Request::create(make!(
             BlockConfig, name: "Metered", websites: ["youtube.com"], lists: [list_id.clone()],
             lock: LockKind::None, usage_limit_enabled: true, usage_limit_minutes: 30,
         )),
         T,
     );
-    assert!(b_r.ok, "{:?}", b_r.error);
-    let b_id = b_r.data.as_str().unwrap().to_string();
+    let b_id = b_r.as_str().unwrap().to_string();
 
     let zone = d.effective_zone();
     d.p.blocks[0]
@@ -1359,12 +1266,11 @@ fn import_replace_and_merge_protect_usage_metering_unlocked_blocks() {
     let replace_bundle = make!(
         ExportBundle, format_version: EXPORT_FORMAT_VERSION, settings: d.p.settings.clone(),
     );
-    let r_replace = d.handle(
+    d.refuse(
         Request::import(replace_bundle, ImportMode::Replace, false),
         T + 5.0,
+        ErrorCode::Locked,
     );
-    assert!(!r_replace.ok);
-    assert_eq!(r_replace.error_code, Some(ErrorCode::Locked));
 
     // 2. Merge mode weakening the custom list must require an exit cooldown.
     let weak_list_bundle = make!(
@@ -1372,18 +1278,16 @@ fn import_replace_and_merge_protect_usage_metering_unlocked_blocks() {
         custom_lists: vec![CustomList { id: list_id.clone(), name: "Distractions".into(), websites: vec!["reddit.com".into()], source_url: None, last_refreshed: None, }],
         settings: d.p.settings.clone(),
     );
-    let r_list_arm = d.handle(
+    d.refuse(
         Request::import(weak_list_bundle.clone(), ImportMode::Merge, false),
         T + 10.0,
+        ErrorCode::Cooldown,
     );
-    assert!(!r_list_arm.ok);
-    assert_eq!(r_list_arm.error_code, Some(ErrorCode::Cooldown));
 
-    let r_list_ok = d.handle(
+    d.ok(
         Request::import(weak_list_bundle, ImportMode::Merge, false),
         T + 10.0 + EXIT_COOLDOWN_SECONDS,
     );
-    assert!(r_list_ok.ok, "{:?}", r_list_ok.error);
 
     // 3. Merge mode weakening the block's own websites must also require an exit cooldown.
     let weak_block_bundle = make!(
@@ -1392,18 +1296,16 @@ fn import_replace_and_merge_protect_usage_metering_unlocked_blocks() {
         settings: d.p.settings.clone(),
     );
     let t_blk = T + 100.0;
-    let r_blk_arm = d.handle(
+    d.refuse(
         Request::import(weak_block_bundle.clone(), ImportMode::Merge, false),
         t_blk,
+        ErrorCode::Cooldown,
     );
-    assert!(!r_blk_arm.ok);
-    assert_eq!(r_blk_arm.error_code, Some(ErrorCode::Cooldown));
 
-    let r_blk_ok = d.handle(
+    d.ok(
         Request::import(weak_block_bundle, ImportMode::Merge, false),
         t_blk + EXIT_COOLDOWN_SECONDS,
     );
-    assert!(r_blk_ok.ok, "{:?}", r_blk_ok.error);
 }
 
 #[test]
@@ -1412,19 +1314,16 @@ fn import_replace_and_merge_honor_pinned_timezone() {
     let m = deepwork_core::model::minute_of_week_in(T, &east) as u32;
     assert!(m >= 60 && m + 60 <= WEEK_MINUTES);
 
-    let (mut d, id) = daemon_with(
-        make!(
-            BlockConfig, name: "PinnedSched", websites: ["reddit.com", "x.com"],
-            schedule: [[m - 60, m + 60]], schedule_enabled: true, lock: LockKind::None,
-        ),
-        None,
-    );
+    let (mut d, id) = daemon(make!(
+        BlockConfig, name: "PinnedSched", websites: ["reddit.com", "x.com"],
+        schedule: [[m - 60, m + 60]], schedule_enabled: true, lock: LockKind::None,
+    ));
     assert!(d.p.blocks[0].sched_window_in(T, &east).is_some());
     assert!(d.p.blocks[0].sched_window(T).is_none());
     d.zone = Some(east);
 
     // Replace mode must refuse while active in the pinned zone.
-    let r_replace = d.handle(
+    d.refuse(
         Request::import(
             make!(
                 ExportBundle, format_version: EXPORT_FORMAT_VERSION,
@@ -1434,9 +1333,8 @@ fn import_replace_and_merge_honor_pinned_timezone() {
             false,
         ),
         T + 1.0,
+        ErrorCode::Locked,
     );
-    assert!(!r_replace.ok);
-    assert_eq!(r_replace.error_code, Some(ErrorCode::Locked));
 
     // Merge mode weakening the block must require an exit cooldown in the pinned zone.
     let weak_bundle = make!(
@@ -1444,18 +1342,16 @@ fn import_replace_and_merge_honor_pinned_timezone() {
         blocks: [ExportBlock { id: Some(id), config: make!( BlockConfig, name: "PinnedSched", websites: ["reddit.com"], schedule: [[m - 60, m + 60]], schedule_enabled: true, lock: LockKind::None, ), had_password: false, }],
         settings: d.p.settings.clone(),
     );
-    let r_merge_arm = d.handle(
+    d.refuse(
         Request::import(weak_bundle.clone(), ImportMode::Merge, false),
         T + 2.0,
+        ErrorCode::Cooldown,
     );
-    assert!(!r_merge_arm.ok);
-    assert_eq!(r_merge_arm.error_code, Some(ErrorCode::Cooldown));
 
-    let r_merge_ok = d.handle(
+    d.ok(
         Request::import(weak_bundle, ImportMode::Merge, false),
         T + 2.0 + EXIT_COOLDOWN_SECONDS,
     );
-    assert!(r_merge_ok.ok, "{:?}", r_merge_ok.error);
 }
 
 #[test]
@@ -1479,9 +1375,11 @@ fn import_rejects_invalid_stats_date_keys_and_block_ids() {
             ExportBundle, format_version: EXPORT_FORMAT_VERSION,
             stats: Some(BTreeMap::from([(bad_date.into(), make!(DayStats, focus_seconds: 60.0))])),
         );
-        let r = d.handle(Request::import(bundle, ImportMode::Replace, true), T);
-        assert!(!r.ok, "expected rejection for stats date key {bad_date:?}");
-        assert_eq!(r.error_code, Some(ErrorCode::InvalidInput));
+        d.refuse(
+            Request::import(bundle, ImportMode::Replace, true),
+            T,
+            ErrorCode::InvalidInput,
+        );
         assert_eq!(d.p.stats, orig_stats);
     }
 
@@ -1490,12 +1388,11 @@ fn import_rejects_invalid_stats_date_keys_and_block_ids() {
         ExportBundle, format_version: EXPORT_FORMAT_VERSION,
         stats: Some(BTreeMap::from([( "2026-01-11".into(), make!( DayStats, focus_seconds: 60.0, blocks: BTreeMap::from([( "=1+1".into(), BlockDayStats { focus_seconds: 60.0, ..Default::default() }, )]), ), )])),
     );
-    let r = d.handle(
+    d.refuse(
         Request::import(bad_block_stats, ImportMode::Replace, true),
         T,
+        ErrorCode::InvalidInput,
     );
-    assert!(!r.ok);
-    assert_eq!(r.error_code, Some(ErrorCode::InvalidInput));
     assert_eq!(d.p.stats, orig_stats);
 }
 
@@ -1536,12 +1433,11 @@ fn import_rejects_invalid_session_ids_and_allows_safe_ids() {
             ExportBundle, format_version: EXPORT_FORMAT_VERSION,
             sessions: Some(vec![make_rec(bad_id, bad_block_id)]),
         );
-        let r = d.handle(Request::import(bundle, ImportMode::Replace, true), T);
-        assert!(
-            !r.ok,
-            "expected rejection for session id={bad_id:?}, block_id={bad_block_id:?}"
+        d.refuse(
+            Request::import(bundle, ImportMode::Replace, true),
+            T,
+            ErrorCode::InvalidInput,
         );
-        assert_eq!(r.error_code, Some(ErrorCode::InvalidInput));
         assert!(d.sessions.is_empty());
     }
 
@@ -1551,8 +1447,7 @@ fn import_rejects_invalid_session_ids_and_allows_safe_ids() {
         stats: Some(BTreeMap::from([( "2026-01-12".into(), make!(DayStats, focus_seconds: 540.0), )])),
         sessions: Some(vec![ make_rec("000019c5a1b20-000001", "ab12cd34ef56"), make_rec("000019c5a1b20-000002", FREEZE_SESSION_BLOCK_ID), make_rec("sess_3", "__freeze__"), ]),
     );
-    let r = d.handle(Request::import(valid_bundle, ImportMode::Replace, true), T);
-    assert!(r.ok, "{:?}", r.error);
+    d.ok(Request::import(valid_bundle, ImportMode::Replace, true), T);
     assert_eq!(d.sessions.len(), 3);
     assert!(d.p.stats.contains_key("2026-01-12"));
 }
@@ -1567,13 +1462,10 @@ fn import_merge_guards_metering_and_block_page_settings_and_locked_block_pages()
 
     // 1. Usage-metering-protected unlocked block rejects weakening global
     // settings via ImportConfig, while allowing stricter metering settings.
-    let (mut dm, _) = daemon_with(
-        make!(
-            BlockConfig, name: "Metered", websites: ["reddit.com"], lock: LockKind::None,
-            usage_limit_enabled: true, usage_limit_minutes: 30,
-        ),
-        None,
-    );
+    let (mut dm, _) = daemon(make!(
+        BlockConfig, name: "Metered", websites: ["reddit.com"], lock: LockKind::None,
+        usage_limit_enabled: true, usage_limit_minutes: 30,
+    ));
     dm.p.settings = base_settings.clone();
     let today = deepwork_core::model::today_key_in(T, &dm.effective_zone());
     dm.p.blocks[0].rt.usage_used.insert(today, 30.0);
@@ -1617,7 +1509,7 @@ fn import_merge_guards_metering_and_block_page_settings_and_locked_block_pages()
     }
 
     // Strengthening idle_timeout_minutes to 0 during merge succeeds.
-    let r_strict = dm.handle(
+    dm.ok(
         Request::import(
             make!(
                 ExportBundle, format_version: EXPORT_FORMAT_VERSION,
@@ -1628,12 +1520,11 @@ fn import_merge_guards_metering_and_block_page_settings_and_locked_block_pages()
         ),
         T,
     );
-    assert!(r_strict.ok, "{:?}", r_strict.error);
     assert_eq!(dm.p.settings.idle_timeout_minutes, 0);
 
     // 2. Frozen daemon rejects weakening metering/block-page settings via import.
     let mut df = Daemon::booted("boot-1", make!(Persisted, settings: base_settings.clone()));
-    assert!(df.handle(Request::Freeze { minutes: 10 }, T).ok);
+    df.ok(Request::Freeze { minutes: 10 }, T);
     let r_frozen = df.handle(
         Request::import(
             make!(
@@ -1654,7 +1545,7 @@ fn import_merge_guards_metering_and_block_page_settings_and_locked_block_pages()
         protect_until: T + DAY, block_message: "Original",
         redirect_url: "https://original.example.com",
     );
-    let (mut dl, lid) = daemon_with(locked_cfg.clone(), None);
+    let (mut dl, lid) = daemon(locked_cfg.clone());
     let r_msg = dl.handle(
         Request::import(
             make!(
@@ -1722,7 +1613,7 @@ fn import_merge_guards_metering_and_block_page_settings_and_locked_block_pages()
         schedule_enabled: true, schedule: committed_schedule, block_message: "Committed",
         redirect_url: "https://committed.example.com",
     );
-    let (mut dc, cid) = daemon_with(committed_cfg.clone(), None);
+    let (mut dc, cid) = daemon(committed_cfg.clone());
     let r_comm = dc.handle(
         Request::ImportConfig {
             bundle: make!(
@@ -1759,9 +1650,9 @@ fn import_merge_guards_metering_and_block_page_settings_and_locked_block_pages()
         BlockConfig, name: "UnlockedActive", websites: ["reddit.com"], lock: LockKind::None,
         block_message: "Before", redirect_url: "https://before.example.com",
     );
-    let (mut du, uid) = daemon_with(unlocked_cfg.clone(), None);
-    assert!(du.handle(Request::start(&uid, 30), T).ok);
-    let r_unlocked = du.handle(
+    let (mut du, uid) = daemon(unlocked_cfg.clone());
+    du.ok(Request::start(&uid, 30), T);
+    du.ok(
         Request::ImportConfig {
             bundle: make!(
                 ExportBundle, format_version: EXPORT_FORMAT_VERSION,
@@ -1780,7 +1671,6 @@ fn import_merge_guards_metering_and_block_page_settings_and_locked_block_pages()
         },
         T + 1.0,
     );
-    assert!(r_unlocked.ok, "{:?}", r_unlocked.error);
     assert_eq!(du.p.blocks[0].config.block_message, "After");
     assert_eq!(
         du.p.blocks[0].config.redirect_url,

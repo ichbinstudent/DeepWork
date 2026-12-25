@@ -478,7 +478,7 @@ fn paged_entries_filters_case_insensitively_and_slices_pages() {
             .iter()
             .map(|&i| all[i].name.as_str())
             .collect::<Vec<_>>(),
-        vec!["Firefox", "Discord"]
+        ["Firefox", "Discord"]
     );
     assert!(paged.has_more());
     assert_eq!(paged.remaining(), 3);
@@ -489,7 +489,7 @@ fn paged_entries_filters_case_insensitively_and_slices_pages() {
             .iter()
             .map(|&i| all[i].name.as_str())
             .collect::<Vec<_>>(),
-        vec!["Steam", "Firejail"]
+        ["Steam", "Firejail"]
     );
     assert!(paged.has_more());
     assert_eq!(paged.remaining(), 1);
@@ -500,7 +500,7 @@ fn paged_entries_filters_case_insensitively_and_slices_pages() {
             .iter()
             .map(|&i| all[i].name.as_str())
             .collect::<Vec<_>>(),
-        vec!["Thunderbird"]
+        ["Thunderbird"]
     );
     assert!(!paged.has_more());
     assert_eq!(paged.remaining(), 0);
@@ -526,7 +526,7 @@ fn paged_entries_filters_case_insensitively_and_slices_pages() {
             .iter()
             .map(|&i| all[i].name.as_str())
             .collect::<Vec<_>>(),
-        vec!["Firefox", "Firejail"]
+        ["Firefox", "Firejail"]
     );
     assert!(!paged.has_more());
     assert_eq!(paged.remaining(), 0);
@@ -654,7 +654,7 @@ fn armed_cooldown_block_ids_for_list_filters_matching_update_cooldowns() {
     ];
     assert_eq!(
         armed_cooldown_block_ids_for_list(&blocks, "custom:1"),
-        vec!["b1".to_string(), "b5".to_string()]
+        ["b1", "b5"]
     );
 }
 
@@ -962,10 +962,7 @@ fn validate_custom_list_form_checks_name_url_and_website_limit() {
     assert_eq!(validated.list.last_refreshed, Some(1_800_000_000.0));
     assert_eq!(
         validated.list.websites,
-        vec![
-            "ads.example.com".to_string(),
-            "tracker.example.org".to_string()
-        ]
+        ["ads.example.com", "tracker.example.org"]
     );
     assert_eq!(validated.skipped, 1);
 
@@ -973,7 +970,7 @@ fn validate_custom_list_form_checks_name_url_and_website_limit() {
     let created = validate_custom_list_form(None, "Manual", "   ", "example.com", None).unwrap();
     assert_eq!(created.list.id, "");
     assert_eq!(created.list.source_url, None);
-    assert_eq!(created.list.websites, vec!["example.com".to_string()]);
+    assert_eq!(created.list.websites, ["example.com"]);
     assert_eq!(created.skipped, 0);
 
     // Exceeding MAX_WEBSITES fails on Websites field.
@@ -1047,7 +1044,7 @@ fn toggle_selected_list_preserves_canonical_order_across_builtins_and_customs() 
 
     // Adding out of order produces canonical order: built-ins in LISTS order, then custom lists.
     let selected = toggle_selected_list(&[], "custom-b", true, &custom_lists);
-    assert_eq!(selected, vec!["custom-b"]);
+    assert_eq!(selected, ["custom-b"]);
 
     let selected = toggle_selected_list(&selected, builtin_second, true, &custom_lists);
     assert_eq!(selected, vec![builtin_second, "custom-b"]);

@@ -3,10 +3,10 @@ use super::*;
 #[test]
 fn hardcore_blocks() {
     let hardcore = make!(BlockConfig, lock: LockKind::Hardcore, apps: ["steam"]);
-    let (mut d, id) = daemon_with(hardcore.clone(), None);
+    let (mut d, id) = daemon(hardcore.clone());
     let off = make!(Settings, block_doh: false, https_filter: false);
-    assert!(d.handle(Request::set_settings(off), T).ok);
-    assert_eq!(d.tick(T, 1.0, 1.0).hardcore_until, 0.0);
+    d.ok(Request::set_settings(off), T);
+    assert_eq!(d.step(T).hardcore_until, 0.0);
 
     // At most 7 days in one go.
     let start = |d: &mut Daemon, minutes, now| d.handle(Request::start(&id, minutes), now);
@@ -18,10 +18,10 @@ fn hardcore_blocks() {
     );
 
     // During the 60s undo grace window, hardcore admin revocation has not armed yet.
-    assert_eq!(d.tick(T + 1.0, 1.0, 1.0).hardcore_until, 0.0);
+    assert_eq!(d.step(T + 1.0).hardcore_until, 0.0);
 
     let after_grace = T + STRICT_UNDO_GRACE + 1.0;
-    let plan = d.tick(after_grace, 1.0, 1.0);
+    let plan = d.step(after_grace);
     assert_eq!(plan.hardcore_until, T + 120.0 * 60.0);
     assert!(plan.block_tunnels);
     // The VPN list comes with it, and the network protections are on
@@ -46,26 +46,26 @@ fn hardcore_blocks() {
         )
         .ok
     );
-    let r = d.handle(
+    d.refuse(
         Request::update(
             &id,
             make!(BlockConfig, ..hardcore.clone(), lock: LockKind::Strict),
         ),
         after_grace + 1.0,
+        (),
     );
-    assert!(!r.ok);
 
     // A break unblocks websites and apps, while administrator rights and
     // VPN tunnel blocking stay active.
     let mut b = d.p.blocks[0].clone();
     b.rt.pause_until = T + 600.0;
     d.p.blocks[0] = b;
-    let plan = d.tick(after_grace + 2.0, 1.0, 1.0);
+    let plan = d.step(after_grace + 2.0);
     assert_eq!(plan.hardcore_until, T + 120.0 * 60.0);
     assert!(plan.block_tunnels && plan.domains.is_empty());
 
     // Over: everything comes back.
-    let plan = d.tick(T + 121.0 * 60.0, 1.0, 1.0);
+    let plan = d.step(T + 121.0 * 60.0);
     assert_eq!(plan.hardcore_until, 0.0);
     assert!(!plan.block_tunnels);
 }
@@ -113,8 +113,7 @@ fn hardcore_blocks_together_stop_after_7_days() {
     tick_through(&mut d, armed + 7.0 * DAY + 600.0, later);
     assert!(start(&mut d, 2, day, later).ok);
     assert_eq!(
-        d.tick(later + STRICT_UNDO_GRACE + 1.0, 1.0, 1.0)
-            .hardcore_until,
+        d.step(later + STRICT_UNDO_GRACE + 1.0).hardcore_until,
         later + DAY
     );
 }
@@ -123,10 +122,7 @@ fn hardcore_blocks_together_stop_after_7_days() {
 /// allowed, as a schedule could make it), rights come back after 7 days.
 #[test]
 fn hardcore_rights_come_back_after_7_days() {
-    let (mut d, _) = daemon_with(
-        make!(BlockConfig, lock: LockKind::Hardcore, apps: ["steam"]),
-        None,
-    );
+    let (mut d, _) = daemon(make!(BlockConfig, lock: LockKind::Hardcore, apps: ["steam"]));
     d.p.blocks[0].rt.session_start = T;
     d.p.blocks[0].rt.session_until = T + 10.0 * DAY;
     let plan = tick_through(&mut d, T, T + 6.0 * DAY);
@@ -147,10 +143,7 @@ fn hardcore_rights_come_back_after_7_days() {
     // The stretch survives a restart of the service.
     let json = serde_json::to_string(&d.p).unwrap();
     let mut d2 = Daemon::booted("boot-1", serde_json::from_str(&json).unwrap());
-    assert_eq!(
-        d2.tick(back + 60.0, 1.0, 1.0).hardcore_until,
-        T + 10.0 * DAY
-    );
+    assert_eq!(d2.step(back + 60.0).hardcore_until, T + 10.0 * DAY);
     assert_eq!(d2.p.hardcore_since, d.p.hardcore_since);
 }
 
@@ -158,33 +151,25 @@ fn hardcore_rights_come_back_after_7_days() {
 /// would keep administrator rights away for longer than 7 days.
 #[test]
 fn long_sessions_cant_become_hardcore() {
-    let (mut d, id) = daemon_with(
-        make!(BlockConfig, lock: LockKind::None, apps: ["steam"]),
-        None,
-    );
+    let (mut d, id) = daemon(make!(BlockConfig, lock: LockKind::None, apps: ["steam"]));
     let hardcore = make!(
         BlockConfig, ..(*d.p.blocks[0].config).clone(), lock: LockKind::Hardcore,
     );
     let update = |d: &mut Daemon, now| d.handle(Request::update(&id, hardcore.clone()), now);
-    assert!(d.handle(Request::start(&id, 30 * 24 * 60), T).ok);
+    d.ok(Request::start(&id, 30 * 24 * 60), T);
     let r = update(&mut d, T + 60.0);
     assert!(!r.ok);
     assert!(r.error.unwrap().contains("at most 7 days"));
     assert_ne!(d.p.blocks[0].config.lock, LockKind::Hardcore);
 
-    let r = d.handle(Request::stop(&id), T + 120.0);
-    assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
-    assert!(
-        d.handle(Request::stop(&id), T + 120.0 + EXIT_COOLDOWN_SECONDS)
-            .ok
-    );
-    assert!(d.handle(Request::start(&id, 120), T + 180.0).ok);
+    d.refuse(Request::stop(&id), T + 120.0, ErrorCode::Cooldown);
+    d.ok(Request::stop(&id), T + 120.0 + EXIT_COOLDOWN_SECONDS);
+    d.ok(Request::start(&id, 120), T + 180.0);
     assert!(update(&mut d, T + 240.0).ok, "a short one may");
     // Once hardcore, adding to it is fine.
     let mut more = (*d.p.blocks[0].config).clone();
     more.apps.push("lutris".into());
-    let r = d.handle(Request::update(&id, more), T + 300.0);
-    assert!(r.ok, "{:?}", r.error);
+    d.ok(Request::update(&id, more), T + 300.0);
 }
 
 #[test]
@@ -211,29 +196,26 @@ fn hardcore_schedules_leave_time_free() {
 
 #[test]
 fn hardcore_break_keeps_tunnel_blocking_while_unblocking_sites_and_apps() {
-    let (mut d, id) = daemon_with(
-        make!(
-            BlockConfig, lock: LockKind::Hardcore, allowance_minutes: 10,
-            websites: ["reddit.com"], apps: ["steam"],
-        ),
-        None,
-    );
-    assert!(d.handle(Request::start(&id, 60), T).ok);
+    let (mut d, id) = daemon(make!(
+        BlockConfig, lock: LockKind::Hardcore, allowance_minutes: 10,
+        websites: ["reddit.com"], apps: ["steam"],
+    ));
+    d.ok(Request::start(&id, 60), T);
     // Advance past the 60s undo grace window so Hardcore enforcement is active.
-    let plan = d.tick(T + 61.0, 1.0, 1.0);
+    let plan = d.step(T + 61.0);
     assert!(plan.block_tunnels);
     assert!(plan.domains.contains("reddit.com"));
     assert!(plan.apps.block.iter().any(|(a, _)| a == "steam"));
 
     // Start an allowance break: websites and apps unblock, VPN tunnels stay blocked.
-    assert!(d.handle(Request::take_break(&id, 5), T + 70.0).ok);
-    let plan = d.tick(T + 71.0, 1.0, 1.0);
+    d.ok(Request::take_break(&id, 5), T + 70.0);
+    let plan = d.step(T + 71.0);
     assert!(plan.block_tunnels);
     assert!(plan.domains.is_empty());
     assert!(plan.apps.block.is_empty());
     assert!(!plan.block_doh && !plan.https_filter);
 
     // When the Hardcore window ends, tunnel blocking stops too.
-    let plan = d.tick(T + 61.0 * 60.0, 1.0, 1.0);
+    let plan = d.step(T + 61.0 * 60.0);
     assert!(!plan.block_tunnels);
 }

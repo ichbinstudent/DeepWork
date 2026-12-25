@@ -28,7 +28,7 @@ fn first_arguments() {
 
 #[test]
 fn encodes_wide_strings() {
-    assert_eq!(encode_wide(""), vec![0]);
+    assert_eq!(encode_wide(""), [0]);
     assert_eq!(encode_wide("ab"), vec![b'a' as u16, b'b' as u16, 0]);
     let desktop = encode_wide(r"winsta0\default");
     assert_eq!(desktop.last(), Some(&0));
