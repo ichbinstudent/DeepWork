@@ -17,10 +17,7 @@ fn clock_jump_does_not_end_a_scheduled_window() {
     // wall clock jumps 3 hours ahead (past the window's end) in one tick
     let jumped = T + 1.0 + 3.0 * 3600.0;
     let plan = d.tick(jumped, 3.0 * 3600.0 + 1.0, 1.0);
-    assert!(
-        plan.domains.contains("reddit.com"),
-        "still blocking after the jump"
-    );
+    assert!(plan.domains.contains("reddit.com"));
     d.refuse(Request::stop(&id), jumped, ());
     // it ends after the hour that was left
     assert!(!d.step(jumped + 3500.0).domains.is_empty());
@@ -134,7 +131,7 @@ fn clock_jump_keeps_the_rhythm_of_focus_and_breaks() {
         assert_eq!(left.cycle, 1);
         assert!(
             (left.seconds_until_switch - (25.0 * 60.0 - 601.0)).abs() < 2.0,
-            "after {skew} s: {left:?}"
+            "{skew} {left:?}"
         );
 
         // The history shows how long it has really been on.
@@ -192,10 +189,7 @@ fn time_zone_change_carries_over_break_allowance() {
     d.runtime_dirty = false;
     pin_zone(east.clone());
     d.zone_changed(&utc, t + 601.0);
-    assert!(
-        d.runtime_dirty,
-        "carrying over allowance marks runtime state dirty"
-    );
+    assert!(d.runtime_dirty);
     assert!(!d.config_dirty);
     assert_eq!(d.p.blocks[0].allowance_left(t + 601.0), 0.0);
     assert!(d.take_break(&id, 1, t + 601.0).is_err());
@@ -323,23 +317,23 @@ fn repeated_small_clock_steps_preserve_session_freeze_and_hardcore() {
 
     assert!(
         ((session_block.rt.session_until - wall) - expected_session_rem).abs() < 1e-6,
-        "session remaining should be preserved: got {}",
+        "{}",
         session_block.rt.session_until - wall
     );
     assert!(
         ((hardcore_block.rt.session_until - wall) - expected_session_rem).abs() < 1e-6,
-        "hardcore session remaining should be preserved: got {}",
+        "{}",
         hardcore_block.rt.session_until - wall
     );
     assert!(
         ((last_plan.hardcore_until - wall) - expected_session_rem).abs() < 1e-6,
-        "hardcore plan deadline should be preserved: got {}",
+        "{}",
         last_plan.hardcore_until - wall
     );
     assert!(last_plan.frozen);
     assert!(
         ((d.p.frozen_until - wall) - expected_freeze_rem).abs() < 1e-6,
-        "freeze remaining should be preserved: got {}",
+        "{}",
         d.p.frozen_until - wall
     );
 }
@@ -356,10 +350,7 @@ fn cumulative_sub_threshold_skew_compensates_and_ntp_slew_is_ignored() {
         wall += 1.0004;
         d.tick(wall, 1.0004, 1.0);
     }
-    assert!(
-        !d.events.iter().any(|e| e.kind == "clock"),
-        "normal NTP slew must not trigger clock-change events"
-    );
+    assert!(!d.events.iter().any(|e| e.kind == "clock"));
 
     // Ten consecutive +2s skew steps (each below the 3s threshold) accumulate and compensate.
     let rem_before = d.p.blocks[0].rt.session_until - wall;
@@ -368,14 +359,11 @@ fn cumulative_sub_threshold_skew_compensates_and_ntp_slew_is_ignored() {
         d.tick(wall, 3.0, 1.0);
     }
     let rem_after = d.p.blocks[0].rt.session_until - wall;
-    assert!(
-        d.events.iter().any(|e| e.kind == "clock"),
-        "cumulative +2s steps should trigger compensation"
-    );
+    assert!(d.events.iter().any(|e| e.kind == "clock"));
     // 10s monotonic elapsed, at most <3s uncompensated residual skew.
     assert!(
         (rem_before - rem_after - 10.0).abs() < CLOCK_SKEW_THRESHOLD,
-        "remaining duration should only drop by ~10s monotonic time: before={rem_before}, after={rem_after}"
+        "{rem_before} {rem_after}"
     );
 }
 
@@ -416,7 +404,7 @@ fn clock_jump_shifts_password_backoff_and_carries_over_allowance_across_midnight
     let (_, next_after) = d.p.guesses[&id];
     assert!(
         ((next_after - jumped) - (FIRST_GUESS_WAIT - 1.0)).abs() < 1e-6,
-        "backoff remaining should be ~4s, got {}",
+        "{}",
         next_after - jumped
     );
     let locked_out = d.begin_unlock(&id, "secret", UnlockScope::Session, jumped);
@@ -428,7 +416,7 @@ fn clock_jump_shifts_password_backoff_and_carries_over_allowance_across_midnight
                     .as_deref()
                     .unwrap_or_default()
                     .contains("Too many wrong passwords"),
-                "unexpected error: {:?}",
+                "{:?}",
                 resp.error
             );
         }
@@ -476,11 +464,7 @@ fn clock_jump_shifts_pending_exit_cooldown() {
     let jumped = T + 122.0;
     d.tick(jumped, 121.0, 1.0);
     let shifted_until = d.block(jumped).exit_cooldown_until;
-    assert!(
-        shifted_until > jumped + 25.0,
-        "cooldown should still have ~29s left after forward clock jump, got {}",
-        shifted_until - jumped
-    );
+    assert!(shifted_until > jumped + 25.0, "{}", shifted_until - jumped);
     d.refuse(Request::stop(&id), jumped, ErrorCode::Cooldown);
 
     // After the shifted cooldown actually elapses, StopBlock succeeds.
@@ -635,21 +619,12 @@ fn backward_clock_jump_preserves_scheduled_strict_and_hardcore_blocks() {
     // Wall clock jumps 3 hours backward (before the scheduled window start) in 1 monotonic second.
     let jumped = active_t - 3.0 * 3600.0 + 1.0;
     let plan = d.tick(jumped, -3.0 * 3600.0 + 1.0, 1.0);
-    assert!(
-        plan.domains.contains("reddit.com"),
-        "strict scheduled block must keep enforcing after backward clock jump"
-    );
-    assert!(
-        plan.domains.contains("x.com"),
-        "hardcore scheduled block must keep enforcing after backward clock jump"
-    );
-    assert!(
-        plan.hardcore_until > jumped,
-        "hardcore mode must remain active after backward clock jump"
-    );
+    assert!(plan.domains.contains("reddit.com"));
+    assert!(plan.domains.contains("x.com"));
+    assert!(plan.hardcore_until > jumped);
     assert!(
         ((plan.hardcore_until - jumped) - (expected_remaining - 1.0)).abs() < 2.0,
-        "hardcore deadline should preserve remaining time, got {}",
+        "{}",
         plan.hardcore_until - jumped
     );
 
@@ -697,10 +672,7 @@ fn backward_clock_jump_keeps_suppressed_schedule_inactive_and_small_jump_keeps_w
     assert!(d_skip.step(during_skipped).domains.is_empty());
     let jumped_back = during_skipped - 3600.0 + 1.0;
     let plan_skipped = d_skip.tick(jumped_back, -3600.0 + 1.0, 1.0);
-    assert!(
-        plan_skipped.domains.is_empty(),
-        "skipped scheduled block must stay inactive on backward jump"
-    );
+    assert!(plan_skipped.domains.is_empty());
     assert_eq!(d_skip.p.blocks[0].rt.session_until, 0.0);
 
     // 2. Small backward jump landing inside the same scheduled window keeps the original end.
@@ -717,7 +689,7 @@ fn backward_clock_jump_keeps_suppressed_schedule_inactive_and_small_jump_keeps_w
     let (_, active_end) = d_small.p.blocks[0].window(small_back).unwrap();
     assert!(
         (active_end - orig_end).abs() < 1.0,
-        "small backward jump inside window should keep original schedule end: got {active_end}, expected {orig_end}"
+        "{active_end} {orig_end}"
     );
 }
 
@@ -736,10 +708,7 @@ fn sync_clock_and_zone_and_follow_zone_mark_runtime_dirty() {
     );
     assert!(!d.runtime_dirty);
     d.sync_clock_and_zone(T, mono0, utc.clone());
-    assert!(
-        d.runtime_dirty,
-        "baseline initialization must mark runtime_dirty"
-    );
+    assert!(d.runtime_dirty);
     assert_eq!(d.p.last_wall, Some(T));
     assert_eq!(d.p.last_boot_id.as_deref(), Some("boot-1"));
     assert!(d.p.last_zone.is_some());
@@ -756,16 +725,10 @@ fn sync_clock_and_zone_and_follow_zone_mark_runtime_dirty() {
 
     // 3. Periodic baseline drift (>= 30s monotonic advance) marks runtime_dirty.
     d.sync_clock_and_zone(T + 30.0, mono0 + 30.0, utc.clone());
-    assert!(
-        d.runtime_dirty,
-        "30s baseline drift must mark runtime_dirty"
-    );
+    assert!(d.runtime_dirty);
     d.runtime_dirty = false;
     d.sync_clock_and_zone(T + 31.0, mono0 + 31.0, utc.clone());
-    assert!(
-        !d.runtime_dirty,
-        "subsequent tick right after periodic mark must stay clean"
-    );
+    assert!(!d.runtime_dirty);
 
     // 4. follow_zone_with marks runtime_dirty on zone initialization and zone change only.
     let mut d_zone = Daemon::new_at(
@@ -776,21 +739,12 @@ fn sync_clock_and_zone_and_follow_zone_mark_runtime_dirty() {
     );
     assert!(!d_zone.runtime_dirty);
     d_zone.follow_zone_with(utc.clone(), T);
-    assert!(
-        d_zone.runtime_dirty,
-        "initial zone persistence must mark runtime_dirty"
-    );
+    assert!(d_zone.runtime_dirty);
     d_zone.runtime_dirty = false;
     d_zone.follow_zone_with(utc.clone(), T + 1.0);
-    assert!(
-        !d_zone.runtime_dirty,
-        "unchanged zone must not mark runtime_dirty"
-    );
+    assert!(!d_zone.runtime_dirty);
     d_zone.follow_zone_with(east.clone(), T + 2.0);
-    assert!(
-        d_zone.runtime_dirty,
-        "changing zone must mark runtime_dirty even without active blocks"
-    );
+    assert!(d_zone.runtime_dirty);
 
     // 5. Boot ID change marks runtime_dirty immediately even with <30s monotonic delta.
     let persisted = d.p.clone();
@@ -802,10 +756,7 @@ fn sync_clock_and_zone_and_follow_zone_mark_runtime_dirty() {
     );
     restarted_same_boot.sync_clock_and_zone(T + 35.0, mono0 + 35.0, utc.clone());
     if crate::STEADY_IS_BOOT_TIME {
-        assert!(
-            !restarted_same_boot.runtime_dirty,
-            "same-boot restart within 30s with unchanged zone stays clean"
-        );
+        assert!(!restarted_same_boot.runtime_dirty);
     }
 
     let mut restarted_new_boot = Daemon::new_at(
@@ -815,10 +766,7 @@ fn sync_clock_and_zone_and_follow_zone_mark_runtime_dirty() {
         T + 35.0,
     );
     restarted_new_boot.sync_clock_and_zone(T + 35.0, 10.0, utc);
-    assert!(
-        restarted_new_boot.runtime_dirty,
-        "boot ID change must mark runtime_dirty"
-    );
+    assert!(restarted_new_boot.runtime_dirty);
     assert_eq!(restarted_new_boot.p.last_boot_id.as_deref(), Some("boot-2"));
 
     pin_zone(system_zone());
@@ -891,10 +839,7 @@ fn shift_block_config_timers_is_lazy_and_shifts_only_pending_entries() {
     ));
     let mut cfg = Arc::clone(&original);
     assert!(!shift_block_config_timers(&mut cfg, T, 3600.0));
-    assert!(
-        Arc::ptr_eq(&cfg, &original),
-        "unchanged config must not trigger Arc::make_mut"
-    );
+    assert!(Arc::ptr_eq(&cfg, &original));
 
     // 2. Pending protect_until and mixed past/future one_off_sessions: only future entries shift.
     let original_mixed = Arc::new(make!(
@@ -1069,18 +1014,14 @@ fn backward_zone_shift_pins_zone_during_imminent_commitment_lock() {
     assert!(
         d.zone
             .as_ref()
-            .is_some_and(|z| !zones_differ(z, &east, base + 1.0)),
-        "daemon zone should remain pinned to old zone"
+            .is_some_and(|z| !zones_differ(z, &east, base + 1.0))
     );
     assert!(!zones_differ(&current_zone(), &east, base + 1.0));
     assert_eq!(
         d.p.last_zone,
         Some(PersistedZone::from_zone(&east, base + 1.0))
     );
-    assert!(
-        !d.runtime_dirty,
-        "deferring zone change must not dirty runtime state when old zone is already persisted"
-    );
+    assert!(!d.runtime_dirty);
     assert_eq!(d.events.len(), events_before);
 
     // Direct zone_changed call also defers while imminent commitment lock is active.
@@ -1132,15 +1073,11 @@ fn backward_zone_shift_pins_zone_during_imminent_commitment_lock() {
     assert!(
         d.zone
             .as_ref()
-            .is_some_and(|z| !zones_differ(z, &sys, start_t)),
-        "new zone should be adopted once imminent window becomes active"
+            .is_some_and(|z| !zones_differ(z, &sys, start_t))
     );
     assert!(!zones_differ(&current_zone(), &sys, start_t));
     assert_eq!(d.p.last_zone, Some(PersistedZone::from_zone(&sys, start_t)));
-    assert!(
-        (d.p.blocks[0].rt.session_until - expected_end).abs() < 1e-6,
-        "started scheduled window must be preserved into session_until"
-    );
+    assert!((d.p.blocks[0].rt.session_until - expected_end).abs() < 1e-6);
     assert!(d.events.iter().any(|e| e.title.contains("Time zone")));
 
     pin_zone(system_zone());
@@ -1183,8 +1120,7 @@ fn backward_zone_shift_adopts_zone_after_commitment_unlock() {
     assert!(
         d.zone
             .as_ref()
-            .is_some_and(|z| !zones_differ(z, &sys, base + 3.0)),
-        "new zone should be adopted after commitment lock is unlocked"
+            .is_some_and(|z| !zones_differ(z, &sys, base + 3.0))
     );
     assert!(!zones_differ(&current_zone(), &sys, base + 3.0));
     assert_eq!(
@@ -1226,8 +1162,7 @@ fn backward_zone_shift_pins_zone_during_imminent_scheduled_freeze() {
         d_skip
             .zone
             .as_ref()
-            .is_some_and(|z| !zones_differ(z, &east, base + 1.0)),
-        "daemon zone should remain pinned while scheduled freeze is imminent"
+            .is_some_and(|z| !zones_differ(z, &east, base + 1.0))
     );
     assert!(!zones_differ(&current_zone(), &east, base + 1.0));
     assert_eq!(
@@ -1248,8 +1183,7 @@ fn backward_zone_shift_pins_zone_during_imminent_scheduled_freeze() {
         d_skip
             .zone
             .as_ref()
-            .is_some_and(|z| !zones_differ(z, &sys, after_cooldown + 1.0)),
-        "new zone should be adopted after imminent freeze is skipped"
+            .is_some_and(|z| !zones_differ(z, &sys, after_cooldown + 1.0))
     );
     assert!(!zones_differ(&current_zone(), &sys, after_cooldown + 1.0));
     assert_eq!(
@@ -1273,18 +1207,14 @@ fn backward_zone_shift_pins_zone_during_imminent_scheduled_freeze() {
         d_start
             .zone
             .as_ref()
-            .is_some_and(|z| !zones_differ(z, &sys, start_t)),
-        "new zone should be adopted once scheduled freeze starts"
+            .is_some_and(|z| !zones_differ(z, &sys, start_t))
     );
     assert!(!zones_differ(&current_zone(), &sys, start_t));
     assert_eq!(
         d_start.p.last_zone,
         Some(PersistedZone::from_zone(&sys, start_t))
     );
-    assert!(
-        (d_start.p.frozen_until - expected_end).abs() < 1e-6,
-        "started scheduled freeze must be preserved into frozen_until"
-    );
+    assert!((d_start.p.frozen_until - expected_end).abs() < 1e-6);
     assert!(d_start.events.iter().any(|e| e.title.contains("Time zone")));
 
     pin_zone(system_zone());

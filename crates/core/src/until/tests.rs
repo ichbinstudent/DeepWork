@@ -81,10 +81,7 @@ fn parse_until_iso_datetime_and_rejects_malformed_specs() {
         "2026-6-15T10:00",
         "tomorrow",
     ] {
-        assert!(
-            parse_until_spec_in(bad, now, &zone).is_err(),
-            "expected error for {bad:?}"
-        );
+        assert!(parse_until_spec_in(bad, now, &zone).is_err(), "{bad:?}");
     }
 }
 

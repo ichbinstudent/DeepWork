@@ -28,7 +28,7 @@ fn export_redacts_password_hash_and_runtime_and_serves_under_read_lock() {
             },
             T + 5.0,
         )
-        .expect("ExportConfig must be handled under read lock");
+        .unwrap();
     let raw = std::str::from_utf8(&wire).unwrap();
     assert!(!raw.contains("password_hash"));
     assert!(!raw.contains("session_until"));
@@ -56,7 +56,7 @@ fn export_redacts_password_hash_and_runtime_and_serves_under_read_lock() {
         .unwrap();
     let resp_stats: Response<ExportBundle> = serde_json::from_slice(&wire_stats).unwrap();
     assert!(resp_stats.ok);
-    let stats = resp_stats.data.stats.expect("stats included");
+    let stats = resp_stats.data.stats.unwrap();
     assert_eq!(stats.get("2026-01-01").unwrap().focus_seconds, 1200.0);
 }
 
@@ -825,8 +825,7 @@ fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
             .exit_cooldowns
             .get(&ExitCooldownAction::Update)
             .copied(),
-        Some(ExitCooldown::new(t2)),
-        "First's ready window must not be burned when Second is unready"
+        Some(ExitCooldown::new(t2))
     );
     assert_eq!(
         b2.rt
@@ -889,10 +888,7 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
         Request::import(longer_random_bundle, ImportMode::Merge, false),
         after_grace + 1.0,
     );
-    assert!(
-        !d.challenges.contains_key(&rand_id),
-        "stale shorter challenge must be removed when random_length changes"
-    );
+    assert!(!d.challenges.contains_key(&rand_id));
     assert!(d.random_backoff.contains_key(&rand_id));
     assert!(d.challenge_requests.contains_key(&rand_id));
 
@@ -1488,7 +1484,7 @@ fn import_merge_guards_metering_and_block_page_settings_and_locked_block_pages()
         );
         assert!(
             !r.ok && r.error_code == Some(ErrorCode::Locked),
-            "expected {label} import to be rejected as Locked, got {r:?}"
+            "{label} {r:?}"
         );
     }
 

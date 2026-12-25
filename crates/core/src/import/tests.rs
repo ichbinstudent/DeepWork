@@ -15,11 +15,11 @@ fn decode_native_backup_succeeds_for_slice_and_reader() {
     let valid =
         br#"{"format_version":1,"blocks":[],"settings":{"block_doh":true,"https_filter":false}}"#;
 
-    let from_slice = decode_import_bytes(valid).expect("valid native backup should decode");
+    let from_slice = decode_import_bytes(valid).unwrap();
     assert_eq!(from_slice.format_version, 1);
     assert!(from_slice.competitor.is_none());
 
-    let from_reader = read_bounded_import(&valid[..]).expect("bounded reader should decode");
+    let from_reader = read_bounded_import(&valid[..]).unwrap();
     assert_eq!(from_reader, from_slice);
 }
 
@@ -34,10 +34,7 @@ fn decode_rejects_oversized_input() {
             max_bytes: MAX_IPC_FRAME
         }
     ));
-    assert!(
-        slice_err.to_string().contains("4 MiB"),
-        "unexpected error: {slice_err}"
-    );
+    assert!(slice_err.to_string().contains("4 MiB"), "{slice_err}");
 
     let reader_err = read_bounded_import(oversized.as_slice()).unwrap_err();
     assert!(matches!(
@@ -46,10 +43,7 @@ fn decode_rejects_oversized_input() {
             max_bytes: MAX_IPC_FRAME
         }
     ));
-    assert!(
-        reader_err.to_string().contains("4 MiB"),
-        "unexpected error: {reader_err}"
-    );
+    assert!(reader_err.to_string().contains("4 MiB"), "{reader_err}");
 }
 
 #[test]
@@ -57,10 +51,7 @@ fn decode_selects_json_error_for_malformed_native_backup() {
     let bad_native = br#"{"format_version":1,"blocks":"oops"}"#;
     let err = decode_import_bytes(bad_native).unwrap_err();
     assert!(matches!(err, ImportDecodeError::InvalidBackupJson(_)));
-    assert!(
-        err.to_string().contains("invalid backup JSON"),
-        "unexpected error: {err}"
-    );
+    assert!(err.to_string().contains("invalid backup JSON"), "{err}");
     assert!(std::error::Error::source(&err).is_some());
 }
 
@@ -73,7 +64,7 @@ fn decode_falls_back_to_cold_turkey_and_leechblock() {
         "apps": ["steam"],
         "schedule": [{"day": "mon"}]
     }"#;
-    let loaded = decode_import_bytes(ctb).expect("Cold Turkey .ctb should decode");
+    let loaded = decode_import_bytes(ctb).unwrap();
     assert_eq!(loaded.blocks.len(), 1);
     assert_eq!(
         loaded.blocks[0].config.websites,
@@ -102,7 +93,7 @@ fn decode_falls_back_to_cold_turkey_and_leechblock() {
 
     let lb =
         b"setName1=News\nsites1=cnn.com bbc.com +docs.bbc.com\nlimitMins1=30\ntimes1=0900-1700\n";
-    let loaded = read_bounded_import(&lb[..]).expect("LeechBlockOptions.txt should decode");
+    let loaded = read_bounded_import(&lb[..]).unwrap();
     assert_eq!(loaded.blocks.len(), 1);
     assert_eq!(loaded.blocks[0].config.name, "News");
     assert_eq!(loaded.blocks[0].config.websites, ["cnn.com", "bbc.com"]);
@@ -267,12 +258,12 @@ fn competitor_summary_clauses_formats_optional_fields_and_nouns() {
 #[test]
 fn decode_strips_utf8_bom_for_native_and_cold_turkey() {
     let native_bom = b"\xEF\xBB\xBF  {\"format_version\":1,\"blocks\":[],\"settings\":{\"block_doh\":true,\"https_filter\":false}}";
-    let loaded = decode_import_bytes(native_bom).expect("BOM native backup should decode");
+    let loaded = decode_import_bytes(native_bom).unwrap();
     assert_eq!(loaded.format_version, 1);
     assert!(loaded.competitor.is_none());
 
     let ctb_bom = b"\xEF\xBB\xBF {\"name\":\"Social\",\"web\":[\"reddit.com\"]}";
-    let loaded = decode_import_bytes(ctb_bom).expect("BOM Cold Turkey should decode");
+    let loaded = decode_import_bytes(ctb_bom).unwrap();
     assert_eq!(loaded.blocks.len(), 1);
     assert_eq!(loaded.blocks[0].config.websites, ["reddit.com"]);
     assert_eq!(
@@ -296,7 +287,7 @@ fn decode_preserves_malformed_format_version_errors_for_syntax_and_non_object() 
     let err = decode_import_bytes(ctb_only_unsupported).unwrap_err();
     assert!(
         matches!(err, ImportDecodeError::UnrecognizedFormat(ref msg) if msg.contains("2 unsupported rules skipped")),
-        "unexpected error: {err:?}"
+        "{err:?}"
     );
 }
 
@@ -312,11 +303,11 @@ fn decode_large_cold_turkey_payload_single_pass() {
     payload.push_str("]}");
     assert!(
         payload.len() >= 1024 * 1024 && payload.len() <= MAX_IPC_FRAME,
-        "unexpected fixture size: {}",
+        "{}",
         payload.len()
     );
 
-    let loaded = decode_import_bytes(payload.as_bytes()).expect("large .ctb should decode");
+    let loaded = decode_import_bytes(payload.as_bytes()).unwrap();
     assert_eq!(
         loaded.competitor.map(|c| c.format),
         Some(CompetitorFormat::ColdTurkey)

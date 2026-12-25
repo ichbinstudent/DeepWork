@@ -428,7 +428,7 @@ fn dnd_status_view_handles_unsupported_available_and_error_states() {
     let view = build_dnd_status_view(&unsupported, &prefs_on);
     assert!(!view.enable_sensitive);
     assert!(!view.pause_breaks_sensitive);
-    let row = view.status_row.expect("status row shown when unsupported");
+    let row = view.status_row.unwrap();
     assert_eq!(row.title, "Do Not Disturb unavailable");
     assert!(row.subtitle.contains("Automation hooks"));
     assert!(!row.is_error);
@@ -463,7 +463,7 @@ fn dnd_status_view_handles_unsupported_available_and_error_states() {
     let view_err = build_dnd_status_view(&errored, &prefs_on);
     assert!(view_err.enable_sensitive);
     assert!(view_err.pause_breaks_sensitive);
-    let err_row = view_err.status_row.expect("error row shown");
+    let err_row = view_err.status_row.unwrap();
     assert_eq!(err_row.title, "Do Not Disturb error");
     assert!(err_row.is_error);
 }
@@ -481,7 +481,7 @@ fn quotes_controller_render_preserves_focus_and_falls_back_to_add_row() {
 
         quotes.render(&["Stay focused".into(), "Keep building".into()]);
         pump_events();
-        let first_row = quotes.list.row_at_index(0).expect("first quote row");
+        let first_row = quotes.list.row_at_index(0).unwrap();
         let first_rm = first_row.control::<gtk::Button>("remove");
         assert!(first_rm.grab_focus());
         pump_events();
@@ -490,21 +490,15 @@ fn quotes_controller_render_preserves_focus_and_falls_back_to_add_row() {
         // Removing the focused first quote moves focus to the next surviving quote's remove button.
         quotes.render(&["Keep building".into()]);
         pump_events();
-        let remaining_row = quotes.list.row_at_index(0).expect("remaining quote row");
+        let remaining_row = quotes.list.row_at_index(0).unwrap();
         let remaining_rm = remaining_row.control::<gtk::Button>("remove");
-        assert!(
-            crate::util::has_focus_within(&remaining_rm),
-            "removing a quote should keep focus on the adjacent quote row's remove button"
-        );
+        assert!(crate::util::has_focus_within(&remaining_rm));
 
         // Removing the last quote moves focus to add_quote_row.
         quotes.render(&[]);
         pump_events();
         assert!(!quotes.list.is_visible());
-        assert!(
-            crate::util::has_focus_within(&add_row),
-            "removing the final quote should move focus to add_quote_row"
-        );
+        assert!(crate::util::has_focus_within(&add_row));
 
         ctx.window.close();
         pump_events();
@@ -545,10 +539,7 @@ fn diagnostic_report_export_restores_focus_without_stealing() {
         }
         pump_events();
         assert!(trigger.is_sensitive());
-        assert!(
-            crate::util::has_focus_within(&trigger),
-            "diagnostic report export should restore focus to trigger after completion"
-        );
+        assert!(crate::util::has_focus_within(&trigger));
 
         // 2. Focus is NOT stolen if the user moved focus to another control while in flight.
         let guard2 = crate::util::AsyncFocusGuard::capture(&trigger);
@@ -566,10 +557,7 @@ fn diagnostic_report_export_restores_focus_without_stealing() {
         }
         pump_events();
         assert!(trigger.is_sensitive());
-        assert!(
-            crate::util::has_focus_within(&other),
-            "diagnostic report export must not steal focus if user moved elsewhere"
-        );
+        assert!(crate::util::has_focus_within(&other));
 
         let _ = std::fs::remove_file(&tmp);
         ctx.window.close();
@@ -599,10 +587,10 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
         assert_eq!(switcher_bar.stack().as_ref(), Some(&stack));
 
         // Verify the four tabs and their section assignments.
-        let general = stack.child_by_name("general").expect("general tab");
-        let protection = stack.child_by_name("protection").expect("protection tab");
-        let backup_help = stack.child_by_name("backup_help").expect("backup_help tab");
-        let advanced = stack.child_by_name("advanced").expect("advanced tab");
+        let general = stack.child_by_name("general").unwrap();
+        let protection = stack.child_by_name("protection").unwrap();
+        let backup_help = stack.child_by_name("backup_help").unwrap();
+        let advanced = stack.child_by_name("advanced").unwrap();
         assert_eq!(stack.visible_child_name().as_deref(), Some("general"));
         assert_eq!(stack.page(&general).title().as_deref(), Some("General"));
         assert_eq!(
@@ -660,10 +648,7 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
 
         // Verify Developer reference ExpanderRow starts collapsed and holds technical details inside.
         let dev_expander: adw::ExpanderRow = advanced.titled("Developer reference");
-        assert!(
-            !dev_expander.is_expanded(),
-            "Developer reference should be collapsed by default"
-        );
+        assert!(!dev_expander.is_expanded());
         let nested = dev_expander.all::<adw::ActionRow>();
         let nested_text: Vec<_> = nested
             .iter()
@@ -693,10 +678,7 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
             ctx.go_settings_tab(tab);
             pump_events();
             let (min_w, _, _, _) = ctx.window.measure(gtk::Orientation::Horizontal, -1);
-            assert!(
-                min_w <= 320,
-                "Settings tab {tab} minimum width {min_w}px exceeds 320px"
-            );
+            assert!(min_w <= 320, "{tab} {min_w}");
         }
 
         ctx.window.close();

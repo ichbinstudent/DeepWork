@@ -63,18 +63,18 @@ fn run_as_user(test_name: &str, f: impl FnOnce()) {
     }
     let prefix = module_path!().split_once("::").map_or("", |(_, rest)| rest);
     let full_name = format!("{prefix}::{test_name}");
-    let exe = std::env::current_exe().expect("current test binary");
+    let exe = std::env::current_exe().unwrap();
     let output = Command::new(exe)
         .uid(1000)
         .gid(1000)
         .args(["--exact", &full_name, "--nocapture", "--test-threads=1"])
         .output()
-        .expect("re-exec test as uid 1000");
+        .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success() && stdout.contains("1 passed"),
-        "child test {full_name} failed (status: {}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        "{full_name} {} {stdout} {stderr}",
         output.status
     );
 }
@@ -162,13 +162,13 @@ fn caches_reuses_refreshes_ppid_and_evicts_on_exit() {
         // while still refreshing `ppid` from `/proc/<pid>/stat`.
         {
             let mut known = procfs.known.lock().unwrap();
-            let entry = known.get_mut(&cpid).expect("child cached");
+            let entry = known.get_mut(&cpid).unwrap();
             entry.proc.exe = "cached-sentinel".to_string();
             entry.proc.ppid = 999_999;
         }
 
         let second = procfs.list();
-        let p = second.iter().find(|p| p.pid == cpid).expect("child listed");
+        let p = second.iter().find(|p| p.pid == cpid).unwrap();
         assert_eq!(p.exe, "cached-sentinel");
         assert_eq!(p.ppid, std::process::id());
 
@@ -230,10 +230,7 @@ fn refreshes_cache_on_comm_change() {
         wait_for_comm(cpid, "dw-renamed");
 
         let refreshed = procfs.list();
-        let p = refreshed
-            .iter()
-            .find(|p| p.pid == cpid)
-            .expect("child listed");
+        let p = refreshed.iter().find(|p| p.pid == cpid).unwrap();
         assert_eq!(p.comm, "dw-renamed");
         assert_ne!(p.exe, "cached-sentinel");
     });
@@ -245,7 +242,7 @@ fn refreshes_cache_on_execve() {
         let sleep_bin = ["/bin/sleep", "/usr/bin/sleep"]
             .into_iter()
             .find(|p| std::path::Path::new(p).exists())
-            .expect("sleep binary available");
+            .unwrap();
         let uid_min = test_uid_min();
         let mut fds = [0 as libc::c_int; 2];
         // SAFETY: valid 2-element array.
@@ -293,17 +290,10 @@ fn refreshes_cache_on_execve() {
         wait_for_comm(cpid, "sleep");
 
         let refreshed = procfs.list();
-        let p = refreshed
-            .iter()
-            .find(|p| p.pid == cpid)
-            .expect("child listed");
+        let p = refreshed.iter().find(|p| p.pid == cpid).unwrap();
         assert_eq!(p.comm, "sleep");
         assert_ne!(p.exe, "cached-sentinel");
-        assert!(
-            p.cmdline.contains("60"),
-            "unexpected cmdline: {}",
-            p.cmdline
-        );
+        assert!(p.cmdline.contains("60"), "{}", p.cmdline);
     });
 }
 
@@ -320,12 +310,12 @@ fn refreshes_cache_on_execve_with_same_comm() {
         let sh_bin = ["/bin/sh", "/usr/bin/sh"]
             .into_iter()
             .find(|p| std::path::Path::new(p).exists())
-            .expect("sh binary available");
-        let canonical_sh = fs::canonicalize(sh_bin).expect("canonical sh");
+            .unwrap();
+        let canonical_sh = fs::canonicalize(sh_bin).unwrap();
         let sleep_bin = ["/bin/sleep", "/usr/bin/sleep"]
             .into_iter()
             .find(|p| std::path::Path::new(p).exists())
-            .expect("sleep binary available");
+            .unwrap();
 
         let tmp = TempDir(
             std::env::temp_dir().join(format!("deepwork-execve-same-comm-{}", std::process::id())),
@@ -348,7 +338,7 @@ fn refreshes_cache_on_execve_with_same_comm() {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .expect("spawn sh");
+            .unwrap();
         let cpid = child.id();
         let mut stdin = child.stdin.take().unwrap();
 
@@ -363,10 +353,7 @@ fn refreshes_cache_on_execve_with_same_comm() {
         let uid_min = test_uid_min();
         let procfs = ProcFs::new(uid_min, "/nonexistent".into());
         let first = procfs.list();
-        let before = first
-            .iter()
-            .find(|p| p.pid == cpid)
-            .expect("child listed before exec");
+        let before = first.iter().find(|p| p.pid == cpid).unwrap();
         assert_eq!(before.comm, "sh");
         assert_eq!(before.exe, canonical_sh.to_string_lossy());
         assert!(before.system_exe, "expected root-owned sh");
@@ -385,17 +372,11 @@ fn refreshes_cache_on_execve_with_same_comm() {
         }
 
         let second = procfs.list();
-        let after = second
-            .iter()
-            .find(|p| p.pid == cpid)
-            .expect("child listed after exec");
+        let after = second.iter().find(|p| p.pid == cpid).unwrap();
         assert_eq!(after.start_time, start_time);
         assert_eq!(after.comm, "sh");
         assert_eq!(after.exe, canonical_user_bin.to_string_lossy());
-        assert!(
-            !after.system_exe,
-            "expected user-owned binary to clear system_exe"
-        );
+        assert!(!after.system_exe);
         assert_eq!(after.argv0, user_bin_str);
         assert_eq!(after.cmdline, format!("{user_bin_str} 60"));
 
@@ -410,8 +391,8 @@ fn refreshes_cache_on_execve_same_binary_new_cmdline() {
         let sh_bin = ["/bin/sh", "/usr/bin/sh"]
             .into_iter()
             .find(|p| std::path::Path::new(p).exists())
-            .expect("sh binary available");
-        let canonical_sh = fs::canonicalize(sh_bin).expect("canonical sh");
+            .unwrap();
+        let canonical_sh = fs::canonicalize(sh_bin).unwrap();
 
         let script = format!("read _; exec {sh_bin} -c 'read _' _ second-marker");
         let mut child = Command::new(sh_bin)
@@ -420,7 +401,7 @@ fn refreshes_cache_on_execve_same_binary_new_cmdline() {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .expect("spawn sh");
+            .unwrap();
         let cpid = child.id();
         let mut stdin = child.stdin.take().unwrap();
 
@@ -429,20 +410,14 @@ fn refreshes_cache_on_execve_same_binary_new_cmdline() {
             .map(|b| String::from_utf8_lossy(&b).contains("first-marker"))
             .unwrap_or(false)
         {
-            assert!(
-                Instant::now() < deadline,
-                "child never showed first-marker in cmdline"
-            );
+            assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
 
         let uid_min = test_uid_min();
         let procfs = ProcFs::new(uid_min, "/nonexistent".into());
         let first = procfs.list();
-        let before = first
-            .iter()
-            .find(|p| p.pid == cpid)
-            .expect("child listed before exec");
+        let before = first.iter().find(|p| p.pid == cpid).unwrap();
         assert_eq!(before.comm, "sh");
         assert_eq!(before.exe, canonical_sh.to_string_lossy());
         assert!(before.cmdline.contains("first-marker"));
@@ -460,31 +435,17 @@ fn refreshes_cache_on_execve_same_binary_new_cmdline() {
             })
             .unwrap_or(true)
         {
-            assert!(
-                Instant::now() < deadline,
-                "child never exec'd with second-marker"
-            );
+            assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
 
         let second = procfs.list();
-        let after = second
-            .iter()
-            .find(|p| p.pid == cpid)
-            .expect("child listed after exec");
+        let after = second.iter().find(|p| p.pid == cpid).unwrap();
         assert_eq!(after.start_time, start_time);
         assert_eq!(after.comm, "sh");
         assert_eq!(after.exe, canonical_sh.to_string_lossy());
-        assert!(
-            after.cmdline.contains("second-marker"),
-            "expected updated cmdline, got: {}",
-            after.cmdline
-        );
-        assert!(
-            !after.cmdline.contains("first-marker"),
-            "expected stale cmdline to be replaced, got: {}",
-            after.cmdline
-        );
+        assert!(after.cmdline.contains("second-marker"), "{}", after.cmdline);
+        assert!(!after.cmdline.contains("first-marker"), "{}", after.cmdline);
 
         let _ = child.kill();
         let _ = child.wait();
@@ -680,7 +641,7 @@ fn read_proc_verifies_canonical_exe_and_root_ownership() {
     let me = read_proc(std::process::id(), 1000).unwrap();
     assert!(
         deepwork_core::model::is_canonical_linux_path(&me.exe),
-        "expected canonical exe path, got {:?}",
+        "{:?}",
         me.exe
     );
     let my_exe_uid = fs::metadata("/proc/self/exe").unwrap().uid();
@@ -689,12 +650,12 @@ fn read_proc_verifies_canonical_exe_and_root_ownership() {
     // A root-owned system binary reports system_exe == true and its canonical path.
     let sleep_bin = fs::canonicalize("/bin/sleep")
         .or_else(|_| fs::canonicalize("/usr/bin/sleep"))
-        .expect("sleep binary present");
+        .unwrap();
     let mut child = std::process::Command::new(&sleep_bin)
         .arg("30")
         .spawn()
-        .expect("spawn sleep");
-    let info = read_proc(child.id(), 1000).expect("read_proc on sleep");
+        .unwrap();
+    let info = read_proc(child.id(), 1000).unwrap();
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(info.exe, sleep_bin.to_str().unwrap());
@@ -742,10 +703,7 @@ impl Sleeper {
         let base = format!("/proc/{pid}");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while fs::metadata(&base).map(|m| m.uid()).ok() != Some(target_uid) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "child did not reach expected uid {target_uid}"
-            );
+            assert!(std::time::Instant::now() < deadline, "{target_uid}");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         child
@@ -753,8 +711,7 @@ impl Sleeper {
 
     fn proc(&self) -> Proc {
         let pid = self.pid as u32;
-        let (uid, ppid, start_time) =
-            read_proc_identity(pid).expect("child process identity should be readable from /proc");
+        let (uid, ppid, start_time) = read_proc_identity(pid).unwrap();
         assert_eq!(uid, self.uid);
         assert!(start_time > 0);
         make!(Proc, pid: pid, ppid: ppid, start_time: start_time)
@@ -785,9 +742,7 @@ fn terminate_kills_matching_process() {
 
     table.terminate(&[proc], false);
 
-    let status = child
-        .wait_exit(std::time::Duration::from_secs(5))
-        .expect("child should be terminated when start_time and uid match");
+    let status = child.wait_exit(std::time::Duration::from_secs(5)).unwrap();
     assert!(libc::WIFSIGNALED(status));
     assert_eq!(libc::WTERMSIG(status), libc::SIGTERM);
 }
@@ -807,8 +762,7 @@ fn terminate_skips_mismatched_start_time() {
     assert!(
         child
             .wait_exit(std::time::Duration::from_millis(100))
-            .is_none(),
-        "child should remain alive when start_time mismatches or is zero"
+            .is_none()
     );
 }
 
@@ -823,8 +777,7 @@ fn terminate_skips_non_user_uid() {
     assert!(
         child
             .wait_exit(std::time::Duration::from_millis(100))
-            .is_none(),
-        "child should remain alive when is_user_account rejects its uid"
+            .is_none()
     );
 }
 
@@ -1521,10 +1474,7 @@ fn read_regular_file_bounded_rejects_fifo_symlink_and_special_files() {
         read_regular_file_bounded(&fifo_path, MAX_FLATPAK_INFO_BYTES),
         None
     );
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "reading a FIFO should return immediately without blocking"
-    );
+    assert!(started.elapsed() < Duration::from_secs(1));
 
     // Character device (/dev/zero) and directory must be rejected by S_ISREG.
     let dev_zero = Path::new("/dev/zero");
@@ -1567,10 +1517,7 @@ fn verify_sandbox_from_proc_rejects_fifo_and_malformed_flatpak_app_id() {
         &exe,
     );
     assert_eq!(res, None);
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "verify_sandbox_from_proc should not block on a FIFO .flatpak-info"
-    );
+    assert!(started.elapsed() < Duration::from_secs(1));
 
     // Malformed Flatpak app ID must be rejected before opening .flatpak-info.
     let malformed = verify_sandbox_from_proc(

@@ -996,7 +996,7 @@ fn derive_schedule_controls_exposes_skip_and_pause_when_unpaused() {
     let now = 1_800_000_000.0;
     for active in [false, true] {
         let b = scheduled_block("work", "Deep Work", active);
-        let state = derive_schedule_controls(&b, now).expect("scheduled block should show menu");
+        let state = derive_schedule_controls(&b, now).unwrap();
         assert_eq!(state.paused_pill, None);
         assert_eq!(state.button_label, "Schedule");
         assert_eq!(state.accessible_label, "Schedule for Deep Work");
@@ -1011,7 +1011,7 @@ fn derive_schedule_controls_exposes_skip_and_pause_when_unpaused() {
     let mut committed = scheduled_block("work", "Deep Work", false);
     committed.commitment_locked = true;
     committed.config.lock = LockKind::Random;
-    let state = derive_schedule_controls(&committed, now).expect("committed block");
+    let state = derive_schedule_controls(&committed, now).unwrap();
     assert_eq!(
         state.tooltip,
         "Committed — unlock required to pause or skip"
@@ -1019,7 +1019,7 @@ fn derive_schedule_controls_exposes_skip_and_pause_when_unpaused() {
 
     // Commitment-locked strict block explains it cannot be paused or skipped.
     committed.config.lock = LockKind::Strict;
-    let strict_state = derive_schedule_controls(&committed, now).expect("strict committed block");
+    let strict_state = derive_schedule_controls(&committed, now).unwrap();
     assert_eq!(
         strict_state.tooltip,
         "Committed — starts soon and can't be paused or skipped"
@@ -1032,8 +1032,8 @@ fn derive_schedule_controls_exposes_paused_pill_change_and_resume_when_paused() 
     for active in [false, true] {
         let mut b = scheduled_block("work", "Deep Work", active);
         b.schedule_paused_until = now + 7200.0;
-        let state = derive_schedule_controls(&b, now).expect("paused scheduled block");
-        let pill = state.paused_pill.expect("paused status pill");
+        let state = derive_schedule_controls(&b, now).unwrap();
+        let pill = state.paused_pill.unwrap();
         assert!(pill.starts_with("Paused until "));
         assert_eq!(state.button_label, "Schedule");
         assert_eq!(state.accessible_label, "Schedule for Deep Work");
@@ -1085,7 +1085,7 @@ fn schedule_menu_button_exposes_labeled_actions_and_dispatches_callbacks() {
         assert_eq!(btn.widget_name().as_str(), "dw-ctrl:schedule-menu");
         assert_accessible_label(&btn, "Schedule for Deep Work");
 
-        let model = btn.menu_model().expect("schedule menu model");
+        let model = btn.menu_model().unwrap();
         assert_eq!(model.n_items(), 2);
         assert_eq!(
             model
@@ -1120,7 +1120,7 @@ fn schedule_menu_button_exposes_labeled_actions_and_dispatches_callbacks() {
             paused_fired_cb.borrow_mut().push(a);
         });
 
-        let paused_model = paused_btn.menu_model().expect("paused schedule menu model");
+        let paused_model = paused_btn.menu_model().unwrap();
         assert_eq!(paused_model.n_items(), 2);
         assert_eq!(
             paused_model
@@ -1204,18 +1204,15 @@ fn schedule_menu_focus_survives_rebuild_listbox_when_closed_and_open_gtk() {
         });
         pump_events();
 
-        let focused = RootExt::focus(&win).expect("focus should remain set after closed rebuild");
+        let focused = RootExt::focus(&win).unwrap();
         let is_in_schedule_menu = focused.widget_name().as_str() == "dw-ctrl:schedule-menu"
             || focused
                 .parent()
                 .is_some_and(|p| p.widget_name().as_str() == "dw-ctrl:schedule-menu");
-        assert!(
-            is_in_schedule_menu,
-            "focus should restore to schedule-menu button when popover was closed"
-        );
+        assert!(is_in_schedule_menu);
 
         // 2. Focus inside an open schedule menu popover also restores cleanly across rebuild_listbox.
-        let rebuilt_row = list.row_at_index(1).expect("social row");
+        let rebuilt_row = list.row_at_index(1).unwrap();
         let open_menu = rebuilt_row.get(|_: &gtk::MenuButton| true);
         open_menu.popup();
         pump_events();
@@ -1228,15 +1225,12 @@ fn schedule_menu_focus_survives_rebuild_listbox_when_closed_and_open_gtk() {
         });
         pump_events();
 
-        let focused = RootExt::focus(&win).expect("focus should remain set after open rebuild");
+        let focused = RootExt::focus(&win).unwrap();
         let is_in_schedule_menu = focused.widget_name().as_str() == "dw-ctrl:schedule-menu"
             || focused
                 .parent()
                 .is_some_and(|p| p.widget_name().as_str() == "dw-ctrl:schedule-menu");
-        assert!(
-            is_in_schedule_menu,
-            "focus should restore to schedule-menu button when popover was open"
-        );
+        assert!(is_in_schedule_menu);
 
         win.close();
         pump_events();
@@ -1313,13 +1307,13 @@ fn queued_sessions_popover_lists_all_sessions_and_routes_cancel_by_start_ts_gtk(
 
         let cancelled = Rc::new(RefCell::new(Vec::<f64>::new()));
         let cancelled_cb = cancelled.clone();
-        let state = derive_queued_sessions_state(&active_block).expect("queued state");
+        let state = derive_queued_sessions_state(&active_block).unwrap();
         let menu_btn = build_queued_sessions_menu_button(&state, move |ts, _| {
             cancelled_cb.borrow_mut().push(ts);
         });
 
-        let popover = menu_btn.popover().expect("popover attached");
-        let pop_child = popover.child().expect("popover content");
+        let popover = menu_btn.popover().unwrap();
+        let pop_child = popover.child().unwrap();
         let scroller = pop_child.get(|_: &gtk::ScrolledWindow| true);
         assert!(scroller.max_content_height() > 0);
 
@@ -1334,14 +1328,11 @@ fn queued_sessions_popover_lists_all_sessions_and_routes_cancel_by_start_ts_gtk(
         // Strict locked block shows no Cancel buttons in the popover.
         active_block.config.lock = LockKind::Strict;
         active_block.settings_locked = true;
-        let locked_state = derive_queued_sessions_state(&active_block).expect("locked state");
+        let locked_state = derive_queued_sessions_state(&active_block).unwrap();
         let locked_btn = build_queued_sessions_menu_button(&locked_state, |_, _| {});
-        let locked_pop = locked_btn.popover().expect("locked popover");
+        let locked_pop = locked_btn.popover().unwrap();
         let locked_buttons = locked_pop.child().unwrap().all::<gtk::Button>();
-        assert!(
-            locked_buttons.is_empty(),
-            "strict lock should show locked indicator pills instead of Cancel buttons"
-        );
+        assert!(locked_buttons.is_empty());
     });
 }
 
@@ -1397,18 +1388,15 @@ fn queued_sessions_menu_focus_survives_rebuild_listbox_when_closed_and_open_gtk(
         });
         pump_events();
 
-        let focused = RootExt::focus(&win).expect("focus should remain set after closed rebuild");
+        let focused = RootExt::focus(&win).unwrap();
         let is_in_queued_menu = focused.widget_name().as_str() == "dw-ctrl:queued-sessions"
             || focused
                 .parent()
                 .is_some_and(|p| p.widget_name().as_str() == "dw-ctrl:queued-sessions");
-        assert!(
-            is_in_queued_menu,
-            "focus should restore to queued-sessions button when popover was closed"
-        );
+        assert!(is_in_queued_menu);
 
         // 2. Focus inside an open queued-sessions popover also restores cleanly.
-        let rebuilt_row = list.row_at_index(1).expect("social row");
+        let rebuilt_row = list.row_at_index(1).unwrap();
         let open_menu = rebuilt_row.get(|_: &gtk::MenuButton| true);
         open_menu.popup();
         pump_events();
@@ -1421,15 +1409,12 @@ fn queued_sessions_menu_focus_survives_rebuild_listbox_when_closed_and_open_gtk(
         });
         pump_events();
 
-        let focused = RootExt::focus(&win).expect("focus should remain set after open rebuild");
+        let focused = RootExt::focus(&win).unwrap();
         let is_in_queued_menu = focused.widget_name().as_str() == "dw-ctrl:queued-sessions"
             || focused
                 .parent()
                 .is_some_and(|p| p.widget_name().as_str() == "dw-ctrl:queued-sessions");
-        assert!(
-            is_in_queued_menu,
-            "focus should restore to queued-sessions button when popover was open"
-        );
+        assert!(is_in_queued_menu);
 
         win.close();
         pump_events();

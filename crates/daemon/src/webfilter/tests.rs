@@ -83,7 +83,7 @@ fn detects_ech_before_and_after_sni() {
                 sni: Some("cloudflare-ech.com".into()),
                 has_ech: true,
             },
-            "ech_before_sni={ech_before_sni}"
+            "{ech_before_sni}"
         );
     }
 }
@@ -247,7 +247,7 @@ fn chunk_size_and_chunk_end_boundaries() {
         assert_eq!(
             gate(ok_frag.as_bytes(), step),
             (ok_frag.as_bytes().to_vec(), Ok(())),
-            "step={step}"
+            "{step}"
         );
     }
 
@@ -272,7 +272,7 @@ fn chunk_size_and_chunk_end_boundaries() {
         assert_eq!(
             gate(req.as_bytes(), 1000).1,
             Err(Stop::Invalid),
-            "bad_line={bad_line:?}"
+            "{bad_line:?}"
         );
     }
 
@@ -329,7 +329,7 @@ fn trailer_limits_and_validation_boundaries() {
         assert_eq!(
             gate(req.as_bytes(), 1000).1,
             Err(Stop::Invalid),
-            "bad_trailer={bad_trailer:?}"
+            "{bad_trailer:?}"
         );
     }
 }

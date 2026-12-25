@@ -26,10 +26,7 @@ fn semantic_widget_helpers_expose_expected_roles() {
         assert!(value.has_css_class("stat-value"));
         assert!(value.wraps());
         assert_eq!(value.wrap_mode(), gtk::pango::WrapMode::WordChar);
-        let first = tile
-            .first_child()
-            .and_downcast::<gtk::Label>()
-            .expect("stat tile label child");
+        let first = tile.first_child().and_downcast::<gtk::Label>().unwrap();
         assert_eq!(first.label().as_str(), "FOCUSED TODAY");
         assert!(first.has_css_class("stat-label"));
         assert!(first.wraps());
@@ -40,10 +37,7 @@ fn semantic_widget_helpers_expose_expected_roles() {
         assert_eq!(sub_tile.accessible_role(), gtk::AccessibleRole::Group);
         assert!(sub_tile.has_css_class("stat-tile"));
         assert!(sub_value.has_css_class("stat-value"));
-        let last = sub_tile
-            .last_child()
-            .and_downcast::<gtk::Label>()
-            .expect("stat tile subtitle child");
+        let last = sub_tile.last_child().and_downcast::<gtk::Label>().unwrap();
         assert_eq!(last.label().as_str(), "10m+ daily focus");
         assert!(last.has_css_class("caption"));
         assert!(last.has_css_class("muted-text"));

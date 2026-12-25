@@ -18,7 +18,7 @@ fn block_summary_includes_lock_label_for_all_locked_kinds() {
         } else {
             assert!(
                 summary.ends_with(&format!(" · Lock: {}", lock.label())),
-                "unexpected summary for {lock:?}: {summary}"
+                "{lock:?} {summary}"
             );
         }
     }
@@ -97,7 +97,7 @@ fn local_io_and_dialog_error_helpers_omit_raw_technical_details() {
 
 #[test]
 fn list_summary_for_counts_only_os_relevant_apps() {
-    let social = deepwork_core::lists::get("social").expect("social list");
+    let social = deepwork_core::lists::get("social").unwrap();
     assert_eq!(
         list_summary_for(social, TargetOs::Linux),
         "22 websites · 2 apps"
@@ -108,7 +108,7 @@ fn list_summary_for_counts_only_os_relevant_apps() {
         "22 websites · 5 apps"
     );
 
-    let ai = deepwork_core::lists::get("ai").expect("ai list");
+    let ai = deepwork_core::lists::get("ai").unwrap();
     assert_eq!(list_summary_for(ai, TargetOs::Linux), "12 websites");
     assert_eq!(
         list_summary_for(ai, TargetOs::MacOs),
@@ -141,7 +141,7 @@ fn schedule_paused_pill_and_idle_summary() {
 
     b.schedule_paused_until = now + 7200.0;
     b.next_weekly_start = Some(now + 10_800.0);
-    let pill_text = schedule_paused_pill_text(&b, now).expect("paused pill");
+    let pill_text = schedule_paused_pill_text(&b, now).unwrap();
     assert!(pill_text.starts_with("Paused until "), "got: {pill_text}");
 
     let summary = idle_block_summary(&b, now);
@@ -192,7 +192,7 @@ fn live_line_formats_pomodoro_cycles_long_breaks_and_legacy_fallback() {
     let focus_line = live_line(&focus_block, now);
     assert!(
         focus_line.contains("Cycle 2/4 · break in 15:00"),
-        "unexpected focus line: {focus_line}"
+        "{focus_line}"
     );
 
     // Short break shows Pomodoro break and Cycle X/Y.
@@ -280,13 +280,13 @@ fn idle_block_summary_and_live_line_summarize_queued_sessions() {
     b.active = false;
     assert!(
         idle_block_summary(&b, now).contains(&expected_single),
-        "idle summary: {}",
+        "{}",
         idle_block_summary(&b, now)
     );
     b.active = true;
     assert!(
         live_line(&b, now).contains(&expected_single),
-        "active live_line: {}",
+        "{}",
         live_line(&b, now)
     );
 
@@ -296,13 +296,13 @@ fn idle_block_summary_and_live_line_summarize_queued_sessions() {
     b.active = false;
     assert!(
         idle_block_summary(&b, now).contains(&expected_multi),
-        "idle summary: {}",
+        "{}",
         idle_block_summary(&b, now)
     );
     b.active = true;
     assert!(
         live_line(&b, now).contains(&expected_multi),
-        "active live_line: {}",
+        "{}",
         live_line(&b, now)
     );
 
@@ -311,10 +311,7 @@ fn idle_block_summary_and_live_line_summarize_queued_sessions() {
     b.pause_until = now + 300.0;
     let break_line = live_line(&b, now);
     assert!(break_line.starts_with("On a break · back in 05:00"));
-    assert!(
-        break_line.contains(&expected_multi),
-        "break live_line: {break_line}"
-    );
+    assert!(break_line.contains(&expected_multi), "{break_line}");
 }
 
 #[test]

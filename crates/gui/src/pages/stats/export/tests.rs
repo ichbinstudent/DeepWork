@@ -42,16 +42,13 @@ fn format_and_write_export_async_writes_400_day_stats_json_off_main_thread() {
                 move || crate::pages::stats::format_stats_json(&stats),
             ))
         })
-        .expect("thread-default MainContext")
-        .expect("400-day stats export should succeed");
+        .unwrap()
+        .unwrap();
 
-    let written = fs::read_to_string(&path).expect("read written stats json");
+    let written = fs::read_to_string(&path).unwrap();
     let _ = fs::remove_file(&path);
 
-    let parsed: Stats = serde_json::from_str(&written).expect("valid exported stats JSON");
+    let parsed: Stats = serde_json::from_str(&written).unwrap();
     assert_eq!(parsed.len(), 400);
-    assert!(
-        msg.starts_with("Exported statistics to "),
-        "unexpected toast message: {msg}"
-    );
+    assert!(msg.starts_with("Exported statistics to "), "{msg}");
 }

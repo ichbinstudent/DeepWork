@@ -232,10 +232,7 @@ fn clock_jump_shifts_freeze_skip_until_and_preserves_active_scheduled_freeze() {
     // Jump wall clock forward by 2 hours while only 1 second of monotonic time passed.
     let jumped_t = active_t + 7200.0;
     let plan = d.tick(jumped_t, 7200.0, 1.0);
-    assert!(
-        plan.frozen,
-        "forward clock jump must not escape an active scheduled freeze"
-    );
+    assert!(plan.frozen);
     assert!(d.p.frozen_until >= jumped_t + 49.0 * 60.0);
 }
 
@@ -468,7 +465,7 @@ fn clock_jump_shifts_freeze_exit_cooldown_until_and_persists() {
     d.tick(jumped_now, 20.0, 1.0);
     assert!(
         (d.p.freeze_exit_cooldown_until - (expected_until + 19.0)).abs() < 1e-6,
-        "expected shifted deadline, got {}",
+        "{}",
         d.p.freeze_exit_cooldown_until
     );
     // Attempting to skip right after clock jump still fails with Cooldown.
@@ -503,10 +500,7 @@ fn toggling_or_importing_freeze_schedule_preserves_freeze_skip_until_and_enforce
         )),
         base + 10.0,
     );
-    assert_eq!(
-        d.p.freeze_skip_until, skip_until,
-        "disabling/clearing freeze schedule must preserve freeze_skip_until"
-    );
+    assert_eq!(d.p.freeze_skip_until, skip_until);
 
     // Re-enable schedule and attempt to skip again before skip_until expires: still refused!
     d.ok(Request::set_settings(schedule.clone()), base + 20.0);
@@ -571,13 +565,10 @@ fn backward_clock_jump_preserves_active_scheduled_freeze_and_respects_skip() {
     // Jump wall clock backward by 2 hours while only 1 second of monotonic time passed.
     let jumped_t = active_t - 7200.0 + 1.0;
     let plan = d.tick(jumped_t, -7200.0 + 1.0, 1.0);
-    assert!(
-        plan.frozen,
-        "backward clock jump must not escape an active scheduled freeze"
-    );
+    assert!(plan.frozen);
     assert!(
         d.p.frozen_until >= jumped_t + 49.0 * 60.0,
-        "frozen_until should preserve remaining duration, got {}",
+        "{}",
         d.p.frozen_until - jumped_t
     );
     assert!(d.status(jumped_t).frozen_until >= jumped_t + 49.0 * 60.0);
@@ -602,10 +593,7 @@ fn backward_clock_jump_preserves_active_scheduled_freeze_and_respects_skip() {
     assert!(!d_skip.step(active_t).frozen);
 
     let plan_skip = d_skip.tick(jumped_t, -7200.0 + 1.0, 1.0);
-    assert!(
-        !plan_skip.frozen,
-        "skipped scheduled freeze must stay unfrozen on backward jump"
-    );
+    assert!(!plan_skip.frozen);
     assert_eq!(d_skip.p.frozen_until, 0.0);
 }
 
@@ -701,10 +689,7 @@ fn freeze_guard_status_distinguishes_weaken_skip_and_imminent_and_omits_default_
 
     // 1. Disabled freeze schedule -> default freeze_guard omitted from wire JSON.
     let wire_json = serde_json::to_string(&d.status_wire(base, None)).unwrap();
-    assert!(
-        !wire_json.contains("freeze_guard"),
-        "default freeze_guard must be omitted on the wire: {wire_json}"
-    );
+    assert!(!wire_json.contains("freeze_guard"), "{wire_json}");
     assert!(d.status(base).freeze_guard.is_default());
 
     // 2. Enabled schedule far in the future (60m away), no active/locked blocks -> default.
@@ -825,14 +810,7 @@ fn resume_freeze_schedule_clears_skip_and_warnings_under_locks_and_locks_immedia
     d2.ok(Request::set_settings(settings), base);
     d2.ok(Request::SkipNextFreeze, base);
     let inside_window = base + 75.0 * 60.0;
-    assert_eq!(
-        d2.status(inside_window).frozen_until,
-        0.0,
-        "skipped window should not freeze"
-    );
+    assert_eq!(d2.status(inside_window).frozen_until, 0.0);
     d2.ok(Request::ResumeFreezeSchedule, inside_window);
-    assert!(
-        d2.status(inside_window).frozen_until > inside_window,
-        "resuming during skipped window must lock immediately"
-    );
+    assert!(d2.status(inside_window).frozen_until > inside_window);
 }

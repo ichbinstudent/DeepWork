@@ -98,7 +98,7 @@ fn browser_policies_retry_after_error_and_recover_external_edits() {
             .error
             .as_deref()
             .is_some_and(|e| e.contains("injected policy I/O error")),
-        "expected captured policy write error, got {:?}",
+        "{:?}",
         err_status.error
     );
     assert!(err_status.firefox_restart_required);

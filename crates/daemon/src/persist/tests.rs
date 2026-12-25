@@ -52,7 +52,7 @@ fn corrupt_state_falls_back_to_the_backup() {
     assert_eq!(recovered.persisted.frozen_until, 5.0);
     let corrupt_file = path.with_extension("json.corrupt");
     assert!(corrupt_file.exists());
-    let notice = recovered.recovery.expect("expected recovery notice");
+    let notice = recovered.recovery.unwrap();
     assert_eq!(notice.outcome, StateRecoveryOutcome::RestoredFromBackup);
     assert_eq!(
         notice.corrupt_path.as_deref(),
@@ -77,10 +77,7 @@ fn load_for_cleanup_handles_missing_primary_with_backup() {
     let path = temp("cleanup-missing-primary");
     fs::write(backup(&path), r#"{"blocks": [], "frozen_until": 12.0}"#).unwrap();
     assert_eq!(load_for_cleanup(&path).unwrap().frozen_until, 12.0);
-    assert!(
-        !path.exists(),
-        "load_for_cleanup must not restore/write state.json"
-    );
+    assert!(!path.exists());
 
     fs::write(backup(&path), "{ broken").unwrap();
     assert!(load_for_cleanup(&path).is_err());
@@ -151,10 +148,7 @@ fn clean_state_skips_writes_after_30_seconds() {
     let before = last_save;
 
     save_if_needed(&path, &daemon, &mut last_save).unwrap();
-    assert!(
-        !config_path(&path).exists() && !runtime_path(&path).exists() && !path.exists(),
-        "clean daemon must not write state files"
-    );
+    assert!(!config_path(&path).exists() && !runtime_path(&path).exists() && !path.exists());
     assert_eq!(last_save, before);
 }
 
@@ -176,14 +170,8 @@ fn stats_dirty_saves_only_after_30_seconds() {
 
     last_save = Instant::now() - Duration::from_secs(31);
     save_if_needed(&path, &daemon, &mut last_save).unwrap();
-    assert!(
-        runtime_path(&path).exists(),
-        "stats_dirty should save runtime.json after 30s"
-    );
-    assert!(
-        !config_path(&path).exists(),
-        "stats_dirty must never write config.json"
-    );
+    assert!(runtime_path(&path).exists());
+    assert!(!config_path(&path).exists());
     assert!(!daemon.read().unwrap().stats_dirty);
 }
 
@@ -277,10 +265,7 @@ fn restart_on_same_boot_reconciles_clock_and_timezone_changes() {
 
     // Session deadline was shifted by +7200s so ~58m50s remain.
     let rem = d2.p.blocks[0].rt.session_until - t_restart;
-    assert!(
-        (rem - (3600.0 - 65.0 - 5.0)).abs() < 1e-6,
-        "restarted daemon must preserve remaining session time, got {rem}"
-    );
+    assert!((rem - (3600.0 - 65.0 - 5.0)).abs() < 1e-6, "{rem}");
     assert!(d2.p.blocks[0].locked(t_restart, "boot-42"));
     // Break allowance carried over across both the midnight clock jump and the zone change.
     assert_eq!(d2.p.blocks[0].allowance_left(t_restart), 0.0);
@@ -289,10 +274,7 @@ fn restart_on_same_boot_reconciles_clock_and_timezone_changes() {
     // elapsed wall time as a forward clock jump, but still detects the time-zone change.
     let mut d3 = Daemon::booted("boot-99", loaded);
     d3.sync_clock_and_zone(t_restart, 10.0, east);
-    assert!(
-        !d3.p.blocks[0].session_active(t_restart),
-        "elapsed time across a real reboot should not be shifted forward"
-    );
+    assert!(!d3.p.blocks[0].session_active(t_restart));
 
     pin_zone(system_zone());
 }
@@ -349,23 +331,17 @@ fn restart_on_different_boot_backward_clock_jump_preserves_scheduled_block_and_f
     d2.sync_clock_and_zone(t_restart, 10.0, utc);
 
     let plan_after = d2.step(t_restart);
-    assert!(
-        plan_after.domains.contains("reddit.com"),
-        "scheduled block must remain enforcing after cross-restart backward jump"
-    );
+    assert!(plan_after.domains.contains("reddit.com"));
     d2.refuse(Request::stop(&id), t_restart, ());
     assert!(
         ((d2.p.blocks[0].rt.session_until - t_restart) - expected_rem).abs() < 2.0,
-        "scheduled block session_until should preserve remaining time, got {}",
+        "{}",
         d2.p.blocks[0].rt.session_until - t_restart
     );
-    assert!(
-        plan_after.frozen,
-        "scheduled freeze must remain active after cross-restart backward jump"
-    );
+    assert!(plan_after.frozen);
     assert!(
         ((d2.p.frozen_until - t_restart) - expected_rem).abs() < 2.0,
-        "scheduled freeze should preserve remaining time, got {}",
+        "{}",
         d2.p.frozen_until - t_restart
     );
 
@@ -411,10 +387,7 @@ fn missing_primary_falls_back_to_backup_and_both_missing_is_fresh() {
         recovered.recovery.as_ref().map(|r| r.outcome),
         Some(StateRecoveryOutcome::RestoredFromBackup)
     );
-    assert!(
-        rt_file.exists(),
-        "primary runtime.json restored from backup"
-    );
+    assert!(rt_file.exists());
 }
 
 #[test]
@@ -503,10 +476,7 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
     let id = created.as_str().unwrap().to_string();
     saver.save_sync(&daemon).unwrap();
     assert!(cfg_file.exists(), "CreateBlock must write config.json");
-    assert!(
-        !rt_file.exists(),
-        "CreateBlock without protect_until must not write runtime.json"
-    );
+    assert!(!rt_file.exists());
 
     // UpdateBlock updates config.json only.
     let mut updated_cfg = cfg;
@@ -563,19 +533,11 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
     save_if_needed(&path, &daemon, &mut old_last).unwrap();
 
     // Regression check: none of the runtime/stats mutations touched config.json.
-    assert_eq!(
-        daemon.read().unwrap().config_save_seq,
-        cfg_seq_after_update,
-        "runtime/stats mutations must not trigger config.json saves"
-    );
+    assert_eq!(daemon.read().unwrap().config_save_seq, cfg_seq_after_update);
     assert_eq!(fs::read(&cfg_file).unwrap(), cfg_bytes_before);
     #[cfg(unix)]
     {
-        assert_eq!(
-            fs::metadata(&cfg_file).unwrap().ino(),
-            cfg_ino_before,
-            "config.json must not be rewritten by runtime or stats saves"
-        );
+        assert_eq!(fs::metadata(&cfg_file).unwrap().ino(), cfg_ino_before);
     }
 
     let loaded = load(&path).unwrap().persisted;
@@ -828,10 +790,7 @@ fn large_blocklist_50k_domains_runtime_and_stats_saves_stay_compact_and_share_ar
     let saver = Saver::new(path.clone(), daemon.clone());
     saver.save_sync(&daemon).unwrap();
     let cfg_len = fs::metadata(&cfg_file).unwrap().len();
-    assert!(
-        cfg_len > 1_000_000,
-        "expected multi-megabyte config.json at 50k domains, got {cfg_len} bytes"
-    );
+    assert!(cfg_len > 1_000_000, "{cfg_len}");
     let cfg_seq_before = daemon.read().unwrap().config_save_seq;
 
     // 30-second stats_dirty flush must write < 64 KiB total across runtime.json + .bak
@@ -841,10 +800,7 @@ fn large_blocklist_50k_domains_runtime_and_stats_saves_stay_compact_and_share_ar
     save_if_needed(&path, &daemon, &mut old_last).unwrap();
     let rt_total_bytes =
         fs::metadata(&rt_file).unwrap().len() + fs::metadata(backup(&rt_file)).unwrap().len();
-    assert!(
-        rt_total_bytes < 64 * 1024,
-        "30s stats_dirty save wrote {rt_total_bytes} bytes (>= 64 KiB)"
-    );
+    assert!(rt_total_bytes < 64 * 1024, "{rt_total_bytes}");
     assert_eq!(daemon.read().unwrap().config_save_seq, cfg_seq_before);
 
     // Runtime save_sync mutations (StartBlock, TakeBreak, Freeze) must write < 64 KiB
@@ -867,10 +823,7 @@ fn large_blocklist_50k_domains_runtime_and_stats_saves_stay_compact_and_share_ar
 
     let rt_total_bytes =
         fs::metadata(&rt_file).unwrap().len() + fs::metadata(backup(&rt_file)).unwrap().len();
-    assert!(
-        rt_total_bytes < 64 * 1024,
-        "runtime save_sync wrote {rt_total_bytes} bytes (>= 64 KiB)"
-    );
+    assert!(rt_total_bytes < 64 * 1024, "{rt_total_bytes}");
     assert_eq!(daemon.read().unwrap().config_save_seq, cfg_seq_before);
 
     // Measure take_snapshot write-lock time for both runtime-only and config-dirty at 50k domains.
@@ -916,10 +869,7 @@ fn config_write_failure_prevents_runtime_write_ahead_of_config() {
     let saver = Saver::new(path.clone(), daemon.clone());
 
     assert!(saver.save_sync(&daemon).is_err());
-    assert!(
-        !rt_file.exists(),
-        "runtime.json must not be committed when config.json fails"
-    );
+    assert!(!rt_file.exists());
     let st = daemon.read().unwrap();
     assert!(st.config_dirty);
     assert!(st.runtime_dirty);
@@ -947,7 +897,7 @@ fn load_reports_recovery_metadata_for_all_four_fallback_branches_and_none_when_c
     .unwrap();
     let b1 = load(&missing_valid).unwrap();
     assert_eq!(b1.persisted.frozen_until, 11.0);
-    let r1 = b1.recovery.expect("missing primary + valid backup notice");
+    let r1 = b1.recovery.unwrap();
     assert_eq!(r1.outcome, StateRecoveryOutcome::RestoredFromBackup);
     assert!(r1.corrupt_path.is_none());
     assert!(!r1.reason.contains("serde"));
@@ -957,9 +907,7 @@ fn load_reports_recovery_metadata_for_all_four_fallback_branches_and_none_when_c
     fs::write(backup(&missing_corrupt), "{ not json").unwrap();
     let b2 = load(&missing_corrupt).unwrap();
     assert!(b2.persisted.blocks.is_empty());
-    let r2 = b2
-        .recovery
-        .expect("missing primary + corrupt backup notice");
+    let r2 = b2.recovery.unwrap();
     assert_eq!(r2.outcome, StateRecoveryOutcome::ResetToEmpty);
     assert!(r2.corrupt_path.is_none());
     assert!(!r2.reason.contains("serde"));
@@ -976,7 +924,7 @@ fn load_reports_recovery_metadata_for_all_four_fallback_branches_and_none_when_c
     assert_eq!(b3.persisted.frozen_until, 22.0);
     let expected_corrupt_3 = corrupt_valid.with_extension("json.corrupt");
     assert!(expected_corrupt_3.exists());
-    let r3 = b3.recovery.expect("corrupt primary + valid backup notice");
+    let r3 = b3.recovery.unwrap();
     assert_eq!(r3.outcome, StateRecoveryOutcome::RestoredFromBackup);
     assert_eq!(
         r3.corrupt_path.as_deref(),
@@ -992,9 +940,7 @@ fn load_reports_recovery_metadata_for_all_four_fallback_branches_and_none_when_c
     assert!(b4.persisted.blocks.is_empty());
     let expected_corrupt_4 = corrupt_unusable.with_extension("json.corrupt");
     assert!(expected_corrupt_4.exists());
-    let r4 = b4
-        .recovery
-        .expect("corrupt primary + unusable backup notice");
+    let r4 = b4.recovery.unwrap();
     assert_eq!(r4.outcome, StateRecoveryOutcome::ResetToEmpty);
     assert_eq!(
         r4.corrupt_path.as_deref(),
@@ -1033,10 +979,7 @@ fn sessions_persist_in_dedicated_file_without_bloating_runtime_json() {
     let sess_file = sessions_path(&path);
     assert!(sess_file.exists(), "sessions.json should be created");
     let runtime_bytes = fs::metadata(runtime_path(&path)).unwrap().len();
-    assert!(
-        runtime_bytes < 64 * 1024,
-        "runtime.json ({runtime_bytes} bytes) must stay well under 64 KiB budget"
-    );
+    assert!(runtime_bytes < 64 * 1024, "{runtime_bytes}");
 
     let loaded = load(&path).unwrap();
     assert_eq!(loaded.sessions.len(), 1_000);

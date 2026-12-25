@@ -1097,10 +1097,7 @@ mod tests {
     fn status_omits_absent_state_recovery_and_round_trips_present_notice() {
         let clean = Status::default();
         let clean_json = serde_json::to_string(&clean).unwrap();
-        assert!(
-            !clean_json.contains("state_recovery"),
-            "clean Status should omit state_recovery, got: {clean_json}"
-        );
+        assert!(!clean_json.contains("state_recovery"), "{clean_json}");
         let parsed_clean: Status = serde_json::from_str(&clean_json).unwrap();
         assert_eq!(parsed_clean.state_recovery, None);
 

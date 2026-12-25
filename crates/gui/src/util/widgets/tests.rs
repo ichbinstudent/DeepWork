@@ -156,11 +156,7 @@ fn wrapping_action_row_exposes_a11y_relations_and_triggers_activation() {
         assert!(wrap_row.subtitle.is_visible());
         assert!(wrap_row.actions.hexpands());
         assert_eq!(wrap_row.actions.align(), 1.0);
-        let outer = wrap_row
-            .row
-            .child()
-            .and_downcast::<adw::WrapBox>()
-            .expect("WrappingActionRow child should be adw::WrapBox");
+        let outer = wrap_row.row.child().and_downcast::<adw::WrapBox>().unwrap();
         assert_eq!(outer.align(), 0.0);
 
         let row_a11y = wrap_row
@@ -226,11 +222,7 @@ fn inputs_leave_the_wheel_to_the_page() {
         let spin = gtk::SpinButton::with_range(0.0, 10.0, 1.0);
         let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 10.0, 1.0);
         for input in [spin.upcast_ref::<gtk::Widget>(), scale.upcast_ref()] {
-            assert!(
-                !scroll_controllers(input).is_empty(),
-                "GTK scrolls {}",
-                input.type_()
-            );
+            assert!(!scroll_controllers(input).is_empty(), "{}", input.type_());
             ignore_wheel(input);
             assert!(
                 scroll_controllers(input)

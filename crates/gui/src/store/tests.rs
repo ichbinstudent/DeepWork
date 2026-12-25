@@ -390,7 +390,7 @@ mod unix_tests {
             let dispatch_elapsed = t0.elapsed();
             assert!(
                 dispatch_elapsed < Duration::from_millis(20),
-                "dispatch blocked main thread for {dispatch_elapsed:?}"
+                "{dispatch_elapsed:?}"
             );
             assert!(!done.get(), "command should complete asynchronously");
 
@@ -452,7 +452,7 @@ mod unix_tests {
             let err = refresh_stats(ctx, &store).unwrap_err();
             assert!(
                 err.to_string().contains("stats storage unavailable"),
-                "expected daemon error message, got: {err}"
+                "{err}"
             );
             assert!(refresh_stats(ctx, &store).is_ok());
         });

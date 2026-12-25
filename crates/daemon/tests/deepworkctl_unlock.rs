@@ -10,23 +10,17 @@ fn unlock_rejects_non_tty_piped_stdin() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn deepworkctl");
+        .unwrap();
     {
-        let stdin = child.stdin.as_mut().expect("piped stdin");
+        let stdin = child.stdin.as_mut().unwrap();
         // The child checks `is_terminal()` immediately and may exit before
         // we write, producing `BrokenPipe`.
         let _ = stdin.write_all(b"some-pasted-answer\n");
     }
-    let output = child.wait_with_output().expect("wait for deepworkctl");
-    assert!(
-        !output.status.success(),
-        "deepworkctl unlock must fail when stdin is piped"
-    );
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("interactive terminal"),
-        "expected interactive terminal error, got: {stderr}"
-    );
+    assert!(stderr.contains("interactive terminal"), "{stderr}");
 }
 
 #[cfg(unix)]
@@ -103,11 +97,7 @@ mod unix_pty_tests {
             let name_ptr = libc::ptsname(master);
             assert!(!name_ptr.is_null(), "ptsname failed");
             let slave = libc::open(name_ptr, libc::O_RDWR | libc::O_NOCTTY);
-            assert!(
-                slave >= 0,
-                "open slave {:?} failed",
-                CStr::from_ptr(name_ptr)
-            );
+            assert!(slave >= 0, "{:?}", CStr::from_ptr(name_ptr));
             // Set master non-blocking for polling output.
             let flags = libc::fcntl(master, libc::F_GETFL);
             libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK);
@@ -155,8 +145,8 @@ mod unix_pty_tests {
     }
 
     fn spawn_on_pty_args(sock: &Path, slave: File, args: &[&str]) -> std::process::Child {
-        let slave_out = slave.try_clone().expect("clone slave for stdout");
-        let slave_err = slave.try_clone().expect("clone slave for stderr");
+        let slave_out = slave.try_clone().unwrap();
+        let slave_err = slave.try_clone().unwrap();
         let exe = env!("CARGO_BIN_EXE_deepworkctl");
         unsafe {
             Command::new(exe)
@@ -166,7 +156,7 @@ mod unix_pty_tests {
                 .stdout(Stdio::from_raw_fd(slave_out.into_raw_fd()))
                 .stderr(Stdio::from_raw_fd(slave_err.into_raw_fd()))
                 .spawn()
-                .expect("spawn deepworkctl on pty")
+                .unwrap()
         }
     }
 
@@ -181,10 +171,7 @@ mod unix_pty_tests {
         let mut child = spawn_on_pty(daemon.daemon.path(), slave);
 
         let prompt = read_until(&mut master, "Password to unlock", Duration::from_secs(3));
-        assert!(
-            prompt.contains("Password to unlock"),
-            "missing password prompt: {prompt:?}"
-        );
+        assert!(prompt.contains("Password to unlock"), "{prompt:?}");
         // Brief pause so tcsetattr has disabled ECHO before we write.
         thread::sleep(Duration::from_millis(50));
 
@@ -192,25 +179,19 @@ mod unix_pty_tests {
         master.write_all(format!("{secret}\n").as_bytes()).unwrap();
         master.flush().unwrap();
 
-        let status = child.wait().expect("wait for deepworkctl");
+        let status = child.wait().unwrap();
         let rest = drain_pty(&mut master, Duration::from_millis(300));
         let all_output = format!("{prompt}{rest}");
 
-        assert!(
-            status.success(),
-            "expected password unlock to succeed, output: {all_output:?}"
-        );
-        assert!(
-            !all_output.contains(secret),
-            "password must not be echoed to terminal, output: {all_output:?}"
-        );
+        assert!(status.success(), "{all_output:?}");
+        assert!(!all_output.contains(secret), "{all_output:?}");
         assert_eq!(
             daemon.unlock_responses.lock().unwrap().as_slice(),
             &[(secret.to_string(), UnlockScope::Session)]
         );
         assert!(
             all_output.contains("Unlocked the running session for “Focus” for 5 minutes"),
-            "missing scope/grace success output: {all_output:?}"
+            "{all_output:?}"
         );
     }
 
@@ -229,22 +210,13 @@ mod unix_pty_tests {
         master.write_all(challenge.as_bytes()).unwrap();
         master.flush().unwrap();
 
-        let status = child.wait().expect("wait for deepworkctl");
+        let status = child.wait().unwrap();
         let rest = drain_pty(&mut master, Duration::from_millis(300));
         let all_output = format!("{prompt}{rest}");
 
-        assert!(
-            !status.success(),
-            "pasted random challenge must be rejected, output: {all_output:?}"
-        );
-        assert!(
-            all_output.contains("pasting is disabled"),
-            "expected paste error message, output: {all_output:?}"
-        );
-        assert!(
-            daemon.unlock_responses.lock().unwrap().is_empty(),
-            "pasted input must not be submitted to daemon"
-        );
+        assert!(!status.success(), "{all_output:?}");
+        assert!(all_output.contains("pasting is disabled"), "{all_output:?}");
+        assert!(daemon.unlock_responses.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -266,21 +238,18 @@ mod unix_pty_tests {
         master.write_all(b"\r").unwrap();
         master.flush().unwrap();
 
-        let status = child.wait().expect("wait for deepworkctl");
+        let status = child.wait().unwrap();
         let rest = drain_pty(&mut master, Duration::from_millis(300));
         let all_output = format!("{prompt}{rest}");
 
-        assert!(
-            status.success(),
-            "expected human-paced typing to succeed, output: {all_output:?}"
-        );
+        assert!(status.success(), "{all_output:?}");
         assert_eq!(
             daemon.unlock_responses.lock().unwrap().as_slice(),
             &[(challenge.to_string(), UnlockScope::Session)]
         );
         assert!(
             all_output.contains("Unlocked the running session for “Focus” for 5 minutes"),
-            "missing scope/grace success output: {all_output:?}"
+            "{all_output:?}"
         );
     }
 
@@ -299,24 +268,15 @@ mod unix_pty_tests {
             &["unlock", "Focus", "settings"],
         );
 
-        let status = child.wait().expect("wait for deepworkctl");
+        let status = child.wait().unwrap();
         let output = drain_pty(&mut master, Duration::from_millis(300));
-        assert!(
-            status.success(),
-            "expected cooldown request to succeed: {output:?}"
-        );
+        assert!(status.success(), "{output:?}");
         assert!(
             output.contains("deepworkctl unlock Focus settings"),
-            "expected settings confirmation command, got: {output:?}"
+            "{output:?}"
         );
-        assert!(
-            output.contains("Settings stay locked"),
-            "expected idle cooldown copy, got: {output:?}"
-        );
-        assert!(
-            !output.contains("Blocking stays active"),
-            "idle block must not claim blocking stays active: {output:?}"
-        );
+        assert!(output.contains("Settings stay locked"), "{output:?}");
+        assert!(!output.contains("Blocking stays active"), "{output:?}");
 
         // Now confirm during claim window.
         let mut claim_block = idle_block;
@@ -329,15 +289,12 @@ mod unix_pty_tests {
             &["unlock", "Focus", "settings"],
         );
 
-        let status2 = child2.wait().expect("wait for deepworkctl");
+        let status2 = child2.wait().unwrap();
         let output2 = drain_pty(&mut master2, Duration::from_millis(300));
-        assert!(
-            status2.success(),
-            "expected cooldown confirm to succeed: {output2:?}"
-        );
+        assert!(status2.success(), "{output2:?}");
         assert!(
             output2.contains("Unlocked settings for “Focus” for 15 minutes"),
-            "expected settings success output with grace window, got: {output2:?}"
+            "{output2:?}"
         );
         assert_eq!(
             claim_daemon.unlock_responses.lock().unwrap().as_slice(),

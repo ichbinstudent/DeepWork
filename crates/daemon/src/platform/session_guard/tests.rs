@@ -138,11 +138,7 @@ fn handles_max_window_titles_500_rules_over_pipe() {
         })
         .collect();
     let raw_json_len = serde_json::to_string(&rules).unwrap().len();
-    assert!(
-        raw_json_len * 2 > 32_767,
-        "expected hex-encoded payload to exceed 32,767 chars, got {}",
-        raw_json_len * 2
-    );
+    assert!(raw_json_len * 2 > 32_767, "{}", raw_json_len * 2);
 
     let (helper_in_rx, mut parent_in_tx) = std::io::pipe().unwrap();
     let (parent_out_rx, helper_out_tx) = std::io::pipe().unwrap();
@@ -460,20 +456,9 @@ fn single_helper_spawn_per_active_session_across_many_ticks() {
         .close_matching_at(&[], start + Duration::from_secs(60))
         .len();
 
-    assert_eq!(
-        spawn_count.load(Ordering::SeqCst),
-        2,
-        "expected exactly 1 helper spawn per active session across 60 ticks"
-    );
-    assert_eq!(
-        fallback_close_calls.load(Ordering::SeqCst),
-        0,
-        "healthy persistent helpers must never trigger one-shot fallback"
-    );
-    assert!(
-        total_closes > 0,
-        "expected window closes over persistent pipe"
-    );
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 2);
+    assert_eq!(fallback_close_calls.load(Ordering::SeqCst), 0);
+    assert!(total_closes > 0);
     assert_eq!(
         manager.user_activity_at(start + Duration::from_secs(60)),
         Some(UserActivity {
@@ -801,7 +786,7 @@ fn unexpected_exits_cap_backoff_and_run_rate_limited_fallback() {
         let delay = state.next_spawn_at.saturating_duration_since(now);
         assert!(
             delay <= MAX_ENFORCEMENT_BACKOFF,
-            "enforcement respawn delay {delay:?} exceeded cap {MAX_ENFORCEMENT_BACKOFF:?}"
+            "{delay:?} {MAX_ENFORCEMENT_BACKOFF:?}"
         );
         // Advance to just after the capped backoff to trigger the next retry.
         now = state.next_spawn_at;
@@ -810,10 +795,7 @@ fn unexpected_exits_cap_backoff_and_run_rate_limited_fallback() {
 
     // Fallback ran periodically during the backoff window, never on every tick.
     let fb_during_outage = fallback_calls.load(Ordering::SeqCst);
-    assert!(
-        fb_during_outage >= 2,
-        "expected fallback to run during backoff outage, got {fb_during_outage}"
-    );
+    assert!(fb_during_outage >= 2, "{fb_during_outage}");
 
     // Next attempt (at `now`, <= 5s after the last failure) succeeds and
     // restores the persistent helper without further fallback calls.
@@ -828,11 +810,7 @@ fn unexpected_exits_cap_backoff_and_run_rate_limited_fallback() {
 
     let fb_after_recovery = fallback_calls.load(Ordering::SeqCst);
     let _ = manager.close_matching_at(&rules, now + FALLBACK_CLOSE_INTERVAL * 2);
-    assert_eq!(
-        fallback_calls.load(Ordering::SeqCst),
-        fb_after_recovery,
-        "fallback must stop once persistent helper is healthy again"
-    );
+    assert_eq!(fallback_calls.load(Ordering::SeqCst), fb_after_recovery);
 }
 
 #[test]

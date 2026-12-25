@@ -174,7 +174,7 @@ const TEST_CHROMIUM: &[ChromiumFlavor] = &[
 ];
 
 fn stamp(path: &Path) -> FileStamp {
-    file_stamp(path).expect("file should exist")
+    file_stamp(path).unwrap()
 }
 
 #[test]
@@ -337,15 +337,9 @@ fn apply_isolates_errors_across_targets_and_retries_only_failed_target() {
 
     let domains = vec!["reddit.com".to_string()];
     let err = p.apply(&domains, None, &[]).unwrap_err();
-    assert!(
-        err.to_string().contains("chrome"),
-        "expected chrome failure in error: {err}"
-    );
+    assert!(err.to_string().contains("chrome"), "{err}");
     // Remaining targets must still have been updated.
-    assert!(
-        chromium_file.exists(),
-        "chromium flavor 1 should be written"
-    );
+    assert!(chromium_file.exists());
     assert!(firefox_file.exists(), "firefox policy should be written");
     assert_eq!(
         store_calls.lock().unwrap().as_slice(),
@@ -359,10 +353,7 @@ fn apply_isolates_errors_across_targets_and_retries_only_failed_target() {
     fs::remove_file(&chrome_dir).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(20));
     p.apply(&domains, None, &[]).unwrap();
-    assert!(
-        chrome_file.exists(),
-        "chrome flavor 0 should recover on retry"
-    );
+    assert!(chrome_file.exists());
     assert_eq!(stamp(&chromium_file), chromium_stamp);
     assert_eq!(stamp(&firefox_file), firefox_stamp);
 
@@ -393,14 +384,8 @@ fn apply_isolates_errors_across_targets_and_retries_only_failed_target() {
 
     let err = p.apply(&[], None, &[]).unwrap_err();
     assert!(err.to_string().contains("chrome"));
-    assert!(
-        !chromium_file.exists(),
-        "chromium flavor 1 should be removed"
-    );
-    assert!(
-        !firefox_file.exists(),
-        "firefox policy should be restored/removed"
-    );
+    assert!(!chromium_file.exists());
+    assert!(!firefox_file.exists());
     assert_eq!(store_calls.lock().unwrap().last(), Some(&Vec::new()));
 }
 
@@ -565,10 +550,7 @@ fn cold_cache_chromium_replaces_external_edit_and_untrusted_symlink() {
     #[cfg(unix)]
     {
         let meta = fs::symlink_metadata(&chrome_file).unwrap();
-        assert!(
-            !meta.file_type().is_symlink(),
-            "untrusted symlink should be replaced with a regular file"
-        );
+        assert!(!meta.file_type().is_symlink());
         assert!(meta.file_type().is_file());
         assert_eq!(fs::read_to_string(&decoy).unwrap(), expected);
     }
@@ -1427,26 +1409,20 @@ fn firefox_indexed_policy_matches_linear_reference() {
         let actual_allow = build_firefox_policy(orig, orig, &denied, Some(&candidates), &[], false);
         let (expected_allow_val, expected_allow_sup) =
             linear_build_firefox_policy(orig, orig, &denied, Some(&candidates), &[]);
-        assert_eq!(
-            actual_allow.value, expected_allow_val,
-            "allowlist JSON mismatch on trial {trial}"
-        );
+        assert_eq!(actual_allow.value, expected_allow_val, "{trial}");
         assert_eq!(
             actual_allow.exceptions_suppressed, expected_allow_sup,
-            "allowlist suppressed count mismatch on trial {trial}"
+            "{trial}"
         );
 
         // Block mode with exceptions
         let actual_block = build_firefox_policy(orig, orig, &denied, None, &candidates, false);
         let (expected_block_val, expected_block_sup) =
             linear_build_firefox_policy(orig, orig, &denied, None, &candidates);
-        assert_eq!(
-            actual_block.value, expected_block_val,
-            "block-mode JSON mismatch on trial {trial}"
-        );
+        assert_eq!(actual_block.value, expected_block_val, "{trial}");
         assert_eq!(
             actual_block.exceptions_suppressed, expected_block_sup,
-            "block-mode suppressed count mismatch on trial {trial}"
+            "{trial}"
         );
     }
 

@@ -108,14 +108,8 @@ fn website_allowlist_and_exceptions_behavior() {
         lists: ["social"], website_exceptions: vec![vpn_domain.into(), "instagram.com".into()],
     );
     let eff = hardcore.effective_websites();
-    assert!(
-        eff.contains(vpn_domain),
-        "hardcore VPN domain must remain blocked"
-    );
-    assert!(
-        !eff.contains("instagram.com"),
-        "non-hardcore exception still applies"
-    );
+    assert!(eff.contains(vpn_domain));
+    assert!(!eff.contains("instagram.com"));
 }
 
 #[test]
@@ -144,11 +138,7 @@ fn blocks_nothing_matches_effective_sets_across_modes_exceptions_and_hardcore() 
             && cfg.allowed_websites().is_none()
             && cfg.effective_apps().is_empty()
             && cfg.allowed_apps().is_none();
-        assert_eq!(
-            cfg.blocks_nothing_with(&[]),
-            expected,
-            "mismatch for case: {label}"
-        );
+        assert_eq!(cfg.blocks_nothing_with(&[]), expected, "{label}");
     };
 
     // Empty default block blocks nothing.
@@ -710,10 +700,7 @@ fn one_off_sessions_combine_window_next_start_and_weakening() {
     let old = (*b.config).clone();
     let mut removed = old.clone();
     removed.one_off_sessions.pop();
-    assert!(
-        weakening_reasons(&old, &removed, false).contains(&"remove scheduled sessions"),
-        "removing a scheduled session must be flagged as weakening"
-    );
+    assert!(weakening_reasons(&old, &removed, false).contains(&"remove scheduled sessions"));
 
     let mut shortened = old.clone();
     shortened.one_off_sessions[0][1] -= 60.0;

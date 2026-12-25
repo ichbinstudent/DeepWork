@@ -11,14 +11,8 @@ fn form_error_lifecycle_and_delegates() {
         assert!(!entry_row.has_css_class("error"));
 
         let entry_targets = accessibility_targets(entry_row.upcast_ref());
-        assert!(
-            entry_targets.len() >= 2,
-            "adw::EntryRow should expose its internal gtk::Text delegate"
-        );
-        assert!(
-            entry_targets.iter().any(|w| w.is::<gtk::Text>()),
-            "adw::EntryRow delegate should be a gtk::Text"
-        );
+        assert!(entry_targets.len() >= 2);
+        assert!(entry_targets.iter().any(|w| w.is::<gtk::Text>()));
 
         entry_err.clear_on_changed(&entry_row);
         entry_err.set("Not a valid website");
@@ -31,14 +25,14 @@ fn form_error_lifecycle_and_delegates() {
             .widget()
             .first_child()
             .and_then(|w| w.downcast::<gtk::Image>().ok())
-            .expect("error container starts with dialog-error-symbolic image");
+            .unwrap();
         assert_eq!(icon.icon_name().as_deref(), Some("dialog-error-symbolic"));
         assert_eq!(icon.accessible_role(), gtk::AccessibleRole::Presentation);
 
         let label = icon
             .next_sibling()
             .and_then(|w| w.downcast::<gtk::Label>().ok())
-            .expect("error label follows icon");
+            .unwrap();
         assert_eq!(label.label(), "Not a valid website");
 
         // Editing the text automatically clears the error.
@@ -50,10 +44,7 @@ fn form_error_lifecycle_and_delegates() {
         // 2. adw::PasswordEntryRow resolves internal gtk::Text delegate.
         let pw_row = adw::PasswordEntryRow::builder().title("Password").build();
         let pw_targets = accessibility_targets(pw_row.upcast_ref());
-        assert!(
-            pw_targets.iter().any(|w| w.is::<gtk::Text>()),
-            "adw::PasswordEntryRow delegate should be a gtk::Text"
-        );
+        assert!(pw_targets.iter().any(|w| w.is::<gtk::Text>()));
         let pw_err = FormError::new(&pw_row);
         pw_err.set("Wrong password");
         assert!(pw_row.has_css_class("error"));
@@ -65,10 +56,7 @@ fn form_error_lifecycle_and_delegates() {
         // 3. gtk::Entry resolves internal gtk::Text delegate.
         let entry = gtk::Entry::new();
         let gtk_entry_targets = accessibility_targets(entry.upcast_ref());
-        assert!(
-            gtk_entry_targets.iter().any(|w| w.is::<gtk::Text>()),
-            "gtk::Entry delegate should be a gtk::Text"
-        );
+        assert!(gtk_entry_targets.iter().any(|w| w.is::<gtk::Text>()));
 
         // 4. FormError::unbound + set_for switches targets cleanly across adw::SwitchRow controls.
         let doh = adw::SwitchRow::builder()
@@ -78,10 +66,7 @@ fn form_error_lifecycle_and_delegates() {
             .title("Filter all web traffic")
             .build();
         let switch_targets = accessibility_targets(doh.upcast_ref());
-        assert!(
-            switch_targets.iter().any(|w| w.is::<gtk::Switch>()),
-            "adw::SwitchRow should expose its internal gtk::Switch"
-        );
+        assert!(switch_targets.iter().any(|w| w.is::<gtk::Switch>()));
 
         let group_err = FormError::unbound();
         group_err.set_for(&doh, "A locked block prevents changing this setting");
@@ -129,7 +114,7 @@ fn form_status_lifecycle_and_dismiss() {
             .widget()
             .first_child()
             .and_then(|w| w.downcast::<gtk::Image>().ok())
-            .expect("status container starts with dialog-information-symbolic image");
+            .unwrap();
         assert_eq!(
             icon.icon_name().as_deref(),
             Some("dialog-information-symbolic")
@@ -139,7 +124,7 @@ fn form_status_lifecycle_and_dismiss() {
         let label = icon
             .next_sibling()
             .and_then(|w| w.downcast::<gtk::Label>().ok())
-            .expect("status label follows icon");
+            .unwrap();
         assert_eq!(
             label.label(),
             "Imported 3 websites, skipped 1 line. Save to apply."
@@ -148,7 +133,7 @@ fn form_status_lifecycle_and_dismiss() {
         let dismiss = label
             .next_sibling()
             .and_then(|w| w.downcast::<gtk::Button>().ok())
-            .expect("dismiss button follows status label");
+            .unwrap();
         assert_eq!(dismiss.tooltip_text().as_deref(), Some("Dismiss"));
 
         dismiss.emit_clicked();
@@ -191,10 +176,7 @@ fn unbound_form_error_announces_high_priority_on_mapped_container() {
         let unmapped = crate::announce::capture_announcements(|| {
             err.set("Schedule invalid");
         });
-        assert!(
-            unmapped.is_empty(),
-            "unmapped FormError should not emit an announcement"
-        );
+        assert!(unmapped.is_empty());
         err.clear();
 
         // Mapped container emits a High priority announcement on its container widget.

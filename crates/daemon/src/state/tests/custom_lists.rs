@@ -448,7 +448,7 @@ fn custom_list_shared_by_multiple_active_unlocked_blocks_arms_all_cooldowns_in_o
         assert!(
             b.rt.exit_cooldowns
                 .contains_key(&ExitCooldownAction::Update),
-            "expected cooldown armed on {id}"
+            "{id}"
         );
     }
 
@@ -462,7 +462,7 @@ fn custom_list_shared_by_multiple_active_unlocked_blocks_arms_all_cooldowns_in_o
             !b.rt
                 .exit_cooldowns
                 .contains_key(&ExitCooldownAction::Update),
-            "expected cooldown cleared on {id}"
+            "{id}"
         );
     }
 }

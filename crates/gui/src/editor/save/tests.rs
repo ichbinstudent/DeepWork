@@ -57,10 +57,7 @@ fn editor_save_alert_dialogs_restore_focus_on_cancel() {
         let dialog = ctx.dialog();
         dialog.force_close();
         pump_events();
-        assert!(
-            crate::util::has_focus_within(&del_row),
-            "canceling delete AlertDialog should restore focus to Delete Block"
-        );
+        assert!(crate::util::has_focus_within(&del_row));
 
         // 2. Unsaved discard confirmation cancel restores focus inside editor (name_row).
         ed.draft.borrow_mut().config.name = "Focus Edited".into();
@@ -71,10 +68,7 @@ fn editor_save_alert_dialogs_restore_focus_on_cancel() {
         let dialog = ctx.dialog();
         dialog.force_close();
         pump_events();
-        assert!(
-            crate::util::has_focus_within(&name_row),
-            "canceling discard AlertDialog should restore focus to name_row"
-        );
+        assert!(crate::util::has_focus_within(&name_row));
 
         // 3. Strict lock protection confirmation cancel restores focus to Save button.
         assert!(save_btn.grab_focus());
@@ -96,10 +90,7 @@ fn editor_save_alert_dialogs_restore_focus_on_cancel() {
         let dialog = ctx.dialog();
         dialog.force_close();
         pump_events();
-        assert!(
-            crate::util::has_focus_within(&save_btn),
-            "canceling strict protect AlertDialog should restore focus to Save button"
-        );
+        assert!(crate::util::has_focus_within(&save_btn));
 
         ctx.window.close();
         pump_events();

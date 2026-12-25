@@ -61,9 +61,9 @@ fn focus_preservation_and_transitions_gtk() {
         });
         pump_events();
 
-        let focused = RootExt::focus(&win).expect("focus should remain set after reorder");
+        let focused = RootExt::focus(&win).unwrap();
         assert_eq!(focused.widget_name().as_str(), "dw-ctrl:remove");
-        let focused_row = direct_row(&list, &focused).expect("focus should stay in list");
+        let focused_row = direct_row(&list, &focused).unwrap();
         assert_eq!(row_key(&focused_row).as_deref(), Some("b.com"));
 
         // 2. Deleting a middle row moves focus to the next row's remove button.
@@ -79,9 +79,9 @@ fn focus_preservation_and_transitions_gtk() {
         });
         pump_events();
 
-        let focused = RootExt::focus(&win).expect("focus should move to next row");
+        let focused = RootExt::focus(&win).unwrap();
         assert_eq!(focused.widget_name().as_str(), "dw-ctrl:remove");
-        let focused_row = direct_row(&list, &focused).expect("focus should stay in list");
+        let focused_row = direct_row(&list, &focused).unwrap();
         assert_eq!(row_key(&focused_row).as_deref(), Some("b.com"));
 
         // 3. Deleting the last row moves focus to the previous row's remove button.
@@ -91,9 +91,9 @@ fn focus_preservation_and_transitions_gtk() {
         });
         pump_events();
 
-        let focused = RootExt::focus(&win).expect("focus should move to previous row");
+        let focused = RootExt::focus(&win).unwrap();
         assert_eq!(focused.widget_name().as_str(), "dw-ctrl:remove");
-        let focused_row = direct_row(&list, &focused).expect("focus should stay in list");
+        let focused_row = direct_row(&list, &focused).unwrap();
         assert_eq!(row_key(&focused_row).as_deref(), Some("c.com"));
 
         // 4. Deleting the final remaining row falls back to add_site EntryRow.
@@ -101,10 +101,7 @@ fn focus_preservation_and_transitions_gtk() {
             l.set_visible(false);
         });
         pump_events();
-        assert!(
-            has_focus_within(&add_site),
-            "focus should fall back to add_site when list becomes empty"
-        );
+        assert!(has_focus_within(&add_site));
 
         // 5. Rebuilding while focus is outside the list does NOT steal focus.
         assert!(outside_btn.grab_focus());
@@ -115,10 +112,7 @@ fn focus_preservation_and_transitions_gtk() {
             l.append(&row);
         });
         pump_events();
-        assert!(
-            has_focus_within(&outside_btn),
-            "rebuild_listbox must not steal focus from outside"
-        );
+        assert!(has_focus_within(&outside_btn));
 
         // 6. Nested ExpanderRow focus is tracked by outer ExpanderRow key.
         rebuild_listbox(&list, &[outside_btn.upcast_ref()], |l| {
@@ -146,9 +140,9 @@ fn focus_preservation_and_transitions_gtk() {
             l.append(&exp);
         });
         pump_events();
-        let focused = RootExt::focus(&win).expect("focus should survive expander deletion");
+        let focused = RootExt::focus(&win).unwrap();
         assert_eq!(focused.widget_name().as_str(), "dw-ctrl:remove");
-        let focused_row = direct_row(&list, &focused).expect("focus should stay in list");
+        let focused_row = direct_row(&list, &focused).unwrap();
         assert_eq!(row_key(&focused_row).as_deref(), Some("news"));
 
         // 7. AdwDialog with set_default_widget + set_focus focuses SpinRow and activates default once.
@@ -192,19 +186,12 @@ fn focus_preservation_and_transitions_gtk() {
         spin.grab_focus();
         pump_events();
 
-        assert!(
-            has_focus_within(&spin),
-            "dialog should focus SpinRow instead of HeaderBar close button"
-        );
-        let focused = RootExt::focus(&win).expect("dialog should have focused widget");
+        assert!(has_focus_within(&spin));
+        let focused = RootExt::focus(&win).unwrap();
         assert!(focused.is::<gtk::Text>());
         focused.emit_by_name::<()>("activate", &[]);
         pump_events();
-        assert_eq!(
-            clicks.get(),
-            1,
-            "pressing Enter in SpinRow should activate default button exactly once"
-        );
+        assert_eq!(clicks.get(), 1);
 
         dialog.force_close();
         win.destroy();

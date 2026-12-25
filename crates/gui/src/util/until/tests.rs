@@ -123,7 +123,7 @@ fn until_picker_popover_wraps_calendar_with_default_done_button() {
             .popover
             .child()
             .and_then(|w| w.downcast::<gtk::Box>().ok())
-            .expect("popover child should be a vertical gtk::Box");
+            .unwrap();
         assert_eq!(pop_box.orientation(), gtk::Orientation::Vertical);
         assert_eq!(
             pop_box.first_child(),
@@ -168,18 +168,12 @@ fn until_picker_calendar_navigation_stays_open_and_confirms_via_done_enter_or_es
         // 1. Open popover and move across multiple dates: popover must stay open.
         picker.date_button.popup();
         pump_events();
-        assert!(
-            picker.popover.is_visible(),
-            "popover should be visible after popup"
-        );
+        assert!(picker.popover.is_visible());
 
         let day1 = gtk::glib::DateTime::from_local(2030, 5, 15, 12, 0, 0.0).unwrap();
         picker.calendar.select_day(&day1);
         pump_events();
-        assert!(
-            picker.popover.is_visible(),
-            "selecting a day must not dismiss the calendar popover"
-        );
+        assert!(picker.popover.is_visible());
         assert_eq!(changes.get(), 1);
         assert_eq!(
             (
@@ -193,10 +187,7 @@ fn until_picker_calendar_navigation_stays_open_and_confirms_via_done_enter_or_es
         let day2 = gtk::glib::DateTime::from_local(2030, 6, 20, 12, 0, 0.0).unwrap();
         picker.calendar.select_day(&day2);
         pump_events();
-        assert!(
-            picker.popover.is_visible(),
-            "multi-step date selection must keep the popover open"
-        );
+        assert!(picker.popover.is_visible());
         assert_eq!(changes.get(), 2);
         assert_eq!(
             (
@@ -206,10 +197,7 @@ fn until_picker_calendar_navigation_stays_open_and_confirms_via_done_enter_or_es
             ),
             (2030, 6, 20)
         );
-        assert!(
-            picker.reset_if_unpinned(now, 45, None).is_none(),
-            "calendar selection should pin the date"
-        );
+        assert!(picker.reset_if_unpinned(now, 45, None).is_none());
 
         // 2. Modified Ctrl+Return must NOT dismiss the popover.
         let handled = picker.calendar_key_ctrl.emit_by_name::<bool>(
@@ -222,10 +210,7 @@ fn until_picker_calendar_navigation_stays_open_and_confirms_via_done_enter_or_es
         );
         pump_events();
         assert!(!handled, "Ctrl+Return should not be handled as confirm");
-        assert!(
-            picker.popover.is_visible(),
-            "Ctrl+Return must leave the popover open"
-        );
+        assert!(picker.popover.is_visible());
 
         // 3. Unmodified Return confirms, closes popover, and restores focus to date_button.
         let handled = picker.calendar_key_ctrl.emit_by_name::<bool>(
@@ -238,14 +223,8 @@ fn until_picker_calendar_navigation_stays_open_and_confirms_via_done_enter_or_es
         );
         pump_events();
         assert!(handled, "unmodified Return should be handled");
-        assert!(
-            !picker.popover.is_visible(),
-            "unmodified Return should close the popover"
-        );
-        assert!(
-            has_focus_within(&picker.date_button),
-            "closing popover with Return should restore focus to date_button"
-        );
+        assert!(!picker.popover.is_visible());
+        assert!(has_focus_within(&picker.date_button));
 
         // 4. Unmodified KP_Enter also confirms, closes popover, and restores focus.
         picker.date_button.popup();
@@ -261,14 +240,8 @@ fn until_picker_calendar_navigation_stays_open_and_confirms_via_done_enter_or_es
         );
         pump_events();
         assert!(handled, "unmodified KP_Enter should be handled");
-        assert!(
-            !picker.popover.is_visible(),
-            "unmodified KP_Enter should close the popover"
-        );
-        assert!(
-            has_focus_within(&picker.date_button),
-            "closing popover with KP_Enter should restore focus to date_button"
-        );
+        assert!(!picker.popover.is_visible());
+        assert!(has_focus_within(&picker.date_button));
 
         // 5. Activating Done closes the popover and restores focus to date_button.
         picker.date_button.popup();
@@ -276,14 +249,8 @@ fn until_picker_calendar_navigation_stays_open_and_confirms_via_done_enter_or_es
         assert!(picker.popover.is_visible());
         picker.done_button.emit_clicked();
         pump_events();
-        assert!(
-            !picker.popover.is_visible(),
-            "clicking Done should close the popover"
-        );
-        assert!(
-            has_focus_within(&picker.date_button),
-            "clicking Done should restore focus to date_button"
-        );
+        assert!(!picker.popover.is_visible());
+        assert!(has_focus_within(&picker.date_button));
 
         // 6. Dismissing the popover (as Escape does) restores focus to date_button.
         picker.date_button.popup();
@@ -292,10 +259,7 @@ fn until_picker_calendar_navigation_stays_open_and_confirms_via_done_enter_or_es
         picker.popover.popdown();
         pump_events();
         assert!(!picker.popover.is_visible());
-        assert!(
-            has_focus_within(&picker.date_button),
-            "dismissing the popover should restore focus to date_button"
-        );
+        assert!(has_focus_within(&picker.date_button));
 
         win.close();
     });

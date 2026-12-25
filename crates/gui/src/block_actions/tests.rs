@@ -106,7 +106,7 @@ fn stop_action_covers_undo_grace_unlocked_unlockable_cooldown_and_hard_locks() {
         assert_eq!(
             stop_action(&b, now),
             StopAction::Unlock(UnlockActionState::Ready),
-            "lock={lock:?}"
+            "{lock:?}"
         );
     }
 
@@ -165,7 +165,7 @@ fn stop_action_covers_undo_grace_unlocked_unlockable_cooldown_and_hard_locks() {
             StopAction::LockedUntilEnd {
                 until_restart: false
             },
-            "lock={lock:?}"
+            "{lock:?}"
         );
     }
 }

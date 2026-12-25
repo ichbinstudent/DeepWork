@@ -101,7 +101,7 @@ fn session_helper_security_descriptor_restricts_to_system_and_admins() {
     assert!(sddl.contains("(A;;GA;;;BA)"), "{sddl}");
     assert!(
         !sddl.contains(";BU)") && !sddl.contains(";WD)") && !sddl.contains(";AU)"),
-        "standard users must not be granted access: {sddl}"
+        "{sddl}"
     );
 }
 
@@ -124,10 +124,7 @@ fn encodes_and_batches_one_shot_window_title_rules() {
         })
         .collect();
     let batches = encode_title_rule_batches(&rules, MAX_ONE_SHOT_TITLE_HEX_LEN);
-    assert!(
-        batches.len() >= 2,
-        "expected 500 rules to split into multiple batches"
-    );
+    assert!(batches.len() >= 2);
     let mut decoded = Vec::new();
     for batch in batches {
         assert!(batch.len() <= MAX_ONE_SHOT_TITLE_HEX_LEN);

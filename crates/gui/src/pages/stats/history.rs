@@ -858,10 +858,7 @@ mod tests {
             section.render(false, None);
 
             // Open the first row's inline note editor and type an unsaved draft.
-            let first_row = section
-                .list
-                .row_at_index(0)
-                .expect("expected first session row");
+            let first_row = section.list.row_at_index(0).unwrap();
             let mut edit_btn: Option<gtk::Button> = None;
             let mut note_entry: Option<gtk::Entry> = None;
             walk(first_row.upcast_ref(), &mut |w| {
@@ -877,18 +874,15 @@ mod tests {
                     note_entry = Some(entry.clone());
                 }
             });
-            let edit_btn = edit_btn.expect("expected edit note button");
-            let note_entry = note_entry.expect("expected inline note entry");
+            let edit_btn = edit_btn.unwrap();
+            let note_entry = note_entry.unwrap();
             edit_btn.emit_clicked();
             note_entry.set_text("unsaved reflection draft");
 
             // Simulate a refresh re-rendering the list with updated session data.
             section.render(false, None);
 
-            let refreshed_row = section
-                .list
-                .row_at_index(0)
-                .expect("expected refreshed first session row");
+            let refreshed_row = section.list.row_at_index(0).unwrap();
             let mut refreshed_entry: Option<gtk::Entry> = None;
             walk(refreshed_row.upcast_ref(), &mut |w| {
                 if refreshed_entry.is_none()
@@ -897,16 +891,9 @@ mod tests {
                     refreshed_entry = Some(entry.clone());
                 }
             });
-            let refreshed_entry = refreshed_entry.expect("expected inline note entry after render");
-            assert!(
-                refreshed_entry.parent().is_some_and(|p| p.get_visible()),
-                "inline note editor must remain open after refresh re-render"
-            );
-            assert_eq!(
-                refreshed_entry.text().as_str(),
-                "unsaved reflection draft",
-                "unsaved inline note draft must be preserved across refresh re-render"
-            );
+            let refreshed_entry = refreshed_entry.unwrap();
+            assert!(refreshed_entry.parent().is_some_and(|p| p.get_visible()));
+            assert_eq!(refreshed_entry.text().as_str(), "unsaved reflection draft");
 
             // Verify active_query reflects trimmed search box text.
             assert_eq!(section.active_query(), None);

@@ -31,10 +31,7 @@ fn apply_does_not_block_on_slow_dns() {
 
     // `gate` remains closed across `apply`, so returning proves DNS does not block it.
     h.enforcer.apply(&plan);
-    assert!(
-        h.enforcer.dns_cut.deferred_hosts.is_some(),
-        "DNS lookup should still be in-flight while gate is closed"
-    );
+    assert!(h.enforcer.dns_cut.deferred_hosts.is_some());
     // Freeze screen lock must run immediately even while DNS is in-flight.
     assert_eq!(h.locks.load(Ordering::SeqCst), 1);
 
@@ -81,10 +78,7 @@ fn large_blocklist_tick_latency_caps_domains_and_bounds_concurrency() {
     // Both the initial tick and a follow-up tick must return while the DNS gate is closed.
     h.enforcer.apply(&plan);
     h.enforcer.apply(&plan);
-    assert!(
-        h.enforcer.dns_cut.deferred_hosts.is_some(),
-        "in-flight batch should remain deferred while gate is closed"
-    );
+    assert!(h.enforcer.dns_cut.deferred_hosts.is_some());
     assert_eq!(
         h.enforcer.dns_cut.resolver.spawned_workers,
         RESOLVER_WORKERS
@@ -94,36 +88,20 @@ fn large_blocklist_tick_latency_caps_domains_and_bounds_concurrency() {
     // resolution completes or `hosts_defer_deadline` expires, avoiding two
     // full writes and two `fsync` calls on block start.
     let initial_hosts = h.hosts_text();
-    assert!(
-        !initial_hosts.contains("0.0.0.0 d000.example"),
-        "in-flight domain should be deferred on tick 1"
-    );
-    assert!(
-        !initial_hosts.contains(&format!("0.0.0.0 d{:03}.example", MAX_RESOLVE_DOMAINS)),
-        "block-start hosts write should be coalesced while deferral is active"
-    );
-    assert_eq!(
-        h.flushes.load(Ordering::SeqCst),
-        0,
-        "no hosts write or DNS flush should occur before deferral ends"
-    );
+    assert!(!initial_hosts.contains("0.0.0.0 d000.example"));
+    assert!(!initial_hosts.contains(&format!("0.0.0.0 d{:03}.example", MAX_RESOLVE_DOMAINS)));
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 0);
 
     // Release the gate and drive ticks until background resolution finishes.
     gate.release();
     let poll_start = Instant::now();
     while h.enforcer.dns_cut.deferred_hosts.is_some() {
-        assert!(
-            poll_start.elapsed() < Duration::from_secs(5),
-            "background resolution did not complete in time"
-        );
+        assert!(poll_start.elapsed() < Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(25));
         h.enforcer.apply(&plan);
     }
 
-    assert!(
-        peak_in_flight.load(Ordering::SeqCst) <= RESOLVER_WORKERS,
-        "peak concurrency exceeded RESOLVER_WORKERS"
-    );
+    assert!(peak_in_flight.load(Ordering::SeqCst) <= RESOLVER_WORKERS);
 
     // Only the first MAX_RESOLVE_DOMAINS in priority order (x2 for www.) were queried.
     let seen = looked_up.lock().unwrap();
@@ -178,10 +156,7 @@ fn incremental_partial_draining_and_ip_filtering() {
     // Loopback and unspecified addresses must be filtered out.
     let cut_after_wave1 = h.all_cut_ips();
     assert_eq!(cut_after_wave1, BTreeSet::from([fast_ip]));
-    assert!(
-        h.enforcer.dns_cut.deferred_hosts.is_some(),
-        "hosts deferral should remain active while slow.example is in-flight"
-    );
+    assert!(h.enforcer.dns_cut.deferred_hosts.is_some());
 
     // Release wave 2 and verify it is drained incrementally and flushes hosts.
     wave2_gate.release();
@@ -219,10 +194,7 @@ fn unblock_and_cleanup_cancel_in_flight_resolution() {
     std::thread::sleep(Duration::from_millis(30));
     h.enforcer.apply(&empty);
 
-    assert!(
-        h.all_cut_ips().is_empty(),
-        "unblocked domain's stale IP must never be cut"
-    );
+    assert!(h.all_cut_ips().is_empty());
 
     // Also verify cleanup() cancels in-flight resolution.
     let gate2 = Gate::new();
@@ -258,17 +230,11 @@ fn hosts_deferral_deadline_flushes_stalled_domains() {
     let plan = plan_with_domains(&["stalled.example".into()]);
 
     h.enforcer.apply(&plan);
-    assert!(
-        !h.hosts_text().contains("0.0.0.0 stalled.example"),
-        "domain should be deferred initially"
-    );
+    assert!(!h.hosts_text().contains("0.0.0.0 stalled.example"));
 
     std::thread::sleep(Duration::from_millis(100));
     h.enforcer.apply(&plan);
-    assert!(
-        h.hosts_text().contains("0.0.0.0 stalled.example"),
-        "deferred domain must be flushed once hosts deferral deadline expires"
-    );
+    assert!(h.hosts_text().contains("0.0.0.0 stalled.example"));
 
     gate.release();
 }
@@ -322,10 +288,7 @@ fn repeated_submissions_supersede_without_spawning_extra_threads() {
 
     let shutdown_deadline = Instant::now() + Duration::from_secs(1);
     while live_workers.load(Ordering::SeqCst) > 0 {
-        assert!(
-            Instant::now() < shutdown_deadline,
-            "resolver worker threads did not exit cleanly after Enforcer drop"
-        );
+        assert!(Instant::now() < shutdown_deadline);
         std::thread::sleep(Duration::from_millis(5));
     }
 }

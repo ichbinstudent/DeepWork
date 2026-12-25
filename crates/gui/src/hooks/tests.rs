@@ -136,21 +136,14 @@ fn run_hook_command_enforces_timeout_cleanly_without_blocking_pool() {
     });
 
     // Fast hook finishes promptly on the pool without being blocked by the slow hook.
-    let fast_res = fast_rx
-        .recv_timeout(Duration::from_secs(3))
-        .expect("fast hook should complete");
+    let fast_res = fast_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     assert!(fast_res.is_success());
     assert!(fast_res.stderr.contains("fast-ok"));
 
     // Slow hook is terminated cleanly near the timeout deadline.
-    let slow_res = slow_rx
-        .recv_timeout(Duration::from_secs(3))
-        .expect("slow hook should time out");
+    let slow_res = slow_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     assert!(slow_res.timed_out, "expected timeout, got: {slow_res:?}");
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "timed-out hook should not wait for full 10s sleep"
-    );
+    assert!(started.elapsed() < Duration::from_secs(3));
 }
 
 #[test]

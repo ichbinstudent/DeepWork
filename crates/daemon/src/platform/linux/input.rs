@@ -188,18 +188,16 @@ impl InputMonitor {
             shutdown: AtomicBool::new(false),
         });
 
-        let epoll = Epoll::new().expect("epoll_create1 must succeed on Linux");
-        let wake_fd = EventFd::new().expect("eventfd must succeed on Linux");
-        let wake_dup = wake_fd
-            .try_clone()
-            .expect("eventfd try_clone must succeed on Linux");
+        let epoll = Epoll::new().unwrap();
+        let wake_fd = EventFd::new().unwrap();
+        let wake_dup = wake_fd.try_clone().unwrap();
         epoll
             .add(
                 wake_dup.as_raw_fd(),
                 INPUT_EPOLL_EVENTS,
                 wake_dup.as_raw_fd() as u64,
             )
-            .expect("epoll_ctl ADD wake_fd must succeed on Linux");
+            .unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
 
         let mut watcher = DeviceWatcher::new_synthetic(epoll, wake_dup, Arc::clone(&shared), rx);

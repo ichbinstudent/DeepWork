@@ -41,7 +41,7 @@ fn answers_over_the_pipe() {
             Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
     }
-    let status = status.expect("the pipe server never answered");
+    let status = status.unwrap();
     assert_eq!(status.capabilities.os, "Windows");
     // Later connections get new pipe instances.
     for _ in 0..3 {
@@ -72,7 +72,7 @@ fn non_admin_token_is_classified_as_sid_and_checked_against_allowed_users() {
                 &mut proc_token
             ),
             0,
-            "OpenProcessToken failed: {}",
+            "{}",
             io::Error::last_os_error()
         );
         let proc_token = OwnedHandle::from_raw_handle(proc_token as RawHandle);
@@ -88,7 +88,7 @@ fn non_admin_token_is_classified_as_sid_and_checked_against_allowed_users() {
                 &mut len
             ),
             0,
-            "GetTokenInformation(TokenUser) failed: {}",
+            "{}",
             io::Error::last_os_error()
         );
         let user_sid = (*(user_buf.as_ptr() as *const TOKEN_USER)).User.Sid;
@@ -104,7 +104,7 @@ fn non_admin_token_is_classified_as_sid_and_checked_against_allowed_users() {
                 &mut admin_sid_len
             ),
             0,
-            "CreateWellKnownSid failed: {}",
+            "{}",
             io::Error::last_os_error()
         );
 
@@ -126,7 +126,7 @@ fn non_admin_token_is_classified_as_sid_and_checked_against_allowed_users() {
                 &mut restricted
             ),
             0,
-            "CreateRestrictedToken failed: {}",
+            "{}",
             io::Error::last_os_error()
         );
         let restricted = OwnedHandle::from_raw_handle(restricted as RawHandle);
@@ -139,7 +139,7 @@ fn non_admin_token_is_classified_as_sid_and_checked_against_allowed_users() {
                 &mut imp
             ),
             0,
-            "DuplicateToken failed: {}",
+            "{}",
             io::Error::last_os_error()
         );
         (OwnedHandle::from_raw_handle(imp as RawHandle), is_system)
@@ -198,14 +198,11 @@ fn anonymous_pipe_client_is_refused() {
             Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
     }
-    let mut stream = stream.expect("anonymous client could not open test pipe");
+    let mut stream = stream.unwrap();
     stream.write_all(b"{\"cmd\":\"status\"}\n").unwrap();
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).unwrap();
-    assert!(
-        line.contains("not allowed"),
-        "expected refusal for anonymous client, got: {line}"
-    );
+    assert!(line.contains("not allowed"), "{line}");
 }
 
 #[test]
@@ -246,7 +243,7 @@ fn idle_pre_auth_clients_time_out_and_free_pending_slots() {
                 Err(e) => panic!("failed to open idle handle to test pipe: {e}"),
             }
         }
-        idle_handles.push(handle.expect("idle client could not open test pipe"));
+        idle_handles.push(handle.unwrap());
     }
 
     // Hold all MAX_PENDING silent handles open past the handshake timeout so
@@ -264,7 +261,7 @@ fn idle_pre_auth_clients_time_out_and_free_pending_slots() {
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     }
-    let status = status.expect("client should succeed after idle pending slots time out");
+    let status = status.unwrap();
     assert_eq!(status.capabilities.os, "Windows");
     drop(idle_handles);
 }

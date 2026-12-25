@@ -192,10 +192,7 @@ fn freeze_confirmation() {
             Ok(true)
         );
         let prompt = String::from_utf8(out).unwrap();
-        assert!(
-            prompt.contains(&format_duration(90.0 * 60.0)),
-            "prompt missing formatted duration: {prompt}"
-        );
+        assert!(prompt.contains(&format_duration(90.0 * 60.0)), "{prompt}");
     }
 
     // Declining or empty input returns Ok(false).
@@ -496,10 +493,7 @@ fn confirmation_prompt_suffixes_and_case_insensitive_strict_replies() {
         Ok(false)
     );
     let freeze_prompt = String::from_utf8(out).unwrap();
-    assert!(
-        freeze_prompt.ends_with(" [y/N] "),
-        "expected freeze prompt suffix ` [y/N] `, got: {freeze_prompt:?}"
-    );
+    assert!(freeze_prompt.ends_with(" [y/N] "), "{freeze_prompt:?}");
     assert!(!freeze_prompt.ends_with("[y/N]: "));
 
     let mut out = Vec::new();
@@ -538,12 +532,12 @@ fn confirmation_prompt_suffixes_and_case_insensitive_strict_replies() {
             confirm_strict_start(&block, 60, 1_700_000_000.0, &mut start_in, &mut start_out)
                 .unwrap(),
             expected,
-            "unexpected strict start result for {reply:?}"
+            "{reply:?}"
         );
         let start_prompt = String::from_utf8(start_out).unwrap();
         assert!(
             start_prompt.ends_with("Confirm start? [y/N]: "),
-            "expected strict start suffix, got: {start_prompt:?}"
+            "{start_prompt:?}"
         );
 
         let mut sched_out = Vec::new();
@@ -558,12 +552,12 @@ fn confirmation_prompt_suffixes_and_case_insensitive_strict_replies() {
             )
             .unwrap(),
             expected,
-            "unexpected strict schedule result for {reply:?}"
+            "{reply:?}"
         );
         let sched_prompt = String::from_utf8(sched_out).unwrap();
         assert!(
             sched_prompt.ends_with("Confirm schedule? [y/N]: "),
-            "expected strict schedule suffix, got: {sched_prompt:?}"
+            "{sched_prompt:?}"
         );
     }
 }
@@ -686,7 +680,7 @@ fn bounded_bundle_reader_falls_back_to_cold_turkey_and_leechblock() {
         "apps": ["steam"],
         "schedule": [{"day": "mon"}]
     }"#;
-    let loaded = read_bounded_bundle(&ctb[..]).expect("Cold Turkey .ctb should import");
+    let loaded = read_bounded_bundle(&ctb[..]).unwrap();
     assert_eq!(loaded.blocks.len(), 1);
     assert_eq!(
         loaded.blocks[0].config.websites,
@@ -698,9 +692,7 @@ fn bounded_bundle_reader_falls_back_to_cold_turkey_and_leechblock() {
     );
     assert_eq!(loaded.blocks[0].config.window_titles, ["Discord"]);
     assert_eq!(loaded.blocks[0].config.apps, ["steam"]);
-    let summary = loaded
-        .competitor
-        .expect("competitor summary should be populated");
+    let summary = loaded.competitor.unwrap();
     assert_eq!(summary.format, lists::CompetitorFormat::ColdTurkey);
     assert_eq!(summary.imported_domains, 2);
     assert_eq!(summary.imported_exceptions, 1);
@@ -715,14 +707,14 @@ fn bounded_bundle_reader_falls_back_to_cold_turkey_and_leechblock() {
 
     let lb =
         b"setName1=News\nsites1=cnn.com bbc.com +docs.bbc.com\nlimitMins1=30\ntimes1=0900-1700\n";
-    let loaded = read_bounded_bundle(&lb[..]).expect("LeechBlockOptions.txt should import");
+    let loaded = read_bounded_bundle(&lb[..]).unwrap();
     assert_eq!(loaded.blocks.len(), 1);
     assert_eq!(loaded.blocks[0].config.name, "News");
     assert_eq!(loaded.blocks[0].config.websites, ["cnn.com", "bbc.com"]);
     assert_eq!(loaded.blocks[0].config.website_exceptions, ["docs.bbc.com"]);
     assert!(loaded.blocks[0].config.usage_limit_enabled);
     assert_eq!(loaded.blocks[0].config.usage_limit_minutes, 30);
-    let summary = loaded.competitor.expect("LeechBlock summary");
+    let summary = loaded.competitor.unwrap();
     assert_eq!(summary.format, lists::CompetitorFormat::LeechBlock);
     assert_eq!(
         format_competitor_import_note(&summary),
@@ -1170,14 +1162,11 @@ fn run_dispatches_offline_commands_and_argument_errors() {
     ] {
         let err = run(&client, argv).unwrap_err();
         assert_eq!(err.code, 1, "expected exit 1 for {argv:?}");
-        let msg = err.message.expect("expected error message");
-        assert!(
-            msg.starts_with("deepworkctl: "),
-            "missing prefix for {argv:?}: {msg}"
-        );
+        let msg = err.message.unwrap();
+        assert!(msg.starts_with("deepworkctl: "), "{argv:?} {msg}");
         assert!(
             msg.contains(expected_substr),
-            "expected {expected_substr:?} in {msg:?} for {argv:?}"
+            "{expected_substr:?} {msg:?} {argv:?}"
         );
     }
 }
@@ -1473,12 +1462,12 @@ fn status_formatting_break_allowance_and_cooldown() {
     let pending_line = format_status_line(&cd, now);
     assert!(
         pending_line.contains("(cooldown: 1 min left)"),
-        "got: {pending_line}"
+        "{pending_line}"
     );
     let ready_line = format_status_line(&cd, now + 60.0);
     assert!(
         ready_line.contains("(cooldown ready: 5 min to confirm)"),
-        "got: {ready_line}"
+        "{ready_line}"
     );
     let expired_line = format_status_line(
         &cd,
@@ -1504,10 +1493,10 @@ fn run_dispatches_break_and_end_break_argument_errors() {
     ] {
         let err = run(&client, argv).unwrap_err();
         assert_eq!(err.code, 1, "expected exit 1 for {argv:?}");
-        let msg = err.message.expect("expected error message");
+        let msg = err.message.unwrap();
         assert!(
             msg.contains(expected_substr),
-            "expected {expected_substr:?} in {msg:?} for {argv:?}"
+            "{expected_substr:?} {msg:?} {argv:?}"
         );
     }
 }
@@ -1591,10 +1580,7 @@ fn run_break_and_end_break_in_process() {
         |client, state| {
             let err = run(client, &["end-break", "Social"]).unwrap_err();
             assert_eq!(err.code, 1);
-            assert!(
-                err.message.unwrap().contains("not on a manual break"),
-                "expected clear non-paused message"
-            );
+            assert!(err.message.unwrap().contains("not on a manual break"));
             assert!(!state.lock().unwrap().end_break_called);
         },
     );
@@ -1660,17 +1646,14 @@ fn pause_schedule_cli_parsing_and_status_display() {
     b.config.schedule = vec![[540, 1020]];
     b.schedule_paused_until = t + 3600.0;
     let idle_line = format_status_line(&b, t);
-    assert!(
-        idle_line.contains("schedule paused until"),
-        "expected paused schedule state in: {idle_line}"
-    );
+    assert!(idle_line.contains("schedule paused until"), "{idle_line}");
 
     b.active = true;
     b.window_end = Some(t + 1800.0);
     let active_line = format_status_line(&b, t);
     assert!(
         active_line.contains("schedule paused until"),
-        "expected paused schedule note on active line: {active_line}"
+        "{active_line}"
     );
 
     assert!(USAGE.contains("pause-schedule"));
@@ -1803,10 +1786,7 @@ fn freeze_schedule_confirmation_helper() {
     )
     .unwrap_err();
     assert!(err.contains("--yes"), "unexpected error: {err}");
-    assert!(
-        err.contains("skip the next freeze"),
-        "unexpected error: {err}"
-    );
+    assert!(err.contains("skip the next freeze"), "{err}");
 
     // With a TTY, "y"/"yes" confirms and "n"/empty declines.
     for (line, expected) in [
@@ -1849,13 +1829,11 @@ fn status_prints_recovery_warning_above_empty_state_and_shows_corrupt_path() {
     let mut rec_buf = Vec::new();
     write_status(&recovered, 1_000.0, &mut rec_buf).unwrap();
     let rec_out = String::from_utf8(rec_buf).unwrap();
-    let warn_pos = rec_out.find("Warning:").expect("expected Warning line");
+    let warn_pos = rec_out.find("Warning:").unwrap();
     let corrupt_pos = rec_out
         .find("/var/lib/deepwork/state.json.corrupt")
-        .expect("expected corrupt path");
-    let empty_pos = rec_out
-        .find("No blocks yet.")
-        .expect("expected empty state line");
+        .unwrap();
+    let empty_pos = rec_out.find("No blocks yet.").unwrap();
     assert!(warn_pos < corrupt_pos);
     assert!(corrupt_pos < empty_pos);
     assert!(rec_out.contains("deepworkctl dismiss-recovery"));
@@ -2230,10 +2208,7 @@ fn start_at_and_cancel_scheduled_cli_parsing_and_formatting() {
     );
     let prompt = String::from_utf8(out).unwrap();
     assert!(prompt.contains("Focus"), "prompt missing block: {prompt}");
-    assert!(
-        prompt.contains(&deepwork_core::format_time(s)),
-        "prompt missing time: {prompt}"
-    );
+    assert!(prompt.contains(&deepwork_core::format_time(s)), "{prompt}");
 
     let mut out = Vec::new();
     let mut input: &[u8] = b"n\n";
@@ -2276,10 +2251,7 @@ fn start_at_and_cancel_scheduled_cli_parsing_and_formatting() {
     let mut b = sample_block("b1", "Work");
     b.upcoming_sessions = vec![[s, e]];
     let line = format_status_line(&b, now_ts);
-    assert!(
-        line.contains("scheduled:"),
-        "expected upcoming session in status line: {line}"
-    );
+    assert!(line.contains("scheduled:"), "{line}");
 }
 
 #[test]
@@ -2449,11 +2421,7 @@ fn events_follow_skips_history_and_reconnects_after_daemon_restart() {
         .lines()
         .map(|l| serde_json::from_str::<Event>(l).unwrap())
         .collect();
-    assert_eq!(
-        streamed.len(),
-        2,
-        "expected 2 live events, got: {streamed:?}"
-    );
+    assert_eq!(streamed.len(), 2, "{streamed:?}");
     assert_eq!(streamed[0].seq, 11);
     assert_eq!(streamed[0].block_id.as_deref(), Some("b-live"));
     assert_eq!(streamed[1].seq, 1);
@@ -2691,16 +2659,13 @@ fn cmd_start_prints_active_browser_policy_and_net_warnings() {
     let mut out = Vec::new();
     crate::commands::cmd_start_to(&client, &["Focus", "30"], &mut out).unwrap();
     let text = String::from_utf8(out).unwrap();
-    assert!(
-        text.contains("Started “Focus”"),
-        "unexpected output: {text}"
-    );
+    assert!(text.contains("Started “Focus”"), "{text}");
     assert!(
         text.contains("Warning: Restart Firefox to apply the updated website block."),
-        "missing Firefox restart warning: {text}"
+        "{text}"
     );
     assert!(
         text.contains("Warning: Website protection error: firewall down"),
-        "missing net error warning: {text}"
+        "{text}"
     );
 }

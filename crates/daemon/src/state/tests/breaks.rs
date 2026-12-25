@@ -22,10 +22,7 @@ fn allowance_breaks() {
     d.handle(Request::start(&id, 120), T);
     d.ok(Request::take_break(&id, 15), T + 1.0);
     assert!(d.step(T + 2.0).domains.is_empty(), "paused");
-    assert!(
-        !d.step(T + 1.0 + 601.0).domains.is_empty(),
-        "allowance used up"
-    );
+    assert!(!d.step(T + 1.0 + 601.0).domains.is_empty());
     d.refuse(Request::take_break(&id, 1), T + 700.0, ());
 }
 
@@ -86,7 +83,7 @@ fn earlier_schedule_time_keeps_the_break_rhythm() {
         d.step(T + 1.0);
         assert!(
             d.block_status(&d.p.blocks[0], T + 1.0).enforcing,
-            "tick first: {tick_first}"
+            "{tick_first}"
         );
     }
 }
@@ -202,7 +199,7 @@ fn manual_break_emits_break_events_without_block_ended_or_duplicate_start() {
     );
     assert!(
         d.events[0].body.contains(&format_time(resume_at)),
-        "expected resume time in body, got: {}",
+        "{}",
         d.events[0].body
     );
     d.events.clear();
@@ -273,7 +270,7 @@ fn pomodoro_break_emits_break_events_and_window_expiry_emits_block_ended() {
     );
     assert!(
         d.events[0].body.contains(&format_time(T + 30.0 * 60.0)),
-        "expected pomodoro resume time in body, got: {}",
+        "{}",
         d.events[0].body
     );
     d.events.clear();

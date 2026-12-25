@@ -40,7 +40,7 @@ fn usage_limit_metering_activates_enforcement_and_emits_events() {
         d.events
             .iter()
             .any(|e| e.kind == "usage_warning" && e.title.contains("Social")),
-        "expected usage_warning event, got {:?}",
+        "{:?}",
         d.events
     );
 
@@ -68,7 +68,7 @@ fn usage_limit_metering_activates_enforcement_and_emits_events() {
         d.events
             .iter()
             .any(|e| e.kind == "usage_limit_reached" && e.title.contains("Social")),
-        "expected usage_limit_reached event, got {:?}",
+        "{:?}",
         d.events
     );
 }
@@ -345,13 +345,10 @@ fn strict_and_hardcore_metering_blocks_lock_today_and_unlock_at_midnight() {
         assert!(!ch.ok, "{lock:?}");
         assert_eq!(ch.error_code, Some(ErrorCode::Locked), "{lock:?}");
         let err = ch.error.as_deref().unwrap_or("");
-        assert!(
-            err.contains("usage limit starts over"),
-            "expected usage limit message for {lock:?}, got: {err}"
-        );
+        assert!(err.contains("usage limit starts over"), "{lock:?} {err}");
         assert!(
             !err.contains("1970") && !err.contains("1969"),
-            "unexpected epoch timestamp in message for {lock:?}: {err}"
+            "{lock:?} {err}"
         );
 
         // After local midnight, usage_used_today_in resets to 0 and settings unlock cleanly.
@@ -632,7 +629,7 @@ fn rule_aware_usage_limit_validation_across_platforms() {
             let r = daemon.handle(Request::create(cfg.clone()), T);
             assert!(
                 !r.ok && r.error_code == Some(ErrorCode::Unsupported),
-                "{label} on {os_label} should fail with Unsupported, got ok={} code={:?} err={:?}",
+                "{label} {os_label} {} {:?} {:?}",
                 r.ok,
                 r.error_code,
                 r.error
@@ -670,7 +667,7 @@ fn rule_aware_usage_limit_validation_across_platforms() {
         let r = daemon.handle(Request::create(mixed_web.clone()), T);
         assert!(
             !r.ok && r.error_code == Some(ErrorCode::Unsupported),
-            "MixedWeb on {os_label} should be rejected"
+            "{os_label}"
         );
     }
 

@@ -8,11 +8,7 @@ fn later_requests_on_a_connection_are_checked() {
     let shared = shared();
     let (browser, server) = http_relay(&get("example.org"), &shared);
     (&browser).write_all(&get("old.reddit.com")).unwrap();
-    assert_eq!(
-        drain(&server),
-        get("example.org"),
-        "only the allowed request"
-    );
+    assert_eq!(drain(&server), get("example.org"));
     assert_eq!(shared.refused.load(Ordering::Relaxed), 1);
 }
 

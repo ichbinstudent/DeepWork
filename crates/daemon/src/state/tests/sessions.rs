@@ -33,7 +33,7 @@ fn overlapping_blocks_do_not_double_count_union_focus_seconds() {
     }
 
     let key = today_key(T + 60.0);
-    let day = d.p.stats.get(&key).expect("today stats should exist");
+    let day = d.p.stats.get(&key).unwrap();
     assert!((day.focus_seconds - 60.0).abs() < 0.01);
     assert!((day.blocks[&id1].focus_seconds - 60.0).abs() < 0.01);
     assert!((day.blocks[&id2].focus_seconds - 60.0).abs() < 0.01);
@@ -108,11 +108,7 @@ fn per_block_app_kills_and_website_blocks_are_attributed_and_capped() {
         day.blocks[&id2].blocked_websites,
         (MAX_STATS_WEBSITES_PER_DAY + 20) as u32
     );
-    assert_eq!(
-        day.blocks[&id2].websites.len(),
-        MAX_STATS_WEBSITES_PER_DAY,
-        "per-block website map must respect MAX_STATS_WEBSITES_PER_DAY"
-    );
+    assert_eq!(day.blocks[&id2].websites.len(), MAX_STATS_WEBSITES_PER_DAY);
 
     // Open sessions also accumulate blocked counts.
     let s1 = d.sessions.iter().find(|s| s.block_id == id1).unwrap();
@@ -385,10 +381,7 @@ fn freeze_ticks_populate_day_blocks_without_double_counting_total_focus() {
     let key = today_key(T);
     let day = &d.p.stats[&key];
     assert!((day.focus_seconds - 20.0).abs() < 0.01);
-    assert!(
-        (day.blocks[FREEZE_SESSION_BLOCK_ID].focus_seconds - 20.0).abs() < 0.01,
-        "Freeze ticks must populate day.blocks[\"freeze\"]"
-    );
+    assert!((day.blocks[FREEZE_SESSION_BLOCK_ID].focus_seconds - 20.0).abs() < 0.01);
 
     // 2. Start a regular block while still frozen for 15s (3 ticks of 5s).
     // Total day.focus_seconds must advance by 15s (not 30s), while both
@@ -400,10 +393,7 @@ fn freeze_ticks_populate_day_blocks_without_double_counting_total_focus() {
     }
 
     let day = &d.p.stats[&key];
-    assert!(
-        (day.focus_seconds - 35.0).abs() < 0.01,
-        "Concurrent regular block + Freeze must not double-count day.focus_seconds"
-    );
+    assert!((day.focus_seconds - 35.0).abs() < 0.01);
     assert!((day.blocks[&block_id].focus_seconds - 15.0).abs() < 0.01);
     assert!((day.blocks[FREEZE_SESSION_BLOCK_ID].focus_seconds - 35.0).abs() < 0.01);
 

@@ -483,40 +483,20 @@ fn mini_timer_is_resizable_reflowable_and_exposes_status_semantics() {
         assert!(mini.window.is_resizable());
 
         // Header title_box, controls, and body use adw::WrapBox for reflow.
-        let title_box = mini
-            .phase_pill
-            .parent()
-            .expect("phase_pill should have a parent");
-        assert!(
-            title_box.is::<adw::WrapBox>(),
-            "title_box should be an adw::WrapBox"
-        );
+        let title_box = mini.phase_pill.parent().unwrap();
+        assert!(title_box.is::<adw::WrapBox>());
 
-        let controls_parent = mini
-            .break_btn
-            .parent()
-            .expect("break_btn should have a parent");
-        assert!(
-            controls_parent.is::<adw::WrapBox>(),
-            "controls should be an adw::WrapBox"
-        );
+        let controls_parent = mini.break_btn.parent().unwrap();
+        assert!(controls_parent.is::<adw::WrapBox>());
 
         // Countdown is grouped inside an AccessibleRole::Status container inside a WrapBox body.
-        let status_container = mini
-            .countdown_label
-            .parent()
-            .expect("countdown_label should have a status parent");
+        let status_container = mini.countdown_label.parent().unwrap();
         assert_eq!(
             status_container.accessible_role(),
             gtk::AccessibleRole::Status
         );
-        let body_parent = status_container
-            .parent()
-            .expect("status region should have a body parent");
-        assert!(
-            body_parent.is::<adw::WrapBox>(),
-            "body should be an adw::WrapBox"
-        );
+        let body_parent = status_container.parent().unwrap();
+        assert!(body_parent.is::<adw::WrapBox>());
 
         // Countdown is linked to title_label and phase_pill via LabelledBy.
         assert!(gtk::test_accessible_has_relation(
@@ -564,10 +544,7 @@ fn mini_timer_announces_only_phase_changes_when_visible_and_main_ui_hidden() {
             mini.show(false);
             pump_events();
         });
-        assert!(
-            startup.is_empty(),
-            "opening MiniTimer in Idle should not emit a startup announcement, got: {startup:?}"
-        );
+        assert!(startup.is_empty(), "{startup:?}");
 
         // Transition Idle -> Focus emits Medium priority announcement on window.
         let now = deepwork_core::now();
@@ -612,10 +589,7 @@ fn mini_timer_announces_only_phase_changes_when_visible_and_main_ui_hidden() {
         let while_main_visible = crate::announce::capture_announcements(|| {
             store.set_status(Ok(make_status(vec![b.clone()])), true);
         });
-        assert!(
-            while_main_visible.is_empty(),
-            "MiniTimer must not announce while main window is visible"
-        );
+        assert!(while_main_visible.is_empty());
 
         // Hiding main window later and receiving another tick in the same phase does NOT replay.
         store.set_ui_visible(false);
@@ -623,10 +597,7 @@ fn mini_timer_announces_only_phase_changes_when_visible_and_main_ui_hidden() {
         let after_hide_tick = crate::announce::capture_announcements(|| {
             store.set_status(Ok(make_status(vec![b])), true);
         });
-        assert!(
-            after_hide_tick.is_empty(),
-            "hiding main window must not replay an already-recorded phase"
-        );
+        assert!(after_hide_tick.is_empty());
 
         // Transition to Offline while main window hidden emits High priority announcement.
         let offline_ann = crate::announce::capture_announcements(|| {
@@ -715,7 +686,7 @@ fn mini_timer_multi_block_overflow_badge_tooltips_and_a11y_labels() {
                 .tooltip_text()
                 .as_deref()
                 .is_some_and(|t| t.contains("Social")),
-            "break tooltip should include primary block name, got: {:?}",
+            "{:?}",
             mini.break_btn.tooltip_text()
         );
         assert!(
@@ -723,7 +694,7 @@ fn mini_timer_multi_block_overflow_badge_tooltips_and_a11y_labels() {
                 .tooltip_text()
                 .as_deref()
                 .is_some_and(|t| t.contains("Social")),
-            "stop/unlock tooltip should include primary block name, got: {:?}",
+            "{:?}",
             mini.stop_btn.tooltip_text()
         );
 

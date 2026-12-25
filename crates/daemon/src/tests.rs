@@ -168,14 +168,8 @@ fn startup_enforcement_runs_immediately_without_waiting() {
     );
     let elapsed = started.elapsed();
 
-    assert!(
-        applied.load(Ordering::SeqCst),
-        "first apply should have run"
-    );
-    assert!(
-        elapsed < Duration::from_millis(500),
-        "first enforcement tick waited too long: {elapsed:?}"
-    );
+    assert!(applied.load(Ordering::SeqCst));
+    assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
 }
 
 /// The service starts before anyone signs in, so what a session supports has to
@@ -359,8 +353,7 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
                 false,
                 false
             )
-            .is_err(),
-            "forward clock jump on same boot must not bypass locked session"
+            .is_err()
         );
         // Refused cleanup must remain read-only on disk.
         assert_eq!(fs::read(&state_file).unwrap(), raw_bytes);
@@ -378,8 +371,7 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
             false,
             false
         )
-        .is_ok(),
-        "elapsed time across a different boot should allow cleanup after expiry"
+        .is_ok()
     );
 
     // 2. Forward and backward clock jumps during an active scheduled block.
@@ -404,8 +396,7 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
                 false,
                 false
             )
-            .is_err(),
-            "forward clock jump must not bypass active scheduled block"
+            .is_err()
         );
     }
     let jumped_backward = t0 - 7_200.0;
@@ -419,8 +410,7 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
             false,
             false
         )
-        .is_err(),
-        "backward clock jump on same boot must not bypass active scheduled block"
+        .is_err()
     );
     assert!(
         check_cleanup_allowed(
@@ -432,8 +422,7 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
             false,
             false
         )
-        .is_err(),
-        "backward clock jump across boots must not bypass active scheduled block"
+        .is_err()
     );
 
     // 3. Time zone change during an active scheduled locked block.
@@ -448,8 +437,7 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
             false,
             false
         )
-        .is_err(),
-        "time zone change must not bypass active scheduled block"
+        .is_err()
     );
     // Also holds across a different boot.
     assert!(
@@ -462,8 +450,7 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
             false,
             false
         )
-        .is_err(),
-        "time zone change across boots must not bypass active scheduled block"
+        .is_err()
     );
 
     // 4. Time zone change and clock jumps during an active scheduled freeze.
@@ -483,8 +470,7 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
             false,
             false
         )
-        .is_err(),
-        "time zone change must not bypass active scheduled freeze"
+        .is_err()
     );
     assert!(
         check_cleanup_allowed(
@@ -496,8 +482,7 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
             false,
             false
         )
-        .is_err(),
-        "backward clock jump must not bypass active scheduled freeze"
+        .is_err()
     );
     if STEADY_IS_BOOT_TIME {
         assert!(
@@ -510,8 +495,7 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
                 false,
                 false
             )
-            .is_err(),
-            "forward clock jump must not bypass active scheduled freeze"
+            .is_err()
         );
     }
 
@@ -718,7 +702,7 @@ fn parse_cli_args_rejects_invalid_flags_and_values() {
         assert_eq!(
             parse_cli_args([flag], test_defaults()).unwrap_err(),
             CliError::Usage,
-            "expected usage error for missing value after {flag}"
+            "{flag}"
         );
     }
 
@@ -727,7 +711,7 @@ fn parse_cli_args_rejects_invalid_flags_and_values() {
         assert_eq!(
             parse_cli_args(["--filter-uid-min", bad], test_defaults()).unwrap_err(),
             CliError::Usage,
-            "expected usage error for --filter-uid-min {bad}"
+            "{bad}"
         );
     }
 
@@ -736,7 +720,7 @@ fn parse_cli_args_rejects_invalid_flags_and_values() {
         assert_eq!(
             parse_cli_args(["--proxy-ports", bad], test_defaults()).unwrap_err(),
             CliError::Usage,
-            "expected usage error for --proxy-ports {bad}"
+            "{bad}"
         );
     }
 
@@ -851,22 +835,14 @@ fn enforcement_loop_skips_user_activity_when_idle_and_resumes_when_rule_activate
 
     // 1. Idle daemon (no blocks, no freeze, no usage limits): 0 user_activity() calls.
     run_ticks(3, &mut enforcer);
-    assert_eq!(
-        activity_calls.load(Ordering::SeqCst),
-        0,
-        "idle daemon must skip user_activity()"
-    );
+    assert_eq!(activity_calls.load(Ordering::SeqCst), 0);
 
     // 2. Inactive block (configured but not enforcing and no usage limit): still 0 calls.
     let now = deepwork_core::now();
     let inactive = Block::new(make!(BlockConfig, name: "Inactive", websites: ["example.com"]));
     daemon.write().unwrap().p.blocks.push(inactive);
     run_ticks(2, &mut enforcer);
-    assert_eq!(
-        activity_calls.load(Ordering::SeqCst),
-        0,
-        "inactive block must skip user_activity()"
-    );
+    assert_eq!(activity_calls.load(Ordering::SeqCst), 0);
 
     // 3. Enforcing block activates: resumes immediately on the very first tick.
     {
@@ -876,11 +852,7 @@ fn enforcement_loop_skips_user_activity_when_idle_and_resumes_when_rule_activate
         b.rt.session_until = now + 300.0;
     }
     run_ticks(2, &mut enforcer);
-    assert_eq!(
-        activity_calls.load(Ordering::SeqCst),
-        2,
-        "enforcing block must resume user_activity() immediately"
-    );
+    assert_eq!(activity_calls.load(Ordering::SeqCst), 2);
 
     // 4. Block goes on break: skipped again.
     {
@@ -889,11 +861,7 @@ fn enforcement_loop_skips_user_activity_when_idle_and_resumes_when_rule_activate
         b.rt.pause_until = now + 60.0;
     }
     run_ticks(2, &mut enforcer);
-    assert_eq!(
-        activity_calls.load(Ordering::SeqCst),
-        2,
-        "block on break must skip user_activity()"
-    );
+    assert_eq!(activity_calls.load(Ordering::SeqCst), 2);
 
     // 5. Block stops, freeze activates: resumes immediately.
     {
@@ -902,11 +870,7 @@ fn enforcement_loop_skips_user_activity_when_idle_and_resumes_when_rule_activate
         d.p.frozen_until = now + 300.0;
     }
     run_ticks(1, &mut enforcer);
-    assert_eq!(
-        activity_calls.load(Ordering::SeqCst),
-        3,
-        "active freeze must call user_activity() immediately"
-    );
+    assert_eq!(activity_calls.load(Ordering::SeqCst), 3);
 
     // 6. Freeze ends, usage-limited block activates: resumes immediately.
     {
@@ -918,18 +882,10 @@ fn enforcement_loop_skips_user_activity_when_idle_and_resumes_when_rule_activate
         )));
     }
     run_ticks(1, &mut enforcer);
-    assert_eq!(
-        activity_calls.load(Ordering::SeqCst),
-        4,
-        "usage-limited block must call user_activity() immediately"
-    );
+    assert_eq!(activity_calls.load(Ordering::SeqCst), 4);
 
     // 7. All rules cleared: skipped again.
     daemon.write().unwrap().p.blocks.clear();
     run_ticks(2, &mut enforcer);
-    assert_eq!(
-        activity_calls.load(Ordering::SeqCst),
-        4,
-        "clearing all rules must stop calling user_activity()"
-    );
+    assert_eq!(activity_calls.load(Ordering::SeqCst), 4);
 }

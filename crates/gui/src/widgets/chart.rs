@@ -882,19 +882,13 @@ mod tests {
 
         for bar_count in [365usize, 400usize] {
             let layout = BarLayout::compute(plot_width, bar_count).unwrap();
-            assert!(
-                layout.slot < 1.0,
-                "slot must scale proportionally below 1px for {bar_count} bars in {plot_width}px"
-            );
-            assert!(
-                layout.bar_w >= 1.0,
-                "non-zero bars must retain at least 1px visible width"
-            );
+            assert!(layout.slot < 1.0, "{bar_count} {plot_width}");
+            assert!(layout.bar_w >= 1.0);
             for i in 0..bar_count {
                 let x = layout.bar_x(left, width, i);
                 assert!(
                     x >= left && x + layout.bar_w <= width + 1e-9,
-                    "bar {i}/{bar_count} ({x}..{}) must stay inside [{left}, {width}]",
+                    "{i} {bar_count} {x} {} {left} {width}",
                     x + layout.bar_w
                 );
             }

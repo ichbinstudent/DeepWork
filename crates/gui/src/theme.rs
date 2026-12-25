@@ -114,7 +114,7 @@ mod tests {
     type Rgb = (f64, f64, f64);
 
     fn hex(s: &str) -> Rgb {
-        let s = s.strip_prefix('#').expect("hex color");
+        let s = s.strip_prefix('#').unwrap();
         let r = u8::from_str_radix(&s[0..2], 16).unwrap() as f64 / 255.0;
         let g = u8::from_str_radix(&s[2..4], 16).unwrap() as f64 / 255.0;
         let b = u8::from_str_radix(&s[4..6], 16).unwrap() as f64 / 255.0;
@@ -267,10 +267,7 @@ mod tests {
     }
 
     fn assert_min_contrast(label: &str, ratio: f64, min: f64) {
-        assert!(
-            ratio >= min,
-            "{label} contrast {ratio:.2}:1 is below WCAG 2.2 minimum {min:.1}:1"
-        );
+        assert!(ratio >= min, "{label} {ratio:.2} {min:.1}");
     }
 
     #[test]
@@ -446,10 +443,7 @@ mod tests {
     #[test]
     fn focus_ring_meets_non_text_contrast() {
         const {
-            assert!(
-                FOCUS_RING_WIDTH >= 2.0,
-                "focus ring width must be at least 2px (WCAG 2.2 SC 2.4.13)"
-            );
+            assert!(FOCUS_RING_WIDTH >= 2.0);
         }
         for t in ThemeTokens::all_themes() {
             for (surface_name, surface) in [
@@ -471,28 +465,15 @@ mod tests {
     #[test]
     fn stylesheet_uses_accessible_contrast_rules() {
         let css = include_str!("../resources/style.css");
-        assert!(
-            css.contains("--dw-muted-fg-color"),
-            "style.css must define --dw-muted-fg-color"
-        );
-        assert!(
-            css.contains(".muted-text"),
-            "style.css must define .muted-text"
-        );
-        assert!(
-            !css.contains("opacity: 0.6;"),
-            "style.css must not use low opacity: 0.6 on text rules"
-        );
+        assert!(css.contains("--dw-muted-fg-color"));
+        assert!(css.contains(".muted-text"));
+        assert!(!css.contains("opacity: 0.6;"));
         assert!(
             css.contains("inset 0 0 0 2px var(--window-fg-color)")
-                && css.contains("inset 0 0 0 4px var(--card-bg-color)"),
-            ".color-choice:checked must draw a high-contrast outer ring with a card-colored gap"
+                && css.contains("inset 0 0 0 4px var(--card-bg-color)")
         );
         for name in BLOCK_COLOR_NAMES {
-            assert!(
-                !css.contains(&format!(".dot.{name}")),
-                "style.css must not hardcode .dot.{name}; use theme::dot_stylesheet instead"
-            );
+            assert!(!css.contains(&format!(".dot.{name}")), "{name}");
         }
     }
 
@@ -505,17 +486,14 @@ mod tests {
                     ".dot.{name} {{ background: {}; }}",
                     block_color_hex(name, dark)
                 );
-                assert!(
-                    css.contains(&expected),
-                    "dot_stylesheet(dark={dark}) missing rule: {expected}"
-                );
+                assert!(css.contains(&expected), "{dark} {expected}");
             }
         }
     }
 
     fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(dir).expect("read gui src dir") {
-            let path = entry.expect("dir entry").path();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
             if path.is_dir() {
                 collect_rs_files(&path, out);
             } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
@@ -536,7 +514,7 @@ mod tests {
             if path.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
                 continue;
             }
-            let content = std::fs::read_to_string(&path).expect("read gui source");
+            let content = std::fs::read_to_string(&path).unwrap();
             let lines: Vec<&str> = content.lines().collect();
             for (idx, line) in lines.iter().enumerate() {
                 if line.trim_start().starts_with("#[cfg(test)]") {
@@ -556,7 +534,7 @@ mod tests {
                     && !context.contains("gtk::Label");
                 assert!(
                     is_decorative_presentation_image,
-                    "{}:{} applies \"{class}\" outside a decorative Presentation gtk::Image; use \"muted-text\" on labels instead",
+                    "{} {} {class}",
                     path.display(),
                     idx + 1
                 );

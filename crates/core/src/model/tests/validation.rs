@@ -63,7 +63,7 @@ fn accepted_rules_are_safe() {
             assert!(
                 d.chars()
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-'),
-                "{raw:?} -> {d:?}"
+                "{raw:?} {d:?}"
             );
         }
         if let Ok(a) = normalize_app(&raw) {
@@ -259,10 +259,7 @@ fn linux_allow_only_rules_require_canonical_root_owned_paths() {
         "/usr/bin/../bin/firefox",
         "/usr/bin/",
     ] {
-        assert!(
-            normalize_app_rule(bad, AppMode::Allow).is_err(),
-            "AppMode::Allow should reject {bad:?}"
-        );
+        assert!(normalize_app_rule(bad, AppMode::Allow).is_err(), "{bad:?}");
     }
     assert_eq!(
         normalize_app_rule("/usr/bin/firefox", AppMode::Allow).unwrap(),
@@ -289,7 +286,7 @@ fn linux_allow_only_rules_require_canonical_root_owned_paths() {
     assert!(
         err.0
             .contains("must be canonical absolute executable paths"),
-        "unexpected error: {}",
+        "{}",
         err.0
     );
 
@@ -299,7 +296,7 @@ fn linux_allow_only_rules_require_canonical_root_owned_paths() {
     assert!(
         err.0.contains(&format!("“{missing}”"))
             && err.0.contains("does not exist or cannot be resolved"),
-        "unexpected error: {}",
+        "{}",
         err.0
     );
 
@@ -307,7 +304,7 @@ fn linux_allow_only_rules_require_canonical_root_owned_paths() {
     let err = verify_linux_allow_path("/usr/bin").unwrap_err();
     assert!(
         err.0.contains("“/usr/bin”") && err.0.contains("is not a regular executable file"),
-        "unexpected error: {}",
+        "{}",
         err.0
     );
 
@@ -318,22 +315,14 @@ fn linux_allow_only_rules_require_canonical_root_owned_paths() {
     let _ = std::fs::remove_file(&link);
     std::os::unix::fs::symlink(&root_bin, &link).unwrap();
     let err = verify_linux_allow_path(link.to_str().unwrap()).unwrap_err();
-    assert!(
-        err.0.contains("not a canonical path"),
-        "unexpected error: {}",
-        err.0
-    );
+    assert!(err.0.contains("not a canonical path"), "{}", err.0);
 
     // Rejects symlinks to directories as non-canonical before checking file type.
     let dir_link = canonical_dir.join("usr-bin-link");
     let _ = std::fs::remove_file(&dir_link);
     std::os::unix::fs::symlink("/usr/bin", &dir_link).unwrap();
     let err = verify_linux_allow_path(dir_link.to_str().unwrap()).unwrap_err();
-    assert!(
-        err.0.contains("not a canonical path"),
-        "expected non-canonical error before file-type check, got: {}",
-        err.0
-    );
+    assert!(err.0.contains("not a canonical path"), "{}", err.0);
 
     // Rejects non-root-owned user files (when test runs unprivileged),
     // and rejects symlinks to non-root files as non-canonical before checking ownership.
@@ -344,20 +333,12 @@ fn linux_allow_only_rules_require_canonical_root_owned_paths() {
     let _ = std::fs::remove_file(&user_link);
     std::os::unix::fs::symlink(&user_canonical, &user_link).unwrap();
     let err = verify_linux_allow_path(user_link.to_str().unwrap()).unwrap_err();
-    assert!(
-        err.0.contains("not a canonical path"),
-        "expected non-canonical error before ownership check, got: {}",
-        err.0
-    );
+    assert!(err.0.contains("not a canonical path"), "{}", err.0);
 
     let meta = std::fs::metadata(&user_canonical).unwrap();
     if meta.uid() != 0 {
         let err = verify_linux_allow_path(user_canonical.to_str().unwrap()).unwrap_err();
-        assert!(
-            err.0.contains("not owned by root"),
-            "unexpected error: {}",
-            err.0
-        );
+        assert!(err.0.contains("not owned by root"), "{}", err.0);
     }
 }
 
@@ -394,14 +375,14 @@ fn resolve_linux_allow_rule_resolves_symlinks_and_validates() {
     assert!(
         err.0.contains(&format!("“{missing}”"))
             && err.0.contains("does not exist or cannot be resolved"),
-        "unexpected error: {}",
+        "{}",
         err.0
     );
     let err = resolve_linux_allow_rule(&format!("  {missing}  ")).unwrap_err();
     assert!(
         err.0.contains(&format!("“{missing}”"))
             && err.0.contains("does not exist or cannot be resolved"),
-        "expected trimmed path in error, got: {}",
+        "{}",
         err.0
     );
     assert!(resolve_linux_allow_rule("firefox").is_err());
@@ -409,13 +390,13 @@ fn resolve_linux_allow_rule_resolves_symlinks_and_validates() {
     let err = resolve_linux_allow_rule("/usr/bin").unwrap_err();
     assert!(
         err.0.contains("“/usr/bin”") && err.0.contains("is not a regular executable file"),
-        "unexpected error: {}",
+        "{}",
         err.0
     );
     let err = resolve_linux_allow_rule("  /usr/bin  ").unwrap_err();
     assert!(
         err.0.contains("“/usr/bin”") && err.0.contains("is not a regular executable file"),
-        "expected trimmed path in directory error, got: {}",
+        "{}",
         err.0
     );
 
@@ -433,7 +414,7 @@ fn resolve_linux_allow_rule_resolves_symlinks_and_validates() {
             && err
                 .0
                 .contains("does not resolve to a valid UTF-8 canonical path"),
-        "expected UTF-8/canonical target error before metadata check, got: {}",
+        "{}",
         err.0
     );
 
@@ -443,11 +424,7 @@ fn resolve_linux_allow_rule_resolves_symlinks_and_validates() {
     let user_canonical = std::fs::canonicalize(&user_file).unwrap();
     if std::fs::metadata(&user_canonical).unwrap().uid() != 0 {
         let err = resolve_linux_allow_rule(user_canonical.to_str().unwrap()).unwrap_err();
-        assert!(
-            err.0.contains("not owned by root"),
-            "unexpected error: {}",
-            err.0
-        );
+        assert!(err.0.contains("not owned by root"), "{}", err.0);
         let user_link = dir.join("user-link");
         let _ = std::fs::remove_file(&user_link);
         std::os::unix::fs::symlink(&user_canonical, &user_link).unwrap();
@@ -455,7 +432,7 @@ fn resolve_linux_allow_rule_resolves_symlinks_and_validates() {
         let err = resolve_linux_allow_rule(&format!("  {user_link_str}  ")).unwrap_err();
         assert!(
             err.0.contains(&format!("“{user_link_str}”")) && err.0.contains("not owned by root"),
-            "unexpected error: {}",
+            "{}",
             err.0
         );
     }
@@ -468,7 +445,7 @@ fn random_length_floor_enforced_and_legacy_deserializes() {
         let cfg = validate_config(make!(BlockConfig, random_length: short)).unwrap();
         assert_eq!(
             cfg.random_length, MIN_RANDOM_LENGTH,
-            "random_length {short} should clamp to {MIN_RANDOM_LENGTH}"
+            "{short} {MIN_RANDOM_LENGTH}"
         );
     }
 
@@ -515,10 +492,7 @@ fn protect_until_capped_at_90_days() {
         now,
     );
     assert!(too_far.is_err());
-    assert!(
-        too_far.unwrap_err().0.contains("90 days"),
-        "error should mention 90 days"
-    );
+    assert!(too_far.unwrap_err().0.contains("90 days"));
 }
 
 #[test]
@@ -627,12 +601,12 @@ fn domain_matches_set_matches_domain_matches_semantics_exactly() {
             assert_eq!(
                 domain_matches_set(domain, &hash_set),
                 expected,
-                "HashSet<&str> mismatch for domain={domain:?}, rules={rules:?}"
+                "{domain:?} {rules:?}"
             );
             assert_eq!(
                 domain_matches_set(domain, &btree_set),
                 expected,
-                "BTreeSet<String> mismatch for domain={domain:?}, rules={rules:?}"
+                "{domain:?} {rules:?}"
             );
         }
     }
@@ -675,7 +649,7 @@ fn upgrading_from_no_lock_is_not_weakening() {
         let upgraded = validate_config(upgraded).unwrap();
         assert!(
             weakening_reasons(&old, &upgraded, lock == LockKind::Password).is_empty(),
-            "upgrading from None to {lock:?} should not be weakening"
+            "{lock:?}"
         );
     }
 
@@ -735,10 +709,7 @@ fn website_rule_normalization_preserves_paths_and_wildcards_and_rejects_unsuppor
         "youtube.com/shorts#section",
         "ftp://example.com/files",
     ] {
-        assert!(
-            normalize_website_rule(bad).is_err(),
-            "expected {bad:?} to be rejected"
-        );
+        assert!(normalize_website_rule(bad).is_err(), "{bad:?}");
     }
 }
 
@@ -863,10 +834,7 @@ fn window_title_normalization_and_validation() {
         "*foo\rbar*",
         "*foo\0bar*",
     ] {
-        assert!(
-            normalize_window_title(bad).is_err(),
-            "should reject {bad:?}"
-        );
+        assert!(normalize_window_title(bad).is_err(), "{bad:?}");
     }
 
     let too_long = "a".repeat(MAX_WINDOW_TITLE_CHARS + 1);
@@ -1022,10 +990,7 @@ fn linux_allow_only_accepts_typed_flatpak_and_snap_rules() {
         "snap:UPPER_app",
         "org.mozilla.firefox",
     ] {
-        assert!(
-            normalize_app_rule(bad, AppMode::Allow).is_err(),
-            "AppMode::Allow should reject {bad:?}"
-        );
+        assert!(normalize_app_rule(bad, AppMode::Allow).is_err(), "{bad:?}");
     }
 
     // On-disk verification for canonical root-owned path still works via verify/resolve_linux_allow_rule.
@@ -1300,11 +1265,11 @@ fn validates_custom_block_messages_quotes_and_redirect_urls() {
     ] {
         assert!(
             validate_config_at(make!(BlockConfig, redirect_url: bad), 1_700_000_000.0).is_err(),
-            "validate_config_at should reject {bad:?}"
+            "{bad:?}"
         );
         assert!(
             validate_settings(make!(Settings, redirect_url: bad)).is_err(),
-            "validate_settings should reject {bad:?}"
+            "{bad:?}"
         );
     }
 
@@ -1664,7 +1629,7 @@ fn usage_limit_hardcore_list_is_immune_to_website_exceptions() {
     web_only.apps = false;
     web_only.usage_limit_apps = false;
 
-    let hardcore_list = crate::lists::get(HARDCORE_LIST).expect("HARDCORE_LIST exists");
+    let hardcore_list = crate::lists::get(HARDCORE_LIST).unwrap();
     let all_hardcore_exceptions: Vec<String> = hardcore_list
         .websites
         .iter()
@@ -1683,10 +1648,7 @@ fn usage_limit_hardcore_list_is_immune_to_website_exceptions() {
 
     let effective_hardcore = hardcore_cfg.effective_websites_with(&[]);
     for &site in hardcore_list.websites {
-        assert!(
-            effective_hardcore.contains(site),
-            "hardcore block must keep {site} despite website_exceptions"
-        );
+        assert!(effective_hardcore.contains(site), "{site}");
     }
 
     // Non-hardcore block explicitly including HARDCORE_LIST: website_exceptions DO apply.
@@ -1798,10 +1760,7 @@ fn url_pattern_validation_accepts_safe_patterns_and_rejects_redos() {
         "/a{100}/",        // excessive repetition bound
         "/foo\nbar/",      // control char
     ] {
-        assert!(
-            normalize_url_pattern_rule(bad).is_err(),
-            "expected url_pattern rejection for {bad:?}"
-        );
+        assert!(normalize_url_pattern_rule(bad).is_err(), "{bad:?}");
     }
 
     let too_long = format!("/{}/", "a".repeat(MAX_URL_PATTERN_LEN));

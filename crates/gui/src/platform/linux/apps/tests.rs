@@ -228,11 +228,11 @@ fn rules_for_command_unwraps_env_for_elf_flatpak_and_snap() {
     let system_elf = ["/usr/bin/true", "/bin/true"]
         .into_iter()
         .find(|p| Path::new(p).exists())
-        .expect("system true binary should exist on Linux");
-    let canonical_elf = fs::canonicalize(system_elf).expect("canonicalize system true");
+        .unwrap();
+    let canonical_elf = fs::canonicalize(system_elf).unwrap();
     let expected_bin_name = canonical_elf
         .file_name()
-        .expect("file name")
+        .unwrap()
         .to_string_lossy()
         .to_string();
     let expected_elf_path = canonical_elf.to_string_lossy().to_string();

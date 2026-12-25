@@ -74,7 +74,7 @@ fn registry_policies_round_trip() {
         .set_sz("HomepageLocation", "https://example.org")
         .unwrap();
     s.apply(&[], None, &[]).unwrap();
-    let kept = Key::open(hkcu, &chrome2, false).expect("key with foreign values kept");
+    let kept = Key::open(hkcu, &chrome2, false).unwrap();
     assert_eq!(
         kept.get("HomepageLocation"),
         Some(Saved::Sz("https://example.org".into()))
@@ -302,10 +302,7 @@ fn registry_policies_reconcile_stale_allowlist_after_daemon_restart() {
         assert!(s2.write(&domains(&["reddit.com"]), None, &[]).unwrap());
         let key = Key::open(hkcu, &chrome, false).unwrap();
         assert_eq!(key.read_list("URLBlocklist").unwrap(), ["reddit.com"]);
-        assert!(
-            key.read_list("URLAllowlist").is_none(),
-            "stale URLAllowlist must be removed after daemon restart"
-        );
+        assert!(key.read_list("URLAllowlist").is_none());
         // Subsequent identical write hits the fast path.
         assert!(!s2.write(&domains(&["reddit.com"]), None, &[]).unwrap());
         assert!(s2.write(&[], None, &[]).unwrap());
@@ -343,11 +340,7 @@ fn registry_policies_reconcile_stale_allowlist_after_daemon_restart() {
         let s2 = store(&root2, &dir2);
         assert!(s2.write(&domains(&["youtube.com"]), None, &[]).unwrap());
         let key = Key::open(hkcu, &chrome2, false).unwrap();
-        assert_eq!(
-            key.read_list("URLAllowlist").unwrap(),
-            ["corp.internal"],
-            "pre-DeepWork URLAllowlist baseline must be restored after daemon restart"
-        );
+        assert_eq!(key.read_list("URLAllowlist").unwrap(), ["corp.internal"]);
         assert!(!s2.write(&domains(&["youtube.com"]), None, &[]).unwrap());
         assert!(s2.write(&[], None, &[]).unwrap());
     }
@@ -386,10 +379,7 @@ fn registry_policies_fast_path_reconciles_stale_allowlist_in_block_only_mode() {
     assert!(s.write(&blocked, None, &[]).unwrap());
     {
         let key = Key::open(hkcu, &chrome, false).unwrap();
-        assert!(
-            key.read_list("URLAllowlist").is_none(),
-            "fast path must reconcile stale URLAllowlist"
-        );
+        assert!(key.read_list("URLAllowlist").is_none());
     }
     // Next tick is clean and hits the fast path again.
     assert!(!s.write(&blocked, None, &[]).unwrap());
@@ -611,7 +601,7 @@ fn registry_policies_bench_unchanged_tick_1000_entries_four_keys() {
     assert_eq!(baseline_stats.read_list_calls, 8);
     assert!(
         baseline_stats.query_value_calls >= 16_000,
-        "expected >= 16,000 RegQueryValueExW calls on baseline, got {}",
+        "{}",
         baseline_stats.query_value_calls
     );
 
@@ -626,27 +616,11 @@ fn registry_policies_bench_unchanged_tick_1000_entries_four_keys() {
     let fast_elapsed = fast_start.elapsed() / (ITERATIONS as u32);
     let fast_stats = take_write_stats();
 
-    assert_eq!(
-        fast_stats.policy_rebuilds, 0,
-        "unchanged ticks must not rebuild chromium_policy"
-    );
-    assert_eq!(
-        fast_stats.merge_calls, 0,
-        "unchanged ticks must not re-run merge_blocklist"
-    );
-    assert_eq!(
-        fast_stats.read_list_calls, 0,
-        "unchanged ticks must not revert to full read_list calls"
-    );
-    assert_eq!(
-        fast_stats.query_value_calls, 0,
-        "unchanged ticks must not query individual registry values"
-    );
-    assert_eq!(
-        fast_stats.query_info_calls,
-        12 * ITERATIONS,
-        "expected exactly 12 RegQueryInfoKeyW calls per unchanged tick"
-    );
+    assert_eq!(fast_stats.policy_rebuilds, 0);
+    assert_eq!(fast_stats.merge_calls, 0);
+    assert_eq!(fast_stats.read_list_calls, 0);
+    assert_eq!(fast_stats.query_value_calls, 0);
+    assert_eq!(fast_stats.query_info_calls, 12 * ITERATIONS);
 
     eprintln!(
         "RegistryPolicies::write (4 keys x 1,000 URLBlocklist + 1,000 URLAllowlist): \

@@ -217,7 +217,7 @@ fn release_script_validates_sudoers_with_visudo_and_replaces_atomically() {
         .unwrap();
     assert!(
         out.status.success(),
-        "stderr: {}",
+        "{}",
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(fs::read_to_string(&sudoers).unwrap(), SUDOERS_MAIN);
@@ -313,10 +313,7 @@ fn apply_is_non_blocking_coalesces_deadlines_and_publishes_warnings() {
 
     let start = Instant::now();
     h.apply(1000.0);
-    assert!(
-        start.elapsed() < Duration::from_millis(50),
-        "Hardcore::apply must return immediately"
-    );
+    assert!(start.elapsed() < Duration::from_millis(50));
 
     // Wait until worker is blocked inside the first subprocess call.
     {
@@ -349,14 +346,11 @@ fn apply_is_non_blocking_coalesces_deadlines_and_publishes_warnings() {
 
     // Final coalesced deadline (4000 + 60 = 4060) must be written in the safety net script.
     let script = fs::read_to_string(dir.join("state/hardcore-release.sh")).unwrap();
-    assert!(
-        script.contains("-ge 4060 ]"),
-        "expected coalesced final deadline 4060, got:\n{script}"
-    );
+    assert!(script.contains("-ge 4060 ]"), "{script}");
     let warnings = h.warnings();
     assert!(
         warnings.iter().any(|w| w.contains("systemctl timed out")),
-        "expected timeout warning, got {warnings:?}"
+        "{warnings:?}"
     );
 
     // Synchronous release clears warnings and removes hardcore files.

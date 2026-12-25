@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn list_app_names_filters_by_os_and_prefers_installed_names() {
-    let social = lists::get("social").expect("social list");
+    let social = lists::get("social").unwrap();
     let linux_names = list_app_names_for(social, lists::TargetOs::Linux, &[]);
     assert_eq!(linux_names, ["Tokodon", "Tuba"]);
 
@@ -14,10 +14,7 @@ fn list_app_names_filters_by_os_and_prefers_installed_names() {
         win_names,
         ["Facebook", "Instagram", "LinkedIn", "TikTok", "X (Twitter)"]
     );
-    assert!(
-        win_names.iter().all(|n| !n.contains('_')),
-        "Windows preview should show friendly labels, not AppX IDs: {win_names:?}"
-    );
+    assert!(win_names.iter().all(|n| !n.contains('_')), "{win_names:?}");
 
     let installed = vec![AppEntry {
         name: "Tokodon (Custom)".into(),

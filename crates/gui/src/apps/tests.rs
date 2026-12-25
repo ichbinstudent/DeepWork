@@ -170,15 +170,8 @@ fn app_rule_index_matches_describe_rule_for_all_rule_forms_and_precedence() {
     for rule in cases {
         let (expected_name, expected_icon) = describe_rule(rule, &installed);
         let (actual_name, actual_icon) = index.describe_rule(rule, &installed);
-        assert_eq!(
-            actual_name, expected_name,
-            "name mismatch for rule {rule:?}"
-        );
-        assert_eq!(
-            actual_icon.is_some(),
-            expected_icon.is_some(),
-            "icon presence mismatch for rule {rule:?}"
-        );
+        assert_eq!(actual_name, expected_name, "{rule:?}");
+        assert_eq!(actual_icon.is_some(), expected_icon.is_some(), "{rule:?}");
     }
 
     // Precedence checks: entry 0 matches `flatpak:org.mozilla.firefox` via bare rule before

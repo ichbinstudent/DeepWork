@@ -235,88 +235,61 @@ fn input_monitor_tracks_real_events_ignores_non_input_handles_unplug_hotplug_and
     let monitor_ref = sys.input_monitor.as_ref().unwrap();
     monitor_ref.set_last_input_mono_usec_for_test(0);
 
-    let idle_300s = monitor_ref
-        .activity_at(300_000_000)
-        .expect("device is monitored");
-    assert!(
-        !idle_300s.locked,
-        "Linux input monitor must never set locked=true"
-    );
+    let idle_300s = monitor_ref.activity_at(300_000_000).unwrap();
+    assert!(!idle_300s.locked);
     assert_eq!(idle_300s.idle_for, Some(Duration::from_secs(300)));
 
-    let idle = sys.user_activity().expect("device is monitored");
-    assert!(
-        !idle.locked,
-        "Linux input monitor must never set locked=true"
-    );
+    let idle = sys.user_activity().unwrap();
+    assert!(!idle.locked);
     assert!(
         idle.idle_for.unwrap() >= Duration::from_micros(baseline_mono),
-        "live idle_for should reflect elapsed CLOCK_MONOTONIC since last input: {idle:?}"
+        "{idle:?}"
     );
 
     // Non-user events (EV_SYN, EV_LED) must NOT reset the idle timer.
     write_input_event(&write1, 0x00, 0, 0);
     write_input_event(&write1, 0x11, 0, 1);
     std::thread::sleep(Duration::from_millis(40));
-    assert_eq!(
-        monitor_ref.last_input_mono_usec_for_test(),
-        0,
-        "EV_SYN/EV_LED must not update last_input_mono_usec"
-    );
+    assert_eq!(monitor_ref.last_input_mono_usec_for_test(), 0);
     let still_idle = sys.user_activity().unwrap();
     assert!(
         still_idle.idle_for.unwrap() >= Duration::from_micros(baseline_mono),
-        "EV_SYN/EV_LED must not reset idle duration: {still_idle:?}"
+        "{still_idle:?}"
     );
 
     // Real keyboard event (EV_KEY) resets idle_for near zero.
     write_input_event(&write1, input::EV_KEY, 30, 1);
-    assert!(
-        wait_until(Duration::from_secs(2), || {
-            monitor_ref.last_input_mono_usec_for_test() >= baseline_mono
-                && sys
-                    .user_activity()
-                    .and_then(|a| a.idle_for)
-                    .is_some_and(|d| d < Duration::from_secs(5))
-        }),
-        "EV_KEY should reset idle_for"
-    );
+    assert!(wait_until(Duration::from_secs(2), || {
+        monitor_ref.last_input_mono_usec_for_test() >= baseline_mono
+            && sys
+                .user_activity()
+                .and_then(|a| a.idle_for)
+                .is_some_and(|d| d < Duration::from_secs(5))
+    }));
 
     // Real pointer movement (EV_REL) also resets idle_for.
     monitor_ref.set_last_input_mono_usec_for_test(0);
     write_input_event(&write1, input::EV_REL, 0, 4);
-    assert!(
-        wait_until(Duration::from_secs(2), || {
-            monitor_ref.last_input_mono_usec_for_test() >= baseline_mono
-                && sys
-                    .user_activity()
-                    .and_then(|a| a.idle_for)
-                    .is_some_and(|d| d < Duration::from_secs(5))
-        }),
-        "EV_REL should reset idle_for"
-    );
+    assert!(wait_until(Duration::from_secs(2), || {
+        monitor_ref.last_input_mono_usec_for_test() >= baseline_mono
+            && sys
+                .user_activity()
+                .and_then(|a| a.idle_for)
+                .is_some_and(|d| d < Duration::from_secs(5))
+    }));
 
     // Unplugging the last device (EOF/EPOLLHUP) drops watched count to 0 and
     // returns None (fails closed as active instead of freezing at a stale timestamp).
     drop(write1);
-    assert!(
-        wait_until(Duration::from_secs(2), || !sys.supports_idle_detection()),
-        "unplugging last device must clear has_devices"
-    );
+    assert!(wait_until(Duration::from_secs(2), || !sys.supports_idle_detection()));
     assert_eq!(sys.user_activity(), None);
 
     // Hot-plugging a new device restores monitoring and resets idle_for to 0.
     monitor_ref.set_last_input_mono_usec_for_test(0);
     let (read2, write2) = make_test_pipe();
     monitor_ref.inject_fd_for_test(read2);
-    assert!(
-        wait_until(Duration::from_secs(2), || sys.supports_idle_detection()),
-        "hot-plugged device must restore idle detection"
-    );
-    assert!(
-        monitor_ref.last_input_mono_usec_for_test() >= baseline_mono,
-        "hot-plugging first device must refresh last_input_mono_usec"
-    );
+    assert!(wait_until(Duration::from_secs(2), || sys.supports_idle_detection()));
+    assert!(monitor_ref.last_input_mono_usec_for_test() >= baseline_mono);
     let resumed = sys.user_activity().unwrap();
     assert!(!resumed.locked);
     assert!(resumed.idle_for.unwrap() < Duration::from_secs(5));
@@ -324,16 +297,13 @@ fn input_monitor_tracks_real_events_ignores_non_input_handles_unplug_hotplug_and
     // EV_ABS on the hot-plugged device also refreshes activity.
     monitor_ref.set_last_input_mono_usec_for_test(0);
     write_input_event(&write2, input::EV_ABS, 0, 128);
-    assert!(
-        wait_until(Duration::from_secs(2), || {
-            monitor_ref.last_input_mono_usec_for_test() >= baseline_mono
-                && sys
-                    .user_activity()
-                    .and_then(|a| a.idle_for)
-                    .is_some_and(|d| d < Duration::from_secs(5))
-        }),
-        "EV_ABS on hot-plugged device should reset idle_for"
-    );
+    assert!(wait_until(Duration::from_secs(2), || {
+        monitor_ref.last_input_mono_usec_for_test() >= baseline_mono
+            && sys
+                .user_activity()
+                .and_then(|a| a.idle_for)
+                .is_some_and(|d| d < Duration::from_secs(5))
+    }));
 
     // Dropping LinuxSystem stops the background monitor cleanly.
     drop(sys);
@@ -390,32 +360,17 @@ fn verifies_active_graphical_sessions_locked() {
         ),
     ];
     let err = verify_sessions_locked(&mixed).unwrap_err();
-    assert!(
-        err.contains("3"),
-        "error should mention unlocked session: {err}"
-    );
-    assert!(
-        !err.contains("1"),
-        "error should not mention locked session: {err}"
-    );
-    assert!(
-        !err.contains("4"),
-        "error should not mention tty session: {err}"
-    );
+    assert!(err.contains("3"), "{err}");
+    assert!(!err.contains("1"), "{err}");
+    assert!(!err.contains("4"), "{err}");
 }
 
 #[test]
 fn sandbox_linux_system_reports_can_lock_and_succeeds() {
     let sys = LinuxSystem::new(PathBuf::from("/nonexistent/etc/hosts"), false, 1000);
     assert!(sys.cut_worker.is_none(), "sandbox must not spawn CutWorker");
-    assert!(
-        sys.lock_worker.is_none(),
-        "sandbox must not spawn LockWorker"
-    );
-    assert!(
-        sys.input_monitor.is_none(),
-        "sandbox must not spawn InputMonitor"
-    );
+    assert!(sys.lock_worker.is_none());
+    assert!(sys.input_monitor.is_none());
     assert!(!sys.supports_idle_detection());
     assert_eq!(sys.user_activity(), None);
     assert!(sys.can_lock_screen());
@@ -536,10 +491,7 @@ fn cut_connections_is_non_blocking_coalesces_scans_and_stops_cleanly() {
 
     let start = Instant::now();
     sys.cut_connections(&[ip1]);
-    assert!(
-        start.elapsed() < Duration::from_millis(50),
-        "cut_connections must return immediately"
-    );
+    assert!(start.elapsed() < Duration::from_millis(50));
 
     // Wait until worker is inside list_established.
     {
@@ -564,16 +516,8 @@ fn cut_connections_is_non_blocking_coalesces_scans_and_stops_cleanly() {
     }
     sys.cut_worker.as_ref().unwrap().wait_idle();
 
-    assert_eq!(
-        max_concurrent.load(Ordering::SeqCst),
-        1,
-        "at most one ss -tnHe scan may run at a time"
-    );
-    assert_eq!(
-        total_scans.load(Ordering::SeqCst),
-        2,
-        "5 overlapping calls should coalesce into a single follow-up scan"
-    );
+    assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+    assert_eq!(total_scans.load(Ordering::SeqCst), 2);
     let filters = killed_filters.lock().unwrap();
     assert_eq!(filters.len(), 2);
     assert!(filters[0].contains("203.0.113.7:443"));
@@ -737,17 +681,13 @@ fn enforcer_tick_does_not_block_when_all_linux_subprocesses_stall() {
         let elapsed = start.elapsed();
         assert!(
             elapsed < max_tick,
-            "tick {tick} took {elapsed:?} (expected < {max_tick:?} despite {stall:?} subprocess stalls)"
+            "{tick} {elapsed:?} {max_tick:?} {stall:?}"
         );
     }
 
     // Screen lock and process enforcement must have executed on schedule.
     assert!(locks.load(Ordering::SeqCst) >= 1, "lock_screen must run");
-    assert_eq!(
-        lists.load(Ordering::SeqCst),
-        3,
-        "killer.enforce must run every tick"
-    );
+    assert_eq!(lists.load(Ordering::SeqCst), 3);
 
     // Cleanup and drop must complete cleanly without hanging. They wait for six
     // tools one after the other; the rest is room for a busy CI machine.
@@ -755,10 +695,7 @@ fn enforcer_tick_does_not_block_when_all_linux_subprocesses_stall() {
     let cleanup_start = Instant::now();
     enforcer.cleanup().unwrap();
     drop(enforcer);
-    assert!(
-        cleanup_start.elapsed() < bound,
-        "cleanup and drop should complete within {bound:?}"
-    );
+    assert!(cleanup_start.elapsed() < bound, "{bound:?}");
 }
 
 #[test]
@@ -825,10 +762,7 @@ LockedHint=no
     );
     let err = verify_sessions_locked(&mixed_unlocked).unwrap_err();
     assert!(err.contains("3"), "expected session 3 in error: {err}");
-    assert!(
-        !err.contains("1"),
-        "locked session 1 should not be in: {err}"
-    );
+    assert!(!err.contains("1"), "{err}");
     assert!(!err.contains("4"), "tty session 4 should not be in: {err}");
 
     // Session 2 exited between list-sessions and show-session: Id= preserves alignment.
@@ -858,10 +792,7 @@ LockedHint=no
     assert_eq!(missing_id_single.len(), 1);
     assert_eq!(missing_id_single[0].0, "7");
     let err = verify_sessions_locked(&missing_id_single).unwrap_err();
-    assert!(
-        err.contains("7"),
-        "expected fallback session 7 in error: {err}"
-    );
+    assert!(err.contains("7"), "{err}");
 
     // Missing Id= when a session also exited still keeps the unlocked block for verification.
     let missing_id_partial = parse_batched_sessions(
@@ -879,10 +810,7 @@ LockedHint=no
     );
     assert_eq!(missing_id_partial.len(), 2);
     assert_eq!(missing_id_partial[0].0, "2");
-    assert!(
-        verify_sessions_locked(&missing_id_partial).is_err(),
-        "unlocked graphical session without Id= must still fail verification"
-    );
+    assert!(verify_sessions_locked(&missing_id_partial).is_err());
 }
 
 struct BlockingSessionLocker {
@@ -945,10 +873,7 @@ fn lock_screen_is_non_blocking_coalesces_ticks_and_stops_cleanly() {
 
     let start = Instant::now();
     assert!(sys.lock_screen().is_ok());
-    assert!(
-        start.elapsed() < Duration::from_millis(50),
-        "lock_screen must return immediately"
-    );
+    assert!(start.elapsed() < Duration::from_millis(50));
 
     // Wait until worker is inside lock-sessions.
     {
@@ -973,16 +898,8 @@ fn lock_screen_is_non_blocking_coalesces_ticks_and_stops_cleanly() {
     }
     sys.lock_worker.as_ref().unwrap().wait_idle();
 
-    assert_eq!(
-        max_concurrent.load(Ordering::SeqCst),
-        1,
-        "at most one lock cycle may run at a time"
-    );
-    assert_eq!(
-        total_cycles.load(Ordering::SeqCst),
-        2,
-        "5 overlapping calls should coalesce into a single follow-up cycle"
-    );
+    assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+    assert_eq!(total_cycles.load(Ordering::SeqCst), 2);
 
     drop(sys);
     assert_eq!(live.load(Ordering::SeqCst), 0);
@@ -1043,7 +960,7 @@ fn lock_worker_surfaces_error_transitions_and_recovery_through_enforcer() {
     // Tick 1: surfaces unlocked session error once.
     let err1 = enforcer
         .record_lock_result(sys.lock_screen())
-        .expect("first failure should surface")
+        .unwrap()
         .to_string();
     assert!(err1.contains("3"), "expected session 3 in error: {err1}");
     sys.lock_worker.as_ref().unwrap().wait_idle();
@@ -1073,10 +990,7 @@ fn lock_worker_surfaces_error_transitions_and_recovery_through_enforcer() {
     *mode.lock().unwrap() = Mode::Unlocked;
     let _ = sys.lock_screen();
     sys.lock_worker.as_ref().unwrap().wait_idle();
-    assert!(
-        enforcer.record_lock_result(sys.lock_screen()).is_some(),
-        "failure after recovery must surface again"
-    );
+    assert!(enforcer.record_lock_result(sys.lock_screen()).is_some());
 }
 
 #[test]
@@ -1140,7 +1054,7 @@ fn lock_screen_batches_show_session_into_at_most_one_call() {
         assert_eq!(
             recorded.len(),
             expected_per_cycle * 2,
-            "for N={n} sessions, each cycle must spawn exactly {expected_per_cycle} subprocesses"
+            "{n} {expected_per_cycle}"
         );
         let first_cycle = &recorded[..expected_per_cycle];
         assert_eq!(first_cycle[0], ["lock-sessions"]);
@@ -1156,17 +1070,10 @@ fn lock_screen_batches_show_session_into_at_most_one_call() {
         if n == 0 {
             assert_eq!(show_calls.len(), 0, "0 sessions must not call show-session");
         } else {
-            assert_eq!(
-                show_calls.len(),
-                1,
-                "N={n} sessions must batch into a single show-session call"
-            );
+            assert_eq!(show_calls.len(), 1, "{n}");
             for i in 1..=n {
                 let id = format!("s{i}");
-                assert!(
-                    show_calls[0].contains(&id),
-                    "batched show-session call missing session {id}"
-                );
+                assert!(show_calls[0].contains(&id), "{id}");
             }
             assert!(show_calls[0].ends_with(&[
                 "-p".to_string(),

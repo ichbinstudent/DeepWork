@@ -57,12 +57,9 @@ fn format_competitor_confirm_body_preserves_gui_copy_and_uses_shared_clauses() {
         skipped_rules: 1,
     };
     let body = format_competitor_confirm_body(1, &summary);
-    assert!(
-        body.starts_with(
+    assert!(body.starts_with(
             "Detected Cold Turkey Blocker export: 1 block (1 website, 2 exceptions, 2 window titles, 1 app, 1 unsupported rule skipped)."
-        ),
-        "unexpected body: {body}"
-    );
+        ), "{body}");
     assert!(body.contains("Merge adds new blocks"));
     assert!(body.contains("Replace All removes existing blocks first"));
 
@@ -80,7 +77,7 @@ fn format_competitor_confirm_body_preserves_gui_copy_and_uses_shared_clauses() {
     let lb_body = format_competitor_confirm_body(1, &lb_summary);
     assert!(
         lb_body.starts_with("Detected LeechBlock NG export: 1 block (2 websites, 1 usage limit)."),
-        "unexpected body: {lb_body}"
+        "{lb_body}"
     );
 }
 
@@ -113,16 +110,14 @@ fn load_import_file_async_handles_valid_oversized_and_missing_files() {
     };
     fn block_on_isolated<F: std::future::Future>(fut: F) -> F::Output {
         let ctx = glib::MainContext::new();
-        ctx.with_thread_default(|| ctx.block_on(fut))
-            .expect("thread-default MainContext")
+        ctx.with_thread_default(|| ctx.block_on(fut)).unwrap()
     }
 
     // Valid Cold Turkey .ctb file
     let ctb_path = temp("social.ctb");
-    fs::write(&ctb_path, r#"{"name":"Social","web":["reddit.com"]}"#).expect("write ctb");
+    fs::write(&ctb_path, r#"{"name":"Social","web":["reddit.com"]}"#).unwrap();
     let ctb_file = gio::File::for_path(&ctb_path);
-    let loaded = block_on_isolated(load_import_file_async(&ctb_file, MAX_IPC_FRAME))
-        .expect("ctb should load asynchronously");
+    let loaded = block_on_isolated(load_import_file_async(&ctb_file, MAX_IPC_FRAME)).unwrap();
     let _ = fs::remove_file(&ctb_path);
     assert_eq!(loaded.blocks.len(), 1);
     assert_eq!(
@@ -132,13 +127,13 @@ fn load_import_file_async_handles_valid_oversized_and_missing_files() {
 
     // Oversized file exceeding MAX_IPC_FRAME (4 MiB)
     let big_path = temp("oversized.json");
-    fs::write(&big_path, vec![b' '; MAX_IPC_FRAME + 128 * 1024]).expect("write oversized");
+    fs::write(&big_path, vec![b' '; MAX_IPC_FRAME + 128 * 1024]).unwrap();
     let big_file = gio::File::for_path(&big_path);
     let err = block_on_isolated(load_import_file_async(&big_file, MAX_IPC_FRAME)).unwrap_err();
     let _ = fs::remove_file(&big_path);
     assert!(
         matches!(err, BackupLoadError::Message(ref msg) if msg == "Backup file exceeds the 4 MiB transfer limit"),
-        "unexpected error: {err:?}"
+        "{err:?}"
     );
 
     // Missing file reports exact read error prefix
@@ -148,7 +143,7 @@ fn load_import_file_async_handles_valid_oversized_and_missing_files() {
     let err = block_on_isolated(load_import_file_async(&missing_file, MAX_IPC_FRAME)).unwrap_err();
     assert!(
         matches!(err, BackupLoadError::Message(ref msg) if msg.starts_with("Couldn't read backup file: ")),
-        "unexpected error: {err:?}"
+        "{err:?}"
     );
 }
 
@@ -182,19 +177,16 @@ fn save_export_bundle_async_writes_pretty_json_with_trailing_newline() {
                 bundle,
             ))
         })
-        .expect("thread-default MainContext")
-        .expect("async backup save should succeed");
-    let written = fs::read_to_string(&path).expect("read exported json");
+        .unwrap()
+        .unwrap();
+    let written = fs::read_to_string(&path).unwrap();
     let _ = fs::remove_file(&path);
 
-    assert!(
-        written.ends_with('\n'),
-        "exported JSON should end with newline"
-    );
-    let parsed: ExportBundle = serde_json::from_str(&written).expect("valid exported JSON");
+    assert!(written.ends_with('\n'));
+    let parsed: ExportBundle = serde_json::from_str(&written).unwrap();
     assert_eq!(parsed.format_version, EXPORT_FORMAT_VERSION);
     assert!(
         msg.contains("Exported 0 blocks and 1 day of statistics to "),
-        "unexpected toast message: {msg}"
+        "{msg}"
     );
 }

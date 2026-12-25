@@ -85,16 +85,10 @@ fn settings_follow_the_lock_type() {
     set(&mut d, &on, T);
     d.handle(Request::start(&id, 30), T);
     assert!(!set(&mut d, &off, T + 1.0));
-    assert!(
-        set(&mut d, &on, T + 1.0),
-        "turning things on is always allowed"
-    );
+    assert!(set(&mut d, &on, T + 1.0));
     let text = d.id(Request::challenge(&id, UnlockScope::Session), T + 2.0);
     d.ok(Request::unlock(&id, text, UnlockScope::Session), T + 10.0);
-    assert!(
-        !set(&mut d, &off, T + 11.0),
-        "still enforcing even after unlock"
-    );
+    assert!(!set(&mut d, &off, T + 11.0));
     d.ok(Request::stop(id), T + 12.0);
     assert!(set(&mut d, &off, T + 13.0));
 
@@ -682,7 +676,7 @@ fn legacy_block_runtime_with_exit_cooldown_until_deserializes() {
             "rt": {"exit_cooldown_until": 1800000100.0}
         }]
     }"#;
-    let p: Persisted = serde_json::from_str(legacy_json).expect("legacy persisted state loads");
+    let p: Persisted = serde_json::from_str(legacy_json).unwrap();
     assert_eq!(p.blocks.len(), 1);
     assert!(p.blocks[0].rt.exit_cooldowns.is_empty());
 }
@@ -750,10 +744,7 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
         BlockConfig, ..sites(), name: "ScheduledStrict", lock: LockKind::Strict,
         schedule_enabled: true, schedule: schedule.clone(), protect_until: T + 7200.0,
     ));
-    let sched_start = d
-        .block(T)
-        .next_sched_start
-        .expect("upcoming scheduled window");
+    let sched_start = d.block(T).next_sched_start.unwrap();
     let start_at = sched_start - 10.0;
 
     d.ok(Request::start(&strict_id, 30), start_at);
@@ -1176,10 +1167,7 @@ fn schedule_pause_persists_suppresses_warnings_and_resumes_automatically() {
 
     // No warning fires 5 minutes before the suppressed first window.
     d.step(before);
-    assert!(
-        d.events.iter().all(|e| e.kind != "block_warning"),
-        "suppressed window must not emit advance warning"
-    );
+    assert!(d.events.iter().all(|e| e.kind != "block_warning"));
 
     // During the first window, schedule stays suppressed.
     assert!(d.step(mid1).domains.is_empty());
@@ -2064,19 +2052,19 @@ fn one_off_session_commitment_horizon_enforces_locks_without_weekly_schedule() {
             d.handle(Request::cancel_scheduled(&id, start_ts), inside)
                 .error_code,
             Some(ErrorCode::Locked),
-            "{lock:?} must reject CancelScheduledSession inside commitment horizon"
+            "{lock:?}"
         );
         assert_eq!(
             d.handle(Request::delete(&id), inside).error_code,
             Some(ErrorCode::Locked),
-            "{lock:?} must reject DeleteBlock inside commitment horizon"
+            "{lock:?}"
         );
         let mut weaker = (*d.p.blocks[0].config).clone();
         weaker.one_off_sessions.clear();
         assert_eq!(
             d.handle(Request::update(&id, weaker), inside).error_code,
             Some(ErrorCode::Locked),
-            "{lock:?} must reject weakening UpdateBlock inside commitment horizon"
+            "{lock:?}"
         );
 
         // Once the one-off session starts, commitment_locked clears while active lock takes over.
@@ -2088,7 +2076,7 @@ fn one_off_session_commitment_horizon_enforces_locks_without_weekly_schedule() {
             d.handle(Request::cancel_scheduled(&id, start_ts), active)
                 .error_code,
             Some(ErrorCode::Locked),
-            "{lock:?} must reject CancelScheduledSession once active"
+            "{lock:?}"
         );
     }
 }
@@ -2221,7 +2209,7 @@ fn cancel_scheduled_session_enforces_exit_cooldown_on_active_unlocked_blocks() {
         .exit_cooldowns
         .get(&ExitCooldownAction::SchedulePause)
         .copied()
-        .expect("SchedulePause cooldown must be armed");
+        .unwrap();
     assert!((cd.until - (now + 2.0 + EXIT_COOLDOWN_SECONDS)).abs() < 0.01);
     assert_eq!(d.p.blocks[0].config.one_off_sessions.len(), 1);
 
@@ -2643,7 +2631,7 @@ fn metering_and_block_page_settings_guarded_when_locked_active_metering_or_froze
             let r = d.handle(Request::set_settings(candidate), now);
             assert!(
                 !r.ok && r.error_code == Some(ErrorCode::Locked),
-                "{ctx}: expected {label} to be rejected as Locked, got {r:?}"
+                "{ctx} {label} {r:?}"
             );
         }
     };

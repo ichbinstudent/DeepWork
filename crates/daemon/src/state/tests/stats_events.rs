@@ -83,10 +83,7 @@ fn website_blocks_are_counted_capped_and_mark_stats_dirty() {
             overflow: 0,
         },
     );
-    assert!(
-        !d.config_dirty && !d.runtime_dirty,
-        "website blocks should use stats_dirty, not config_dirty/runtime_dirty"
-    );
+    assert!(!d.config_dirty && !d.runtime_dirty);
     assert!(d.stats_dirty);
 
     // 101st distinct domain still increments blocked_websites total, but does not grow map.
@@ -374,7 +371,7 @@ fn transition_events_include_block_id_and_block_name() {
     let reached = usage_events
         .iter()
         .find(|e| e.kind == "usage_limit_reached")
-        .expect("expected usage_limit_reached event");
+        .unwrap();
     assert_eq!(reached.block_id.as_deref(), Some(usage_id.as_str()));
     assert_eq!(reached.block_name.as_deref(), Some("Social Quota"));
 }

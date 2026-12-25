@@ -28,8 +28,7 @@ fn temp_file_path(name: &str) -> PathBuf {
 
 fn block_on_isolated<F: std::future::Future>(fut: F) -> F::Output {
     let ctx = glib::MainContext::new();
-    ctx.with_thread_default(|| ctx.block_on(fut))
-        .expect("thread-default MainContext")
+    ctx.with_thread_default(|| ctx.block_on(fut)).unwrap()
 }
 
 #[test]
@@ -39,14 +38,14 @@ fn import_file_async_reads_and_parses_off_main_thread() {
         &path,
         "# comment\n0.0.0.0 ads.example.com\n||tracker.example.org^\n+docs.example.org\n@@allowed.example.com\nnot a domain\n",
     )
-    .expect("write temp list");
+    .unwrap();
 
     let file = gio::File::for_path(&path);
     let cancellable = gio::Cancellable::new();
     let result = block_on_isolated(import_file_async(file, 1024 * 1024, cancellable));
     let _ = fs::remove_file(&path);
 
-    let parsed = result.expect("import should succeed");
+    let parsed = result.unwrap();
     assert_eq!(parsed.domains, ["ads.example.com", "tracker.example.org"]);
     assert_eq!(
         parsed.exceptions,
@@ -62,14 +61,14 @@ fn import_file_async_parses_cold_turkey_ctb_files() {
         &path,
         r#"{"name":"Social","web":["reddit.com","@@docs.reddit.com","youtube.com/shorts","/regex/"],"windowTitles":["Discord"],"apps":["steam"]}"#,
     )
-    .expect("write temp ctb");
+    .unwrap();
 
     let file = gio::File::for_path(&path);
     let cancellable = gio::Cancellable::new();
     let result = block_on_isolated(import_file_async(file, 1024 * 1024, cancellable));
     let _ = fs::remove_file(&path);
 
-    let parsed = result.expect("ctb import should succeed");
+    let parsed = result.unwrap();
     assert_eq!(parsed.domains, ["reddit.com", "youtube.com/shorts"]);
     assert_eq!(parsed.exceptions, ["docs.reddit.com"]);
     assert_eq!(parsed.url_patterns, ["/regex/"]);
@@ -158,7 +157,7 @@ fn format_show_more_announcement_handles_partial_and_complete_pages() {
 #[test]
 fn import_file_async_respects_pre_cancelled_cancellable() {
     let path = temp_file_path("precancel.txt");
-    fs::write(&path, "0.0.0.0 example.com\n").expect("write temp list");
+    fs::write(&path, "0.0.0.0 example.com\n").unwrap();
 
     let file = gio::File::for_path(&path);
     let cancellable = gio::Cancellable::new();
@@ -177,7 +176,7 @@ fn import_file_async_cancels_in_flight_read() {
     for i in 0..40_000 {
         body.push_str(&format!("0.0.0.0 tracker-{i}.example.com\n"));
     }
-    fs::write(&path, body).expect("write temp list");
+    fs::write(&path, body).unwrap();
 
     let file = gio::File::for_path(&path);
     let cancellable = gio::Cancellable::new();
@@ -192,7 +191,7 @@ fn import_file_async_cancels_in_flight_read() {
             });
             ctx.block_on(import_file_async(file, 32 * 1024 * 1024, cancellable))
         })
-        .expect("thread-default MainContext");
+        .unwrap();
     let _ = fs::remove_file(&path);
 
     assert!(matches!(result, Err(ReadImportError::Cancelled)));
@@ -201,7 +200,7 @@ fn import_file_async_cancels_in_flight_read() {
 #[test]
 fn import_file_async_enforces_size_limit() {
     let path = temp_file_path("toolarge.txt");
-    fs::write(&path, vec![b'a'; 2048]).expect("write oversized file");
+    fs::write(&path, vec![b'a'; 2048]).unwrap();
 
     let file = gio::File::for_path(&path);
     let cancellable = gio::Cancellable::new();

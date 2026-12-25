@@ -8,50 +8,19 @@ use super::*;
 
 #[test]
 fn all_starter_list_ids_exist_in_builtin_lists() {
-    assert!(
-        (3..=4).contains(&STARTERS.len()),
-        "expected 3 to 4 starter templates, found {}",
-        STARTERS.len()
-    );
+    assert!((3..=4).contains(&STARTERS.len()), "{}", STARTERS.len());
     let mut ids = BTreeSet::new();
     for t in STARTERS {
         assert!(!t.id.is_empty(), "starter id must not be empty");
         assert!(ids.insert(t.id), "duplicate starter id '{}'", t.id);
-        assert!(
-            !t.name.is_empty(),
-            "starter '{}' name must not be empty",
-            t.id
-        );
-        assert!(
-            !t.description.is_empty(),
-            "starter '{}' description must not be empty",
-            t.id
-        );
-        assert!(
-            COLORS.contains(&t.color),
-            "starter '{}' uses unknown color '{}'",
-            t.id,
-            t.color
-        );
-        assert!(
-            !t.lists.is_empty(),
-            "starter '{}' must reference at least one filter list",
-            t.id
-        );
+        assert!(!t.name.is_empty(), "{}", t.id);
+        assert!(!t.description.is_empty(), "{}", t.id);
+        assert!(COLORS.contains(&t.color), "{} {}", t.id, t.color);
+        assert!(!t.lists.is_empty(), "{}", t.id);
         let mut seen_lists = BTreeSet::new();
         for list_id in t.lists {
-            assert!(
-                lists::get(list_id).is_some(),
-                "starter '{}' references unknown filter list '{}'",
-                t.id,
-                list_id
-            );
-            assert!(
-                seen_lists.insert(*list_id),
-                "starter '{}' duplicates filter list '{}'",
-                t.id,
-                list_id
-            );
+            assert!(lists::get(list_id).is_some(), "{} {}", t.id, list_id);
+            assert!(seen_lists.insert(*list_id), "{} {}", t.id, list_id);
         }
     }
 }
@@ -62,29 +31,12 @@ fn starter_block_config_uses_unlocked_list_references() {
         let cfg = t.to_block_config();
         assert_eq!(cfg.name, t.name);
         assert_eq!(cfg.color, t.color);
-        assert_eq!(
-            cfg.lock,
-            LockKind::None,
-            "starter '{}' must default to LockKind::None",
-            t.id
-        );
-        assert!(
-            cfg.websites.is_empty(),
-            "starter '{}' should reference lists instead of raw websites",
-            t.id
-        );
-        assert!(
-            cfg.apps.is_empty(),
-            "starter '{}' should reference lists instead of raw apps",
-            t.id
-        );
+        assert_eq!(cfg.lock, LockKind::None, "{}", t.id);
+        assert!(cfg.websites.is_empty(), "{}", t.id);
+        assert!(cfg.apps.is_empty(), "{}", t.id);
         let expected_lists: Vec<String> = t.lists.iter().map(|s| (*s).to_string()).collect();
         assert_eq!(cfg.lists, expected_lists);
-        assert!(
-            !cfg.blocks_nothing_with(&[]),
-            "starter '{}' must block at least one website or app",
-            t.id
-        );
+        assert!(!cfg.blocks_nothing_with(&[]), "{}", t.id);
     }
 }
 
@@ -99,14 +51,14 @@ fn starter_summaries_and_availability_respect_capabilities() {
     let d_summary = distractions.summary(&full);
     assert!(
         d_summary.contains(&format!("{} website", d_cfg.effective_websites().len())),
-        "expected website count in '{d_summary}'"
+        "{d_summary}"
     );
     assert!(
         d_summary.contains(&format!(
             "· {} app",
             d_cfg.counted_apps(TargetOs::current()).len()
         )),
-        "expected app count in '{d_summary}'"
+        "{d_summary}"
     );
 
     // Websites-only OS: Offline Writing (browsers app-only) is excluded,
@@ -119,10 +71,7 @@ fn starter_summaries_and_availability_respect_capabilities() {
     assert_eq!(web_templates.len(), 3);
     for t in web_templates {
         let summary = t.summary(&web_only);
-        assert!(
-            summary.contains("website"),
-            "expected websites in '{summary}'"
-        );
+        assert!(summary.contains("website"), "{summary}");
         assert!(!summary.contains("app"), "unexpected apps in '{summary}'");
     }
 
@@ -135,10 +84,7 @@ fn starter_summaries_and_availability_respect_capabilities() {
     for t in app_templates {
         let summary = t.summary(&apps_only);
         assert!(summary.contains("app"), "expected apps in '{summary}'");
-        assert!(
-            !summary.contains("website"),
-            "unexpected websites in '{summary}'"
-        );
+        assert!(!summary.contains("website"), "{summary}");
     }
 
     // Neither supported: no templates available.

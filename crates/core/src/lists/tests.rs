@@ -8,11 +8,7 @@ fn builtin_lists_are_valid() {
     let mut ids = BTreeSet::new();
     for l in LISTS {
         assert!(ids.insert(l.id), "duplicate list id {}", l.id);
-        assert!(
-            !l.websites.is_empty() || !l.apps.is_empty(),
-            "{} is empty",
-            l.id
-        );
+        assert!(!l.websites.is_empty() || !l.apps.is_empty(), "{}", l.id);
         let mut seen = BTreeSet::new();
         for w in l.websites {
             assert_eq!(normalize_domain_cow(w).as_deref(), Ok(*w), "{}: {w}", l.id);
@@ -23,23 +19,14 @@ fn builtin_lists_are_valid() {
             assert_eq!(
                 normalize_app_rule(a.rule, AppMode::Block).as_deref(),
                 Ok(a.rule),
-                "{}: {}",
+                "{} {}",
                 l.id,
                 a.rule
             );
-            assert!(
-                seen.insert(a.rule.to_lowercase()),
-                "{}: duplicate {}",
-                l.id,
-                a.rule
-            );
-            let label = a.label.expect("built-in app rule should have a label");
+            assert!(seen.insert(a.rule.to_lowercase()), "{} {}", l.id, a.rule);
+            let label = a.label.unwrap();
             assert!(!label.trim().is_empty(), "{}: empty label", l.id);
-            assert!(
-                !label.contains('_'),
-                "{}: label should not be an AppX family ID: {label}",
-                l.id
-            );
+            assert!(!label.contains('_'), "{} {label}", l.id);
         }
     }
 }
@@ -54,15 +41,11 @@ fn windows_appx_ids_are_only_targeted_at_windows() {
                     .rule
                     .rsplit_once('_')
                     .is_some_and(|(prefix, suffix)| prefix.contains('.') && suffix.len() == 13);
-                assert!(
-                    !is_appx,
-                    "{} exposes Windows AppX ID {} on {os:?}",
-                    l.id, a.rule
-                );
+                assert!(!is_appx, "{} {} {os:?}", l.id, a.rule);
             }
         }
     }
-    let social = get("social").expect("social list");
+    let social = get("social").unwrap();
     let linux_rules: Vec<&str> = social.apps_for(TargetOs::Linux).map(|a| a.rule).collect();
     assert!(linux_rules.contains(&"tokodon"));
     assert!(!linux_rules.contains(&"BytedancePte.Ltd.TikTok_6yccndn6064se"));
@@ -326,7 +309,7 @@ fn parse_competitor_import_cold_turkey_single_block() {
         "folders": ["C:\\Games"]
     }"#;
 
-    let imported = parse_competitor_import(ctb).expect("Cold Turkey .ctb should parse");
+    let imported = parse_competitor_import(ctb).unwrap();
     assert_eq!(imported.format, CompetitorFormat::ColdTurkey);
     assert_eq!(imported.imported_domains, 3);
     assert_eq!(imported.imported_exceptions, 3);
@@ -357,8 +340,7 @@ fn parse_competitor_import_cold_turkey_single_block() {
         ["Discord", "Steam", "*YouTube*"]
     );
     assert_eq!(block.config.apps, ["C:\\Program Files\\Steam\\steam.exe"]);
-    crate::model::validate_config_with_lists_at(block.config.clone(), &[], 0.0)
-        .expect("imported Cold Turkey block must pass daemon validation");
+    crate::model::validate_config_with_lists_at(block.config.clone(), &[], 0.0).unwrap();
 }
 
 #[test]
@@ -369,8 +351,7 @@ fn parse_competitor_import_cold_turkey_apps_and_window_titles_only_block() {
         "apps": ["steam", "lutris"]
     }"#;
 
-    let imported = parse_competitor_import(ctb)
-        .expect("Cold Turkey block with only apps/window titles should parse");
+    let imported = parse_competitor_import(ctb).unwrap();
     assert_eq!(imported.format, CompetitorFormat::ColdTurkey);
     assert_eq!(imported.bundle.blocks.len(), 1);
     assert_eq!(imported.imported_domains, 0);
@@ -382,8 +363,7 @@ fn parse_competitor_import_cold_turkey_apps_and_window_titles_only_block() {
     assert!(block.config.websites.is_empty());
     assert_eq!(block.config.window_titles, ["*Steam*", "Epic Games"]);
     assert_eq!(block.config.apps, ["steam", "lutris"]);
-    crate::model::validate_config_with_lists_at(block.config.clone(), &[], 0.0)
-        .expect("apps/window-titles-only block must pass daemon validation");
+    crate::model::validate_config_with_lists_at(block.config.clone(), &[], 0.0).unwrap();
 }
 
 #[test]
@@ -401,7 +381,7 @@ fn parse_competitor_import_cold_turkey_multi_block_and_whitelist() {
         }
     }"#;
 
-    let imported = parse_competitor_import(ctb).expect("multi-block Cold Turkey should parse");
+    let imported = parse_competitor_import(ctb).unwrap();
     assert_eq!(imported.format, CompetitorFormat::ColdTurkey);
     assert_eq!(imported.bundle.blocks.len(), 2);
     assert_eq!(imported.imported_domains, 3);
@@ -412,7 +392,7 @@ fn parse_competitor_import_cold_turkey_multi_block_and_whitelist() {
         .blocks
         .iter()
         .find(|b| b.config.name == "Work Allowlist")
-        .expect("Work Allowlist block");
+        .unwrap();
     assert_eq!(allow_block.config.website_mode, WebsiteMode::Allow);
     assert_eq!(allow_block.config.websites, ["docs.rs", "github.com"]);
     assert!(allow_block.config.website_exceptions.is_empty());
@@ -443,7 +423,7 @@ setName5=Invalid Limit\r\n\
 sites5=vimeo.com\r\n\
 limitMins5=not-a-number\r\n";
 
-    let imported = parse_competitor_import(options).expect("LeechBlockOptions.txt should parse");
+    let imported = parse_competitor_import(options).unwrap();
     assert_eq!(imported.format, CompetitorFormat::LeechBlock);
     assert_eq!(imported.bundle.blocks.len(), 4);
     assert_eq!(imported.imported_domains, 6);
@@ -497,8 +477,7 @@ limitMins5=not-a-number\r\n";
     assert_eq!(b4.config.usage_limit_minutes, 0);
 
     for b in &imported.bundle.blocks {
-        crate::model::validate_config_with_lists_at(b.config.clone(), &[], 0.0)
-            .expect("imported LeechBlock block must pass daemon validation");
+        crate::model::validate_config_with_lists_at(b.config.clone(), &[], 0.0).unwrap();
     }
 }
 
@@ -512,10 +491,7 @@ fn parse_competitor_import_rejects_malformed_and_unknown_inputs() {
     let only_unsupported =
         br#"{"name": "Empty", "web": ["chrome://settings", "file:///etc/hosts"]}"#;
     let err = parse_competitor_import(only_unsupported).unwrap_err();
-    assert!(
-        err.contains("2 unsupported rules skipped"),
-        "unexpected: {err}"
-    );
+    assert!(err.contains("2 unsupported rules skipped"), "{err}");
 }
 
 #[test]
@@ -604,17 +580,11 @@ fn validate_remote_list_url_accepts_https_and_rejects_unsafe() {
         "https://example.com:99999/hosts.txt",
         "https:///no-host.txt",
     ] {
-        assert!(
-            validate_remote_list_url(bad).is_err(),
-            "expected URL to be rejected: {bad}"
-        );
+        assert!(validate_remote_list_url(bad).is_err(), "{bad}");
     }
 
     let err = validate_remote_list_url("https://10.0.0.1/hosts.txt").unwrap_err();
-    assert!(
-        err.contains("private, loopback, or link-local"),
-        "unexpected error: {err}"
-    );
+    assert!(err.contains("private, loopback, or link-local"), "{err}");
 }
 
 #[test]

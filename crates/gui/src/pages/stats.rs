@@ -1225,10 +1225,7 @@ mod tests {
         eprintln!(
             "60-day stats x {ticks} unchanged ticks: new={new_elapsed:?} vs legacy={old_elapsed:?}"
         );
-        assert!(
-            new_elapsed < old_elapsed,
-            "expected Rc + version guard ({new_elapsed:?}) to beat deep clone + JSON signature ({old_elapsed:?})"
-        );
+        assert!(new_elapsed < old_elapsed, "{new_elapsed:?} {old_elapsed:?}");
     }
 
     #[test]

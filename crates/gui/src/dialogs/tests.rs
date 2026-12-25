@@ -274,8 +274,7 @@ fn start_dialog_pomodoro_switch_lock_reason_guards_locked_blocks() {
 
     // Idle settings-locked block without saved Pomodoro breaks disables enabling breaks.
     let settings_locked = make!(BlockStatus, settings_locked: true);
-    let reason = pomodoro_switch_lock_reason(&settings_locked, false, false)
-        .expect("settings-locked idle block should disable enabling Pomodoro");
+    let reason = pomodoro_switch_lock_reason(&settings_locked, false, false).unwrap();
     assert!(reason.contains("settings are protected"));
     // When breaks are already on, disabling them remains allowed.
     assert_eq!(
@@ -285,14 +284,12 @@ fn start_dialog_pomodoro_switch_lock_reason_guards_locked_blocks() {
 
     // Idle commitment-locked block disables enabling breaks.
     let commitment_locked = make!(BlockStatus, commitment_locked: true, settings_locked: true);
-    let reason = pomodoro_switch_lock_reason(&commitment_locked, false, false)
-        .expect("commitment-locked idle block should disable enabling Pomodoro");
+    let reason = pomodoro_switch_lock_reason(&commitment_locked, false, false).unwrap();
     assert!(reason.contains("committed schedule"));
 
     // Extending an active locked block disables enabling breaks.
     let active_locked = make!(BlockStatus, active: true, locked: true);
-    let reason = pomodoro_switch_lock_reason(&active_locked, true, false)
-        .expect("active locked block should disable enabling Pomodoro");
+    let reason = pomodoro_switch_lock_reason(&active_locked, true, false).unwrap();
     assert!(reason.contains("while running"));
     // Extending an active locked block with breaks already on still allows turning them off.
     assert_eq!(
@@ -322,19 +319,16 @@ fn custom_list_website_editor_disables_tab_capture_and_links_heading() {
         let text_view_a11y = text_view
             .upcast_ref::<gtk::Widget>()
             .upcast_ref::<gtk::Accessible>();
-        assert!(
-            gtk::test_accessible_has_relation(text_view_a11y, gtk::AccessibleRelation::LabelledBy),
-            "expected text_view to have AccessibleRelation::LabelledBy"
-        );
-        assert!(
-            gtk::test_accessible_has_property(
-                sites_heading
-                    .upcast_ref::<gtk::Widget>()
-                    .upcast_ref::<gtk::Accessible>(),
-                gtk::AccessibleProperty::Level
-            ),
-            "expected sites_heading to expose AccessibleProperty::Level"
-        );
+        assert!(gtk::test_accessible_has_relation(
+            text_view_a11y,
+            gtk::AccessibleRelation::LabelledBy
+        ));
+        assert!(gtk::test_accessible_has_property(
+            sites_heading
+                .upcast_ref::<gtk::Widget>()
+                .upcast_ref::<gtk::Accessible>(),
+            gtk::AccessibleProperty::Level
+        ));
 
         assert_eq!(
             text_scroller.child().as_ref(),
@@ -851,7 +845,7 @@ fn non_interactive_unlock_explanation_covers_lock_kinds_and_contexts() {
     for lock in [LockKind::Random, LockKind::Password, LockKind::Cooldown] {
         assert!(
             non_interactive_unlock_explanation(&make(lock), UnlockScope::Session).is_none(),
-            "expected {lock:?} to be interactive"
+            "{lock:?}"
         );
     }
 }
@@ -1342,9 +1336,9 @@ fn custom_list_rebuild_listbox_preserves_row_key_control_and_fallbacks() {
             },
         );
         pump_events();
-        let focused = RootExt::focus(&win).expect("focus should stay on edit button");
+        let focused = RootExt::focus(&win).unwrap();
         assert_eq!(focused.widget_name().as_str(), "dw-ctrl:edit");
-        let row0 = custom_box.row_at_index(0).expect("cl-2 row");
+        let row0 = custom_box.row_at_index(0).unwrap();
         assert_eq!(crate::util::row_key(&row0).as_deref(), Some("cl-2"));
         assert!(crate::util::has_focus_within(&row0));
 
@@ -1370,11 +1364,8 @@ fn custom_list_rebuild_listbox_preserves_row_key_control_and_fallbacks() {
             },
         );
         pump_events();
-        let row0 = custom_box.row_at_index(0).expect("cl-1 refreshing row");
-        assert!(
-            crate::util::has_focus_within(&row0),
-            "focus should fall back to the row default target when refresh_btn becomes a disabled spinner"
-        );
+        let row0 = custom_box.row_at_index(0).unwrap();
+        assert!(crate::util::has_focus_within(&row0));
 
         // 3. Deleting the last custom list falls back to new_custom_btn rather than the non-focusable empty row.
         let (r_last, _rf, _ed, del_last) = make_custom_row("cl-last", "Last", false);
@@ -1397,10 +1388,7 @@ fn custom_list_rebuild_listbox_preserves_row_key_control_and_fallbacks() {
             },
         );
         pump_events();
-        assert!(
-            crate::util::has_focus_within(&new_custom_btn),
-            "deleting the last custom list should fall back focus to new_custom_btn"
-        );
+        assert!(crate::util::has_focus_within(&new_custom_btn));
 
         win.destroy();
         pump_events();
@@ -1414,20 +1402,11 @@ fn dialog_shell_wraps_plain_content_once_and_preserves_existing_scroller() {
         let plain = super::vbox(12);
         plain.append(&gtk::Label::new(Some("Body")));
         let dialog = super::dialog_shell("Plain", 420, &plain);
-        let tv = dialog
-            .child()
-            .and_downcast::<adw::ToolbarView>()
-            .expect("dialog_shell child should be adw::ToolbarView");
-        let scroller = tv
-            .content()
-            .and_downcast::<gtk::ScrolledWindow>()
-            .expect("non-scrolled content should be wrapped in gtk::ScrolledWindow");
+        let tv = dialog.child().and_downcast::<adw::ToolbarView>().unwrap();
+        let scroller = tv.content().and_downcast::<gtk::ScrolledWindow>().unwrap();
         assert_eq!(scroller.hscrollbar_policy(), gtk::PolicyType::Never);
         assert!(scroller.propagates_natural_height());
-        assert!(
-            dialog.follows_content_size(),
-            "content that grows later must not be cut off"
-        );
+        assert!(dialog.follows_content_size());
 
         // A footer sits below the scroller, so it's always in view.
         let button = gtk::Button::with_label("Start");
@@ -1437,7 +1416,7 @@ fn dialog_shell_wraps_plain_content_once_and_preserves_existing_scroller() {
             &super::vbox(12),
             &[button.upcast_ref()],
         );
-        let shell = dialog.child().expect("dialog_shell sets a child");
+        let shell = dialog.child().unwrap();
         assert!(button.is_ancestor(&shell));
         assert!(
             button
@@ -1456,15 +1435,14 @@ fn dialog_shell_wraps_plain_content_once_and_preserves_existing_scroller() {
         let scrolled_tv = scrolled_dialog
             .child()
             .and_downcast::<adw::ToolbarView>()
-            .expect("dialog_shell child should be adw::ToolbarView");
+            .unwrap();
         let mounted = scrolled_tv
             .content()
             .and_downcast::<gtk::ScrolledWindow>()
-            .expect("existing ScrolledWindow should be mounted directly");
+            .unwrap();
         assert_eq!(
             mounted.upcast_ref::<gtk::Widget>(),
-            existing_scroller.upcast_ref::<gtk::Widget>(),
-            "dialog_shell must not nest a second ScrolledWindow"
+            existing_scroller.upcast_ref::<gtk::Widget>()
         );
     });
 }
@@ -1506,16 +1484,13 @@ fn choose_app_pagination_preserves_focus_and_announces_loaded_count() {
             more_row.emit_by_name::<()>("activated", &[]);
             pump_events();
         });
-        assert!(
-            RootExt::focus(&ctx.window).is_some(),
-            "activating Show more must not drop root focus to None"
-        );
+        assert!(RootExt::focus(&ctx.window).is_some());
         assert!(
             recorded.iter().any(|r| {
                 r.priority == gtk::AccessibleAnnouncementPriority::Medium
                     && r.message.contains("Loaded 5 more apps")
             }),
-            "activating Show more should record a polite announcement: {recorded:?}"
+            "{recorded:?}"
         );
         dialog.force_close();
         pump_events();
@@ -1547,16 +1522,13 @@ fn choose_app_pagination_preserves_focus_and_announces_loaded_count() {
                 more_unavail.emit_by_name::<()>("activated", &[]);
                 pump_events();
             });
-            assert!(
-                crate::util::has_focus_within(&expander),
-                "activating unavailable Show more should move focus to the expander"
-            );
+            assert!(crate::util::has_focus_within(&expander));
             assert!(
                 recorded.iter().any(|r| {
                     r.priority == gtk::AccessibleAnnouncementPriority::Medium
                         && r.message.contains("Loaded 5 more unavailable apps")
                 }),
-                "activating unavailable Show more should record a polite announcement: {recorded:?}"
+                "{recorded:?}"
             );
             allow_dialog.force_close();
             pump_events();
@@ -1586,10 +1558,7 @@ fn explain_alert_dialog_restores_focus_on_dismiss() {
         dialog.force_close();
         pump_events();
 
-        assert!(
-            crate::util::has_focus_within(&trigger),
-            "dismissing explain AlertDialog should restore focus to the trigger control"
-        );
+        assert!(crate::util::has_focus_within(&trigger));
         ctx.window.close();
         pump_events();
     });
@@ -1598,7 +1567,7 @@ fn explain_alert_dialog_restores_focus_on_dismiss() {
 #[test]
 fn dialogs_grow_with_the_text_size() {
     run_on_gtk_thread(|| {
-        let settings = gtk::Settings::default().expect("settings");
+        let settings = gtk::Settings::default().unwrap();
         let before = settings.gtk_xft_dpi();
         let content = || gtk::Label::new(Some("Text"));
 

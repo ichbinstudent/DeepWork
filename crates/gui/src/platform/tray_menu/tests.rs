@@ -253,17 +253,14 @@ fn accessible_desc_covers_all_six_icon_states() {
     for l in &looks {
         assert!(
             l.accessible_desc.encode_utf16().count() < 127,
-            "accessible_desc too long: {}",
+            "{}",
             l.accessible_desc
         );
         let mut win_tip = format!("{} \u{2013} {}", l.title, l.tooltip);
         if !l.label.is_empty() {
             win_tip.push_str(&format!(" ({} left)", l.label));
         }
-        assert!(
-            win_tip.encode_utf16().count() < 127,
-            "windows tip too long: {win_tip}"
-        );
+        assert!(win_tip.encode_utf16().count() < 127, "{win_tip}");
     }
 }
 
@@ -396,10 +393,7 @@ fn tray_menu_shows_break_cooldown_instead_of_take_break_action() {
     b.allowance_left = 300.0;
     b.break_cooldown_until = 180.0;
     let (_, items) = compute(Some(&status(vec![b])), None, 0.0, Some(true), false);
-    let sub = items
-        .iter()
-        .find(|item| !item.children.is_empty())
-        .expect("active block submenu");
+    let sub = items.iter().find(|item| !item.children.is_empty()).unwrap();
     assert!(sub.children.iter().any(|item| !item.enabled
         && item.action.is_none()
         && item.label.contains("Break cooldown")));
@@ -459,10 +453,7 @@ fn freeze_item_included_when_supported_or_legacy_daemon() {
     let mut linux = status(vec![block(false, false)]);
     linux.capabilities = deepwork_core::protocol::Capabilities::all("Linux");
     let (_, items) = compute(Some(&linux), None, 0.0, Some(true), false);
-    let sub = items
-        .iter()
-        .find(|i| i.label == "Freeze computer")
-        .expect("freeze submenu on Linux");
+    let sub = items.iter().find(|i| i.label == "Freeze computer").unwrap();
     assert_eq!(sub.action, None);
     let actual: Vec<(&str, Option<Action>)> = sub
         .children
@@ -483,10 +474,7 @@ fn freeze_item_included_when_supported_or_legacy_daemon() {
     assert!(legacy.capabilities.os.is_empty());
     assert!(!legacy.capabilities.freeze);
     let (_, items) = compute(Some(&legacy), None, 0.0, Some(true), false);
-    let sub = items
-        .iter()
-        .find(|i| i.label == "Freeze computer")
-        .expect("freeze submenu on legacy daemon");
+    let sub = items.iter().find(|i| i.label == "Freeze computer").unwrap();
     assert_eq!(sub.children.len(), expected_children.len());
 }
 
@@ -497,7 +485,7 @@ fn no_consecutive_separators_when_all_blocks_active_and_freeze_unsupported() {
     let (_, items) = compute(Some(&s), None, 0.0, None, false);
     assert!(
         !items.windows(2).any(|w| w[0].separator && w[1].separator),
-        "found consecutive separators in {items:?}"
+        "{items:?}"
     );
 }
 
@@ -521,19 +509,12 @@ fn offline_states_emit_distinct_tooltip_menu_and_accessible_desc() {
         assert!(look.accessible_desc.starts_with("DeepWork — Offline"));
         assert!(
             look.accessible_desc.encode_utf16().count() < 127,
-            "accessible_desc too long for {err:?}: {}",
+            "{err:?} {}",
             look.accessible_desc
         );
         let win_tip = format!("{} \u{2013} {}", look.title, look.tooltip);
-        assert!(
-            win_tip.encode_utf16().count() < 127,
-            "windows tip too long for {err:?}: {win_tip}"
-        );
-        let header = items
-            .first()
-            .expect("offline header info item")
-            .label
-            .clone();
+        assert!(win_tip.encode_utf16().count() < 127, "{err:?} {win_tip}");
+        let header = items.first().unwrap().label.clone();
         assert!(!items[0].enabled);
         assert!(tooltips.insert(look.tooltip));
         assert!(headers.insert(header));
@@ -613,7 +594,7 @@ fn locked_blocks_use_ellipsis_for_duration_and_add_time_labels() {
                 active_sub.children[1].label.as_str()
             ],
             expected_add,
-            "active lock {lock:?}"
+            "{lock:?}"
         );
     }
 
@@ -644,17 +625,11 @@ fn locked_blocks_use_ellipsis_for_duration_and_add_time_labels() {
 }
 
 fn assert_clean_separators(items: &[Item]) {
-    assert!(
-        !items.first().is_some_and(|i| i.separator),
-        "leading separator in {items:?}"
-    );
-    assert!(
-        !items.last().is_some_and(|i| i.separator),
-        "trailing separator in {items:?}"
-    );
+    assert!(!items.first().is_some_and(|i| i.separator), "{items:?}");
+    assert!(!items.last().is_some_and(|i| i.separator), "{items:?}");
     assert!(
         !items.windows(2).any(|w| w[0].separator && w[1].separator),
-        "consecutive separators in {items:?}"
+        "{items:?}"
     );
     for item in items {
         if !item.children.is_empty() {
@@ -671,7 +646,7 @@ fn assert_ascii_safe_labels(items: &[Item]) {
                     .label
                     .chars()
                     .all(|c| (c as u32) < 0x2000 || "—…".contains(c)),
-            "non-ASCII-safe label: {}",
+            "{}",
             item.label
         );
         assert_ascii_safe_labels(&item.children);
@@ -691,10 +666,7 @@ fn freeze_submenu_shows_skip_action_or_skipped_info_and_hides_when_frozen() {
     let (_, items) = compute(Some(&s), None, now, Some(true), false);
     assert_clean_separators(&items);
     assert_ascii_safe_labels(&items);
-    let sub = items
-        .iter()
-        .find(|i| i.label == "Freeze computer")
-        .expect("freeze submenu");
+    let sub = items.iter().find(|i| i.label == "Freeze computer").unwrap();
     assert!(sub.children[6].separator);
     assert_eq!(sub.children[7].label, "Skip next scheduled freeze…");
     assert_eq!(sub.children[7].action, Some(Action::SkipNextFreeze));
@@ -704,10 +676,7 @@ fn freeze_submenu_shows_skip_action_or_skipped_info_and_hides_when_frozen() {
     let (_, items) = compute(Some(&s), None, now, Some(true), false);
     assert_clean_separators(&items);
     assert_ascii_safe_labels(&items);
-    let sub = items
-        .iter()
-        .find(|i| i.label == "Freeze computer")
-        .expect("freeze submenu");
+    let sub = items.iter().find(|i| i.label == "Freeze computer").unwrap();
     assert!(sub.children[6].separator);
     assert!(!sub.children[7].enabled);
     assert_eq!(sub.children[7].action, None);
@@ -730,10 +699,7 @@ fn freeze_submenu_shows_skip_action_or_skipped_info_and_hides_when_frozen() {
     if m + 60 <= deepwork_core::model::WEEK_MINUTES {
         s.settings.freeze_schedule = vec![[m.saturating_sub(10), m + 50]];
         let (_, items) = compute(Some(&s), None, now, Some(true), false);
-        let sub = items
-            .iter()
-            .find(|i| i.label == "Freeze computer")
-            .expect("freeze submenu");
+        let sub = items.iter().find(|i| i.label == "Freeze computer").unwrap();
         assert_eq!(sub.children[8].label, "Restore scheduled freeze…");
         assert_eq!(sub.children[8].action, Some(Action::ResumeFreezeSchedule));
     }
@@ -742,10 +708,7 @@ fn freeze_submenu_shows_skip_action_or_skipped_info_and_hides_when_frozen() {
     s.settings.freeze_schedule_enabled = false;
     s.freeze_skip_until = 0.0;
     let (_, items) = compute(Some(&s), None, now, Some(true), false);
-    let sub = items
-        .iter()
-        .find(|i| i.label == "Freeze computer")
-        .expect("freeze submenu");
+    let sub = items.iter().find(|i| i.label == "Freeze computer").unwrap();
     assert_eq!(sub.children.len(), 6);
 
     // Already frozen: Freeze computer submenu is hidden altogether.
@@ -908,7 +871,7 @@ fn mini_timer_toggle_reflects_open_state_on_linux_windows_and_offline() {
     let mini = items
         .iter()
         .find(|i| i.action == Some(Action::ToggleMiniTimer))
-        .expect("Show mini-timer item present on Linux");
+        .unwrap();
     assert_eq!(mini.label, "Show mini-timer");
     assert_eq!(mini.toggle, Some(false));
 
@@ -917,7 +880,7 @@ fn mini_timer_toggle_reflects_open_state_on_linux_windows_and_offline() {
     let mini = items
         .iter()
         .find(|i| i.action == Some(Action::ToggleMiniTimer))
-        .expect("Show mini-timer item present when open");
+        .unwrap();
     assert_eq!(mini.toggle, Some(true));
 
     // Windows (show_timer = None), mini-timer open
@@ -926,7 +889,7 @@ fn mini_timer_toggle_reflects_open_state_on_linux_windows_and_offline() {
     let mini = items
         .iter()
         .find(|i| i.action == Some(Action::ToggleMiniTimer))
-        .expect("Show mini-timer item present on Windows");
+        .unwrap();
     assert_eq!(mini.toggle, Some(true));
 
     // Offline tray also exposes the mini-timer toggle
@@ -934,7 +897,7 @@ fn mini_timer_toggle_reflects_open_state_on_linux_windows_and_offline() {
     let mini = items
         .iter()
         .find(|i| i.action == Some(Action::ToggleMiniTimer))
-        .expect("Show mini-timer item present when offline");
+        .unwrap();
     assert_eq!(mini.toggle, Some(true));
 }
 
@@ -946,7 +909,7 @@ fn audio_mute_toggle_reflects_muted_state_online_and_offline() {
     let mute = items
         .iter()
         .find(|i| i.action == Some(Action::ToggleAudioMute))
-        .expect("Mute audio item present when online");
+        .unwrap();
     assert_eq!(mute.label, "Mute audio");
     assert_eq!(mute.toggle, Some(false));
 
@@ -954,13 +917,13 @@ fn audio_mute_toggle_reflects_muted_state_online_and_offline() {
     let mute = items
         .iter()
         .find(|i| i.action == Some(Action::ToggleAudioMute))
-        .expect("Mute audio item present on Windows");
+        .unwrap();
     assert_eq!(mute.toggle, Some(true));
 
     let (_, items) = compute_with_audio(None, None, 0.0, None, false, true);
     let mute = items
         .iter()
         .find(|i| i.action == Some(Action::ToggleAudioMute))
-        .expect("Mute audio item present when offline");
+        .unwrap();
     assert_eq!(mute.toggle, Some(true));
 }

@@ -12,10 +12,7 @@ fn hardcore_blocks() {
     let start = |d: &mut Daemon, minutes, now| d.handle(Request::start(&id, minutes), now);
     assert!(!start(&mut d, 7 * 24 * 60 + 1, T).ok);
     assert!(start(&mut d, 120, T).ok);
-    assert!(
-        !start(&mut d, 7 * 24 * 60, T + 60.0).ok,
-        "extending counts too"
-    );
+    assert!(!start(&mut d, 7 * 24 * 60, T + 60.0).ok);
 
     // During the 60s undo grace window, hardcore admin revocation has not armed yet.
     assert_eq!(d.step(T + 1.0).hardcore_until, 0.0);

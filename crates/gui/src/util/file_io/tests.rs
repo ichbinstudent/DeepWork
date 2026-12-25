@@ -19,8 +19,7 @@ fn temp_file_path(name: &str) -> PathBuf {
 
 fn block_on_isolated<F: std::future::Future>(fut: F) -> F::Output {
     let ctx = glib::MainContext::new();
-    ctx.with_thread_default(|| ctx.block_on(fut))
-        .expect("thread-default MainContext")
+    ctx.with_thread_default(|| ctx.block_on(fut)).unwrap()
 }
 
 #[test]
@@ -29,14 +28,14 @@ fn read_file_bounded_async_reads_exact_limit_and_rejects_oversized() {
 
     let exact_path = temp_file_path("exact.bin");
     let exact_data = vec![b'x'; limit];
-    fs::write(&exact_path, &exact_data).expect("write exact-limit file");
+    fs::write(&exact_path, &exact_data).unwrap();
     let exact_file = gio::File::for_path(&exact_path);
     let read_exact = block_on_isolated(read_file_bounded_async(
         &exact_file,
         limit,
         gio::Cancellable::NONE,
     ))
-    .expect("file at exact limit should succeed");
+    .unwrap();
     let _ = fs::remove_file(&exact_path);
     assert_eq!(read_exact.len(), limit);
     assert_eq!(read_exact, exact_data);
@@ -44,7 +43,7 @@ fn read_file_bounded_async_reads_exact_limit_and_rejects_oversized() {
     // Oversized file (5x the limit): streaming stops immediately once the
     // limit is crossed instead of reading the entire file.
     let oversized_path = temp_file_path("oversized.bin");
-    fs::write(&oversized_path, vec![b'y'; limit * 5]).expect("write oversized file");
+    fs::write(&oversized_path, vec![b'y'; limit * 5]).unwrap();
     let oversized_file = gio::File::for_path(&oversized_path);
     let err = block_on_isolated(read_file_bounded_async(
         &oversized_file,
@@ -59,7 +58,7 @@ fn read_file_bounded_async_reads_exact_limit_and_rejects_oversized() {
 #[test]
 fn read_file_bounded_async_handles_cancellation_and_missing_file() {
     let path = temp_file_path("precancel.bin");
-    fs::write(&path, b"hello").expect("write temp file");
+    fs::write(&path, b"hello").unwrap();
     let file = gio::File::for_path(&path);
     let cancellable = gio::Cancellable::new();
     cancellable.cancel();
@@ -87,19 +86,11 @@ fn write_file_bytes_async_creates_and_replaces_destination() {
     let _ = fs::remove_file(&path);
     let file = gio::File::for_path(&path);
 
-    block_on_isolated(write_file_bytes_async(&file, b"{\"first\":1}\n".to_vec()))
-        .expect("initial async write should succeed");
-    assert_eq!(
-        fs::read(&path).expect("read first write"),
-        b"{\"first\":1}\n"
-    );
+    block_on_isolated(write_file_bytes_async(&file, b"{\"first\":1}\n".to_vec())).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"{\"first\":1}\n");
 
-    block_on_isolated(write_file_bytes_async(&file, b"{\"second\":2}\n".to_vec()))
-        .expect("replace async write should succeed");
-    assert_eq!(
-        fs::read(&path).expect("read replaced write"),
-        b"{\"second\":2}\n"
-    );
+    block_on_isolated(write_file_bytes_async(&file, b"{\"second\":2}\n".to_vec())).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"{\"second\":2}\n");
     let _ = fs::remove_file(&path);
 }
 
@@ -110,8 +101,5 @@ fn write_file_bytes_async_reports_error_for_nonexistent_parent_dir() {
     let file = gio::File::for_path(&path);
 
     let err = block_on_isolated(write_file_bytes_async(&file, b"{}\n".to_vec())).unwrap_err();
-    assert!(
-        !err.message().is_empty(),
-        "expected non-empty gio::Error message"
-    );
+    assert!(!err.message().is_empty());
 }

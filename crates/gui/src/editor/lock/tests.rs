@@ -81,10 +81,7 @@ fn confirm_hardcore_cancel_restores_trigger_focus() {
         pump_events();
 
         assert!(!confirmed.get());
-        assert!(
-            crate::util::has_focus_within(&trigger),
-            "canceling confirm_hardcore should restore focus to the trigger control"
-        );
+        assert!(crate::util::has_focus_within(&trigger));
         ctx.window.close();
         pump_events();
     });

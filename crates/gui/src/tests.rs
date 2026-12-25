@@ -51,7 +51,7 @@ fn event_urgency_allowlist_and_levels() {
         assert_eq!(
             event_urgency(kind),
             Some(NotificationUrgency::Warning),
-            "expected Warning for {kind}"
+            "{kind}"
         );
     }
     assert!(NotificationUrgency::Warning.is_urgent());
@@ -74,7 +74,7 @@ fn event_urgency_allowlist_and_levels() {
         assert_eq!(
             event_urgency(kind),
             Some(NotificationUrgency::Info),
-            "expected Info for {kind}"
+            "{kind}"
         );
     }
     assert_eq!(event_urgency("unknown"), None);
@@ -256,7 +256,7 @@ fn window_blocked_and_enforcement_events_open_focus() {
         assert_eq!(
             notification_default_action(kind),
             "app.open-focus",
-            "expected app.open-focus for {kind}"
+            "{kind}"
         );
     }
 }
@@ -336,14 +336,8 @@ fn toast_message_formats_errors_and_alerts() {
 
 #[test]
 fn no_window_shadow_css_targets_csd_windows() {
-    assert!(
-        WINDOW_EDGE_CSS.contains("window.csd"),
-        "must target GTK's CSD window node"
-    );
-    assert!(
-        WINDOW_EDGE_CSS.contains("box-shadow: none"),
-        "must clear the CSD window's box-shadow"
-    );
+    assert!(WINDOW_EDGE_CSS.contains("window.csd"));
+    assert!(WINDOW_EDGE_CSS.contains("box-shadow: none"));
 }
 
 #[test]
@@ -443,10 +437,7 @@ fn is_cooldown_error_only_matches_refused_cooldown_code() {
         ClientError::Unavailable("socket closed".into()),
         ClientError::Protocol("bad json".into()),
     ] {
-        assert!(
-            !is_cooldown_error(&non_cooldown),
-            "expected false for {non_cooldown:?}"
-        );
+        assert!(!is_cooldown_error(&non_cooldown), "{non_cooldown:?}");
     }
 }
 

@@ -267,7 +267,7 @@ fn schedule_callout_shows_focus_cursor_when_no_drag_or_hover() {
     );
 
     let (target, label, anchor) =
-        resolve_schedule_callout(None, None, true, cursor, &[], &[]).expect("focus callout");
+        resolve_schedule_callout(None, None, true, cursor, &[], &[]).unwrap();
     assert_eq!(target, ScheduleCalloutTarget::Focus(cursor));
     assert_eq!(label, "Wed 09:00–09:30");
     assert_eq!(anchor, cursor);
@@ -275,7 +275,7 @@ fn schedule_callout_shows_focus_cursor_when_no_drag_or_hover() {
     // Hover takes priority over keyboard focus.
     let hover = (4, 20);
     let (target, label, anchor) =
-        resolve_schedule_callout(None, Some(hover), true, cursor, &[], &[]).expect("hover callout");
+        resolve_schedule_callout(None, Some(hover), true, cursor, &[], &[]).unwrap();
     assert_eq!(target, ScheduleCalloutTarget::Hover(hover));
     assert_eq!(label, "Fri 10:00–10:30");
     assert_eq!(anchor, hover);
@@ -289,7 +289,7 @@ fn schedule_callout_shows_focus_cursor_when_no_drag_or_hover() {
         &[],
         &[],
     )
-    .expect("drag callout");
+    .unwrap();
     assert_eq!(target, ScheduleCalloutTarget::Drag((0, 18), (0, 20), true));
     assert_eq!(label, "Paint: Mon 09:00–10:30");
     assert_eq!(anchor, (0, 20));
@@ -600,7 +600,7 @@ fn partial_cell_callouts_and_screen_reader_readouts() {
         "Mon 09:05–09:30, partial"
     );
     let (_, focus_label, _) =
-        resolve_schedule_callout(None, None, true, (0, 18), &ranges, &[]).expect("focus callout");
+        resolve_schedule_callout(None, None, true, (0, 18), &ranges, &[]).unwrap();
     assert_eq!(focus_label, "Mon 09:05–09:30");
 
     // Mon 09:15–09:30 locked inside full 09:00–09:30 active cell.

@@ -444,8 +444,7 @@ pub fn strip(content: &str) -> String {
 /// nothing is blocked.
 #[cfg(test)]
 pub fn render_section(domains: &[String], exact: &[&str]) -> String {
-    String::from_utf8(render_section_bytes(domains, exact))
-        .expect("rendered hosts section is valid UTF-8")
+    String::from_utf8(render_section_bytes(domains, exact)).unwrap()
 }
 
 /// The full hosts file with any existing section replaced by `section`

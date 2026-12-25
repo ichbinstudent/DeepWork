@@ -17,19 +17,17 @@ fn make_block(id: &str, name: &str, lock: LockKind) -> BlockStatus {
 fn resolve_later_window_accepts_future_start_with_duration_and_end_target() {
     let now = 1_800_000_000.0;
     let start_target = default_until_target(now, 60, None);
-    let expected_start = start_target.resolve().expect("valid future start");
+    let expected_start = start_target.resolve().unwrap();
 
     let (start_ts, end_ts) =
-        resolve_later_window(now, start_target, LaterEndSpec::DurationMinutes(45))
-            .expect("valid duration window");
+        resolve_later_window(now, start_target, LaterEndSpec::DurationMinutes(45)).unwrap();
     assert_eq!(start_ts, expected_start);
     assert_eq!(end_ts, expected_start + 45.0 * 60.0);
 
     let end_target = default_until_target(expected_start, 90, None);
-    let expected_end = end_target.resolve().expect("valid end target");
+    let expected_end = end_target.resolve().unwrap();
     let (start_ts, end_ts) =
-        resolve_later_window(now, start_target, LaterEndSpec::EndTarget(end_target))
-            .expect("valid end-time window");
+        resolve_later_window(now, start_target, LaterEndSpec::EndTarget(end_target)).unwrap();
     assert_eq!(start_ts, expected_start);
     assert_eq!(end_ts, expected_end);
 }
@@ -59,7 +57,7 @@ fn resolve_later_window_rejects_invalid_and_past_start_times() {
 
     // Start equal to now targets Start.
     let future_start = default_until_target(now, 60, None);
-    let exact_ts = future_start.resolve().expect("resolvable");
+    let exact_ts = future_start.resolve().unwrap();
     let err = resolve_later_window(exact_ts, future_start, LaterEndSpec::DurationMinutes(30))
         .expect_err("start equal to now should fail");
     assert_eq!(err.target, LaterWindowErrorTarget::Start);
@@ -70,7 +68,7 @@ fn resolve_later_window_rejects_invalid_and_past_start_times() {
 fn resolve_later_window_rejects_out_of_range_duration_and_invalid_end_targets() {
     let now = 1_800_000_000.0;
     let start_target = default_until_target(now, 60, None);
-    let start_ts = start_target.resolve().expect("valid start");
+    let start_ts = start_target.resolve().unwrap();
 
     // Zero duration -> Start error.
     let err = resolve_later_window(now, start_target, LaterEndSpec::DurationMinutes(0))
@@ -256,17 +254,14 @@ fn session_checklist_preserves_focus_and_announces_selection_updates() {
         });
         assert!(!checklist.select_all_btn.is_sensitive());
         assert!(checklist.clear_sel_btn.is_sensitive());
-        assert!(
-            crate::util::has_focus_within(&checklist.clear_sel_btn),
-            "focus should move to Clear when Select all becomes insensitive"
-        );
+        assert!(crate::util::has_focus_within(&checklist.clear_sel_btn));
         assert!(
             recorded.iter().any(|r| {
                 r.widget == checklist.selection_label.clone().upcast::<gtk::Widget>()
                     && r.message == "2 of 2 selected"
                     && r.priority == gtk::AccessibleAnnouncementPriority::Medium
             }),
-            "Select all should politely announce updated selection count: {recorded:?}"
+            "{recorded:?}"
         );
 
         // 2. Activating Clear while focused disables it and moves focus back to Select all,
@@ -277,17 +272,14 @@ fn session_checklist_preserves_focus_and_announces_selection_updates() {
         });
         assert!(checklist.select_all_btn.is_sensitive());
         assert!(!checklist.clear_sel_btn.is_sensitive());
-        assert!(
-            crate::util::has_focus_within(&checklist.select_all_btn),
-            "focus should move to Select all when Clear becomes insensitive"
-        );
+        assert!(crate::util::has_focus_within(&checklist.select_all_btn));
         assert!(
             recorded.iter().any(|r| {
                 r.widget == checklist.selection_label.clone().upcast::<gtk::Widget>()
                     && r.message == "0 of 2 selected"
                     && r.priority == gtk::AccessibleAnnouncementPriority::Medium
             }),
-            "Clear should politely announce updated selection count: {recorded:?}"
+            "{recorded:?}"
         );
 
         // 3. Filtering to zero matches disables both buttons and falls back to filter_entry.
@@ -297,10 +289,7 @@ fn session_checklist_preserves_focus_and_announces_selection_updates() {
         pump_events();
         assert!(!checklist.select_all_btn.is_sensitive());
         assert!(!checklist.clear_sel_btn.is_sensitive());
-        assert!(
-            RootExt::focus(&win).is_some(),
-            "root focus must never drop to None when both bulk buttons become insensitive"
-        );
+        assert!(RootExt::focus(&win).is_some());
         assert!(crate::util::has_focus_within(&checklist.filter_entry));
 
         win.close();

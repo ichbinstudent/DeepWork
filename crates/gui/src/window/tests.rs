@@ -86,7 +86,7 @@ impl Ctx {
 
     #[track_caller]
     pub(crate) fn dialog(&self) -> adw::Dialog {
-        self.window.visible_dialog().expect("an open dialog")
+        self.window.visible_dialog().unwrap()
     }
 }
 
@@ -191,7 +191,7 @@ fn editor_cold_cache_updates_rows_asynchronously_and_ignores_closed_editor() {
         let row = page
             .find_row("org.mozilla.firefox")
             .and_then(|r| r.downcast::<adw::ActionRow>().ok())
-            .expect("app action row");
+            .unwrap();
         assert_eq!(row.title().as_str(), "org.mozilla.firefox");
 
         // Deliver the background scan snapshot and pump the GLib main context.
@@ -219,7 +219,7 @@ fn editor_cold_cache_updates_rows_asynchronously_and_ignores_closed_editor() {
         let updated_row = page
             .find_row("org.mozilla.firefox")
             .and_then(|r| r.downcast::<adw::ActionRow>().ok())
-            .expect("updated app action row");
+            .unwrap();
         assert_eq!(updated_row.title().as_str(), "Firefox");
         assert_eq!(
             updated_row.subtitle().as_deref(),
@@ -232,10 +232,7 @@ fn editor_cold_cache_updates_rows_asynchronously_and_ignores_closed_editor() {
                     .subtitle()
                     .is_some_and(|s| s.contains("Tokodon (Custom)"))
         });
-        assert!(
-            list_has_custom_name,
-            "filter list Applications row should update with resolved installed app name"
-        );
+        assert!(list_has_custom_name);
 
         assert!(ctx.blocks_nav.pop());
 
@@ -258,10 +255,7 @@ fn focus_page_renders_chevrons_quick_start_and_activates_running_rows() {
         // Empty state: Create Your First Block is visible, quick-start is hidden, no dropdown.
         let has_dropdown = focus_page.has(|_: &gtk::DropDown| true);
         assert!(!has_dropdown, "Focus hero must not render a DropDown");
-        assert!(
-            focus_page.find_button("Start…").is_none(),
-            "Focus hero must not render duplicate Start… button"
-        );
+        assert!(focus_page.find_button("Start…").is_none());
         let create_btn = focus_page.button("Create Your First Block");
         assert!(create_btn.get_visible());
         let quick_start_btn = focus_page.control::<gtk::Button>("quick-start");
@@ -296,7 +290,7 @@ fn focus_page_renders_chevrons_quick_start_and_activates_running_rows() {
         let running_list = running_row
             .parent()
             .and_then(|p| p.downcast::<gtk::ListBox>().ok())
-            .expect("running row parent is ListBox");
+            .unwrap();
         running_list.emit_by_name::<()>("row-activated", &[&running_row]);
         assert_eq!(ctx.current_page(), "focus");
         assert!(!ctx.at_list());
@@ -344,20 +338,14 @@ fn editor_push_focuses_name_and_pop_restores_focus_list_focus_gtk() {
         // 1. Pushing editor focuses the Name entry row.
         crate::editor::open(&ctx, Some(&b2));
         pump_events();
-        let focused = RootExt::focus(&ctx.window).expect("editor should have focused widget");
-        assert!(
-            focused.is::<gtk::Text>(),
-            "pushing block editor should focus the Name entry text delegate"
-        );
+        let focused = RootExt::focus(&ctx.window).unwrap();
+        assert!(focused.is::<gtk::Text>());
 
         // 2. Popping editor returns focus to the matching block row (blk-2).
         assert!(ctx.blocks_nav.pop());
         pump_events();
         let row2 = focus_page.row("blk-2");
-        assert!(
-            crate::util::has_focus_within(&row2),
-            "popping editor should restore focus to the edited block row"
-        );
+        assert!(crate::util::has_focus_within(&row2));
 
         // 3. Deleting the edited block and popping focuses the nearest surviving row (blk-1).
         crate::editor::open(&ctx, Some(&b2));
@@ -366,10 +354,7 @@ fn editor_push_focuses_name_and_pop_restores_focus_list_focus_gtk() {
         assert!(ctx.blocks_nav.pop());
         pump_events();
         let row1 = focus_page.row("blk-1");
-        assert!(
-            crate::util::has_focus_within(&row1),
-            "deleting blk-2 and popping should focus surviving row blk-1"
-        );
+        assert!(crate::util::has_focus_within(&row1));
 
         // 4. Deleting the last block and popping focuses the empty-state Create Your First Block button.
         crate::editor::open(&ctx, Some(&b1));
@@ -378,10 +363,7 @@ fn editor_push_focuses_name_and_pop_restores_focus_list_focus_gtk() {
         assert!(ctx.blocks_nav.pop());
         pump_events();
         let empty_btn = focus_page.button("Create Your First Block");
-        assert!(
-            crate::util::has_focus_within(&empty_btn),
-            "deleting last block and popping should focus empty-state Create Your First Block button"
-        );
+        assert!(crate::util::has_focus_within(&empty_btn));
 
         ctx.window.destroy();
     });
@@ -454,9 +436,7 @@ fn offline_page_hides_command_row_when_no_command_and_shows_copy_controls() {
         let offline = ctx.window.stack_page("offline");
 
         let copy_cmd = offline.button("Copy command");
-        let cmd_row = copy_cmd
-            .parent()
-            .expect("Copy command button is inside cmd_row");
+        let cmd_row = copy_cmd.parent().unwrap();
         let copy_diag = offline.button("Copy diagnostics");
         assert!(copy_diag.get_visible());
 
@@ -478,10 +458,7 @@ fn offline_page_hides_command_row_when_no_command_and_shows_copy_controls() {
             ClientError::Unavailable("broken pipe".into()),
         ] {
             ctx.store.set_status(Err(err), false);
-            assert!(
-                !cmd_row.get_visible(),
-                "command row must be hidden when presentation.command is None"
-            );
+            assert!(!cmd_row.get_visible());
             assert!(copy_diag.get_visible());
         }
 
@@ -497,12 +474,12 @@ fn version_mismatch_banner_handles_direction_equality_and_unparseable() {
     assert_eq!(version_mismatch_banner("0.4.0", ""), None);
 
     // App older than service -> reopen app guidance with Quit button.
-    let app_older = version_mismatch_banner("0.3.0", "0.10.0").expect("app older banner");
+    let app_older = version_mismatch_banner("0.3.0", "0.10.0").unwrap();
     assert!(app_older.show_quit_button);
     assert!(app_older.title.contains("Quit and reopen the app"));
 
     // Service older than app -> update/restart service guidance without Quit button.
-    let svc_older = version_mismatch_banner("0.10.0", "0.3.0").expect("service older banner");
+    let svc_older = version_mismatch_banner("0.10.0", "0.3.0").unwrap();
     assert!(!svc_older.show_quit_button);
     assert!(
         svc_older
@@ -511,7 +488,7 @@ fn version_mismatch_banner_handles_direction_equality_and_unparseable() {
     );
 
     // Unparseable version -> neutral guidance without Quit button.
-    let unknown = version_mismatch_banner("0.4.0", "dev-build").expect("unparseable banner");
+    let unknown = version_mismatch_banner("0.4.0", "dev-build").unwrap();
     assert!(!unknown.show_quit_button);
     assert!(
         unknown
@@ -618,11 +595,7 @@ fn settings_page_gates_sections_and_skips_firewall_announcements_on_windows_and_
             assert!(settings_page.group("Help").get_visible());
             assert!(!settings_page.group("Website blocking").get_visible());
             assert!(!settings_page.group("Hardcore mode").get_visible());
-            assert!(
-                !ctx.has_announcement_state("firewall"),
-                "firewall announcements must not fire when Website blocking is hidden on {}",
-                caps.os
-            );
+            assert!(!ctx.has_announcement_state("firewall"), "{}", caps.os);
 
             // Switching to Linux reveals Website blocking and enables firewall announcements.
             let mut linux_status = make_status(2, vec![]);
@@ -752,7 +725,7 @@ fn editor_schedule_labels_and_inline_validation_error() {
             .first_child()
             .and_then(|c| c.next_sibling())
             .and_then(|c| c.downcast::<gtk::Label>().ok())
-            .expect("error label");
+            .unwrap();
         let add_range_btn = range_builder.button("Add range");
 
         assert!(!err_box.get_visible());
@@ -936,35 +909,26 @@ fn editor_password_error_order_and_hardcore_save_confirmation() {
             }
             i += 1;
         }
-        assert_eq!(
-            order,
-            ["password", "password_error", "protect_row"],
-            "password_error must appear immediately after password and before protect_row"
-        );
+        assert_eq!(order, ["password", "password_error", "protect_row"]);
 
-        let lock_row = lock_row.expect("Lock type ComboRow");
-        let hardcore_row = hardcore_row.expect("Hardcore mode ActionRow");
+        let lock_row = lock_row.unwrap();
+        let hardcore_row = hardcore_row.unwrap();
         let hardcore_idx = LockKind::ALL
             .iter()
             .position(|k| *k == LockKind::Hardcore)
-            .expect("Hardcore in LockKind::ALL") as u32;
+            .unwrap() as u32;
 
         // Selecting Hardcore reveals inline hardcore_row without opening a modal dialog.
         assert!(!hardcore_row.get_visible());
         lock_row.set_selected(hardcore_idx);
         assert!(hardcore_row.get_visible());
-        assert!(
-            ctx.window.visible_dialog().is_none(),
-            "selecting Hardcore in lock_row must not open a modal dialog"
-        );
+        assert!(ctx.window.visible_dialog().is_none());
 
         // Clicking Create with Hardcore newly selected opens the Hardcore confirmation dialog.
         let create_btn = page.button("Create");
         create_btn.emit_clicked();
         let dialog = ctx.dialog();
-        let alert = dialog
-            .downcast::<adw::AlertDialog>()
-            .expect("confirm_hardcore should be an AlertDialog");
+        let alert = dialog.downcast::<adw::AlertDialog>().unwrap();
         assert_eq!(alert.heading().as_deref(), Some("Use hardcore mode?"));
         alert.force_close();
     });
@@ -978,10 +942,7 @@ fn unlock_random_challenge_is_selectable() {
         crate::dialogs::unlock(&ctx, &locked);
         let dialog = ctx.dialog();
         let shown = dialog.get(|lbl: &gtk::Label| lbl.has_css_class("challenge"));
-        assert!(
-            shown.is_selectable(),
-            "unlock_random challenge label must be selectable for caret navigation"
-        );
+        assert!(shown.is_selectable());
         dialog.force_close();
     });
 }
@@ -1185,7 +1146,7 @@ fn website_list_search_pagination_empty_state_and_clean_dirty_guard() {
         let more_row = sites_group
             .find_row("__more__")
             .and_then(|r| r.downcast::<adw::ButtonRow>().ok())
-            .expect("interactive Show more ButtonRow");
+            .unwrap();
         assert_eq!(more_row.title().as_str(), "Show 100 more (150 remaining)");
 
         // Activating Show more reveals the next 100 entries.
@@ -1195,7 +1156,7 @@ fn website_list_search_pagination_empty_state_and_clean_dirty_guard() {
         let more_row2 = sites_group
             .find_row("__more__")
             .and_then(|r| r.downcast::<adw::ButtonRow>().ok())
-            .expect("second Show more ButtonRow");
+            .unwrap();
         assert_eq!(more_row2.title().as_str(), "Show 50 more (50 remaining)");
 
         // Activating Show more again reveals all remaining entries and hides Show more.
@@ -1207,10 +1168,7 @@ fn website_list_search_pagination_empty_state_and_clean_dirty_guard() {
 
         // Typing into search does NOT mark the editor dirty.
         set_search_query(&search, "TARGET-OLD");
-        assert!(
-            !ctx.has_unsaved_editor_changes(),
-            "typing in website search must not mark editor dirty"
-        );
+        assert!(!ctx.has_unsaved_editor_changes());
         assert_eq!(sites_group.title().as_str(), "Websites (1 of 250)");
         let filtered_keys = list_row_keys_in_group(&sites_group);
         assert_eq!(filtered_keys, ["target-old.example.org", "__clear__"]);
@@ -1282,10 +1240,7 @@ fn locked_block_mode_search_enforces_tighten_only_for_sites_and_exceptions() {
         set_search_query(&sites_search, "original-old");
         let orig_row = sites_group.row("original-old.example.com");
         let orig_rm = orig_row.control::<gtk::Button>("remove");
-        assert!(
-            !orig_rm.is_sensitive(),
-            "locked blocked website must keep Remove disabled"
-        );
+        assert!(!orig_rm.is_sensitive());
 
         // Add a new unsaved website while locked; searching finds it with Remove enabled.
         let add_site = sites_group.get(|_: &adw::EntryRow| true);
@@ -1295,10 +1250,7 @@ fn locked_block_mode_search_enforces_tighten_only_for_sites_and_exceptions() {
         set_search_query(&sites_search, "unsaved-new");
         let new_row = sites_group.row("unsaved-new.example.net");
         let new_rm = new_row.control::<gtk::Button>("remove");
-        assert!(
-            new_rm.is_sensitive(),
-            "unsaved website added while locked must be removable"
-        );
+        assert!(new_rm.is_sensitive());
         new_rm.emit_clicked();
         assert_eq!(sites_group.title().as_str(), "Websites (0 of 130)");
 
@@ -1307,10 +1259,7 @@ fn locked_block_mode_search_enforces_tighten_only_for_sites_and_exceptions() {
         assert_eq!(exc_group.title().as_str(), "Website exceptions (1 of 130)");
         let exc_row = exc_group.row("old-exception.example.org");
         let exc_rm = exc_row.control::<gtk::Button>("remove");
-        assert!(
-            exc_rm.is_sensitive(),
-            "website exceptions must stay removable while locked"
-        );
+        assert!(exc_rm.is_sensitive());
         exc_rm.emit_clicked();
         assert_eq!(exc_group.title().as_str(), "Website exceptions (0 of 129)");
         assert!(exc_group.find_row("__empty__").is_some());
@@ -1321,7 +1270,7 @@ fn locked_block_mode_search_enforces_tighten_only_for_sites_and_exceptions() {
         let exc_more = exc_group
             .find_row("__more__")
             .and_then(|r| r.downcast::<adw::ButtonRow>().ok())
-            .expect("exceptions Show more row");
+            .unwrap();
         assert_eq!(exc_more.title().as_str(), "Show 29 more (29 remaining)");
         exc_more.emit_by_name::<()>("activated", &[]);
         assert!(exc_group.find_row("__more__").is_none());
@@ -1358,10 +1307,7 @@ fn locked_allow_mode_search_removes_older_allowed_website() {
 
         let docs_row = sites_group.row("docs.rs");
         let rm = docs_row.control::<gtk::Button>("remove");
-        assert!(
-            rm.is_sensitive(),
-            "allowed websites must be removable in locked Allow mode"
-        );
+        assert!(rm.is_sensitive());
         rm.emit_clicked();
         assert_eq!(sites_group.title().as_str(), "Allowed websites (0 of 124)");
         assert!(sites_group.find_row("__empty__").is_some());
@@ -1539,15 +1485,13 @@ fn activate_row_in_page(page: &gtk::Widget, key: &str) {
     let list = row
         .parent()
         .and_then(|p| p.downcast::<gtk::ListBox>().ok())
-        .expect("row parent is ListBox");
+        .unwrap();
     list.emit_by_name::<()>("row-activated", &[&row]);
 }
 
 fn respond_discard_dialog(ctx: &Ctx, response: &str) {
     let dialog = ctx.dialog();
-    let alert = dialog
-        .downcast::<adw::AlertDialog>()
-        .expect("discard dialog should be an AlertDialog");
+    let alert = dialog.downcast::<adw::AlertDialog>().unwrap();
     assert_eq!(alert.heading().as_deref(), Some("Discard unsaved changes?"));
     alert.force_close();
     alert.emit_by_name::<()>("response", &[&response]);
@@ -1764,8 +1708,8 @@ fn choose_app_shows_empty_placeholder_syncs_tabs_and_respects_locks() {
         let stack = dialog.get(|_: &adw::ViewStack| true);
 
         let find_tab_list = |tab: &str| -> gtk::ListBox {
-            let page = stack.child_by_name(tab).expect("tab page");
-            page.find(|_: &gtk::ListBox| true).expect("listbox in tab")
+            let page = stack.child_by_name(tab).unwrap();
+            page.find(|_: &gtk::ListBox| true).unwrap()
         };
 
         let find_row_check =
@@ -1778,7 +1722,7 @@ fn choose_app_shows_empty_placeholder_syncs_tabs_and_respects_locks() {
                         let check = action
                             .activatable_widget()
                             .and_then(|w| w.downcast::<gtk::CheckButton>().ok())
-                            .expect("check button suffix");
+                            .unwrap();
                         return (action, check);
                     }
                     i += 1;
@@ -1859,7 +1803,7 @@ fn state_recovery_banner_formats_copy_and_optional_corrupt_path() {
         reason: "Saved state could not be read, so DeepWork restored the previous backup.".into(),
         corrupt_path: Some("/var/lib/deepwork/state.json.corrupt".into()),
     };
-    let banner = state_recovery_banner(Some(&with_path)).expect("banner");
+    let banner = state_recovery_banner(Some(&with_path)).unwrap();
     assert!(banner.title.contains("restored the previous backup"));
     assert!(
         banner
@@ -1872,7 +1816,7 @@ fn state_recovery_banner_formats_copy_and_optional_corrupt_path() {
         reason: String::new(),
         corrupt_path: None,
     };
-    let fallback = state_recovery_banner(Some(&without_path)).expect("fallback banner");
+    let fallback = state_recovery_banner(Some(&without_path)).unwrap();
     assert!(fallback.title.contains("started without saved blocks"));
     assert!(!fallback.title.contains("Unreadable file saved at"));
 }
@@ -1927,15 +1871,12 @@ fn state_recovery_banner_shows_announces_and_dismisses() {
 
         // Verify the high-priority alert was already emitted for this state (deduplicated on repeat).
         let expected_banner = state_recovery_banner(Some(&notice)).unwrap();
-        assert!(
-            !ctx.announce_alert(
-                "state_recovery",
-                &expected_banner.alert_state,
-                Some(&expected_banner.title),
-                gtk::AccessibleAnnouncementPriority::High
-            ),
-            "state_recovery alert should already have been recorded on initial status update"
-        );
+        assert!(!ctx.announce_alert(
+            "state_recovery",
+            &expected_banner.alert_state,
+            Some(&expected_banner.title),
+            gtk::AccessibleAnnouncementPriority::High
+        ));
 
         // Clicking Dismiss sends DismissStateRecovery and hides the banner after refresh.
         banner.emit_by_name::<()>("button-clicked", &[]);
@@ -1961,37 +1902,37 @@ fn browser_policy_banner_prioritizes_warnings_and_hides_when_clean() {
         firefox_restart_required: true, chromium_blocked_truncated: 4,
         firefox_exceptions_suppressed: 2,
     );
-    let b = browser_policy_banner(&bp).expect("error banner");
+    let b = browser_policy_banner(&bp).unwrap();
     assert!(b.title.contains("Couldn't update browser policies"));
     assert_eq!(b.priority, gtk::AccessibleAnnouncementPriority::High);
 
     // Clear error -> Firefox skipped takes priority.
     bp.error = None;
-    let b = browser_policy_banner(&bp).expect("skipped banner");
+    let b = browser_policy_banner(&bp).unwrap();
     assert!(b.title.contains("Firefox was skipped"));
     assert_eq!(b.priority, gtk::AccessibleAnnouncementPriority::High);
 
     // Clear skipped -> Restart Firefox takes priority.
     bp.firefox_skipped_non_admin = false;
-    let b = browser_policy_banner(&bp).expect("restart banner");
+    let b = browser_policy_banner(&bp).unwrap();
     assert!(b.title.contains("Restart Firefox"));
     assert_eq!(b.priority, gtk::AccessibleAnnouncementPriority::High);
 
     // The block is over, but Firefox still has it.
     let over = make!(BrowserPolicyStatus, firefox_restart_to_unblock: true);
-    let b = browser_policy_banner(&over).expect("unblock banner");
+    let b = browser_policy_banner(&over).unwrap();
     assert!(b.title.contains("Restart Firefox to open"));
     assert_eq!(b.priority, gtk::AccessibleAnnouncementPriority::Medium);
 
     // Clear restart -> domain truncation takes priority.
     bp.firefox_restart_required = false;
-    let b = browser_policy_banner(&bp).expect("truncation banner");
+    let b = browser_policy_banner(&bp).unwrap();
     assert!(b.title.contains("1,000-entry"));
     assert_eq!(b.priority, gtk::AccessibleAnnouncementPriority::Medium);
 
     // Clear truncation -> stricter Firefox rules takes priority.
     bp.chromium_blocked_truncated = 0;
-    let b = browser_policy_banner(&bp).expect("suppressed banner");
+    let b = browser_policy_banner(&bp).unwrap();
     assert!(b.title.contains("stricter blocks"));
     assert_eq!(b.priority, gtk::AccessibleAnnouncementPriority::Medium);
 
@@ -2019,15 +1960,12 @@ fn browser_policy_banner_shows_announces_opens_settings_and_hides_when_resolved(
 
         // Verify announcement was emitted and deduplicates on repeat.
         let expected = browser_policy_banner(&warned.browser_policies).unwrap();
-        assert!(
-            !ctx.announce_alert(
-                "browser_policy",
-                &expected.alert_state,
-                Some(&expected.title),
-                expected.priority
-            ),
-            "browser_policy alert should already have been recorded on status update"
-        );
+        assert!(!ctx.announce_alert(
+            "browser_policy",
+            &expected.alert_state,
+            Some(&expected.title),
+            expected.priority
+        ));
 
         // Clicking Open Settings navigates from Focus to Settings.
         assert_eq!(ctx.current_page(), "focus");
@@ -2352,14 +2290,8 @@ fn choose_app_toggle_error_displays_inline_banner_and_announces_high() {
         let announced = crate::announce::capture_announcements(|| {
             check.set_active(true);
         });
-        assert!(
-            !check.is_active(),
-            "checkbox should revert when on_toggle returns Err"
-        );
-        assert!(
-            form_error.is_visible(),
-            "inline FormError should be visible inside the open dialog"
-        );
+        assert!(!check.is_active());
+        assert!(form_error.is_visible());
         assert_eq!(announced.len(), 1);
         assert_eq!(announced[0].message, "Maximum apps reached");
         assert_eq!(
@@ -2442,13 +2374,10 @@ fn standalone_unlock_emits_non_blocking_toast_without_alert_dialog() {
             let dialog = ctx.dialog();
             assert!(dialog.downcast_ref::<adw::AlertDialog>().is_none());
             submit_password_unlock(&dialog, "Unlock Session");
-            assert!(
-                pump_until(
-                    || ctx.window.visible_dialog().is_none(),
-                    Duration::from_secs(2)
-                ),
-                "unlock dialog should close without presenting a blocking AlertDialog"
-            );
+            assert!(pump_until(
+                || ctx.window.visible_dialog().is_none(),
+                Duration::from_secs(2)
+            ));
         });
 
         assert!(ctx.window.visible_dialog().is_none());
@@ -2456,11 +2385,7 @@ fn standalone_unlock_emits_non_blocking_toast_without_alert_dialog() {
             .iter()
             .filter(|a| a.message == "Session unlocked for “Deep Focus” (5 minutes)")
             .collect();
-        assert_eq!(
-            unlock_announcements.len(),
-            1,
-            "expected exactly one session unlock toast announcement, got: {announced:?}"
-        );
+        assert_eq!(unlock_announcements.len(), 1, "{announced:?}");
         assert_eq!(
             unlock_announcements[0].priority,
             gtk::AccessibleAnnouncementPriority::Medium
@@ -2531,14 +2456,14 @@ fn pause_schedule_unlock_opens_pause_dialog_for_password_and_cooldown() {
                             .is_some_and(|d| d.title() == "Pause schedule"),
                         Duration::from_secs(2)
                     ),
-                    "pause_schedule should open Pause schedule dialog after {lock:?} unlock"
+                    "{lock:?}"
                 );
             });
 
             let visible = ctx.dialog();
             assert!(
                 visible.downcast_ref::<adw::AlertDialog>().is_none(),
-                "no blocking AlertDialog should stack over Pause schedule for {lock:?}"
+                "{lock:?}"
             );
             assert_eq!(visible.title(), "Pause schedule");
             assert!(
@@ -2546,7 +2471,7 @@ fn pause_schedule_unlock_opens_pause_dialog_for_password_and_cooldown() {
                     a.message == "Settings unlocked for “Deep Focus” (15 minutes)"
                         && a.priority == gtk::AccessibleAnnouncementPriority::Medium
                 }),
-                "expected polite settings unlock toast announcement for {lock:?}, got: {announced:?}"
+                "{lock:?} {announced:?}"
             );
 
             visible.force_close();
@@ -2603,10 +2528,10 @@ fn skip_next_schedule_unlock_avoids_alert_and_preserves_outcome_toast_order() {
                 crate::dialogs::skip_next_schedule(&ctx, &initial);
                 let dialog = ctx.dialog();
                 submit_password_unlock(&dialog, "Unlock Settings");
-                assert!(
-                    pump_until(|| skipped.load(Ordering::SeqCst), Duration::from_secs(2)),
-                    "skip_next_schedule RPC should execute after unlock"
-                );
+                assert!(pump_until(
+                    || skipped.load(Ordering::SeqCst),
+                    Duration::from_secs(2)
+                ));
                 pump_until(
                     || ctx.window.visible_dialog().is_none(),
                     Duration::from_secs(1),
@@ -2620,15 +2545,12 @@ fn skip_next_schedule_unlock_avoids_alert_and_preserves_outcome_toast_order() {
             let unlock_idx = messages
                 .iter()
                 .position(|m| *m == "Settings unlocked for “Deep Focus” (15 minutes)")
-                .expect("unlock toast announcement should be emitted");
+                .unwrap();
             let skip_idx = messages
                 .iter()
                 .position(|m| *m == "Skipped next scheduled window for “Deep Focus”")
-                .expect("skip outcome toast announcement should be emitted");
-            assert!(
-                unlock_idx < skip_idx,
-                "unlock toast must precede skip outcome toast so it does not clobber the result: {messages:?}"
-            );
+                .unwrap();
+            assert!(unlock_idx < skip_idx, "{messages:?}");
 
             ctx.window.close();
             pump_until(|| !ctx.window.is_visible(), Duration::from_secs(1));
@@ -2673,16 +2595,13 @@ fn skip_next_schedule_unlock_avoids_alert_and_preserves_outcome_toast_order() {
             crate::dialogs::skip_next_schedule(&ctx, &initial);
             let unlock_dialog = ctx.dialog();
             submit_password_unlock(&unlock_dialog, "Unlock Settings");
-            assert!(
-                pump_until(
-                    || ctx
-                        .window
-                        .visible_dialog()
-                        .is_some_and(|d| d.title() == "Skip next window"),
-                    Duration::from_secs(2)
-                ),
-                "confirm_action_with_cooldown should open after unlock"
-            );
+            assert!(pump_until(
+                || ctx
+                    .window
+                    .visible_dialog()
+                    .is_some_and(|d| d.title() == "Skip next window"),
+                Duration::from_secs(2)
+            ));
             let visible = ctx.dialog();
             assert!(visible.downcast_ref::<adw::AlertDialog>().is_none());
             assert_eq!(visible.title(), "Skip next window");
@@ -2741,13 +2660,10 @@ fn locked_banner_unlock_reopens_editor_with_preserved_draft_and_no_alert() {
             unlock_btn.emit_clicked();
             let dialog = ctx.dialog();
             submit_password_unlock(&dialog, "Unlock Settings");
-            assert!(
-                pump_until(
-                    || ctx.window.visible_dialog().is_none(),
-                    Duration::from_secs(2)
-                ),
-                "unlock dialog should close without presenting an AlertDialog over reopened editor"
-            );
+            assert!(pump_until(
+                || ctx.window.visible_dialog().is_none(),
+                Duration::from_secs(2)
+            ));
         });
 
         assert!(ctx.window.visible_dialog().is_none());
@@ -2757,16 +2673,13 @@ fn locked_banner_unlock_reopens_editor_with_preserved_draft_and_no_alert() {
 
         let reopened_banner_revealed = reopened_page
             .has(|r: &gtk::Revealer| r.has_css_class("locked-banner") && r.reveals_child());
-        assert!(
-            !reopened_banner_revealed,
-            "reopened editor should be unlocked"
-        );
+        assert!(!reopened_banner_revealed);
         assert!(
             announced.iter().any(|a| {
                 a.message == "Settings unlocked for “Deep Focus” (15 minutes)"
                     && a.priority == gtk::AccessibleAnnouncementPriority::Medium
             }),
-            "expected polite settings unlock toast announcement, got: {announced:?}"
+            "{announced:?}"
         );
 
         ctx.window.close();
@@ -2799,9 +2712,7 @@ fn non_unlockable_locks_keep_blocking_explain_alert_dialog() {
             };
             crate::dialogs::unlock_then(&ctx, &b, scope, Rc::new(|| {}));
             let dialog = ctx.dialog();
-            let alert = dialog
-                .downcast::<adw::AlertDialog>()
-                .expect("non-unlockable lock dialog should remain an AlertDialog");
+            let alert = dialog.downcast::<adw::AlertDialog>().unwrap();
             assert_eq!(alert.heading().as_deref(), Some(expected_heading));
             alert.force_close();
         }
@@ -2854,7 +2765,7 @@ fn bench_app_chooser_and_rule_sync() {
 
         // Collect first 50 checkboxes in the Installed tab.
         let stack = dialog.get(|_: &adw::ViewStack| true);
-        let installed_page = stack.child_by_name("installed").expect("installed page");
+        let installed_page = stack.child_by_name("installed").unwrap();
         let mut checks = installed_page.all::<gtk::CheckButton>();
         checks.truncate(50);
         assert_eq!(checks.len(), 50);
@@ -2952,10 +2863,10 @@ fn choose_app_paginates_500_entries_defers_icons_and_preserves_sync() {
         let stack = dialog.get(|_: &adw::ViewStack| true);
 
         let find_tab_list = |tab: &str| -> (gtk::ScrolledWindow, gtk::ListBox) {
-            let page = stack.child_by_name(tab).expect("tab page");
+            let page = stack.child_by_name(tab).unwrap();
             let sw = page.find(|_: &gtk::ScrolledWindow| true);
             let lb = page.find(|_: &gtk::ListBox| true);
-            (sw.expect("scrolled window"), lb.expect("listbox"))
+            (sw.unwrap(), lb.unwrap())
         };
 
         let count_action_rows = |list: &gtk::ListBox| -> usize {
@@ -2980,7 +2891,7 @@ fn choose_app_paginates_500_entries_defers_icons_and_preserves_sync() {
                         let check = action
                             .activatable_widget()
                             .and_then(|w| w.downcast::<gtk::CheckButton>().ok())
-                            .expect("check button suffix");
+                            .unwrap();
                         return Some((action, check));
                     }
                     i += 1;
@@ -2993,27 +2904,18 @@ fn choose_app_paginates_500_entries_defers_icons_and_preserves_sync() {
 
         // 1. Only the first page (50 rows) is materialized initially, and off-screen icons stay unresolved.
         assert_eq!(count_action_rows(&installed_list), 50);
-        let first_row = installed_list
-            .row_at_index(0)
-            .expect("first materialized row");
+        let first_row = installed_list.row_at_index(0).unwrap();
         let row_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !first_row.is_mapped() && std::time::Instant::now() < row_deadline {
             main_ctx.iteration(false);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(first_row.is_mapped(), "first page-1 row should be mapped");
-        assert!(
-            installed[0].icon.is_resolved(),
-            "mapped page-1 icon should resolve"
-        );
-        assert!(
-            installed[50..].iter().all(|e| !e.icon.is_resolved()),
-            "off-screen entries must not resolve LazyIcon eagerly"
-        );
+        assert!(installed[0].icon.is_resolved());
+        assert!(installed[50..].iter().all(|e| !e.icon.is_resolved()));
 
         // 2. Locked rule in both `fixed` and `selected` stays checked and insensitive.
-        let (locked_row, locked_check) =
-            find_row_check(&installed_list, "App 000").expect("App 000 row");
+        let (locked_row, locked_check) = find_row_check(&installed_list, "App 000").unwrap();
         assert!(locked_check.is_active());
         assert!(!locked_check.is_sensitive());
         assert!(
@@ -3023,10 +2925,8 @@ fn choose_app_paginates_500_entries_defers_icons_and_preserves_sync() {
         );
 
         // 3. Multi-rule AppEntry toggles sync across Installed and Running tabs.
-        let (_m_inst_row, m_inst_check) =
-            find_row_check(&installed_list, "App 001").expect("App 001 installed");
-        let (_m_run_row, m_run_check) =
-            find_row_check(&running_list, "App 001").expect("App 001 running");
+        let (_m_inst_row, m_inst_check) = find_row_check(&installed_list, "App 001").unwrap();
+        let (_m_run_row, m_run_check) = find_row_check(&running_list, "App 001").unwrap();
         assert!(!m_inst_check.is_active());
         assert!(!m_run_check.is_active());
         m_inst_check.set_active(true);
@@ -3042,13 +2942,10 @@ fn choose_app_paginates_500_entries_defers_icons_and_preserves_sync() {
         let more_row = installed_list
             .find_row("__more__")
             .and_then(|r| r.downcast::<adw::ButtonRow>().ok())
-            .expect("Show more row exists");
+            .unwrap();
         more_row.emit_by_name::<()>("activated", &[]);
         assert_eq!(count_action_rows(&installed_list), 100);
-        assert!(
-            installed[100..].iter().all(|e| !e.icon.is_resolved()),
-            "entries beyond page 2 remain unresolved"
-        );
+        assert!(installed[100..].iter().all(|e| !e.icon.is_resolved()));
 
         installed_sw.emit_by_name::<()>("edge-reached", &[&gtk::PositionType::Bottom]);
         assert_eq!(count_action_rows(&installed_list), 150);
@@ -3290,33 +3187,20 @@ fn stats_page_custom_date_range_error_uses_form_error_widget() {
         apply_btn.emit_clicked();
 
         // FormError container (.form-error) should be visible and bound to start_entry.
-        assert!(
-            stats_page.has(|w: &gtk::Widget| w.has_css_class("form-error") && w.get_visible()),
-            "expected FormError (.form-error) container to be visible on invalid custom date"
-        );
-        assert!(
-            start_entry.has_css_class("error"),
-            "expected start_entry to get .error class from FormError"
-        );
-        assert!(
-            gtk::test_accessible_has_relation(
-                start_entry
-                    .upcast_ref::<gtk::Widget>()
-                    .upcast_ref::<gtk::Accessible>(),
-                gtk::AccessibleRelation::ErrorMessage
-            ),
-            "expected start_entry to expose AccessibleRelation::ErrorMessage"
-        );
+        assert!(stats_page.has(|w: &gtk::Widget| w.has_css_class("form-error") && w.get_visible()));
+        assert!(start_entry.has_css_class("error"));
+        assert!(gtk::test_accessible_has_relation(
+            start_entry
+                .upcast_ref::<gtk::Widget>()
+                .upcast_ref::<gtk::Accessible>(),
+            gtk::AccessibleRelation::ErrorMessage
+        ));
 
         // Switching back to a preset clears FormError.
         range_dd.set_selected(1);
+        assert!(!start_entry.has_css_class("error"));
         assert!(
-            !start_entry.has_css_class("error"),
-            "switching away from Custom range should clear FormError"
-        );
-        assert!(
-            !stats_page.has(|w: &gtk::Widget| w.has_css_class("form-error") && w.get_visible()),
-            "switching away from Custom range should hide FormError container"
+            !stats_page.has(|w: &gtk::Widget| w.has_css_class("form-error") && w.get_visible())
         );
     });
 }
@@ -3353,14 +3237,8 @@ fn stats_page_stats_version_bump_updates_summary_tiles() {
             },
         );
         ctx.store.set_stats(stats_v2);
-        assert!(
-            ctx.store.stats_version() > v1,
-            "stats_version should increment when focus_seconds changes"
-        );
-        assert!(
-            has_label("1h"),
-            "expected summary tile to update to 1h after stats_version bump"
-        );
+        assert!(ctx.store.stats_version() > v1);
+        assert!(has_label("1h"));
     });
 }
 
@@ -3405,7 +3283,7 @@ fn stats_custom_date_range_labels_hint_and_form_error() {
         }
 
         let apply_btn = stats_page.button("Apply");
-        let form_error_box = form_error_box.expect("FormError container should exist");
+        let form_error_box = form_error_box.unwrap();
         assert!(!form_error_box.get_visible());
 
         // Invalid end date marks end_entry invalid and links ErrorMessage.
@@ -3463,7 +3341,7 @@ fn stats_export_dialog_restores_focus_to_export_button() {
             .window
             .visible_dialog()
             .and_downcast::<adw::AlertDialog>()
-            .expect("Export Statistics AlertDialog should be presented");
+            .unwrap();
         assert_eq!(alert.heading().as_deref(), Some("Export Statistics"));
 
         alert.force_close();
@@ -3471,10 +3349,7 @@ fn stats_export_dialog_restores_focus_to_export_button() {
             || ctx.window.visible_dialog().is_none() && crate::util::has_focus_within(&export_btn),
             Duration::from_secs(2),
         );
-        assert!(
-            crate::util::has_focus_within(&export_btn),
-            "closing Export dialog should restore focus to the Export button"
-        );
+        assert!(crate::util::has_focus_within(&export_btn));
 
         ctx.window.close();
         pump_until(|| !ctx.window.is_visible(), Duration::from_secs(1));
@@ -3678,31 +3553,15 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
         //    and Breaks contains only Daily break allowance and Pomodoro breaks.
         let groups: Vec<adw::PreferencesGroup> = root.all();
         let titles: Vec<String> = groups.iter().map(|g| g.title().to_string()).collect();
-        let sched_idx = titles
-            .iter()
-            .position(|t| t == "Schedule")
-            .expect("Schedule group present");
-        let usage_idx = titles
-            .iter()
-            .position(|t| t == "Usage limit")
-            .expect("Daily usage limit group present");
-        let breaks_idx = titles
-            .iter()
-            .position(|t| t == "Breaks")
-            .expect("Breaks group present");
-        assert_eq!(
-            usage_idx,
-            sched_idx + 1,
-            "Daily usage limit should appear directly after Schedule, got {titles:?}"
-        );
+        let sched_idx = titles.iter().position(|t| t == "Schedule").unwrap();
+        let usage_idx = titles.iter().position(|t| t == "Usage limit").unwrap();
+        let breaks_idx = titles.iter().position(|t| t == "Breaks").unwrap();
+        assert_eq!(usage_idx, sched_idx + 1, "{titles:?}");
         assert!(breaks_idx > usage_idx);
 
         let breaks_group = &groups[breaks_idx];
         let breaks_switches: Vec<adw::SwitchRow> = breaks_group.all();
-        assert!(
-            breaks_switches.is_empty(),
-            "Breaks group should not contain Daily usage limit switch"
-        );
+        assert!(breaks_switches.is_empty());
         let breaks_spins: Vec<adw::SpinRow> = breaks_group.all();
         assert!(
             breaks_spins
@@ -3722,7 +3581,7 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
         let usage_switch = usage_switches
             .into_iter()
             .find(|s| s.title() == "Block after a usage limit")
-            .expect("usage limit switch exists");
+            .unwrap();
         let usage_rows: Vec<adw::ActionRow> = usage_group.all();
         let usage_notice = usage_rows
             .into_iter()
@@ -3731,7 +3590,7 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
                     && !r.is::<adw::SpinRow>()
                     && !r.is::<adw::ComboRow>()
             })
-            .expect("usage notice row exists");
+            .unwrap();
 
         // 2. Empty new block -> switch disabled, guidance visible.
         assert!(!usage_switch.is_sensitive());
@@ -3907,21 +3766,11 @@ fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
             assert!(restart.grab_focus());
             restart.emit_clicked();
 
-            assert!(
-                pump_until(|| !restart.is_visible(), Duration::from_secs(2)),
-                "Restart Cooldown should hide once a fresh countdown begins"
-            );
-            assert_eq!(
-                *calls.lock().unwrap(),
-                ["cancel_exit", "stop_block"],
-                "restart should cancel stale local cooldown before re-arming"
-            );
+            assert!(pump_until(|| !restart.is_visible(), Duration::from_secs(2)));
+            assert_eq!(*calls.lock().unwrap(), ["cancel_exit", "stop_block"]);
             assert!(!confirm.is_sensitive());
             assert!(!extend.is_visible());
-            assert!(
-                crate::util::has_focus_within(&keep),
-                "keyboard focus should move to Keep Running when Restart Cooldown hides"
-            );
+            assert!(crate::util::has_focus_within(&keep));
 
             dialog.force_close();
             ctx.window.close();
@@ -4003,23 +3852,17 @@ fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
 
             // First click fails with unexpected error -> stays open and retryable.
             restart.emit_clicked();
-            assert!(
-                pump_until(
-                    || !fail_next.load(Ordering::SeqCst) && restart.is_sensitive(),
-                    Duration::from_secs(2)
-                ),
-                "Restart Cooldown should become sensitive again for retry after an unexpected error"
-            );
+            assert!(pump_until(
+                || !fail_next.load(Ordering::SeqCst) && restart.is_sensitive(),
+                Duration::from_secs(2)
+            ));
             assert!(restart.is_visible());
             assert!(ctx.window.visible_dialog().is_some());
             assert!(!succeeded.get());
 
             // Second click succeeds -> closes dialog and runs on_success.
             restart.emit_clicked();
-            assert!(
-                pump_until(|| succeeded.get(), Duration::from_secs(2)),
-                "on_success should run when restart RPC completes cleanly"
-            );
+            assert!(pump_until(|| succeeded.get(), Duration::from_secs(2)));
             assert!(pump_until(
                 || ctx.window.visible_dialog().is_none(),
                 Duration::from_secs(2)
@@ -4083,21 +3926,15 @@ fn unlock_cooldown_zero_crossing_before_poll_confirms_unlock_without_idle_flash(
         let dialog = ctx.dialog();
         let root = dialog.upcast_ref::<gtk::Widget>();
 
-        assert!(
-            root.find_button("Start Cooldown").is_none(),
-            "dialog must not flash Start Cooldown after crossing cooldown_unlock_at"
-        );
+        assert!(root.find_button("Start Cooldown").is_none());
         let confirm_btn = root.button("Confirm Session Unlock");
         assert!(confirm_btn.is_visible());
 
         confirm_btn.emit_clicked();
-        assert!(
-            pump_until(
-                || ctx.window.visible_dialog().is_none(),
-                Duration::from_secs(2)
-            ),
-            "dialog should close after confirming unlock"
-        );
+        assert!(pump_until(
+            || ctx.window.visible_dialog().is_none(),
+            Duration::from_secs(2)
+        ));
         let reqs = seen_requests.lock().unwrap().clone();
         assert_eq!(reqs, ["unlock:Session"]);
 
@@ -4149,38 +3986,27 @@ fn unlock_cooldown_start_and_cancel_errors_render_inline_without_window_toast() 
             assert!(pump_until(|| start_btn.is_mapped(), Duration::from_secs(2)));
             let announced = crate::announce::capture_announcements(|| {
                 start_btn.emit_clicked();
-                assert!(
-                    pump_until(
-                        || form_error.is_visible() && start_btn.is_sensitive(),
-                        Duration::from_secs(2)
-                    ),
-                    "inline FormError should appear and Start Cooldown should re-enable"
-                );
+                assert!(pump_until(
+                    || form_error.is_visible() && start_btn.is_sensitive(),
+                    Duration::from_secs(2)
+                ));
             });
 
-            assert!(
-                ctx.window.visible_dialog().is_some(),
-                "dialog must stay open on start cooldown error"
-            );
+            assert!(ctx.window.visible_dialog().is_some());
             let err_texts: Vec<_> = form_error.all::<gtk::Label>();
             let err_texts: Vec<_> = err_texts.iter().map(|l| l.text()).collect();
             assert!(
                 err_texts
                     .iter()
                     .any(|t| t.contains("Cannot start cooldown while frozen")),
-                "expected inline error text, got {err_texts:?}"
+                "{err_texts:?}"
             );
             // Only the single inline FormError announcement should fire (no parent window toast announcement).
-            assert_eq!(
-                announced.len(),
-                1,
-                "expected only inline FormError announcement without parent toast, got {announced:?}"
-            );
+            assert_eq!(announced.len(), 1, "{announced:?}");
             assert_eq!(announced[0].message, "Cannot start cooldown while frozen");
             assert_ne!(
                 announced[0].widget,
-                ctx.window.clone().upcast::<gtk::Widget>(),
-                "error must be announced by inline FormError, not a parent window toast"
+                ctx.window.clone().upcast::<gtk::Widget>()
             );
 
             dialog.close();
@@ -4231,37 +4057,26 @@ fn unlock_cooldown_start_and_cancel_errors_render_inline_without_window_toast() 
             ));
             let announced = crate::announce::capture_announcements(|| {
                 cancel_btn.emit_clicked();
-                assert!(
-                    pump_until(
-                        || form_error.is_visible() && cancel_btn.is_sensitive(),
-                        Duration::from_secs(2)
-                    ),
-                    "inline FormError should appear and Cancel Cooldown should re-enable"
-                );
+                assert!(pump_until(
+                    || form_error.is_visible() && cancel_btn.is_sensitive(),
+                    Duration::from_secs(2)
+                ));
             });
 
-            assert!(
-                ctx.window.visible_dialog().is_some(),
-                "dialog must stay open on cancel cooldown error"
-            );
+            assert!(ctx.window.visible_dialog().is_some());
             let err_texts: Vec<_> = form_error.all::<gtk::Label>();
             let err_texts: Vec<_> = err_texts.iter().map(|l| l.text()).collect();
             assert!(
                 err_texts
                     .iter()
                     .any(|t| t.contains("Cannot cancel cooldown right now")),
-                "expected inline error text, got {err_texts:?}"
+                "{err_texts:?}"
             );
-            assert_eq!(
-                announced.len(),
-                1,
-                "expected only inline FormError announcement without parent toast, got {announced:?}"
-            );
+            assert_eq!(announced.len(), 1, "{announced:?}");
             assert_eq!(announced[0].message, "Cannot cancel cooldown right now");
             assert_ne!(
                 announced[0].widget,
-                ctx.window.clone().upcast::<gtk::Widget>(),
-                "error must be announced by inline FormError, not a parent window toast"
+                ctx.window.clone().upcast::<gtk::Widget>()
             );
 
             dialog.close();
@@ -4345,27 +4160,21 @@ fn choose_app_linux_allow_mode_partitions_incompatible_apps_and_auto_expands_on_
 
         let search = dialog.get(|_: &gtk::SearchEntry| true);
         let stack = dialog.get(|_: &adw::ViewStack| true);
-        let installed_page = stack.child_by_name("installed").expect("installed tab");
+        let installed_page = stack.child_by_name("installed").unwrap();
 
         let mut listboxes = installed_page.all::<gtk::ListBox>();
         listboxes.retain(|l| l.has_css_class("boxed-list"));
         let expander = installed_page.find(|_: &adw::ExpanderRow| true);
-        assert_eq!(
-            listboxes.len(),
-            2,
-            "expected primary list and unavailable section list"
-        );
+        assert_eq!(listboxes.len(), 2);
         let primary_list = &listboxes[0];
         let unavailable_list = &listboxes[1];
-        let expander = expander.expect("unavailable expander row");
+        let expander = expander.unwrap();
 
         // Primary list contains only the 2 compatible apps with clean subtitles.
         let mut primary_rows = Vec::new();
         let mut i = 0;
         while let Some(row) = primary_list.row_at_index(i) {
-            let action = row
-                .downcast::<adw::ActionRow>()
-                .expect("primary row should be ActionRow");
+            let action = row.downcast::<adw::ActionRow>().unwrap();
             primary_rows.push((
                 action.title().to_string(),
                 action.subtitle().map(|s| s.to_string()).unwrap_or_default(),
@@ -4385,11 +4194,11 @@ fn choose_app_linux_allow_mode_partitions_incompatible_apps_and_auto_expands_on_
         let first_action = primary_list
             .row_at_index(0)
             .and_downcast::<adw::ActionRow>()
-            .expect("first primary row");
+            .unwrap();
         let first_check = first_action
             .activatable_widget()
             .and_downcast::<gtk::CheckButton>()
-            .expect("compatible app check button");
+            .unwrap();
         first_check.set_active(true);
         assert_eq!(*state.borrow(), ["flatpak:org.mozilla.firefox"]);
 
@@ -4406,10 +4215,7 @@ fn choose_app_linux_allow_mode_partitions_incompatible_apps_and_auto_expands_on_
         pump_events();
         assert!(primary_list.row_at_index(0).is_none());
         assert!(unavailable_list.is_visible());
-        assert!(
-            expander.is_expanded(),
-            "unavailable section should auto-expand when only unavailable apps match"
-        );
+        assert!(expander.is_expanded());
         assert_eq!(
             expander.title().as_str(),
             "Unavailable in allow-only mode (1)"
@@ -4468,33 +4274,21 @@ fn narrow_action_rows_use_wrap_box_for_reflow() {
         // 1. Offline page cmd_row is a centered adw::WrapBox with 8px spacing.
         let offline = ctx.window.stack_page("offline");
         let copy_cmd = offline.button("Copy command");
-        let cmd_row = copy_cmd
-            .parent()
-            .and_downcast::<adw::WrapBox>()
-            .expect("offline cmd_row should be an adw::WrapBox");
+        let cmd_row = copy_cmd.parent().and_downcast::<adw::WrapBox>().unwrap();
         assert_eq!(cmd_row.child_spacing(), 8);
         assert_eq!(cmd_row.line_spacing(), 8);
         assert_eq!(cmd_row.align(), 0.5);
         let (min_w, _, _, _) = cmd_row.measure(gtk::Orientation::Horizontal, -1);
-        assert!(
-            min_w <= 320,
-            "offline cmd_row minimum width ({min_w}) should fit in 320px"
-        );
+        assert!(min_w <= 320, "{min_w}");
 
         // 2. Freeze schedule action_bar is an end-aligned adw::WrapBox with 8px spacing.
         let save_sched = ctx.window.button("Save schedule");
-        let action_bar = save_sched
-            .parent()
-            .and_downcast::<adw::WrapBox>()
-            .expect("freeze schedule action_bar should be an adw::WrapBox");
+        let action_bar = save_sched.parent().and_downcast::<adw::WrapBox>().unwrap();
         assert_eq!(action_bar.child_spacing(), 8);
         assert_eq!(action_bar.line_spacing(), 8);
         assert_eq!(action_bar.align(), 1.0);
         let (min_w, _, _, _) = action_bar.measure(gtk::Orientation::Horizontal, -1);
-        assert!(
-            min_w <= 320,
-            "freeze action_bar minimum width ({min_w}) should fit in 320px"
-        );
+        assert!(min_w <= 320, "{min_w}");
 
         // 3. Settings block page quote remove button has a quote-specific accessible label.
         let remove_quote_btn = ctx
@@ -4525,33 +4319,21 @@ fn narrow_action_rows_use_wrap_box_for_reflow() {
         let row = history.test_list().row("s-wrap");
         let entry = row.find(|_: &gtk::Entry| true);
         let edit_btn: gtk::Button = row.control("edit-note");
-        let actions_wrap = edit_btn
-            .parent()
-            .and_downcast::<adw::WrapBox>()
-            .expect("history header actions should be an adw::WrapBox");
+        let actions_wrap = edit_btn.parent().and_downcast::<adw::WrapBox>().unwrap();
         let header_wrap = actions_wrap
             .parent()
             .and_downcast::<adw::WrapBox>()
-            .expect("history row header should be an adw::WrapBox");
+            .unwrap();
         let (min_w, _, _, _) = header_wrap.measure(gtk::Orientation::Horizontal, -1);
-        assert!(
-            min_w <= 320,
-            "history row header minimum width ({min_w}) should fit in 320px"
-        );
+        assert!(min_w <= 320, "{min_w}");
 
-        let entry = entry.expect("note entry");
-        let editor_wrap = entry
-            .parent()
-            .and_downcast::<adw::WrapBox>()
-            .expect("history note editor should be an adw::WrapBox");
+        let entry = entry.unwrap();
+        let editor_wrap = entry.parent().and_downcast::<adw::WrapBox>().unwrap();
         assert!(entry.hexpands());
         assert_eq!(entry.width_chars(), 12);
         editor_wrap.set_visible(true);
         let (min_w, _, _, _) = editor_wrap.measure(gtk::Orientation::Horizontal, -1);
-        assert!(
-            min_w <= 320,
-            "history note editor minimum width ({min_w}) should fit in 320px"
-        );
+        assert!(min_w <= 320, "{min_w}");
 
         ctx.window.destroy();
     });
@@ -4629,10 +4411,7 @@ fn app_and_list_chooser_checkbuttons_expose_contextual_accessible_labels() {
         }
         let lists_dialog = ctx.dialog();
         let checks = lists_dialog.all::<gtk::CheckButton>();
-        assert!(
-            checks.len() >= 2,
-            "expected custom list and built-in list checkboxes"
-        );
+        assert!(checks.len() >= 2);
         assert_accessible_label(&checks[0], "Select custom list News");
         let first_builtin = deepwork_core::lists::LISTS[0].name;
         assert_accessible_label(&checks[1], &format!("Select filter list {first_builtin}"));
@@ -4674,8 +4453,8 @@ fn editor_queued_one_off_sessions_section_syncs_live_and_handles_locks() {
             section.all::<gtk::Label>().iter().filter(pill).count()
         };
 
-        let heading = find_section_heading(root).expect("queued sessions heading exists");
-        let section = heading.parent().expect("queued sessions section box");
+        let heading = find_section_heading(root).unwrap();
+        let section = heading.parent().unwrap();
 
         // 1. Starts hidden when there are 0 queued one-off sessions.
         assert!(!section.is_visible());
@@ -4687,7 +4466,7 @@ fn editor_queued_one_off_sessions_section_syncs_live_and_handles_locks() {
         assert_eq!(
             heading.label().as_str(),
             "Scheduled one-off sessions (2)",
-            "heading did not update; section visible={}",
+            "{}",
             section.is_visible()
         );
         assert!(section.is_visible());

@@ -23,7 +23,7 @@ fn derive_queued_sessions_single_session_unlocked() {
     let e1 = s1 + 3600.0;
     let b = block_with_sessions("Deep Work", vec![[s1, e1]]);
 
-    let state = derive_queued_sessions_state(&b).expect("single session state");
+    let state = derive_queued_sessions_state(&b).unwrap();
     assert_eq!(state.count, 1);
     assert_eq!(state.extra_count, 0);
     assert_eq!(state.pill_label, format!("Starts {}", format_time(s1)));
@@ -63,7 +63,7 @@ fn derive_queued_sessions_multiple_sessions_on_active_block() {
     );
     b.active = true;
 
-    let state = derive_queued_sessions_state(&b).expect("multi session state");
+    let state = derive_queued_sessions_state(&b).unwrap();
     assert_eq!(state.count, 3);
     assert_eq!(state.extra_count, 2);
     assert_eq!(state.pill_label, format!("Starts {}", format_time(s1)));
@@ -94,7 +94,7 @@ fn derive_queued_sessions_handles_max_one_off_sessions() {
         .collect();
     let b = block_with_sessions("Study", sessions);
 
-    let state = derive_queued_sessions_state(&b).expect("max sessions state");
+    let state = derive_queued_sessions_state(&b).unwrap();
     assert_eq!(state.count, MAX_ONE_OFF_SESSIONS);
     assert_eq!(state.extra_count, MAX_ONE_OFF_SESSIONS - 1);
     assert_eq!(
@@ -122,14 +122,14 @@ fn derive_cancel_mode_distinguishes_unlocked_interactive_and_strict_locks() {
         let mode = derive_cancel_mode(&b);
         assert!(
             matches!(mode, QueuedSessionCancelMode::UnlockRequired { .. }),
-            "expected UnlockRequired for {lock:?}, got {mode:?}"
+            "{lock:?} {mode:?}"
         );
         let state = derive_queued_sessions_state(&b).unwrap();
         assert!(
             state.items[0]
                 .cancel_accessible_label
                 .starts_with("Unlock and cancel"),
-            "got: {}",
+            "{}",
             state.items[0].cancel_accessible_label
         );
 
@@ -143,7 +143,7 @@ fn derive_cancel_mode_distinguishes_unlocked_interactive_and_strict_locks() {
                 QueuedSessionCancelMode::UnlockRequired { ref explanation }
                     if explanation.contains("Committed")
             ),
-            "expected committed UnlockRequired for {lock:?}, got {mode:?}"
+            "{lock:?} {mode:?}"
         );
     }
 
@@ -161,14 +161,14 @@ fn derive_cancel_mode_distinguishes_unlocked_interactive_and_strict_locks() {
                     ..
                 }
             ),
-            "expected StrictLocked for {lock:?}, got {mode:?}"
+            "{lock:?} {mode:?}"
         );
         let state = derive_queued_sessions_state(&b).unwrap();
         assert!(
             state.items[0]
                 .locked_accessible_label
                 .contains("Cannot cancel"),
-            "got: {}",
+            "{}",
             state.items[0].locked_accessible_label
         );
     }

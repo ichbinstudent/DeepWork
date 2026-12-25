@@ -272,11 +272,7 @@ fn time_spin_exposes_value_text_preserves_invalid_input_and_clears_on_step() {
         for bad in ["9am", "25:00", "24:00"] {
             start.widget().set_text(bad);
             start.widget().update();
-            assert_eq!(
-                start.widget().text().as_str(),
-                bad,
-                "focus-out update() must not revert invalid text {bad:?}"
-            );
+            assert_eq!(start.widget().text().as_str(), bad, "{bad:?}");
             let msg = start
                 .parse()
                 .expect_err("invalid text should fail parse_hm on submit");
@@ -349,10 +345,7 @@ fn confirm_clear_schedule_cancel_restores_trigger_focus() {
         dialog.force_close();
         pump_events();
 
-        assert!(
-            crate::util::has_focus_within(&clear_btn),
-            "canceling clear schedule AlertDialog should restore focus to Clear button"
-        );
+        assert!(crate::util::has_focus_within(&clear_btn));
         cfg.schedule.clear();
         assert!(!ed.draft.borrow().config.schedule.is_empty());
 

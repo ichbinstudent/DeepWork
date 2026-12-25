@@ -164,16 +164,10 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         let dialog = adw::Dialog::builder().title("Confirm").child(&dbox).build();
         present_dialog_with_focus(&dialog, &win, Some(&keep));
         pump_events();
-        assert!(
-            has_focus_within(&keep),
-            "dialog should open with focus on initial target"
-        );
+        assert!(has_focus_within(&keep));
         dialog.force_close();
         pump_events();
-        assert!(
-            has_focus_within(&btn_a),
-            "closing dialog should restore focus to the trigger control"
-        );
+        assert!(has_focus_within(&btn_a));
 
         // 10. AsyncFocusGuard::restore_or_fallback falls back when target stays disabled or hidden.
         fb_list.set_visible(true);
@@ -189,10 +183,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
             fb_btn.upcast_ref()
         ]));
         pump_events();
-        assert!(
-            has_focus_within(&fb_row),
-            "restore_or_fallback should focus first focusable fallback when target stays disabled"
-        );
+        assert!(has_focus_within(&fb_row));
 
         // 11. AsyncFocusGuard::restore_or_fallback restores target if re-enabled and visible.
         btn_a.set_sensitive(true);
@@ -261,10 +252,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
             &[btn_b.upcast_ref()]
         ));
         pump_events();
-        assert!(
-            has_focus_within(&fb_btn),
-            "disabling an unfocused widget must not steal focus"
-        );
+        assert!(has_focus_within(&fb_btn));
         btn_a.set_sensitive(true);
 
         // 15. set_banner_revealed_with_fallback moves focus when dismissing a focused banner.
@@ -302,10 +290,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
             &[fb_btn.upcast_ref()]
         ));
         pump_events();
-        assert!(
-            has_focus_within(&btn_b),
-            "dismissing an unfocused banner must not steal focus"
-        );
+        assert!(has_focus_within(&btn_b));
 
         // 16. present_alert_dialog_with_focus restores trigger on cancel after modal teardown.
         assert!(btn_a.grab_focus());
@@ -324,10 +309,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         alert.close();
         pump_events();
         assert_eq!(got_resp.borrow().as_str(), "cancel");
-        assert!(
-            has_focus_within(&btn_a),
-            "canceling AlertDialog should restore focus to trigger on idle"
-        );
+        assert!(has_focus_within(&btn_a));
 
         // 17. present_alert_dialog_with_focus falls back when response hides trigger.
         let alert2 = adw::AlertDialog::new(Some("Remove all?"), Some("Body"));
@@ -345,10 +327,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         alert2.close();
         pump_events();
         assert!(!btn_a.is_visible());
-        assert!(
-            has_focus_within(&fb_btn),
-            "AlertDialog response hiding trigger should move focus to fallback on idle"
-        );
+        assert!(has_focus_within(&fb_btn));
         btn_a.set_visible(true);
 
         // 18. present_alert_dialog_with_focus defers AsyncFocusGuard cancel restore past teardown.
@@ -373,10 +352,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         alert3.close();
         pump_events();
         assert!(btn_a.is_sensitive());
-        assert!(
-            has_focus_within(&btn_a),
-            "deferred AsyncFocusGuard::restore on AlertDialog cancel should restore trigger"
-        );
+        assert!(has_focus_within(&btn_a));
 
         // 18b. Choosing a response reports that one, not the close response.
         // (Without animations the dialog is closed before `response`.)

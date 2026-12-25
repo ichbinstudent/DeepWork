@@ -339,7 +339,7 @@ fn classify_recorder_key_handles_navigation_modifiers_escape_and_combos() {
     }
 
     // Valid modifier + key combination returns Apply with the parsed hotkey.
-    let expected = parse_accelerator("<Control><Alt>d").expect("valid accelerator");
+    let expected = parse_accelerator("<Control><Alt>d").unwrap();
     assert_eq!(
         classify_recorder_key(
             gdk::Key::d,

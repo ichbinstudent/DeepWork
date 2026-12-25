@@ -34,10 +34,7 @@ fn filter_lists_are_enforced() {
 #[test]
 fn network_settings() {
     let (mut d, id) = daemon(make!(BlockConfig, ..sites(), lock: LockKind::Strict));
-    assert!(
-        d.p.settings.block_doh,
-        "encrypted DNS blocking is on by default"
-    );
+    assert!(d.p.settings.block_doh);
     // nothing running: no network measures
     let plan = d.step(T);
     assert!(!plan.block_doh && !plan.https_filter);
@@ -129,10 +126,7 @@ fn lock_order_tracks_dirty_dedup_and_resets_across_updates_and_ticks() {
     d.config_dirty = false;
     let plan = d.step(T);
     assert!(plan.domains.is_empty());
-    assert!(
-        d.config_dirty,
-        "recording new locked sites marks config dirty"
-    );
+    assert!(d.config_dirty);
     assert_eq!(d.p.lock_order.len(), 2);
     assert_eq!(d.p.lock_order.get("news.ycombinator.com"), Some(&0));
     assert_eq!(d.p.lock_order.get("reddit.com"), Some(&1));
@@ -151,10 +145,7 @@ fn lock_order_tracks_dirty_dedup_and_resets_across_updates_and_ticks() {
     d.ok(Request::update(id, cfg), T + 2.0);
     d.config_dirty = false;
     d.step(T + 3.0);
-    assert!(
-        d.config_dirty,
-        "recording newly added locked site marks config dirty"
-    );
+    assert!(d.config_dirty);
     assert_eq!(d.p.lock_order.get("alpha.example"), Some(&2));
     assert_eq!(d.p.next_lock_order, 3);
 
@@ -184,10 +175,7 @@ fn steady_state_tick_reuses_cached_plan() {
 
     for step in 1..=5 {
         let next = d.step(T + step as f64);
-        assert!(
-            Arc::ptr_eq(&first, &next),
-            "unchanged tick {step} should reuse cached Arc<Plan>"
-        );
+        assert!(Arc::ptr_eq(&first, &next), "{step}");
         assert_eq!(d.plan_generation, gen_after_first);
     }
 }
@@ -512,9 +500,7 @@ fn max_blocks_tick_and_status_wire_do_not_recompile_schedules() {
 
     let c1 = schedule_compile_count();
     let m1 = minute_of_week_call_count();
-    let wire = d
-        .handle_read_to_wire(&req, mon_1000)
-        .expect("status handled under read lock");
+    let wire = d.handle_read_to_wire(&req, mon_1000).unwrap();
     assert!(!wire.is_empty());
     assert_eq!(schedule_compile_count(), c1);
     assert_eq!(minute_of_week_call_count(), m1 + 1);
@@ -569,8 +555,7 @@ fn compiled_schedule_lifecycle_and_break_resume_warnings() {
     assert!(
         d.events
             .iter()
-            .any(|e| e.kind == "block_warning" && e.title == "Deep resumes soon"),
-        "expected break-end warning at 09:25 for 09:30 resume"
+            .any(|e| e.kind == "block_warning" && e.title == "Deep resumes soon")
     );
 
     // Update schedule to 13:00-14:00: weakening an active unlocked block requires
@@ -694,11 +679,7 @@ fn visit_effective_websites_matches_effective_websites_across_modes_and_exceptio
         visit_effective_websites(cfg, |site| {
             visited.insert(site.to_string());
         });
-        assert_eq!(
-            visited,
-            cfg.effective_websites(),
-            "case {idx}: visit_effective_websites diverged from BlockConfig::effective_websites"
-        );
+        assert_eq!(visited, cfg.effective_websites(), "{idx}");
     }
 }
 
@@ -1083,7 +1064,7 @@ fn steady_state_tick_stays_fast_with_large_website_lists() {
     let elapsed = started.elapsed();
     assert!(
         elapsed < std::time::Duration::from_millis(250),
-        "50 steady-state ticks with 12k domains took {elapsed:?}, expected < 250ms"
+        "{elapsed:?}"
     );
 }
 
@@ -1206,11 +1187,8 @@ fn hardcore_list_is_immune_to_path_exceptions_and_user_paths_stay_in_browser_bud
         .browser_priority
         .iter()
         .position(|r| r == "zzz-youtube.com/shorts")
-        .expect("path rule must be present in browser_priority");
-    assert!(
-        pos < crate::browser::CHROMIUM_MAX_ENTRIES,
-        "user path rule at index {pos} should be well within CHROMIUM_MAX_ENTRIES"
-    );
+        .unwrap();
+    assert!(pos < crate::browser::CHROMIUM_MAX_ENTRIES, "{pos}");
     assert_eq!(pos, 0, "user-defined path rule should be prioritized first");
 }
 
@@ -1569,7 +1547,7 @@ fn indexed_path_exception_multi_block_unconditional_denial_and_custom_lists() {
 
 #[test]
 fn indexed_path_exception_preserves_hardcore_list_immunity() {
-    let hc = deepwork_core::lists::get(HARDCORE_LIST).expect("hardcore list exists");
+    let hc = deepwork_core::lists::get(HARDCORE_LIST).unwrap();
     let hc_domain = hc.websites[0];
     let exact_ex = format!("{hc_domain}/allowed");
     let sub_ex = format!("sub.{hc_domain}/allowed");
@@ -1625,18 +1603,9 @@ fn demote_excepted_domains_strips_host_and_parent_domains_only() {
 
     // Child subdomains, sibling subdomains, and unrelated domains remain untouched.
     for kept in ["sub.docs.example.com", "other.example.com", "unrelated.org"] {
-        assert!(
-            plan.domains.contains(kept),
-            "{kept} should remain in plan.domains"
-        );
-        assert!(
-            plan.domain_meta.contains_key(kept),
-            "{kept} should remain in plan.domain_meta"
-        );
-        assert!(
-            !user_defined_rules.contains(kept),
-            "{kept} should not be promoted to user_defined_rules"
-        );
+        assert!(plan.domains.contains(kept), "{kept}");
+        assert!(plan.domain_meta.contains_key(kept), "{kept}");
+        assert!(!user_defined_rules.contains(kept), "{kept}");
     }
 }
 

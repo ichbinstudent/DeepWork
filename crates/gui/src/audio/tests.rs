@@ -60,10 +60,7 @@ fn synthesized_chimes_are_non_silent_bounded_and_distinct_for_work_and_break() {
                     .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
             );
             let peak = buf.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
-            assert!(
-                peak > 0.05,
-                "expected audible peak for {tone:?}, got {peak}"
-            );
+            assert!(peak > 0.05, "{tone:?} {peak}");
         }
         assert_ne!(block_start, break_start);
         assert_ne!(block_start, block_end);
@@ -110,14 +107,8 @@ fn mixer_overlays_chime_and_ambient_without_cutting_each_other_off() {
         mixed_peak = mixed_peak.max(s.abs());
     }
     assert!(mixed_peak > 0.1);
-    assert!(
-        mixer.chimes.is_empty(),
-        "chime should finish within 1 second"
-    );
-    assert!(
-        !mixer.is_idle(),
-        "ambient soundscape must continue playing after chime ends"
-    );
+    assert!(mixer.chimes.is_empty());
+    assert!(!mixer.is_idle());
 
     // Turning ambient off smoothly ramps to silence and marks mixer idle.
     mixer.set_ambient(AmbientSound::BrownNoise, 0.0);

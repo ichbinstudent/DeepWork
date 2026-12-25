@@ -23,7 +23,7 @@ fn bridge_corridor_spans_gap_above_and_below_trigger() {
     // Callout 6px above trigger cell
     let trigger = CalloutRect::new(100.0, 60.0, 12.0, 26.0);
     let callout_above = CalloutRect::new(50.0, 30.0, 112.0, 24.0);
-    let bridge = bridge_corridor(trigger, callout_above).expect("bridge above");
+    let bridge = bridge_corridor(trigger, callout_above).unwrap();
     assert_eq!(bridge.y, 54.0);
     assert_eq!(bridge.h, 6.0);
     // Corridor is narrow around the trigger and clamped within the callout bounds
@@ -34,7 +34,7 @@ fn bridge_corridor_spans_gap_above_and_below_trigger() {
 
     // Callout 6px below trigger cell
     let callout_below = CalloutRect::new(50.0, 92.0, 112.0, 24.0);
-    let bridge_below = bridge_corridor(trigger, callout_below).expect("bridge below");
+    let bridge_below = bridge_corridor(trigger, callout_below).unwrap();
     assert_eq!(bridge_below.y, 86.0);
     assert_eq!(bridge_below.h, 6.0);
     assert!(bridge_below.contains(106.0, 89.0));

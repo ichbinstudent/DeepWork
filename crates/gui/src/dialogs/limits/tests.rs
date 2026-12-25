@@ -7,23 +7,13 @@ use crate::util::tests::{assert_accessible_label, pump_events, run_on_gtk_thread
 fn blocking_limits_scroller_is_focusable_labeled_and_rows_stay_static() {
     run_on_gtk_thread(|| {
         let (_dialog, scroller) = build_blocking_limits_dialog();
-        assert!(
-            scroller.is_focusable(),
-            "Blocking limits scroller must be keyboard-focusable"
-        );
+        assert!(scroller.is_focusable());
         assert_accessible_label(&scroller, "Blocking limits");
 
         let rows = scroller.all::<adw::ActionRow>();
-        assert!(
-            !rows.is_empty(),
-            "Blocking limits dialog should contain OS limitation rows"
-        );
+        assert!(!rows.is_empty());
         for row in rows {
-            assert!(
-                !row.is_activatable(),
-                "static limit row {:?} must not be activatable",
-                row.title()
-            );
+            assert!(!row.is_activatable(), "{:?}", row.title());
         }
     });
 }
@@ -50,17 +40,11 @@ fn blocking_limits_sets_initial_focus_on_scroller_and_restores_trigger_focus() {
         present_dialog_with_focus(&dialog, &win, Some(&scroller));
         pump_events();
 
-        assert!(
-            has_focus_within(&scroller),
-            "opening Blocking limits should place initial focus on the scroller"
-        );
+        assert!(has_focus_within(&scroller));
 
         dialog.force_close();
         pump_events();
-        assert!(
-            has_focus_within(&trigger),
-            "closing Blocking limits should restore focus to the trigger button"
-        );
+        assert!(has_focus_within(&trigger));
 
         win.close();
     });

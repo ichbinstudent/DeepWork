@@ -824,7 +824,7 @@ fn assert_browser_scope_parity(draft: &BlockDraft, probes: &[&str]) {
     assert_eq!(
         draft.has_browser_scoped_rules(),
         reference_has_browser_scoped_rules(&draft.config),
-        "has_browser_scoped_rules mismatch for mode={:?}, websites={:?}, exceptions={:?}",
+        "{:?} {:?} {:?}",
         draft.config.website_mode,
         draft.config.websites,
         draft.config.website_exceptions
@@ -833,14 +833,14 @@ fn assert_browser_scope_parity(draft: &BlockDraft, probes: &[&str]) {
         assert_eq!(
             draft.browser_scoped_site_reason(site),
             reference_browser_scoped_site_reason(&draft.config, site),
-            "browser_scoped_site_reason mismatch for configured site {site:?}"
+            "{site:?}"
         );
     }
     for &site in probes {
         assert_eq!(
             draft.browser_scoped_site_reason(site),
             reference_browser_scoped_site_reason(&draft.config, site),
-            "browser_scoped_site_reason mismatch for probe site {site:?}"
+            "{site:?}"
         );
     }
 }
@@ -1079,6 +1079,6 @@ fn browser_scope_queries_stay_constant_time_at_max_websites_and_exceptions() {
     assert_eq!(scoped_rows, 0);
     assert!(
         elapsed < Duration::from_millis(250),
-        "browser-scope queries took {elapsed:?} for {MAX_WEBSITES} websites and {MAX_WEBSITES} exceptions; expected O(1) lookup"
+        "{elapsed:?} {MAX_WEBSITES}"
     );
 }

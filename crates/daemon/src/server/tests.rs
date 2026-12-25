@@ -222,11 +222,7 @@ fn slim_status_omits_large_website_lists_on_the_wire() {
         Some(Caller::Admin),
         true,
     );
-    assert!(
-        slim_out.len() < 2_000,
-        "expected slim status < 2000 bytes, got {}",
-        slim_out.len()
-    );
+    assert!(slim_out.len() < 2_000, "{}", slim_out.len());
     assert!(
         !std::str::from_utf8(&slim_out)
             .unwrap()
@@ -700,8 +696,7 @@ fn concurrent_reads_stay_fast_during_password_operations() {
     //    password hashing/verification is still in flight.
     assert!(
         in_flight_cycles >= 10,
-        "expected >= 10 read cycles to complete while password ops were in flight, got {in_flight_cycles} \
-         (unlock={unlock_dur:?}, create={create_dur:?})"
+        "{in_flight_cycles} {unlock_dur:?} {create_dur:?}"
     );
 
     // 2. Non-blocking guarantee: no in-flight read may stall for a significant
@@ -711,8 +706,7 @@ fn concurrent_reads_stay_fast_during_password_operations() {
     let stall_limit = min_pw_dur / 2;
     assert!(
         worst_in_flight_read < stall_limit,
-        "in-flight read stalled for {worst_in_flight_read:?} (limit {stall_limit:?}, \
-         unlock={unlock_dur:?}, create={create_dur:?})"
+        "{worst_in_flight_read:?} {stall_limit:?} {unlock_dur:?} {create_dur:?}"
     );
 
     // 3. Steady-state speed: median Status latency stays low without being
@@ -722,8 +716,7 @@ fn concurrent_reads_stay_fast_during_password_operations() {
     let median_limit = Duration::from_millis(50).min(min_pw_dur / 10);
     assert!(
         median < median_limit,
-        "Status median latency {median:?} exceeded {median_limit:?} across {} samples \
-         (unlock={unlock_dur:?}, create={create_dur:?})",
+        "{median:?} {median_limit:?} {} {unlock_dur:?} {create_dur:?}",
         latencies.len()
     );
 }
@@ -997,17 +990,14 @@ fn ipc_dispatch_compensates_clock_jump_before_next_tick() {
         jumped_wall + 0.3,
         jumped_mono + 0.3,
     );
-    assert!(
-        !unlock_res.ok,
-        "Unlock must still enforce shifted password backoff"
-    );
+    assert!(!unlock_res.ok);
     assert!(
         unlock_res
             .error
             .as_deref()
             .unwrap_or_default()
             .contains("Too many wrong passwords"),
-        "expected backoff error, got: {:?}",
+        "{:?}",
         unlock_res.error
     );
 
@@ -1176,7 +1166,7 @@ fn ipc_reports_error_when_synchronous_save_fails() {
             .as_deref()
             .unwrap_or_default()
             .contains("Could not save state"),
-        "unexpected error: {:?}",
+        "{:?}",
         resp.error
     );
     assert!(daemon.read().unwrap().runtime_dirty);

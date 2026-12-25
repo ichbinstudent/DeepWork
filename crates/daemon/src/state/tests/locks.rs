@@ -207,8 +207,7 @@ fn guessing_passwords_gets_slow() {
     );
     assert_eq!(
         unlock(&mut d, &password, T + 4.0),
-        "Too many wrong passwords. Try again in 1 second.",
-        "not even the right one"
+        "Too many wrong passwords. Try again in 1 second."
     );
     assert_eq!(
         unlock(&mut d, &wrong, T + 5.0),
@@ -327,7 +326,7 @@ fn random_unlock_enforces_exponential_backoff() {
         assert!(!r.ok);
         assert!(
             !r.error.as_deref().unwrap_or("").contains("try again in"),
-            "unexpected early backoff: {:?}",
+            "{:?}",
             r.error
         );
         now += 0.2;
@@ -718,10 +717,7 @@ fn cooldown_claim_window_expiration_cancellation_and_clock_jump() {
     let jumped = expired + 10.0 + 3600.0;
     d.tick(jumped, 3600.0, 1.0);
     assert!(d.p.blocks[0].rt.cooldown_unlock_at > jumped);
-    assert!(
-        d.p.blocks[0].rt.cooldown_unlock_at > before_jump + 3500.0,
-        "cooldown timer should shift with wall clock jump"
-    );
+    assert!(d.p.blocks[0].rt.cooldown_unlock_at > before_jump + 3500.0);
     d.refuse(
         Request::unlock(&id, "", UnlockScope::Session),
         jumped + 1.0,
@@ -774,10 +770,7 @@ fn failed_password_guess_marks_dirty_and_survives_restart() {
         d.config_dirty = false;
         d.runtime_dirty = false;
         d.refuse(Request::unlock(&id, &wrong, UnlockScope::Session), T, ());
-        assert!(
-            d.runtime_dirty,
-            "failed guess #{i} must mark runtime state dirty"
-        );
+        assert!(d.runtime_dirty, "{i}");
         assert!(!d.config_dirty);
     }
 
@@ -1229,11 +1222,7 @@ fn check_challenge_rate_limit_enforces_interval_cap_and_window_pruning() {
     // Rapid follow-up with an active delivered challenge is rejected without recording.
     let rapid = check_challenge_rate_limit(&mut recent, true, T + 1.0)
         .expect_err("expected min-interval rate limit");
-    assert!(
-        rapid.message.contains("Please wait"),
-        "unexpected rapid error: {}",
-        rapid.message
-    );
+    assert!(rapid.message.contains("Please wait"), "{}", rapid.message);
     assert_eq!(recent.len(), 1);
 
     // Rapid follow-up without an active delivered challenge bypasses min-interval gating.
@@ -1252,7 +1241,7 @@ fn check_challenge_rate_limit_enforces_interval_cap_and_window_pruning() {
         .expect_err("expected per-window cap rate limit");
     assert!(
         capped.message.contains("Too many challenge requests"),
-        "unexpected cap error: {}",
+        "{}",
         capped.message
     );
     assert_eq!(recent.len(), MAX_CHALLENGE_REQUESTS);
@@ -1260,10 +1249,7 @@ fn check_challenge_rate_limit_enforces_interval_cap_and_window_pruning() {
     // Once the earliest timestamp falls out of CHALLENGE_RATE_WINDOW, it is pruned and a new request succeeds.
     let after_window = T + CHALLENGE_RATE_WINDOW;
     assert!(check_challenge_rate_limit(&mut recent, true, after_window).is_ok());
-    assert!(
-        recent.front().is_some_and(|&ts| ts > T),
-        "expected expired timestamps to be pruned: {recent:?}"
-    );
+    assert!(recent.front().is_some_and(|&ts| ts > T), "{recent:?}");
     assert_eq!(recent.back().copied(), Some(after_window));
 }
 

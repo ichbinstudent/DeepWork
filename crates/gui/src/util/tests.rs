@@ -126,9 +126,8 @@ pub(crate) fn run_on_gtk_thread(f: impl FnOnce() + Send + 'static) {
     });
 
     let (done_tx, done_rx) = mpsc::channel();
-    TX.send((Box::new(f), done_tx))
-        .expect("GTK test thread exited");
-    if let Err(payload) = done_rx.recv().expect("GTK test thread dropped response") {
+    TX.send((Box::new(f), done_tx)).unwrap();
+    if let Err(payload) = done_rx.recv().unwrap() {
         std::panic::resume_unwind(payload);
     }
 }
@@ -141,10 +140,10 @@ pub(crate) fn assert_checked_state(
     let accessible = widget
         .upcast_ref::<gtk::Widget>()
         .upcast_ref::<gtk::Accessible>();
-    assert!(
-        gtk::test_accessible_has_state(accessible, gtk::AccessibleState::Checked),
-        "expected AccessibleState::Checked to be set"
-    );
+    assert!(gtk::test_accessible_has_state(
+        accessible,
+        gtk::AccessibleState::Checked
+    ));
     let err: Option<gtk::glib::GString> = unsafe {
         let ptr = gtk::ffi::gtk_test_accessible_check_state(
             accessible.to_glib_none().0,
@@ -153,17 +152,13 @@ pub(crate) fn assert_checked_state(
         );
         Option::from_glib_full(ptr)
     };
-    assert!(
-        err.is_none(),
-        "unexpected Checked state: {}",
-        err.unwrap_or_default()
-    );
+    assert!(err.is_none(), "{}", err.unwrap_or_default());
 }
 
 /// What's wrong with `widget`'s `Label` property if it isn't `expected`.
 fn wrong_accessible_label(widget: &gtk::Widget, expected: &str) -> Option<gtk::glib::GString> {
     let accessible = widget.upcast_ref::<gtk::Accessible>();
-    let expected = std::ffi::CString::new(expected).expect("label without interior NUL");
+    let expected = std::ffi::CString::new(expected).unwrap();
     unsafe {
         let ptr = gtk::ffi::gtk_test_accessible_check_property(
             accessible.to_glib_none().0,
@@ -178,19 +173,15 @@ fn wrong_accessible_label(widget: &gtk::Widget, expected: &str) -> Option<gtk::g
 pub(crate) fn assert_accessible_label(widget: &impl IsA<gtk::Widget>, expected: &str) {
     let widget = widget.upcast_ref::<gtk::Widget>();
     let accessible = widget.upcast_ref::<gtk::Accessible>();
-    assert!(
-        gtk::test_accessible_has_property(accessible, gtk::AccessibleProperty::Label),
-        "expected AccessibleProperty::Label to be set"
-    );
+    assert!(gtk::test_accessible_has_property(
+        accessible,
+        gtk::AccessibleProperty::Label
+    ));
     let err = wrong_accessible_label(widget, expected);
-    assert!(
-        err.is_none(),
-        "unexpected accessible label: {}",
-        err.unwrap_or_default()
-    );
+    assert!(err.is_none(), "{}", err.unwrap_or_default());
     assert!(
         !gtk::test_accessible_has_relation(accessible, gtk::AccessibleRelation::LabelledBy),
-        "the LabelledBy relation wins over the label {expected:?}"
+        "{expected:?}"
     );
 }
 
@@ -212,7 +203,7 @@ pub(crate) fn assert_controls_exposed(root: &gtk::Widget) {
                 ));
         assert!(
             !(hidden && widget.is_focusable()),
-            "{} in {} can have the focus but is hidden from assistive technologies",
+            "{} {}",
             widget.type_(),
             widget.parent().map_or("nothing", |p| p.type_().name())
         );
@@ -229,7 +220,7 @@ pub(crate) fn assert_controls_exposed(root: &gtk::Widget) {
             let err = wrong_accessible_label(widget, text.as_deref().unwrap_or_default());
             assert!(
                 err.is_none(),
-                "the text {text:?} wins over the name of a {}: {}",
+                "{text:?} {} {}",
                 widget.type_(),
                 err.unwrap_or_default()
             );
@@ -248,10 +239,10 @@ pub(crate) fn assert_accessible_level(widget: &impl IsA<gtk::Widget>, expected: 
     let accessible = widget
         .upcast_ref::<gtk::Widget>()
         .upcast_ref::<gtk::Accessible>();
-    assert!(
-        gtk::test_accessible_has_property(accessible, gtk::AccessibleProperty::Level),
-        "expected AccessibleProperty::Level to be set"
-    );
+    assert!(gtk::test_accessible_has_property(
+        accessible,
+        gtk::AccessibleProperty::Level
+    ));
     let err: Option<gtk::glib::GString> = unsafe {
         let ptr = gtk::ffi::gtk_test_accessible_check_property(
             accessible.to_glib_none().0,
@@ -260,11 +251,7 @@ pub(crate) fn assert_accessible_level(widget: &impl IsA<gtk::Widget>, expected: 
         );
         Option::from_glib_full(ptr)
     };
-    assert!(
-        err.is_none(),
-        "unexpected accessible level: {}",
-        err.unwrap_or_default()
-    );
+    assert!(err.is_none(), "{}", err.unwrap_or_default());
 }
 
 /// Assert that `widget`'s `ValueText` property equals `expected`.
@@ -272,11 +259,11 @@ pub(crate) fn assert_accessible_value_text(widget: &impl IsA<gtk::Widget>, expec
     let accessible = widget
         .upcast_ref::<gtk::Widget>()
         .upcast_ref::<gtk::Accessible>();
-    assert!(
-        gtk::test_accessible_has_property(accessible, gtk::AccessibleProperty::ValueText),
-        "expected AccessibleProperty::ValueText to be set"
-    );
-    let expected_c = std::ffi::CString::new(expected).expect("value text without interior NUL");
+    assert!(gtk::test_accessible_has_property(
+        accessible,
+        gtk::AccessibleProperty::ValueText
+    ));
+    let expected_c = std::ffi::CString::new(expected).unwrap();
     let err: Option<gtk::glib::GString> = unsafe {
         let ptr = gtk::ffi::gtk_test_accessible_check_property(
             accessible.to_glib_none().0,
@@ -285,11 +272,7 @@ pub(crate) fn assert_accessible_value_text(widget: &impl IsA<gtk::Widget>, expec
         );
         Option::from_glib_full(ptr)
     };
-    assert!(
-        err.is_none(),
-        "unexpected accessible value text: {}",
-        err.unwrap_or_default()
-    );
+    assert!(err.is_none(), "{}", err.unwrap_or_default());
 }
 
 pub(crate) fn pump_events() {
