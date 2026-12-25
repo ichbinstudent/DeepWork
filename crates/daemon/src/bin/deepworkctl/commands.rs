@@ -1,974 +1,835 @@
-//! CLI subcommand handlers and cooldown/unlock helpers.
+//! What the commands do.
 
-use std::io::{self, IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::fmt::Display;
+use std::io::{BufRead, ErrorKind, Write};
 use std::time::Duration;
 
-use deepwork_core::client::{Client, ClientError};
+use deepwork_core::client::{self, Client, ClientError};
 use deepwork_core::diagnostics::{collect_recent_logs, format_diagnostic_report};
-use deepwork_core::import::read_bounded_import;
-#[cfg(target_os = "linux")]
-use deepwork_core::model::AppMode;
-use deepwork_core::model::{
-    CompiledSchedule, LockKind, Settings, current_zone, freeze_restore_window_at,
-    freeze_schedule_weakening, least_used_color,
+use deepwork_core::import::{
+    competitor_summary_clauses, import_report_clauses, read_bounded_import,
 };
-use deepwork_core::protocol::{BlockStatus, Capabilities, ErrorCode, UnlockScope};
+#[cfg(target_os = "linux")]
+use deepwork_core::model::{AppMode, verify_linux_allow_rule};
+use deepwork_core::model::{
+    CompiledSchedule, LockKind, MAX_FREEZE_MINUTES, MAX_SESSION_MINUTES, Settings, current_zone,
+    freeze_restore_window_at, freeze_schedule_weakening, least_used_color,
+    parse_schedule_pause_until, validate_freeze_schedule,
+};
+use deepwork_core::protocol::{
+    BlockStatus, Capabilities, CooldownPhase, ErrorCode, ImportMode, Status, UnlockScope,
+};
 use deepwork_core::until::parse_until_spec_in;
 use deepwork_core::{describe_schedule, format_duration, format_time, now};
 
+use crate::CliExit;
+use crate::args::{
+    AT, Args, UNTIL, YES, is_help_flag, new_block, schedule, usage_for, wrong_arguments,
+};
 use crate::format::{
-    UnlockPrompt, format_break_message, format_competitor_import_note, format_cooldown_pending,
-    format_cooldown_requested, format_end_break_message, format_filter_lists,
-    format_import_summary, format_runtime_warnings, format_schedule_message, format_start_message,
-    format_unlock_success, shell_quote, unlock_prompt, write_event, write_status,
-    write_status_json,
+    event_text, exit_ready, filter_lists_text, find, runtime_warnings, shell_quote, started_text,
+    status_text,
 };
-use crate::parse::{
-    DurationArg, EventsArgs, FreezeCmd, build_clone_config, confirm_cancel_scheduled,
-    confirm_freeze, confirm_freeze_schedule_action, confirm_strict_schedule, confirm_strict_start,
-    find, format_cancel_scheduled_retry_args, parse_add, parse_break, parse_cancel_scheduled,
-    parse_clone, parse_events_args, parse_export_args, parse_freeze_cmd, parse_import_args,
-    parse_pause_schedule, parse_start, parse_status_args, resolve_freeze_minutes,
-    resolve_scheduled_window, resolve_start_minutes, usage_for,
-};
-use crate::tty::{read_password_tty, read_random_tty};
-use crate::{CliExit, locked_exit_code};
+use crate::tty::{read_password, read_random_text};
 
-pub(crate) fn cmd_status(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
-    let args = parse_status_args(rest).map_err(CliExit::fail)?;
-    if args.dismiss_recovery {
-        client.dismiss_state_recovery().map_err(CliExit::fail)?;
-        if !args.json {
-            println!("Dismissed state recovery warning.");
-        }
-    }
-    let s = client.status().map_err(CliExit::fail)?;
-    let t = now();
-    let mut stdout = io::stdout().lock();
-    if args.json {
-        write_status_json(&s, &mut stdout).map_err(CliExit::fail)
-    } else {
-        write_status(&s, t, &mut stdout).map_err(CliExit::fail)
-    }
+pub(crate) type Done = Result<(), CliExit>;
+
+/// How often the service is asked for new events.
+const POLL: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 500 });
+
+/// Runs commands with this service, input and output.
+pub(crate) struct Cli<'a> {
+    pub(crate) client: Client,
+    /// Whether a person types `input`.
+    pub(crate) interactive: bool,
+    pub(crate) input: &'a mut dyn BufRead,
+    pub(crate) out: &'a mut dyn Write,
+    pub(crate) err: &'a mut dyn Write,
 }
 
-pub(crate) fn cmd_diagnostics(client: &Client) -> Result<(), CliExit> {
-    let mut stdout = io::stdout().lock();
-    write_diagnostics(client, collect_recent_logs, &mut stdout)
+/// Prints a line.
+macro_rules! say {
+    ($cli:expr, $($text:tt)+) => { $cli.say(format_args!($($text)+)) };
+}
+pub(crate) use say;
+
+/// The time of the service.
+fn time(status: &Status) -> f64 {
+    if status.now > 0.0 { status.now } else { now() }
 }
 
-pub(crate) fn write_diagnostics(
-    client: &Client,
-    collect_logs: impl FnOnce() -> String,
-    out: &mut impl Write,
-) -> Result<(), CliExit> {
-    let (status, caps, err) = match client.status() {
-        Ok(s) => {
-            let caps = s.capabilities.clone();
-            (Some(s), caps, None)
-        }
-        Err(e) => (None, Capabilities::default(), Some(e)),
-    };
-    let logs = collect_logs();
-    let report = format_diagnostic_report(
-        status.as_ref(),
-        &caps,
-        err.as_ref(),
-        deepwork_core::VERSION,
-        Some(&logs),
-    );
-    if let Err(e) = writeln!(out, "{report}") {
-        if e.kind() == io::ErrorKind::BrokenPipe {
-            return Ok(());
-        }
-        return Err(CliExit::fail(e));
-    }
-    Ok(())
-}
-
-pub(crate) fn cmd_events(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
-    let args = parse_events_args(rest).map_err(CliExit::fail)?;
-    let mut stdout = io::stdout().lock();
-    run_events(client, args, &mut stdout, Duration::from_millis(500), None)
-}
-
-pub(crate) fn run_events(
-    client: &Client,
-    args: EventsArgs,
-    out: &mut impl Write,
-    poll_interval: Duration,
-    stop: Option<&AtomicBool>,
-) -> Result<(), CliExit> {
-    if !args.follow {
-        let events = client
-            .events(args.since.unwrap_or(0))
-            .map_err(CliExit::fail)?;
-        for ev in &events {
-            if let Err(e) = write_event(ev, args.json, out) {
-                if e.kind() == io::ErrorKind::BrokenPipe {
-                    return Ok(());
-                }
-                return Err(CliExit::fail(e));
-            }
-        }
-        return Ok(());
-    }
-
-    let mut cursor: Option<u64> = args.since;
-
-    loop {
-        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-            return Ok(());
-        }
-
-        match client.events(0) {
-            Ok(events) => {
-                let latest_seq = events.last().map(|e| e.seq).unwrap_or(0);
-                match cursor {
-                    None => {
-                        // Without --since, skip pre-existing events and start streaming from the tail.
-                        cursor = Some(latest_seq);
-                    }
-                    Some(prev_cursor) => {
-                        // `next_seq` is strictly monotonic within a daemon process, so a lower
-                        // tail sequence means the daemon restarted.
-                        let effective_since = if latest_seq < prev_cursor {
-                            0
-                        } else {
-                            prev_cursor
-                        };
-                        let mut next_cursor = effective_since;
-                        for ev in &events {
-                            if ev.seq <= effective_since {
-                                continue;
-                            }
-                            if let Err(e) = write_event(ev, args.json, out) {
-                                if e.kind() == io::ErrorKind::BrokenPipe {
-                                    return Ok(());
-                                }
-                                return Err(CliExit::fail(e));
-                            }
-                            next_cursor = ev.seq;
-                        }
-                        cursor = Some(next_cursor);
-                    }
-                }
-            }
-            Err(e) if e.is_connection_error() => {}
-            Err(e) => return Err(CliExit::fail(e)),
-        }
-
-        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-            return Ok(());
-        }
-        std::thread::sleep(poll_interval);
-    }
-}
-
-pub(crate) fn cmd_dismiss_recovery(client: &Client) -> Result<(), CliExit> {
-    client.dismiss_state_recovery().map_err(CliExit::fail)?;
-    println!("Dismissed state recovery warning.");
-    Ok(())
-}
-
-fn require_strict_confirmation(
-    block: &BlockStatus,
-    yes: bool,
-    prompt: impl FnOnce(&mut io::StdinLock<'_>, &mut io::Stdout) -> io::Result<bool>,
-) -> Result<(), CliExit> {
-    if !block.config.lock.is_strict() || yes {
-        return Ok(());
-    }
-    let stdin = io::stdin();
-    let mut reader = stdin.lock();
-    let mut stdout = io::stdout();
-    let confirmed = prompt(&mut reader, &mut stdout).map_err(CliExit::fail)?;
-    if !confirmed {
-        return Err(CliExit::raw(1, "Cancelled."));
-    }
-    Ok(())
-}
-
-pub(crate) fn cmd_start(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
-    let mut stdout = io::stdout().lock();
-    cmd_start_to(client, rest, &mut stdout)
-}
-
-pub(crate) fn cmd_start_to(
-    client: &Client,
-    rest: &[&str],
-    out: &mut impl Write,
-) -> Result<(), CliExit> {
-    let args = parse_start(rest).map_err(CliExit::fail)?;
-    let s = client.status().map_err(CliExit::fail)?;
-    let b = find(&s.blocks, args.key).map_err(CliExit::fail)?;
-    let now_ts = now();
-    let zone = current_zone();
-    if let Some(at_spec) = args.at {
-        let (start_ts, end_ts) = resolve_scheduled_window(&at_spec, &args.target, now_ts, &zone)
-            .map_err(CliExit::fail)?;
-        require_strict_confirmation(b, args.yes, |reader, stdout| {
-            confirm_strict_schedule(b, start_ts, end_ts, reader, stdout)
-        })?;
-        client
-            .schedule_session(&b.id, start_ts, end_ts)
-            .map_err(CliExit::fail)?;
-        writeln!(out, "{}", format_schedule_message(b, start_ts, end_ts)).map_err(CliExit::fail)?;
-        return Ok(());
-    }
-    let m = resolve_start_minutes(&args.target, b, now_ts, &zone).map_err(CliExit::fail)?;
-    require_strict_confirmation(b, args.yes, |reader, stdout| {
-        confirm_strict_start(b, m, now_ts, reader, stdout)
-    })?;
-    client.start_block(&b.id, m, None).map_err(CliExit::fail)?;
-    let after_status = client.status().map_err(CliExit::fail)?;
-    let after = after_status.blocks.iter().find(|x| x.id == b.id);
-    let t = if after_status.now > 0.0 {
-        after_status.now
-    } else {
-        now()
-    };
-    writeln!(out, "{}", format_start_message(b, after, m, t)).map_err(CliExit::fail)?;
-    for warning in format_runtime_warnings(&after_status) {
-        writeln!(out, "{warning}").map_err(CliExit::fail)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn cmd_cancel_scheduled(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
-    let args = parse_cancel_scheduled(rest).map_err(CliExit::fail)?;
-    let s = client.status().map_err(CliExit::fail)?;
-    let b = find(&s.blocks, args.key).map_err(CliExit::fail)?;
-    let now_ts = if s.now > 0.0 { s.now } else { now() };
-    let start_ts = match args.at.as_deref() {
-        Some(spec) => parse_until_spec_in(spec, now_ts, &current_zone())
-            .map(|(_, ts)| ts)
-            .map_err(CliExit::fail)?,
-        None => b
-            .upcoming_sessions
-            .first()
-            .map(|pair| pair[0])
-            .ok_or_else(|| {
-                CliExit::fail(format!(
-                    "“{}” has no upcoming scheduled sessions",
-                    b.config.name
-                ))
-            })?,
-    };
-    if !confirm_freeze_prompt(|is_tty, reader, stderr| {
-        confirm_cancel_scheduled(&b.config.name, start_ts, args.yes, is_tty, reader, stderr)
-    })? {
-        return Ok(());
-    }
-    match client.cancel_scheduled_session(&b.id, start_ts) {
-        Ok(()) => {}
-        Err(ClientError::Refused {
-            code: Some(ErrorCode::Cooldown),
-            message,
-        }) => {
-            let retry_args =
-                format_cancel_scheduled_retry_args(args.key, args.at.as_deref(), args.yes);
-            report_cooldown(client, &b.id, &retry_args, "cancel-scheduled", &message);
-            return Err(CliExit::silent(1));
-        }
-        Err(e) => return Err(CliExit::fail(e)),
-    }
-    println!(
-        "Cancelled scheduled session for “{}” at {}",
-        b.config.name,
-        format_time(start_ts)
-    );
-    Ok(())
-}
-
-pub(crate) fn cmd_stop(client: &Client, key: &str) -> Result<(), CliExit> {
-    let s = client.status().map_err(CliExit::fail)?;
-    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
-    if !b.active {
-        println!("“{}” isn't on", b.config.name);
-        return Ok(());
-    }
-    run_cooldown_action(client, key, "stop", "Stopped", |id| client.stop_block(id))
-}
-
-pub(crate) fn cmd_break(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
-    let (key, m) = parse_break(rest).map_err(CliExit::fail)?;
-    let s = client.status().map_err(CliExit::fail)?;
-    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
-    match client.take_break(&b.id, m) {
-        Ok(()) => {}
-        Err(ClientError::Refused {
-            code: Some(ErrorCode::Cooldown),
-            message,
-        }) => {
-            let args = format!("{} {m}", shell_quote(key));
-            report_cooldown(client, &b.id, &args, "break", &message);
-            return Err(CliExit::silent(1));
-        }
-        Err(e) => return Err(CliExit::fail(e)),
-    }
-    let after_status = client.status().map_err(CliExit::fail)?;
-    let after = after_status.blocks.iter().find(|x| x.id == b.id);
-    let t = if after_status.now > 0.0 {
-        after_status.now
-    } else {
-        now()
-    };
-    println!("{}", format_break_message(b, after, m, t));
-    Ok(())
-}
-
-pub(crate) fn cmd_end_break(client: &Client, key: &str) -> Result<(), CliExit> {
-    let s = client.status().map_err(CliExit::fail)?;
-    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
-    if !b.paused {
-        let msg = if b.on_break {
-            format!(
-                "“{}” is on a pomodoro break, not a manual break",
-                b.config.name
-            )
-        } else {
-            format!("“{}” is not on a manual break", b.config.name)
-        };
-        return Err(CliExit::fail(msg));
-    }
-    client.end_break(&b.id).map_err(CliExit::fail)?;
-    let after_status = client.status().map_err(CliExit::fail)?;
-    let after = after_status.blocks.iter().find(|x| x.id == b.id);
-    println!("{}", format_end_break_message(b, after));
-    Ok(())
-}
-
-pub(crate) fn cmd_pause_schedule(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
-    let t = now();
-    let (key, until, spec) = parse_pause_schedule(rest, t).map_err(CliExit::fail)?;
-    let s = client.status().map_err(CliExit::fail)?;
-    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
-    match client.pause_schedule(&b.id, until) {
-        Ok(()) => {}
-        Err(ClientError::Refused {
-            code: Some(ErrorCode::Cooldown),
-            message,
-        }) => {
-            report_cooldown(
-                client,
-                &b.id,
-                &format!("{} {spec}", shell_quote(key)),
-                "pause-schedule",
-                &message,
-            );
-            return Err(CliExit::silent(1));
-        }
-        Err(ClientError::Refused {
-            code: Some(ErrorCode::Locked),
-            message,
-        }) => {
-            report_schedule_locked(b, key, &message);
-            return Err(CliExit::silent(1));
-        }
-        Err(e) => return Err(CliExit::fail(e)),
-    }
-    println!(
-        "Paused schedule for “{}” until {}",
-        b.config.name,
-        format_time(until)
-    );
-    Ok(())
-}
-
-pub(crate) fn cmd_skip_next(client: &Client, key: &str) -> Result<(), CliExit> {
-    let s = client.status().map_err(CliExit::fail)?;
-    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
-    match client.skip_next_schedule(&b.id) {
-        Ok(()) => {}
-        Err(ClientError::Refused {
-            code: Some(ErrorCode::Cooldown),
-            message,
-        }) => {
-            report_cooldown(client, &b.id, &shell_quote(key), "skip-next", &message);
-            return Err(CliExit::silent(1));
-        }
-        Err(ClientError::Refused {
-            code: Some(ErrorCode::Locked),
-            message,
-        }) => {
-            report_schedule_locked(b, key, &message);
-            return Err(CliExit::silent(1));
-        }
-        Err(e) => return Err(CliExit::fail(e)),
-    }
-    let after_status = client.status().map_err(CliExit::fail)?;
-    let after = after_status.blocks.iter().find(|x| x.id == b.id);
-    let t = if after_status.now > 0.0 {
-        after_status.now
-    } else {
-        now()
-    };
-    if let Some(a) = after
-        && a.schedule_paused_until > t
-    {
-        if let Some(next) = a.next_weekly_start {
-            println!(
-                "Skipped next scheduled window for “{}” (paused until {}, next at {})",
-                b.config.name,
-                format_time(a.schedule_paused_until),
-                format_time(next)
-            );
-        } else {
-            println!(
-                "Skipped next scheduled window for “{}” (paused until {})",
-                b.config.name,
-                format_time(a.schedule_paused_until)
-            );
-        }
-    } else {
-        println!("Skipped next scheduled window for “{}”", b.config.name);
-    }
-    Ok(())
-}
-
-pub(crate) fn cmd_resume_schedule(client: &Client, key: &str) -> Result<(), CliExit> {
-    let s = client.status().map_err(CliExit::fail)?;
-    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
-    client.resume_schedule(&b.id).map_err(CliExit::fail)?;
-    println!("Resumed schedule for “{}”", b.config.name);
-    Ok(())
-}
-
-pub(crate) fn cmd_unlock(client: &Client, key: &str, scope: UnlockScope) -> Result<(), CliExit> {
-    if !io::stdin().is_terminal() {
-        return Err(CliExit::fail(
-            "unlock requires an interactive terminal on stdin",
-        ));
-    }
-    let s = client.status().map_err(CliExit::fail)?;
-    let t = now();
-    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
-    if b.config.lock == LockKind::Cooldown {
-        unlock_cooldown(client, b, key, scope, t)
-    } else {
-        unlock_with_challenge(client, b, scope)
-    }
-}
-
-fn unlock_cooldown(
-    client: &Client,
-    b: &BlockStatus,
-    key: &str,
-    scope: UnlockScope,
-    t: f64,
-) -> Result<(), CliExit> {
-    match b.cooldown_phase(t) {
-        deepwork_core::protocol::CooldownPhase::Claimable { .. } => {
-            client.unlock(&b.id, "", scope).map_err(CliExit::fail)?;
-            println!("{}", format_unlock_success(&b.config.name, scope));
-        }
-        deepwork_core::protocol::CooldownPhase::Pending { .. } => {
-            println!("{}", format_cooldown_pending(b, key, scope, t));
-        }
-        deepwork_core::protocol::CooldownPhase::Idle => {
-            let unlock_at = client
-                .request_cooldown_unlock(&b.id)
-                .map_err(CliExit::fail)?;
-            println!("{}", format_cooldown_requested(b, key, scope, unlock_at));
-        }
-    }
-    Ok(())
-}
-
-fn unlock_with_challenge(
-    client: &Client,
-    b: &BlockStatus,
-    scope: UnlockScope,
-) -> Result<(), CliExit> {
-    let text = client
-        .unlock_challenge(&b.id, scope)
-        .map_err(CliExit::fail)?;
-    let answer = match unlock_prompt(b, scope, &text) {
-        UnlockPrompt::Masked(prompt) => {
-            eprint!("{prompt}");
-            let _ = io::stderr().flush();
-            read_password_tty().map_err(CliExit::fail)?
-        }
-        UnlockPrompt::Visible(prompt) => {
-            println!("{prompt}");
-            print!("> ");
-            let _ = io::stdout().flush();
-            read_random_tty().map_err(CliExit::fail)?
-        }
-    };
-    client
-        .unlock(&b.id, answer.trim_end_matches(['\r', '\n']), scope)
-        .map_err(CliExit::fail)?;
-    println!("{}", format_unlock_success(&b.config.name, scope));
-    Ok(())
-}
-
-pub(crate) fn cmd_cancel_unlock(client: &Client, key: &str) -> Result<(), CliExit> {
-    let s = client.status().map_err(CliExit::fail)?;
-    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
-    client
-        .cancel_cooldown_unlock(&b.id)
-        .map_err(CliExit::fail)?;
-    println!("Cancelled pending cooldown unlock for “{}”", b.config.name);
-    Ok(())
-}
-
-pub(crate) fn cmd_lists(client: &Client) -> Result<(), CliExit> {
-    // The built-in lists are known even while the service isn't running.
-    let custom = client.status().map(|s| s.custom_lists).unwrap_or_default();
-    for line in format_filter_lists(&custom) {
-        println!("{line}");
-    }
-    Ok(())
-}
-
-pub(crate) fn cmd_add(client: &Client, name: &str, rest: &[&str]) -> Result<(), CliExit> {
-    let mut cfg = parse_add(name, rest).map_err(CliExit::fail)?;
-    #[cfg(target_os = "linux")]
-    if cfg.app_mode == AppMode::Allow {
-        for app in &cfg.apps {
-            if let Err(e) = deepwork_core::model::verify_linux_allow_rule(app) {
-                return Err(CliExit::fail(format!("only:{app}: {e}")));
-            }
-        }
-    }
-    let before = client.status().map_err(CliExit::fail)?;
-    cfg.color = least_used_color(before.blocks.iter().map(|b| b.config.color.as_str())).into();
-    let id = client.create_block(cfg, None).map_err(CliExit::fail)?;
-    let after = client.status().map_err(CliExit::fail)?;
-    let key = block_key(&after.blocks, name, &id);
-    println!("Created “{name}” [{id}]. Start it with: deepworkctl start {key} <minutes>");
-    Ok(())
+fn block(status: &Status, key: &str) -> Result<BlockStatus, String> {
+    let found = find(&status.blocks, "block", key, key, |b| {
+        (&b.id, &b.config.name)
+    });
+    found.cloned()
 }
 
 /// How to name a block in a command: by its name if no other block has it.
-pub(crate) fn block_key(blocks: &[BlockStatus], name: &str, id: &str) -> String {
-    let same = blocks
-        .iter()
-        .filter(|b| b.config.name.eq_ignore_ascii_case(name))
-        .count();
-    shell_quote(if same == 1 { name } else { id })
+fn block_key(blocks: &[BlockStatus], name: &str, id: &str) -> String {
+    let named = |b: &&BlockStatus| b.config.name.eq_ignore_ascii_case(name);
+    let unique = blocks.iter().filter(named).count() == 1;
+    shell_quote(if unique { name } else { id })
 }
 
-pub(crate) fn cmd_clone(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
-    let (key, new_name) = parse_clone(rest).map_err(CliExit::fail)?;
-    let s = client.status().map_err(CliExit::fail)?;
-    let source = find(&s.blocks, key).map_err(CliExit::fail)?;
-    let source_name = source.config.name.clone();
-    let cfg = build_clone_config(&source.config, &s.blocks, new_name);
-    let password = if cfg.lock == LockKind::Password {
-        if !io::stdin().is_terminal() {
-            return Err(CliExit::fail(
-                "cloning a password-locked block requires an interactive terminal on stdin",
-            ));
+impl Cli<'_> {
+    pub(crate) fn run(&mut self, args: &[&str]) -> Done {
+        match args {
+            [] => self.status(&[]),
+            [_, rest @ ..] if rest.iter().any(|arg| is_help_flag(arg)) => self.usage(args),
+            ["status", rest @ ..] => self.status(rest),
+            ["diagnostics"] | ["doctor"] => self.diagnostics(&collect_recent_logs()),
+            ["events", rest @ ..] => self.events(rest),
+            ["dismiss-recovery"] => self.dismiss_recovery(),
+            ["start", rest @ ..] => self.start(rest),
+            ["cancel-scheduled", rest @ ..] => self.cancel_scheduled(rest),
+            ["stop", key] => self.stop(key),
+            ["break", rest @ ..] => self.take_break(rest),
+            ["end-break", key] => self.end_break(key),
+            ["pause-schedule", rest @ ..] => self.pause_schedule(rest),
+            ["skip-next", key] => self.skip_next(key),
+            ["resume-schedule", key] => self.resume_schedule(key),
+            ["unlock", key] | ["unlock", key, "session"] => self.unlock(key, UnlockScope::Session),
+            ["unlock", key, "settings"] => self.unlock(key, UnlockScope::Settings),
+            ["cancel-unlock", key] => self.cancel_unlock(key),
+            ["lists"] => self.lists(),
+            ["list", rest @ ..] => self.list(rest),
+            ["add", name, rest @ ..] => self.add(name, rest),
+            ["clone", rest @ ..] => self.clone_block(rest),
+            ["delete", key] => self.delete(key),
+            ["freeze", rest @ ..] => self.freeze(rest),
+            ["export", rest @ ..] => self.export(rest),
+            ["import", rest @ ..] => self.import(rest),
+            ["--version"] | ["version"] => say!(self, "deepworkctl {}", deepwork_core::VERSION),
+            ["locked"] => self.locked(),
+            _ => self.usage(args),
         }
-        eprint!("Password for “{}”: ", cfg.name);
-        let _ = io::stderr().flush();
-        let pw = read_password_tty().map_err(CliExit::fail)?;
-        if pw.is_empty() {
-            return Err(CliExit::fail("password cannot be empty"));
+    }
+
+    pub(crate) fn say(&mut self, text: impl Display) -> Done {
+        let written = writeln!(self.out, "{text}").and_then(|()| self.out.flush());
+        match written {
+            // Whoever reads this has enough, such as `head`.
+            Err(e) if e.kind() == ErrorKind::BrokenPipe => Err(CliExit::silent(0)),
+            result => Ok(result?),
         }
-        Some(pw)
-    } else {
-        None
-    };
-    let fallback_name = cfg.name.clone();
-    let id = client.create_block(cfg, password).map_err(CliExit::fail)?;
-    let after = client.status().map_err(CliExit::fail)?;
-    let created_name = after
-        .blocks
-        .iter()
-        .find(|b| b.id == id)
-        .map(|b| b.config.name.as_str())
-        .unwrap_or(&fallback_name);
-    let start_key = block_key(&after.blocks, created_name, &id);
-    println!(
-        "Cloned “{source_name}” as “{created_name}” [{id}]. Start it with: deepworkctl start {start_key} <minutes>"
-    );
-    Ok(())
-}
-
-pub(crate) fn cmd_delete(client: &Client, key: &str) -> Result<(), CliExit> {
-    run_cooldown_action(client, key, "delete", "Deleted", |id| {
-        client.delete_block(id)
-    })
-}
-
-fn update_settings<T>(
-    client: &Client,
-    mutate: impl FnOnce(&mut Settings) -> T,
-) -> Result<T, CliExit> {
-    let mut settings = client.status().map_err(CliExit::fail)?.settings;
-    let out = mutate(&mut settings);
-    client.set_settings(settings).map_err(CliExit::fail)?;
-    Ok(out)
-}
-
-fn confirm_freeze_prompt(
-    prompt: impl FnOnce(bool, &mut io::StdinLock<'_>, &mut io::Stderr) -> Result<bool, String>,
-) -> Result<bool, CliExit> {
-    let stdin = io::stdin();
-    let is_tty = stdin.is_terminal();
-    let mut reader = stdin.lock();
-    let mut stderr = io::stderr();
-    let confirmed = prompt(is_tty, &mut reader, &mut stderr).map_err(CliExit::fail)?;
-    if !confirmed {
-        println!("Cancelled.");
     }
-    Ok(confirmed)
-}
 
-fn cmd_freeze_now(client: &Client, target: DurationArg, yes: bool) -> Result<(), CliExit> {
-    let now_ts = now();
-    let minutes =
-        resolve_freeze_minutes(&target, now_ts, &current_zone()).map_err(CliExit::fail)?;
-    if !confirm_freeze_prompt(|is_tty, reader, stderr| {
-        confirm_freeze(minutes, yes, is_tty, reader, stderr)
-    })? {
-        return Ok(());
+    fn block(&self, key: &str) -> Result<BlockStatus, CliExit> {
+        Ok(block(&self.client.status()?, key)?)
     }
-    client.freeze(minutes).map_err(CliExit::fail)?;
-    let until = format_time(now() + minutes as f64 * 60.0);
-    println!(
-        "Freezing for {} (until {until})",
-        format_duration(minutes as f64 * 60.0)
-    );
-    Ok(())
-}
 
-fn cmd_freeze_show(client: &Client) -> Result<(), CliExit> {
-    let s = client.status().map_err(CliExit::fail)?;
-    let t = if s.now > 0.0 { s.now } else { now() };
-    if !s.capabilities.freeze {
-        println!("Freeze isn't available on {} yet.", s.capabilities.os);
-        return Ok(());
+    /// The status after a change of `before`, and that block in it.
+    fn after(&self, before: &BlockStatus) -> Result<(Status, BlockStatus), CliExit> {
+        let status = self.client.status()?;
+        let after = status.blocks.iter().find(|b| b.id == before.id);
+        let after = after.unwrap_or(before).clone();
+        Ok((status, after))
     }
-    if s.frozen_until > t {
-        println!(
-            "Active freeze: until {} ({} remaining)",
-            format_time(s.frozen_until),
-            format_duration(s.frozen_until - t)
+
+    /// How a command ends that the service refused. If it only wants to wait
+    /// because of `affected` blocks, the message says when to `retry`.
+    pub(crate) fn refused(
+        &self,
+        error: ClientError,
+        retry: &str,
+        affected: impl Fn(&BlockStatus) -> bool,
+    ) -> CliExit {
+        if error.code() == Some(ErrorCode::Cooldown)
+            && let Ok(status) = self.client.status()
+            && let Some(ready) = exit_ready(&status.blocks, affected, retry, now())
+        {
+            return format!("{error}\n{ready}").into();
+        }
+        error.into()
+    }
+
+    /// The result of a request to change `b` with `command` and what follows.
+    fn changed(
+        &self,
+        b: &BlockStatus,
+        (command, key, rest): (&str, &str, &str),
+        result: client::Result<()>,
+    ) -> Done {
+        result.map_err(|error| {
+            let key = shell_quote(key);
+            let can_unlock = matches!(
+                b.config.lock,
+                LockKind::Random | LockKind::Password | LockKind::Cooldown
+            );
+            let schedule = matches!(command, "pause-schedule" | "skip-next");
+            if error.code() == Some(ErrorCode::Locked) && schedule && can_unlock {
+                let unlock = format!("deepworkctl unlock {key} settings");
+                return format!("{error}\nRun `{unlock}` first, then try again.").into();
+            }
+            let retry = format!("deepworkctl {command} {key}{rest}");
+            self.refused(error, &retry, |other| other.id == b.id)
+        })
+    }
+
+    fn ask(
+        question: impl Display,
+        input: &mut dyn BufRead,
+        out: &mut dyn Write,
+    ) -> Result<bool, CliExit> {
+        write!(out, "{question}")?;
+        out.flush()?;
+        let mut answer = String::new();
+        input.read_line(&mut answer)?;
+        Ok(["y", "yes"].contains(&answer.trim().to_ascii_lowercase().as_str()))
+    }
+
+    /// Ends the command unless the user agrees to `action`.
+    fn confirm(&mut self, yes: bool, question: impl Display, action: &str) -> Done {
+        if yes {
+            return Ok(());
+        }
+        if !self.interactive {
+            Err(format!(
+                "refusing to {action} without a terminal; pass --yes to confirm"
+            ))?;
+        }
+        if Self::ask(format!("{question} [y/N] "), self.input, self.err)? {
+            return Ok(());
+        }
+        say!(self, "Cancelled.")?;
+        Err(CliExit::silent(0))
+    }
+
+    /// Ends the command unless the user agrees to use a block that can't be stopped.
+    fn confirm_strict(&mut self, b: &BlockStatus, yes: bool, what: String, question: &str) -> Done {
+        if yes || !b.config.lock.is_strict() {
+            return Ok(());
+        }
+        let rule = b.config.lock.description();
+        let question = format!("{what}\nLock rule: {rule}.\n{question} [y/N]: ");
+        if Self::ask(question, self.input, self.out)? {
+            return Ok(());
+        }
+        Err(CliExit::new(1, "Cancelled."))
+    }
+
+    fn status(&mut self, rest: &[&str]) -> Done {
+        let args = Args::new(
+            "status",
+            rest,
+            &[("--json", ""), ("--dismiss-recovery", "")],
+        )?;
+        args.exactly::<0>()?;
+        let json = args.has("--json");
+        if args.has("--dismiss-recovery") {
+            self.client.dismiss_state_recovery()?;
+            if !json {
+                say!(self, "Dismissed state recovery warning.")?;
+            }
+        }
+        let status = self.client.status()?;
+        if json {
+            return self.say(serde_json::to_string_pretty(&status)?);
+        }
+        self.say(status_text(&status, now()))
+    }
+
+    pub(crate) fn diagnostics(&mut self, logs: &str) -> Done {
+        let status = self.client.status();
+        let known = status.as_ref().ok();
+        let capabilities = known.map_or_else(Capabilities::default, |s| s.capabilities.clone());
+        self.say(format_diagnostic_report(
+            known,
+            &capabilities,
+            status.as_ref().err(),
+            deepwork_core::VERSION,
+            Some(logs),
+        ))
+    }
+
+    fn events(&mut self, rest: &[&str]) -> Done {
+        let flags = [
+            ("--json", ""),
+            ("--follow", ""),
+            ("--since", "a sequence number"),
+        ];
+        let args = Args::new("events", rest, &flags)?;
+        args.exactly::<0>()?;
+        let json = args.has("--json");
+        let mut since = match args.value("--since") {
+            None => None,
+            Some(n) => match n.parse::<u64>() {
+                Ok(n) => Some(n),
+                Err(_) => Err(format!("invalid --since sequence “{n}”"))?,
+            },
+        };
+        if !args.has("--follow") {
+            for event in self.client.events(since.unwrap_or(0))? {
+                self.say(event_text(&event, json)?)?;
+            }
+            return Ok(());
+        }
+        loop {
+            match self.client.events(0) {
+                Ok(events) => {
+                    let latest = events.last().map_or(0, |event| event.seq);
+                    // Only new ones are of interest, unless `--since` says otherwise.
+                    let since = since.replace(latest).unwrap_or(latest);
+                    // A service that was restarted counts from 1 again.
+                    let since = if latest < since { 0 } else { since };
+                    for event in events.iter().filter(|event| event.seq > since) {
+                        self.say(event_text(event, json)?)?;
+                    }
+                }
+                Err(e) if e.is_connection_error() => {}
+                Err(e) => return Err(e.into()),
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+
+    fn dismiss_recovery(&mut self) -> Done {
+        self.client.dismiss_state_recovery()?;
+        say!(self, "Dismissed state recovery warning.")
+    }
+
+    fn start(&mut self, rest: &[&str]) -> Done {
+        let args = Args::new("start", rest, &[YES, AT, UNTIL])?;
+        let Some((key, minutes)) = args.rest.split_first() else {
+            return Err(wrong_arguments("start").into());
+        };
+        let (length, yes) = (args.length(minutes)?, args.has("--yes"));
+        let b = self.block(key)?;
+        let (now, zone) = (now(), current_zone());
+        let (name, lock) = (&b.config.name, b.config.lock.label());
+        if let Some(at) = args.value("--at") {
+            let (start, end) = length.window(at, now, &zone)?;
+            let (from, to) = (format_time(start), format_time(end));
+            let duration = format_duration((end - start).max(0.0));
+            let what = format!("{lock} block “{name}” for {duration} (from {from} to {to}).");
+            self.confirm_strict(&b, yes, format!("Scheduling {what}"), "Confirm schedule?")?;
+            self.client.schedule_session(&b.id, start, end)?;
+            return say!(
+                self,
+                "Scheduled “{name}” for {duration} (from {from} to {to})"
+            );
+        }
+        let window_end = b.window_end.unwrap_or(0.0);
+        let after = b.active.then_some(b.session_until.max(window_end));
+        let minutes = length.minutes((now, &zone), (MAX_SESSION_MINUTES, "30 days"), after)?;
+        let seconds = minutes as f64 * 60.0;
+        let (duration, end) = (format_duration(seconds), (now + seconds).max(window_end));
+        let end = format_time(end);
+        let what = format!("Starting {lock} block “{name}” for {duration} (unlocks at {end}).");
+        let undo = "You will have a 60-second undo grace window to stop it before the lock arms.";
+        let question = if b.active {
+            "Confirm start?".to_string()
+        } else {
+            format!("{undo}\nConfirm start?")
+        };
+        self.confirm_strict(&b, yes, what, &question)?;
+        self.client.start_block(&b.id, minutes, None)?;
+        let (status, after) = self.after(&b)?;
+        self.say(started_text(&b, &after, minutes, time(&status)))?;
+        for warning in runtime_warnings(&status) {
+            self.say(warning)?;
+        }
+        Ok(())
+    }
+
+    fn cancel_scheduled(&mut self, rest: &[&str]) -> Done {
+        let args = Args::new("cancel-scheduled", rest, &[YES, AT])?;
+        let [key] = args.exactly()?;
+        let (at, yes) = (args.value("--at"), args.has("--yes"));
+        let status = self.client.status()?;
+        let b = block(&status, key)?;
+        let name = &b.config.name;
+        let start = match at {
+            Some(at) => parse_until_spec_in(at, time(&status), &current_zone())?.1,
+            None => match b.upcoming_sessions.first() {
+                Some([start, _]) => *start,
+                None => Err(format!("“{name}” has no upcoming scheduled sessions"))?,
+            },
+        };
+        let time = format_time(start);
+        let question = format!("Cancel scheduled session for “{name}” at {time}?");
+        self.confirm(yes, question, "cancel a scheduled session")?;
+        let at = at.map(|at| format!(" --at {at}")).unwrap_or_default();
+        let rest = at + if yes { " --yes" } else { "" };
+        let result = self.client.cancel_scheduled_session(&b.id, start);
+        self.changed(&b, ("cancel-scheduled", key, &rest), result)?;
+        say!(self, "Cancelled scheduled session for “{name}” at {time}")
+    }
+
+    fn stop(&mut self, key: &str) -> Done {
+        let b = self.block(key)?;
+        let name = &b.config.name;
+        if !b.active {
+            return say!(self, "“{name}” isn't on");
+        }
+        self.changed(&b, ("stop", key, ""), self.client.stop_block(&b.id))?;
+        say!(self, "Stopped “{name}”")
+    }
+
+    fn delete(&mut self, key: &str) -> Done {
+        let b = self.block(key)?;
+        self.changed(&b, ("delete", key, ""), self.client.delete_block(&b.id))?;
+        say!(self, "Deleted “{}”", b.config.name)
+    }
+
+    fn take_break(&mut self, rest: &[&str]) -> Done {
+        let [key, minutes] = rest else {
+            return Err(wrong_arguments("break").into());
+        };
+        let asked = match minutes.parse() {
+            Ok(minutes @ 1u32..) => minutes,
+            _ => Err("minutes must be a positive number")?,
+        };
+        let b = self.block(key)?;
+        let result = self.client.take_break(&b.id, asked);
+        self.changed(&b, ("break", key, &format!(" {asked}")), result)?;
+        let (status, after) = self.after(&b)?;
+        let left = after.pause_until - time(&status);
+        let granted = if left > 0.0 {
+            left
+        } else {
+            asked as f64 * 60.0
+        };
+        let (granted, name) = (format_duration(granted), &b.config.name);
+        let left = allowance_left(&after);
+        say!(self, "Taking a {granted} break from “{name}”{left}")
+    }
+
+    fn end_break(&mut self, key: &str) -> Done {
+        let b = self.block(key)?;
+        let name = &b.config.name;
+        if !b.paused {
+            Err(if b.on_break {
+                format!("“{name}” is on a pomodoro break, not a manual break")
+            } else {
+                format!("“{name}” is not on a manual break")
+            })?;
+        }
+        self.client.end_break(&b.id)?;
+        let left = allowance_left(&self.after(&b)?.1);
+        say!(self, "Ended break for “{name}”{left}")
+    }
+
+    fn pause_schedule(&mut self, rest: &[&str]) -> Done {
+        let (key, time) = match rest {
+            [key, time] => (key, time.to_string()),
+            [key, date, time] => (key, format!("{date} {time}")),
+            _ => Err(wrong_arguments("pause-schedule"))?,
+        };
+        let until = parse_schedule_pause_until(&time, now())?;
+        let b = self.block(key)?;
+        let result = self.client.pause_schedule(&b.id, until);
+        self.changed(&b, ("pause-schedule", key, &format!(" {time}")), result)?;
+        let (name, until) = (&b.config.name, format_time(until));
+        say!(self, "Paused schedule for “{name}” until {until}")
+    }
+
+    fn skip_next(&mut self, key: &str) -> Done {
+        let b = self.block(key)?;
+        let result = self.client.skip_next_schedule(&b.id);
+        self.changed(&b, ("skip-next", key, ""), result)?;
+        let (status, after) = self.after(&b)?;
+        let mut times = String::new();
+        if after.schedule_paused_until > time(&status) {
+            let until = format_time(after.schedule_paused_until);
+            let next = after.next_weekly_start.map(format_time);
+            let next = next.map(|next| format!(", next at {next}"));
+            times = format!(" (paused until {until}{})", next.unwrap_or_default());
+        }
+        let name = &b.config.name;
+        say!(self, "Skipped next scheduled window for “{name}”{times}")
+    }
+
+    fn resume_schedule(&mut self, key: &str) -> Done {
+        let b = self.block(key)?;
+        self.client.resume_schedule(&b.id)?;
+        say!(self, "Resumed schedule for “{}”", b.config.name)
+    }
+
+    fn unlock(&mut self, key: &str, scope: UnlockScope) -> Done {
+        if !self.interactive {
+            Err("unlock requires an interactive terminal on stdin")?;
+        }
+        let b = self.block(key)?;
+        let (name, what, grace) = (&b.config.name, scope.target_phrase(), scope.grace_label());
+        let answer = if b.config.lock == LockKind::Cooldown {
+            let CooldownPhase::Claimable { .. } = b.cooldown_phase(now()) else {
+                return self.wait_for_unlock(&b, key, scope);
+            };
+            String::new()
+        } else {
+            let text = self.client.unlock_challenge(&b.id, scope)?;
+            let lock = b.lock_reason.filter(|&lock| lock != LockKind::None);
+            if lock.unwrap_or(b.config.lock) == LockKind::Password {
+                self.password(format!(
+                    "Password to unlock {what} for “{name}” ({grace}): "
+                ))?
+            } else {
+                write!(
+                    self.out,
+                    "Type this text to unlock {what} for “{name}” ({grace}):\n\n{text}\n\n> "
+                )?;
+                self.out.flush()?;
+                read_random_text(self.input, self.out)?
+            }
+        };
+        self.client.unlock(&b.id, &answer, scope)?;
+        say!(self, "Unlocked {what} for “{name}” for {grace}")
+    }
+
+    fn password(&mut self, question: String) -> Result<String, CliExit> {
+        write!(self.err, "{question}")?;
+        self.err.flush()?;
+        let password = read_password(self.input);
+        writeln!(self.err)?;
+        Ok(password?)
+    }
+
+    /// Says when a cooldown is over, which starts now if it hasn't yet.
+    fn wait_for_unlock(&mut self, b: &BlockStatus, key: &str, scope: UnlockScope) -> Done {
+        let (name, what, key) = (&b.config.name, scope.target_phrase(), shell_quote(key));
+        let stays = if b.active {
+            "Blocking stays active"
+        } else {
+            "Settings stay locked"
+        };
+        let state = if let CooldownPhase::Pending { unlock_at } = b.cooldown_phase(now()) {
+            let (left, ready) = (format_duration(unlock_at - now()), format_time(unlock_at));
+            format!(
+                "Cooldown unlock for {what} of “{name}” is counting down ({left} left, ready at \
+                 {ready}).\n{stays} until you confirm during the claim window.\n"
+            )
+        } else {
+            let ready = format_time(self.client.request_cooldown_unlock(&b.id)?);
+            let grace = scope.grace_label();
+            format!(
+                "Cooldown unlock requested for {what} of “{name}” ({grace}).\n{stays} until \
+                 {ready}. "
+            )
+        };
+        let scope = scope.cli_arg();
+        say!(
+            self,
+            "{state}Run “deepworkctl unlock {key} {scope}” during the 5-minute claim window to \
+             confirm, or “deepworkctl cancel-unlock {key}” to abort."
+        )
+    }
+
+    fn cancel_unlock(&mut self, key: &str) -> Done {
+        let b = self.block(key)?;
+        self.client.cancel_cooldown_unlock(&b.id)?;
+        let name = &b.config.name;
+        say!(self, "Cancelled pending cooldown unlock for “{name}”")
+    }
+
+    pub(crate) fn lists(&mut self) -> Done {
+        // The built-in lists are known even while the service isn't running.
+        let status = self.client.status().unwrap_or_default();
+        self.say(filter_lists_text(&status.custom_lists))
+    }
+
+    fn add(&mut self, name: &str, rest: &[&str]) -> Done {
+        let mut config = new_block(name, rest)?;
+        #[cfg(target_os = "linux")]
+        if config.app_mode == AppMode::Allow {
+            for app in &config.apps {
+                verify_linux_allow_rule(app).map_err(|e| format!("only:{app}: {e}"))?;
+            }
+        }
+        let blocks = self.client.status()?.blocks;
+        config.color = least_used_color(blocks.iter().map(|b| b.config.color.as_str())).into();
+        let id = self.client.create_block(config, None)?;
+        let key = block_key(&self.client.status()?.blocks, name, &id);
+        say!(
+            self,
+            "Created “{name}” [{id}]. Start it with: deepworkctl start {key} <minutes>"
+        )
+    }
+
+    fn clone_block(&mut self, rest: &[&str]) -> Done {
+        let (key, name) = match rest {
+            [key] => (key, None),
+            [_, name] if name.trim().is_empty() => Err("new block name cannot be empty")?,
+            [key, name] => (key, Some(name)),
+            _ => Err(wrong_arguments("clone"))?,
+        };
+        let source = self.block(key)?.config;
+        let config = match name {
+            Some(name) => source.duplicate_with_name(*name),
+            None => {
+                let blocks = self.client.status()?.blocks;
+                source.duplicate(blocks.iter().map(|b| b.config.name.as_str()))
+            }
+        };
+        let mut password = None;
+        if config.lock == LockKind::Password {
+            if !self.interactive {
+                Err("cloning a password-locked block requires an interactive terminal on stdin")?;
+            }
+            let typed = self.password(format!("Password for “{}”: ", config.name))?;
+            if typed.is_empty() {
+                Err("password cannot be empty")?;
+            }
+            password = Some(typed);
+        }
+        let name = config.name.clone();
+        let id = self.client.create_block(config, password)?;
+        let blocks = self.client.status()?.blocks;
+        let created = blocks.iter().find(|b| b.id == id);
+        let name = created.map_or(&name, |b| &b.config.name);
+        let key = block_key(&blocks, name, &id);
+        let source = source.name.as_str();
+        say!(
+            self,
+            "Cloned “{source}” as “{name}” [{id}]. Start it with: deepworkctl start {key} <minutes>"
+        )
+    }
+
+    fn set(&mut self, change: impl FnOnce(&mut Settings)) -> Result<Settings, CliExit> {
+        let mut settings = self.client.status()?.settings;
+        change(&mut settings);
+        self.client.set_settings(settings.clone())?;
+        Ok(settings)
+    }
+
+    fn freeze(&mut self, rest: &[&str]) -> Done {
+        let (command, flags) = rest.split_first().unwrap_or((&"", &[]));
+        match *command {
+            "show" | "enable" | "disable" | "clear" | "skip" | "resume" => {
+                // The first two don't ask, so there is nothing to agree to.
+                let known: &[_] = if ["show", "enable"].contains(command) {
+                    &[]
+                } else {
+                    &[YES]
+                };
+                let args = Args::new("freeze", flags, known)?;
+                args.exactly::<0>()?;
+                let yes = args.has("--yes");
+                match *command {
+                    "show" => self.show_freeze(),
+                    "enable" => self.enable_freeze(),
+                    "disable" => self.disable_freeze(yes),
+                    "clear" => self.clear_freeze(yes),
+                    "skip" => self.skip_freeze(yes),
+                    _ => self.resume_freeze(yes),
+                }
+            }
+            "set" => self.set_freeze(&Args::new("freeze", flags, &[YES, ("--enable", "")])?),
+            _ => self.freeze_now(&Args::new("freeze", rest, &[YES, UNTIL])?),
+        }
+    }
+
+    fn freeze_now(&mut self, args: &Args<'_>) -> Done {
+        let length = args.length(&args.rest)?;
+        let max = (MAX_FREEZE_MINUTES, "12 hours");
+        let minutes = length.minutes((now(), &current_zone()), max, None)?;
+        let seconds = minutes as f64 * 60.0;
+        let (duration, until) = (format_duration(seconds), format_time(now() + seconds));
+        let question = format!(
+            "Freeze this computer for {duration} (until {until})? It will stay locked until the \
+             timer ends."
         );
+        self.confirm(args.has("--yes"), question, "freeze")?;
+        self.client.freeze(minutes)?;
+        let until = format_time(now() + seconds);
+        say!(self, "Freezing for {duration} (until {until})")
     }
-    let state = if s.settings.freeze_schedule_enabled {
+
+    fn show_freeze(&mut self) -> Done {
+        let s = self.client.status()?;
+        let (now, settings, skipped) = (time(&s), &s.settings, s.freeze_skip_until);
+        if !s.capabilities.freeze {
+            return say!(self, "Freeze isn't available on {} yet.", s.capabilities.os);
+        }
+        if s.frozen_until > now {
+            let (until, left) = (format_time(s.frozen_until), s.frozen_until - now);
+            let left = format_duration(left);
+            say!(self, "Active freeze: until {until} ({left} remaining)")?;
+        }
+        let state = enabled(settings);
+        let schedule = describe_schedule(&settings.freeze_schedule);
+        say!(self, "Freeze schedule: {state} ({schedule})")?;
+        if skipped > now {
+            let until = format_time(skipped);
+            say!(self, "Next occurrence skipped until {until}.")?;
+        }
+        let compiled = CompiledSchedule::new(&settings.freeze_schedule);
+        let next = compiled.next_start_from_in(skipped.max(now), skipped > now, &current_zone());
+        if let Some(next) = next.filter(|_| settings.freeze_schedule_enabled) {
+            let (at, left) = (format_time(next), format_duration(next - now));
+            say!(self, "Next scheduled freeze: {at} (in {left})")?;
+        }
+        Ok(())
+    }
+
+    fn enable_freeze(&mut self) -> Done {
+        let settings = self.set(|s| s.freeze_schedule_enabled = true)?;
+        if settings.freeze_schedule.is_empty() {
+            return say!(
+                self,
+                "Freeze schedule enabled (no times configured yet — use `deepworkctl freeze set \
+                 <days>:<HH:MM>-<HH:MM>`)."
+            );
+        }
+        say!(self, "Freeze schedule enabled.")
+    }
+
+    fn disable_freeze(&mut self, yes: bool) -> Done {
+        let question = "Disable the recurring freeze schedule?";
+        self.confirm(yes, question, "disable the freeze schedule")?;
+        self.set(|s| s.freeze_schedule_enabled = false)?;
+        say!(self, "Freeze schedule disabled.")
+    }
+
+    fn clear_freeze(&mut self, yes: bool) -> Done {
+        let question = "Clear and disable the recurring freeze schedule?";
+        self.confirm(yes, question, "clear the freeze schedule")?;
+        self.set(|s| {
+            s.freeze_schedule.clear();
+            s.freeze_schedule_enabled = false;
+        })?;
+        say!(self, "Freeze schedule cleared and disabled.")
+    }
+
+    fn set_freeze(&mut self, args: &Args<'_>) -> Done {
+        let mut ranges = vec![];
+        for text in &args.rest {
+            ranges.extend(schedule(text)?);
+        }
+        if ranges.is_empty() {
+            Err(wrong_arguments("freeze"))?;
+        }
+        let ranges = validate_freeze_schedule(&ranges).map_err(|e| e.0)?;
+        let current = self.client.status()?.settings;
+        let mut next = current.clone();
+        next.freeze_schedule = ranges;
+        next.freeze_schedule_enabled |= args.has("--enable");
+        if !freeze_schedule_weakening(&current, &next).is_empty() {
+            let question = "Remove scheduled freeze time from the active freeze schedule?";
+            let action = "shorten the freeze schedule";
+            self.confirm(args.has("--yes"), question, action)?;
+        }
+        self.client.set_settings(next.clone())?;
+        let (schedule, state) = (describe_schedule(&next.freeze_schedule), enabled(&next));
+        say!(self, "Freeze schedule updated ({schedule}; {state}).")
+    }
+
+    fn skip_freeze(&mut self, yes: bool) -> Done {
+        let question = "Skip the next upcoming scheduled freeze?";
+        self.confirm(yes, question, "skip the next freeze")?;
+        let until = format_time(self.client.skip_next_freeze()?);
+        say!(self, "Skipped the next scheduled freeze (until {until}).")
+    }
+
+    fn resume_freeze(&mut self, yes: bool) -> Done {
+        let s = self.client.status()?;
+        let (now, skipped) = (time(&s), s.freeze_skip_until);
+        if !s.capabilities.freeze {
+            let os = &s.capabilities.os;
+            Err(format!("Freeze isn't available on {os} yet."))?;
+        }
+        if skipped <= now {
+            return say!(self, "No scheduled freeze is currently skipped.");
+        }
+        let window = freeze_restore_window_at(&s.settings, skipped, now, &current_zone());
+        if let Some((_, end)) = window {
+            let until = format_time(end);
+            let question = format!(
+                "A skipped freeze window is active right now — restoring it will lock your \
+                 computer immediately until {until}. Continue?"
+            );
+            self.confirm(yes, question, "restore the active freeze window")?;
+        }
+        self.client.resume_freeze_schedule()?;
+        say!(self, "Scheduled freeze restored.")
+    }
+
+    fn export(&mut self, rest: &[&str]) -> Done {
+        let args = Args::new("export", rest, &[("--include-stats", "")])?;
+        if args.rest.len() > 1 {
+            Err("export takes at most one output file")?;
+        }
+        let bundle = self.client.export_config(args.has("--include-stats"))?;
+        let json = serde_json::to_string_pretty(&bundle)?;
+        let path = match args.rest.first() {
+            None | Some(&"-") => return self.say(json),
+            Some(path) => path,
+        };
+        std::fs::write(path, json + "\n").map_err(|e| format!("cannot write {path}: {e}"))?;
+        let stats = bundle.stats.map_or("", |_| " and statistics");
+        say!(
+            self,
+            "Exported {} blocks{stats} to {path}",
+            bundle.blocks.len()
+        )
+    }
+
+    fn import(&mut self, rest: &[&str]) -> Done {
+        let flags = [("--include-stats", ""), ("--mode", "merge or replace")];
+        let args = Args::new("import", rest, &flags)?;
+        let mode = match args.value("--mode") {
+            None | Some("merge") => ImportMode::Merge,
+            Some("replace") => ImportMode::Replace,
+            _ => Err("--mode takes merge or replace")?,
+        };
+        let loaded = match args.rest[..] {
+            ["-"] => read_bounded_import(&mut *self.input)?,
+            [path] => {
+                let file = std::fs::File::open(path);
+                read_bounded_import(file.map_err(|e| format!("cannot open {path}: {e}"))?)?
+            }
+            _ => Err("import requires a file path or “-” for stdin")?,
+        };
+        let stats = args.has("--include-stats");
+        let report = self.client.import_config(loaded.bundle, mode, stats)?;
+        if let Some(summary) = &loaded.competitor {
+            let parts = competitor_summary_clauses(summary, "domain", "domains");
+            let (app, parts) = (summary.format.label(), parts.join(", "));
+            say!(self, "Converted from {app}: {parts}")?;
+        }
+        match import_report_clauses(&report) {
+            parts if parts.is_empty() => say!(self, "Nothing to import.")?,
+            parts => say!(self, "Imported: {}.", parts.join(", "))?,
+        }
+        for warning in &report.warnings {
+            writeln!(self.err, "warning: {warning}")?;
+        }
+        Ok(())
+    }
+
+    /// Scripts tell the answers apart by the exit code.
+    fn locked(&mut self) -> Done {
+        match self.client.status() {
+            Ok(s) if s.frozen_until > now() || s.blocks.iter().any(|b| b.locked) => Ok(()),
+            Ok(_) => Err(CliExit::silent(1)),
+            Err(e) => Err(CliExit::new(2, format!("deepworkctl: {e}"))),
+        }
+    }
+
+    fn usage(&mut self, args: &[&str]) -> Done {
+        match usage_for(args) {
+            Ok(help) => self.say(help),
+            Err(e) => Err(CliExit::new(2, format!("deepworkctl: {e}"))),
+        }
+    }
+}
+
+fn enabled(settings: &Settings) -> &'static str {
+    if settings.freeze_schedule_enabled {
         "enabled"
     } else {
         "disabled"
-    };
-    println!(
-        "Freeze schedule: {state} ({})",
-        describe_schedule(&s.settings.freeze_schedule)
-    );
-    if s.freeze_skip_until > t {
-        println!(
-            "Next occurrence skipped until {}.",
-            format_time(s.freeze_skip_until)
-        );
-    }
-    if s.settings.freeze_schedule_enabled && !s.settings.freeze_schedule.is_empty() {
-        let compiled = CompiledSchedule::new(&s.settings.freeze_schedule);
-        let zone = current_zone();
-        let next = if s.freeze_skip_until > t {
-            compiled.next_start_from_in(s.freeze_skip_until, true, &zone)
-        } else {
-            compiled.next_start_from_in(t, false, &zone)
-        };
-        if let Some(next_at) = next {
-            println!(
-                "Next scheduled freeze: {} (in {})",
-                format_time(next_at),
-                format_duration(next_at - t)
-            );
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn cmd_freeze(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
-    match parse_freeze_cmd(rest).map_err(CliExit::fail)? {
-        FreezeCmd::Now { target, yes } => cmd_freeze_now(client, target, yes),
-        FreezeCmd::Show => cmd_freeze_show(client),
-        FreezeCmd::Enable => {
-            let empty = update_settings(client, |settings| {
-                settings.freeze_schedule_enabled = true;
-                settings.freeze_schedule.is_empty()
-            })?;
-            if empty {
-                println!(
-                    "Freeze schedule enabled (no times configured yet — use `deepworkctl freeze set <days>:<HH:MM>-<HH:MM>`)."
-                );
-            } else {
-                println!("Freeze schedule enabled.");
-            }
-            Ok(())
-        }
-        FreezeCmd::Disable { yes } => {
-            if !confirm_freeze_prompt(|is_tty, reader, stderr| {
-                confirm_freeze_schedule_action(
-                    "Disable the recurring freeze schedule?",
-                    "disable the freeze schedule",
-                    yes,
-                    is_tty,
-                    reader,
-                    stderr,
-                )
-            })? {
-                return Ok(());
-            }
-            update_settings(client, |settings| {
-                settings.freeze_schedule_enabled = false;
-            })?;
-            println!("Freeze schedule disabled.");
-            Ok(())
-        }
-        FreezeCmd::Set {
-            ranges,
-            enable,
-            yes,
-        } => {
-            let current = client.status().map_err(CliExit::fail)?.settings;
-            let mut next = current.clone();
-            next.freeze_schedule = ranges.clone();
-            if enable {
-                next.freeze_schedule_enabled = true;
-            }
-            if !freeze_schedule_weakening(&current, &next).is_empty()
-                && !confirm_freeze_prompt(|is_tty, reader, stderr| {
-                    confirm_freeze_schedule_action(
-                        "Remove scheduled freeze time from the active freeze schedule?",
-                        "shorten the freeze schedule",
-                        yes,
-                        is_tty,
-                        reader,
-                        stderr,
-                    )
-                })?
-            {
-                return Ok(());
-            }
-            let enabled = next.freeze_schedule_enabled;
-            client.set_settings(next).map_err(CliExit::fail)?;
-            println!(
-                "Freeze schedule updated ({}; {}).",
-                describe_schedule(&ranges),
-                if enabled { "enabled" } else { "disabled" }
-            );
-            Ok(())
-        }
-        FreezeCmd::Clear { yes } => {
-            if !confirm_freeze_prompt(|is_tty, reader, stderr| {
-                confirm_freeze_schedule_action(
-                    "Clear and disable the recurring freeze schedule?",
-                    "clear the freeze schedule",
-                    yes,
-                    is_tty,
-                    reader,
-                    stderr,
-                )
-            })? {
-                return Ok(());
-            }
-            update_settings(client, |settings| {
-                settings.freeze_schedule.clear();
-                settings.freeze_schedule_enabled = false;
-            })?;
-            println!("Freeze schedule cleared and disabled.");
-            Ok(())
-        }
-        FreezeCmd::Skip { yes } => {
-            if !confirm_freeze_prompt(|is_tty, reader, stderr| {
-                confirm_freeze_schedule_action(
-                    "Skip the next upcoming scheduled freeze?",
-                    "skip the next freeze",
-                    yes,
-                    is_tty,
-                    reader,
-                    stderr,
-                )
-            })? {
-                return Ok(());
-            }
-            let until = client.skip_next_freeze().map_err(CliExit::fail)?;
-            println!(
-                "Skipped the next scheduled freeze (until {}).",
-                format_time(until)
-            );
-            Ok(())
-        }
-        FreezeCmd::Resume { yes } => {
-            let s = client.status().map_err(CliExit::fail)?;
-            let t = if s.now > 0.0 { s.now } else { now() };
-            if !s.capabilities.freeze {
-                return Err(CliExit::fail(format!(
-                    "Freeze isn't available on {} yet.",
-                    s.capabilities.os
-                )));
-            }
-            if s.freeze_skip_until <= t {
-                println!("No scheduled freeze is currently skipped.");
-                return Ok(());
-            }
-            if let Some((_, end)) =
-                freeze_restore_window_at(&s.settings, s.freeze_skip_until, t, &current_zone())
-            {
-                let prompt = format!(
-                    "A skipped freeze window is active right now — restoring it will lock your \
-                     computer immediately until {}. Continue?",
-                    format_time(end)
-                );
-                if !confirm_freeze_prompt(|is_tty, reader, stderr| {
-                    confirm_freeze_schedule_action(
-                        &prompt,
-                        "restore the active freeze window",
-                        yes,
-                        is_tty,
-                        reader,
-                        stderr,
-                    )
-                })? {
-                    return Ok(());
-                }
-            }
-            client.resume_freeze_schedule().map_err(CliExit::fail)?;
-            println!("Scheduled freeze restored.");
-            Ok(())
-        }
     }
 }
 
-pub(crate) fn cmd_export(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
-    let parsed = parse_export_args(rest).map_err(CliExit::fail)?;
-    let bundle = client
-        .export_config(parsed.include_stats)
-        .map_err(CliExit::fail)?;
-    let json = serde_json::to_string_pretty(&bundle)
-        .map_err(|e| CliExit::fail(format!("cannot serialize backup: {e}")))?;
-    match parsed.output.as_deref() {
-        None | Some("-") => {
-            let mut out = std::io::stdout().lock();
-            writeln!(out, "{json}")
-                .map_err(|e| CliExit::fail(format!("cannot write stdout: {e}")))?;
-        }
-        Some(path) => {
-            std::fs::write(path, format!("{json}\n"))
-                .map_err(|e| CliExit::fail(format!("cannot write {path}: {e}")))?;
-            println!(
-                "Exported {} blocks{} to {path}",
-                bundle.blocks.len(),
-                if bundle.stats.is_some() {
-                    " and statistics"
-                } else {
-                    ""
-                }
-            );
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn cmd_import(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
-    let parsed = parse_import_args(rest).map_err(CliExit::fail)?;
-    let loaded = if parsed.input == "-" {
-        read_bounded_import(std::io::stdin().lock())
-    } else {
-        let file = std::fs::File::open(&parsed.input)
-            .map_err(|e| CliExit::fail(format!("cannot open {}: {e}", parsed.input)))?;
-        read_bounded_import(file)
-    }
-    .map_err(CliExit::fail)?;
-    let report = client
-        .import_config(loaded.bundle, parsed.mode, parsed.include_stats)
-        .map_err(CliExit::fail)?;
-    if let Some(summary) = &loaded.competitor {
-        println!("{}", format_competitor_import_note(summary));
-    }
-    println!("{}", format_import_summary(&report));
-    for w in &report.warnings {
-        eprintln!("warning: {w}");
-    }
-    Ok(())
-}
-
-pub(crate) fn cmd_locked(client: &Client) -> Result<(), CliExit> {
-    match locked_exit_code(client.status(), now()) {
-        0 => Ok(()),
-        code => Err(CliExit::silent(code)),
-    }
-}
-
-pub(crate) fn cmd_usage(argv: &[&str]) -> Result<(), CliExit> {
-    match usage_for(argv) {
-        Ok(help) => {
-            println!("{help}");
-            Ok(())
-        }
-        Err(message) => Err(CliExit::raw(2, message)),
-    }
-}
-
-fn run_cooldown_action(
-    client: &Client,
-    key: &str,
-    cmd: &str,
-    past_tense: &str,
-    action: impl FnOnce(&str) -> deepwork_core::client::Result<()>,
-) -> Result<(), CliExit> {
-    let s = client.status().map_err(CliExit::fail)?;
-    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
-    handle_cooldown_result(action(&b.id), past_tense, &b.config.name, |message| {
-        report_cooldown(client, &b.id, &shell_quote(key), cmd, message);
-    })
-}
-
-pub(crate) fn handle_cooldown_result(
-    result: deepwork_core::client::Result<()>,
-    past_tense: &str,
-    block_name: &str,
-    on_cooldown: impl FnOnce(&str),
-) -> Result<(), CliExit> {
-    match result {
-        Ok(()) => {
-            println!("{past_tense} “{block_name}”");
-            Ok(())
-        }
-        Err(ClientError::Refused {
-            code: Some(ErrorCode::Cooldown),
-            message,
-        }) => {
-            on_cooldown(&message);
-            Err(CliExit::silent(1))
-        }
-        Err(e) => Err(CliExit::fail(e)),
-    }
-}
-
-fn report_schedule_locked(b: &BlockStatus, key: &str, message: &str) {
-    eprintln!("deepworkctl: {message}");
-    if matches!(
-        b.config.lock,
-        LockKind::Random | LockKind::Password | LockKind::Cooldown
-    ) {
-        eprintln!(
-            "Run `deepworkctl unlock {} settings` first, then try again.",
-            shell_quote(key)
-        );
-    }
-}
-
-/// `args` go into the command as they are, so quote the block's name in them.
-fn report_cooldown(client: &Client, id: &str, args: &str, cmd: &str, message: &str) {
-    eprintln!("deepworkctl: {message}");
-    if let Ok(s) = client.status()
-        && let Some(b) = s.blocks.iter().find(|b| b.id == id)
-        && b.exit_cooldown_until > 0.0
-    {
-        let remaining = (b.exit_cooldown_until - now()).max(0.0);
-        eprintln!(
-            "Exit ready at {} ({} remaining). Run `deepworkctl {cmd} {args}` again then to confirm.",
-            format_time(b.exit_cooldown_until),
-            format_duration(remaining)
-        );
+/// How much of a day's breaks is left, for a block that has them.
+fn allowance_left(b: &BlockStatus) -> String {
+    match b.config.allowance_minutes {
+        0 => String::new(),
+        _ => format!(
+            " ({} left today)",
+            format_duration(b.allowance_left.max(0.0))
+        ),
     }
 }

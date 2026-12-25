@@ -1,8 +1,33 @@
 //! Helpers for the tests of all crates.
 
+use std::cell::Cell;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::model::{fixed_zone, pin_zone};
+
+thread_local! {
+    static CLOCK: Cell<Option<f64>> = const { Cell::new(None) };
+}
+
+/// Stops the clock of this thread at `ts`, and shows it in UTC.
+pub fn stop_clock(ts: f64) {
+    CLOCK.set(Some(ts));
+    pin_zone(fixed_zone(0));
+}
+
+pub(crate) fn stopped_clock() -> Option<f64> {
+    CLOCK.get()
+}
+
+/// The cells of a table: its lines, split at each `|`.
+pub fn rows<const N: usize>(table: &str) -> impl Iterator<Item = [&str; N]> {
+    table.trim().lines().map(|line| {
+        let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+        cells.try_into().unwrap_or_else(|_| panic!("{line}"))
+    })
+}
 
 /// An empty folder that is removed with everything in it when it is dropped.
 pub struct TempDir(PathBuf);

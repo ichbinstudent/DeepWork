@@ -59,6 +59,10 @@ impl<T> Held<T> for LockResult<T> {
 
 /// Current wall-clock time in unix seconds.
 pub fn now() -> f64 {
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(ts) = testing::stopped_clock() {
+        return ts;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -95,11 +99,10 @@ pub fn format_time(ts: f64) -> String {
     let Some(t) = model::local_time(ts) else {
         return String::new();
     };
-    let today = jiff::ZonedDateTime::now();
-    let days_apart = (t.timestamp().as_second() - today.timestamp().as_second()).abs() / 86_400;
-    if t.date() == today.date() {
+    let days_apart = (ts - now()).abs() / 86_400.0;
+    if model::local_time(now()).is_some_and(|today| t.date() == today.date()) {
         t.strftime("%H:%M").to_string()
-    } else if days_apart < 6 {
+    } else if days_apart < 6.0 {
         t.strftime("%a %H:%M").to_string()
     } else {
         t.strftime("%-d %b %H:%M").to_string()

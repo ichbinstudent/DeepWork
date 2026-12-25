@@ -311,14 +311,13 @@ fn allowlist_http_tls_and_keepalive_refusals_include_metadata_and_throttle_by_ru
 
     // The statistics still have every host.
     let blocked = [
+        "docs.rs",
         "first.blocked.example",
+        "reddit.com",
         "second.blocked.example",
         "third.blocked.example",
     ];
-    assert_counts(
-        &shared,
-        &[&["docs.rs", "reddit.com"], &blocked[..]].concat(),
-    );
+    assert_counts(&shared, &blocked);
 }
 
 #[test]

@@ -52,6 +52,14 @@ pub enum ClientError {
 }
 
 impl ClientError {
+    /// Why the service refused a request, if it said so.
+    pub fn code(&self) -> Option<ErrorCode> {
+        match self {
+            ClientError::Refused { code, .. } => *code,
+            _ => None,
+        }
+    }
+
     /// Whether this error represents a transport/connection failure rather than
     /// a daemon refusal or protocol error.
     pub fn is_connection_error(&self) -> bool {
