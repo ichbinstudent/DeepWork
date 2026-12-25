@@ -692,6 +692,81 @@ mod service {
     }
 
     #[test]
+    fn the_time_to_confirm_can_be_extended_or_given_up() {
+        run_on_gtk_thread(|| {
+            for (dialog, extend, extended, cancel, requests) in [
+                (
+                    "Stop block",
+                    "Extend 1 min",
+                    "Ready window extended by 1 minute",
+                    "Keep Running",
+                    ["extend", "cancel exit"],
+                ),
+                (
+                    "Session cooldown unlock",
+                    "Extend 5 min",
+                    "Unlock claim window extended by 5 minutes",
+                    "Cancel Cooldown",
+                    ["extend", "cancel unlock"],
+                ),
+            ] {
+                let now = deepwork_core::now();
+                let block = if dialog == "Stop block" {
+                    make!(
+                        BlockStatus, ..running("b1", "Deep Focus"),
+                        exit_cooldown_until: now - 1.0,
+                        exit_cooldown_action: Some(ExitCooldownAction::Stop),
+                    )
+                } else {
+                    make!(
+                        BlockStatus, ..locked_by(LockKind::Cooldown, true),
+                        cooldown_claim_until: now + 240.0,
+                        cooldown_can_extend: true,
+                    )
+                };
+                let calls = Arc::new(Mutex::new(vec![]));
+                let (_daemon, ctx) = with_service(
+                    &block,
+                    with!([calls], move |b, request| {
+                        let call = match request {
+                            Request::ExtendExit { .. } => {
+                                b.exit_cooldown_until = deepwork_core::now();
+                                "extend"
+                            }
+                            Request::ExtendCooldownUnlock { .. } => {
+                                b.cooldown_claim_until += 300.0;
+                                "extend"
+                            }
+                            Request::CancelExit { .. } => "cancel exit",
+                            Request::CancelCooldownUnlock { .. } => "cancel unlock",
+                            request => return unexpected(b, request),
+                        };
+                        calls.lock().unwrap().push(call);
+                        Response::ok(())
+                    }),
+                );
+                if block.locked {
+                    dialogs::unlock(&ctx, &block);
+                } else {
+                    dialogs::confirm_stop(&ctx, &block);
+                }
+                let dialog = ctx.wait_for_dialog(dialog);
+                let announced = polite(|| {
+                    wait_for(|| dialog.button(extend).is_mapped());
+                    dialog.press(extend);
+                    wait_for(|| calls.lock().unwrap().len() == 1);
+                    wait_for(|| dialog.button(extend).is_sensitive());
+                });
+                assert!(announced.iter().any(|a| a == extended), "{announced:?}");
+                dialog.press(cancel);
+                ctx.wait_for_no_dialog();
+                wait_for(|| calls.lock().unwrap().len() == 2);
+                assert_eq!(*calls.lock().unwrap(), requests);
+            }
+        });
+    }
+
+    #[test]
     fn unlock_cooldown_start_and_cancel_errors_render_inline_without_window_toast() {
         run_on_gtk_thread(|| {
             for (label, message, left) in [
