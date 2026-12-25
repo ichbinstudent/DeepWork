@@ -39,7 +39,10 @@ name back. If it happens again, an administrator should find out which program i
   `C:\Windows\System32\drivers\etc\hosts`, between the `DeepWork` markers.
 - Browsers with their own encrypted DNS (secure DNS) or a VPN can get around the hosts file. In
   Chrome, Edge and Brave, `chrome://policy` (or `edge://policy`) should list `URLBlocklist`; click
-  *Reload policies* if it doesn't. Firefox picks up its policy at its next start.
+  *Reload policies* if it doesn't.
+- A Firefox that was already open when the block started can still open some sites. Restart it, or
+  connect the DeepWork extension, which blocks right away. The app and `deepworkctl status` say so
+  when a restart is needed.
 - On Linux, turn on the HTTPS filter in Settings to cover every app.
 
 ## An allowed site or app doesn't connect (Linux, HTTPS filter)

@@ -48,6 +48,8 @@ and the service refuses it.
   turns secure DNS off in the browsers it manages policies for, and on Linux it also blocks
   well-known encrypted-DNS servers. Proxy and VPN extensions in the Chromium family and Firefox are
   covered by the URL blocklist.
+- A Firefox that was already open when a block starts can still reach some sites until it is
+  restarted or the DeepWork extension is connected.
 - A page that is already open loses its connection when a block starts, but its tab stays open
   (it shows the site's own "offline" state until it is reloaded).
 - Schedules follow the computer's time zone (on Windows any user may change it). Changing it

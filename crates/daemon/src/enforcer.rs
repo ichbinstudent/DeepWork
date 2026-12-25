@@ -264,11 +264,11 @@ pub struct Enforcer {
 
 /// When open connections to newly blocked sites are cut (seconds after the
 /// block started). A page that reconnects may still reach the site as long
-/// as the browser remembers its address: for a minute, and in Firefox for
-/// as long as the site allows, which is rarely more than five minutes.
-/// Firefox even uses an address once more after that time, hence the cuts
-/// soon after each other at both points. Not more often: the addresses can
-/// be shared with other sites.
+/// as the browser remembers its address: for a minute, and Firefox on
+/// Windows for as long as the site allows, which is rarely more than five
+/// minutes. Firefox even uses an address once more after that time, hence
+/// the cuts soon after each other at both points. Not more often: the
+/// addresses can be shared with other sites.
 const CUT_AT: [u64; 10] = [0, 2, 5, 15, 30, 62, 67, 125, 305, 310];
 
 impl Enforcer {

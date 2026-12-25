@@ -320,10 +320,12 @@ unless a hardcore block is running. Other limits:
   `old.`, …), the first 2,000 sites fully and the rest with `www.` only. Chromium-based browsers
   block all subdomains through policy, for up to 1,000 sites. Sites of locked blocks come first,
   so adding sites to a locked block never takes coverage away from the ones it had.
-- Firefox reads policies only at start-up. Until it's restarted, only the hosts file (which works
-  immediately) blocks new websites in it, and a Firefox that was started during a block keeps blocking
-  after the end. DeepWork tells you when Firefox needs a restart. With the browser extension connected,
-  blocks start and end in Firefox right away.
+- Firefox reads policies only at start-up. Until it's restarted, only the hosts file blocks new
+  websites in it, and new versions of Firefox get around that for some sites: they can take the
+  address from a second DNS record, which the hosts file has no say in (Discord and other sites
+  behind Cloudflare have one). A Firefox that was started during a block keeps blocking after the end.
+  DeepWork tells you when Firefox needs a restart. With the browser extension connected, blocks start
+  and end in Firefox right away.
 - Blocking part of a website (`example.com/sport`) works in browsers with policies only, and by the
   beginning of the address: it also blocks `example.com/sports`.
 - Blocks that allow only some websites leave this computer (`localhost`) and local files alone.
