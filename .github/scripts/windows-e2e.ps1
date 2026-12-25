@@ -281,6 +281,10 @@ Check ((& $ctl --version) -match [regex]::Escape($version)) 'deepworkctl --versi
 foreach ($exe in 'deepwork.exe', 'deepwork-daemon.exe', 'deepworkctl.exe') {
     $info = (Get-Item (Join-Path $dir $exe)).VersionInfo
     Check ($info.ProductVersion -eq $version -and $info.ProductName -eq 'DeepWork') "$exe has version information"
+    # Two would mean that Windows may go by the compiler's.
+    $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes((Join-Path $dir $exe)))
+    $manifests = [regex]::Matches($text, '(?s)<assembly\s[^>]*urn:schemas-microsoft-com:asm\.v1.*?</assembly>')
+    Check ($manifests.Count -eq 1 -and $manifests[0].Value -match 'longPathAware') "$exe has our manifest and no other ($($manifests.Count))"
 }
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 Check ((Get-Content "$data\config.json" -Raw) -match [regex]::Escape($me)) 'the installing user may control DeepWork (full SID)'

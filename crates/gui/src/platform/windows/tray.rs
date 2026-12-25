@@ -215,7 +215,12 @@ impl Tray {
 
     fn data(&self) -> NOTIFYICONDATAW {
         let look = self.look.borrow();
-        let mut tip = format!("{} \u{2013} {}", look.title, look.tooltip);
+        // Empty until the first status. Windows keeps this first text as the
+        // icon's name for screen readers.
+        let mut tip = look.title.clone();
+        if !look.tooltip.is_empty() {
+            tip.push_str(&format!(" \u{2013} {}", look.tooltip));
+        }
         if !look.label.is_empty() {
             tip.push_str(&format!(" ({} left)", look.label));
         }

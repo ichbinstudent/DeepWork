@@ -98,6 +98,25 @@ $programs = @(
     @{ File = 'deepwork-daemon.exe'; Description = 'DeepWork service'; Manifest = 'windows\tools.manifest' },
     @{ File = 'deepworkctl.exe'; Description = 'DeepWork command line'; Manifest = 'windows\tools.manifest' }
 )
+# GCC links a manifest of its own into the app (language "neutral"), which
+# Windows prefers to the one that rcedit adds (English).
+Add-Type -Namespace DeepWork -Name Resources -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+static extern IntPtr BeginUpdateResourceW(string file, bool deleteAll);
+[DllImport("kernel32.dll", SetLastError = true)]
+static extern bool UpdateResourceW(IntPtr update, IntPtr type, IntPtr name, ushort language, IntPtr data, uint size);
+[DllImport("kernel32.dll", SetLastError = true)]
+static extern bool EndUpdateResourceW(IntPtr update, bool discard);
+
+// Whether there was one.
+public static bool RemoveNeutralManifest(string file) {
+    IntPtr update = BeginUpdateResourceW(file, false);
+    if (update == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+    bool found = UpdateResourceW(update, (IntPtr)24, (IntPtr)1, 0, IntPtr.Zero, 0);
+    if (!EndUpdateResourceW(update, !found)) throw new System.ComponentModel.Win32Exception();
+    return found;
+}
+'@
 foreach ($p in $programs) {
     & $rcedit (Join-Path $stage $p.File) `
         --set-version-string FileDescription $p.Description `
@@ -108,6 +127,9 @@ foreach ($p in $programs) {
         --set-file-version $version --set-product-version $version `
         --set-icon windows\deepwork.ico --application-manifest $p.Manifest
     if ($LASTEXITCODE -ne 0) { throw "rcedit failed on $($p.File)" }
+    if ([DeepWork.Resources]::RemoveNeutralManifest((Join-Path $stage $p.File))) {
+        Write-Host "$($p.File): removed the compiler's manifest"
+    }
 }
 
 # Authenticode signing, when a certificate is configured: WINDOWS_SIGN_PFX
