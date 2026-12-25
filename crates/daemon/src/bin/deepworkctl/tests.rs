@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+use deepwork_core::testing::MockDaemon;
 
 fn format_status_line(b: &BlockStatus, now: f64) -> String {
     format_status_lines(std::slice::from_ref(b), now).remove(0)
@@ -1215,86 +1217,33 @@ fn handle_cooldown_result_branches_cleanly() {
 #[cfg(unix)]
 #[test]
 fn run_stop_and_delete_handle_success_and_cooldown_refusal_in_process() {
-    use std::io::{BufReader, Write};
-    use std::os::unix::net::UnixListener;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-    use std::thread;
-
     use deepwork_core::protocol::{Request, Response, Status};
 
     fn with_mock_daemon(cooldown_refuse: bool, f: impl FnOnce(&Client)) {
-        let sock_path = std::env::temp_dir().join(format!(
-            "deepworkctl-unit-{}-{:?}-{}.sock",
-            std::process::id(),
-            thread::current().id(),
-            cooldown_refuse
-        ));
-        let _ = std::fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
-        listener
-            .set_nonblocking(true)
-            .expect("set_nonblocking on listener");
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = stop.clone();
-        let handle = thread::spawn(move || {
-            while !stop_bg.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let mut reader = BufReader::new(stream.try_clone().unwrap());
-                        let mut line = String::new();
-                        while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                            let req: Request = serde_json::from_str(&line).unwrap();
-                            let resp = match req {
-                                Request::Status { .. } => {
-                                    let mut blk = sample_block("blk-1", "Social");
-                                    blk.active = true;
-                                    let start = now() + 3600.0;
-                                    blk.upcoming_sessions = vec![[start, start + 1800.0]];
-                                    if cooldown_refuse {
-                                        blk.exit_cooldown_until = now() + 300.0;
-                                    }
-                                    Response::ok(make!(Status, version: "test", blocks: [blk]))
-                                }
-                                Request::StopBlock { .. }
-                                | Request::DeleteBlock { .. }
-                                | Request::CancelScheduledSession { .. } => {
-                                    if cooldown_refuse {
-                                        Response::refusal(
-                                            ErrorCode::Cooldown,
-                                            "wait for exit cooldown",
-                                        )
-                                    } else {
-                                        Response::ok(())
-                                    }
-                                }
-                                _ => Response::err("unexpected request"),
-                            };
-                            let mut out = serde_json::to_vec(&resp).unwrap();
-                            out.push(b'\n');
-                            let _ = stream.write_all(&out);
-                            line.clear();
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
+        let daemon = MockDaemon::start(move |req| match req {
+            Request::Status { .. } => {
+                let mut blk = sample_block("blk-1", "Social");
+                blk.active = true;
+                let start = now() + 3600.0;
+                blk.upcoming_sessions = vec![[start, start + 1800.0]];
+                if cooldown_refuse {
+                    blk.exit_cooldown_until = now() + 300.0;
+                }
+                Response::ok(make!(Status, version: "test", blocks: [blk]))
+            }
+            Request::StopBlock { .. }
+            | Request::DeleteBlock { .. }
+            | Request::CancelScheduledSession { .. } => {
+                if cooldown_refuse {
+                    Response::refusal(ErrorCode::Cooldown, "wait for exit cooldown")
+                } else {
+                    Response::ok(())
                 }
             }
+            _ => Response::err("unexpected request"),
         });
-
-        let client = Client::new(sock_path.to_string_lossy().into_owned());
+        let client = daemon.client();
         f(&client);
-        drop(client);
-
-        stop.store(true, Ordering::Relaxed);
-        let _ = handle.join();
-        let _ = std::fs::remove_file(&sock_path);
     }
 
     with_mock_daemon(false, |client| {
@@ -1358,82 +1307,36 @@ fn clone_arguments_and_config_building() {
 #[cfg(unix)]
 #[test]
 fn clone_command_creates_duplicated_block_against_mock_daemon() {
-    use std::io::{BufReader, Write};
-    use std::os::unix::net::UnixListener;
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    };
-    use std::thread;
+    use std::sync::{Arc, Mutex};
 
     use deepwork_core::protocol::{Request, Response, Status};
 
-    let sock_path = std::env::temp_dir().join(format!(
-        "deepworkctl-clone-test-{}-{:?}.sock",
-        std::process::id(),
-        thread::current().id()
-    ));
-    let _ = std::fs::remove_file(&sock_path);
-    let listener = UnixListener::bind(&sock_path).unwrap();
-    listener.set_nonblocking(true).unwrap();
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_srv = Arc::clone(&stop);
     let created: Arc<Mutex<Vec<BlockConfig>>> = Arc::new(Mutex::new(Vec::new()));
     let created_srv = Arc::clone(&created);
-
-    let handle = thread::spawn(move || {
-        let mut source = sample_block("blk-1", "Social");
-        source.config.websites = vec!["reddit.com".into()];
-        source.config.lock = LockKind::Random;
-        source.config.protect_until = 2_000_000_000.0;
-        let mut blocks = vec![source];
-
-        while !stop_srv.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut line = String::new();
-                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                        let req: Request = serde_json::from_str(&line).unwrap();
-                        let resp = match req {
-                            Request::Status { .. } => Response::ok(make!(
-                                Status, version: "test", blocks: blocks.clone(),
-                            )),
-                            Request::CreateBlock { config, .. } => {
-                                let new_id = format!("blk-{}", blocks.len() + 1);
-                                let mut created_blk = sample_block(&new_id, &config.name);
-                                created_blk.config = config.clone();
-                                blocks.push(created_blk);
-                                created_srv.lock().unwrap().push(config);
-                                Response::ok(new_id)
-                            }
-                            _ => Response::err("unexpected request"),
-                        };
-                        let mut out = serde_json::to_vec(&resp).unwrap();
-                        out.push(b'\n');
-                        let _ = stream.write_all(&out);
-                        line.clear();
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => break,
-            }
+    let mut source = sample_block("blk-1", "Social");
+    source.config.websites = vec!["reddit.com".into()];
+    source.config.lock = LockKind::Random;
+    source.config.protect_until = 2_000_000_000.0;
+    let mut blocks = vec![source];
+    let daemon = MockDaemon::start(move |req| match req {
+        Request::Status { .. } => Response::ok(make!(
+            Status, version: "test", blocks: blocks.clone(),
+        )),
+        Request::CreateBlock { config, .. } => {
+            let new_id = format!("blk-{}", blocks.len() + 1);
+            let mut created_blk = sample_block(&new_id, &config.name);
+            created_blk.config = config.clone();
+            blocks.push(created_blk);
+            created_srv.lock().unwrap().push(config);
+            Response::ok(new_id)
         }
+        _ => Response::err("unexpected request"),
     });
-
-    let client = Client::new(sock_path.to_string_lossy().into_owned());
+    let client = daemon.client();
     assert_eq!(run(&client, &["clone", "Social"]), Ok(()));
     assert_eq!(run(&client, &["clone", "Social", "Weekend"]), Ok(()));
     assert!(run(&client, &["clone", "Missing"]).is_err());
     drop(client);
-
-    stop.store(true, Ordering::Relaxed);
-    let _ = handle.join();
-    let _ = std::fs::remove_file(&sock_path);
 
     let created = created.lock().unwrap();
     assert_eq!(created.len(), 2);
@@ -1604,13 +1507,7 @@ fn run_dispatches_break_and_end_break_argument_errors() {
 #[cfg(unix)]
 #[test]
 fn run_break_and_end_break_in_process() {
-    use std::io::{BufReader, Write};
-    use std::os::unix::net::UnixListener;
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    };
-    use std::thread;
+    use std::sync::{Arc, Mutex};
 
     use deepwork_core::protocol::{Request, Response, Status};
 
@@ -1621,83 +1518,40 @@ fn run_break_and_end_break_in_process() {
     }
 
     fn with_mock_break_daemon(initial: MockState, f: impl FnOnce(&Client, &Arc<Mutex<MockState>>)) {
-        let sock_path = std::env::temp_dir().join(format!(
-            "deepworkctl-break-unit-{}-{:?}-{}.sock",
-            std::process::id(),
-            thread::current().id(),
-            now().to_bits(),
-        ));
-        let _ = std::fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
-        listener
-            .set_nonblocking(true)
-            .expect("set_nonblocking on listener");
-
         let state = Arc::new(Mutex::new(initial));
         let state_bg = state.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = stop.clone();
 
-        let handle = thread::spawn(move || {
-            while !stop_bg.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let mut reader = BufReader::new(stream.try_clone().unwrap());
-                        let mut line = String::new();
-                        while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                            let req: Request = serde_json::from_str(&line).unwrap();
-                            let resp = {
-                                let mut st = state_bg.lock().unwrap();
-                                match req {
-                                    Request::Status { .. } => Response::ok(make!(
-                                        Status, version: "test", now: 1_000.0,
-                                        blocks: [st.block.clone()],
-                                    )),
-                                    Request::TakeBreak { minutes, .. } => {
-                                        if let Some((code, ref msg)) = st.take_break_err {
-                                            Response::refusal(code, msg.clone())
-                                        } else {
-                                            let grant = (minutes as f64 * 60.0)
-                                                .min(st.block.allowance_left);
-                                            st.block.on_break = true;
-                                            st.block.paused = true;
-                                            st.block.pause_until = 1_000.0 + grant;
-                                            st.block.allowance_left -= grant;
-                                            Response::ok(())
-                                        }
-                                    }
-                                    Request::EndBreak { .. } => {
-                                        st.end_break_called = true;
-                                        st.block.on_break = false;
-                                        st.block.paused = false;
-                                        st.block.pause_until = 0.0;
-                                        Response::ok(())
-                                    }
-                                    _ => Response::err("unexpected request"),
-                                }
-                            };
-                            let mut out = serde_json::to_vec(&resp).unwrap();
-                            out.push(b'\n');
-                            let _ = stream.write_all(&out);
-                            line.clear();
-                        }
+        let daemon = MockDaemon::start(move |req| {
+            let mut st = state_bg.lock().unwrap();
+            match req {
+                Request::Status { .. } => Response::ok(make!(
+                    Status, version: "test", now: 1_000.0,
+                    blocks: [st.block.clone()],
+                )),
+                Request::TakeBreak { minutes, .. } => {
+                    if let Some((code, ref msg)) = st.take_break_err {
+                        Response::refusal(code, msg.clone())
+                    } else {
+                        let grant = (minutes as f64 * 60.0).min(st.block.allowance_left);
+                        st.block.on_break = true;
+                        st.block.paused = true;
+                        st.block.pause_until = 1_000.0 + grant;
+                        st.block.allowance_left -= grant;
+                        Response::ok(())
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
                 }
+                Request::EndBreak { .. } => {
+                    st.end_break_called = true;
+                    st.block.on_break = false;
+                    st.block.paused = false;
+                    st.block.pause_until = 0.0;
+                    Response::ok(())
+                }
+                _ => Response::err("unexpected request"),
             }
         });
-
-        let client = Client::new(sock_path.to_string_lossy().into_owned());
+        let client = daemon.client();
         f(&client, &state);
-        drop(client);
-
-        stop.store(true, Ordering::Relaxed);
-        let _ = handle.join();
-        let _ = std::fs::remove_file(&sock_path);
     }
 
     // 1. Successful break followed by end-break.
@@ -2007,25 +1861,9 @@ fn status_prints_recovery_warning_above_empty_state_and_shows_corrupt_path() {
 #[cfg(unix)]
 #[test]
 fn run_dismiss_recovery_and_status_dismiss_flag() {
-    use std::io::{BufReader, Write};
-    use std::os::unix::net::UnixListener;
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    };
-    use std::thread;
+    use std::sync::{Arc, Mutex};
 
     use deepwork_core::protocol::{Request, Response, Status};
-
-    let sock_path = std::env::temp_dir().join(format!(
-        "deepworkctl-recovery-unit-{}-{:?}-{}.sock",
-        std::process::id(),
-        thread::current().id(),
-        now().to_bits(),
-    ));
-    let _ = std::fs::remove_file(&sock_path);
-    let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
-    listener.set_nonblocking(true).expect("set_nonblocking");
 
     let recovery = Arc::new(Mutex::new(Some(StateRecoveryStatus {
         outcome: StateRecoveryOutcome::RestoredFromBackup,
@@ -2033,44 +1871,19 @@ fn run_dismiss_recovery_and_status_dismiss_flag() {
         corrupt_path: Some("/tmp/state.json.corrupt".into()),
     })));
     let recovery_bg = recovery.clone();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_bg = stop.clone();
 
-    let handle = thread::spawn(move || {
-        while !stop_bg.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut line = String::new();
-                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                        let req: Request = serde_json::from_str(&line).unwrap();
-                        let resp = match req {
-                            Request::Status { .. } => Response::ok(make!(
-                                Status, version: "test", now: 1_000.0,
-                                state_recovery: recovery_bg.lock().unwrap().clone(),
-                            )),
-                            Request::DismissStateRecovery => {
-                                *recovery_bg.lock().unwrap() = None;
-                                Response::ok(())
-                            }
-                            _ => Response::err("unexpected request"),
-                        };
-                        let mut out = serde_json::to_vec(&resp).unwrap();
-                        out.push(b'\n');
-                        let _ = stream.write_all(&out);
-                        line.clear();
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => break,
-            }
+    let daemon = MockDaemon::start(move |req| match req {
+        Request::Status { .. } => Response::ok(make!(
+            Status, version: "test", now: 1_000.0,
+            state_recovery: recovery_bg.lock().unwrap().clone(),
+        )),
+        Request::DismissStateRecovery => {
+            *recovery_bg.lock().unwrap() = None;
+            Response::ok(())
         }
+        _ => Response::err("unexpected request"),
     });
-
-    let client = Client::new(sock_path.to_string_lossy().into_owned());
+    let client = daemon.client();
     assert!(client.status().unwrap().state_recovery.is_some());
     assert_eq!(run(&client, &["dismiss-recovery"]), Ok(()));
     assert!(client.status().unwrap().state_recovery.is_none());
@@ -2083,11 +1896,6 @@ fn run_dismiss_recovery_and_status_dismiss_flag() {
     });
     assert_eq!(run(&client, &["status", "--dismiss-recovery"]), Ok(()));
     assert!(client.status().unwrap().state_recovery.is_none());
-
-    drop(client);
-    stop.store(true, Ordering::Relaxed);
-    let _ = handle.join();
-    let _ = std::fs::remove_file(&sock_path);
 }
 
 #[test]
@@ -2170,83 +1978,43 @@ fn parse_list_subcommands_cover_create_edit_delete_refresh() {
 #[cfg(unix)]
 #[test]
 fn custom_list_cli_round_trip_with_mock_daemon() {
-    use std::io::{self, BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::thread;
-    use std::time::Duration;
 
     use deepwork_core::model::CustomList;
     use deepwork_core::protocol::{Request, Response, Status};
 
-    let sock_path = std::env::temp_dir().join(format!(
-        "deepworkctl-custom-list-{}-{:?}-{}.sock",
-        std::process::id(),
-        thread::current().id(),
-        now().to_bits(),
-    ));
-    let _ = std::fs::remove_file(&sock_path);
-    let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
-    listener.set_nonblocking(true).expect("set_nonblocking");
-
     let lists: Arc<Mutex<Vec<CustomList>>> = Arc::new(Mutex::new(Vec::new()));
     let lists_bg = lists.clone();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_bg = stop.clone();
 
-    let handle = thread::spawn(move || {
-        while !stop_bg.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut line = String::new();
-                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                        let req: Request = serde_json::from_str(&line).unwrap();
-                        let resp = match req {
-                            Request::Status { .. } => Response::ok(make!(
-                                Status, version: "test", now: 1_000.0,
-                                custom_lists: lists_bg.lock().unwrap().clone(),
-                            )),
-                            Request::CreateCustomList { mut list } => {
-                                if list.id.is_empty() {
-                                    list.id = "custom:test1".into();
-                                }
-                                let id = list.id.clone();
-                                lists_bg.lock().unwrap().push(list);
-                                Response::ok(id)
-                            }
-                            Request::UpdateCustomList { id, list, .. } => {
-                                let mut guard = lists_bg.lock().unwrap();
-                                if let Some(slot) = guard.iter_mut().find(|l| l.id == id) {
-                                    *slot = list;
-                                    Response::ok(())
-                                } else {
-                                    Response::err("not found")
-                                }
-                            }
-                            Request::DeleteCustomList { id } => {
-                                lists_bg.lock().unwrap().retain(|l| l.id != id);
-                                Response::ok(())
-                            }
-                            _ => Response::err("unexpected request"),
-                        };
-                        let mut out = serde_json::to_vec(&resp).unwrap();
-                        out.push(b'\n');
-                        let _ = stream.write_all(&out);
-                        line.clear();
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => break,
+    let daemon = MockDaemon::start(move |req| match req {
+        Request::Status { .. } => Response::ok(make!(
+            Status, version: "test", now: 1_000.0,
+            custom_lists: lists_bg.lock().unwrap().clone(),
+        )),
+        Request::CreateCustomList { mut list } => {
+            if list.id.is_empty() {
+                list.id = "custom:test1".into();
+            }
+            let id = list.id.clone();
+            lists_bg.lock().unwrap().push(list);
+            Response::ok(id)
+        }
+        Request::UpdateCustomList { id, list, .. } => {
+            let mut guard = lists_bg.lock().unwrap();
+            if let Some(slot) = guard.iter_mut().find(|l| l.id == id) {
+                *slot = list;
+                Response::ok(())
+            } else {
+                Response::err("not found")
             }
         }
+        Request::DeleteCustomList { id } => {
+            lists_bg.lock().unwrap().retain(|l| l.id != id);
+            Response::ok(())
+        }
+        _ => Response::err("unexpected request"),
     });
-
-    let client = Client::new(sock_path.to_string_lossy().into_owned());
+    let client = daemon.client();
     assert_eq!(
         run(&client, &["list", "create", "News", "news.ycombinator.com"]),
         Ok(())
@@ -2269,11 +2037,6 @@ fn custom_list_cli_round_trip_with_mock_daemon() {
     assert_eq!(run(&client, &["lists"]), Ok(()));
     assert_eq!(run(&client, &["list", "delete", "News"]), Ok(()));
     assert!(lists.lock().unwrap().is_empty());
-
-    drop(client);
-    stop.store(true, Ordering::Relaxed);
-    let _ = handle.join();
-    let _ = std::fs::remove_file(&sock_path);
 }
 
 #[test]
@@ -2299,69 +2062,24 @@ fn commitment_locked_status_formatting_and_locked_exit() {
 #[cfg(unix)]
 #[test]
 fn pause_schedule_and_skip_next_handle_commitment_locked_refusal() {
-    use std::io::{BufReader, Write};
-    use std::os::unix::net::UnixListener;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-    use std::thread;
-
     use deepwork_core::protocol::{Request, Response, Status};
 
-    let sock_path = std::env::temp_dir().join(format!(
-        "deepworkctl-commit-lock-test-{}-{:?}.sock",
-        std::process::id(),
-        thread::current().id()
-    ));
-    let _ = std::fs::remove_file(&sock_path);
-    let listener = UnixListener::bind(&sock_path).unwrap();
-    listener.set_nonblocking(true).unwrap();
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_bg = Arc::clone(&stop);
-
-    let handle = thread::spawn(move || {
-        let mut blk = sample_block("b1", "Deep");
-        blk.config.lock = LockKind::Strict;
-        blk.locked = true;
-        blk.settings_locked = true;
-        blk.commitment_locked = true;
-        while !stop_bg.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut line = String::new();
-                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                        let req: Request = serde_json::from_str(&line).unwrap();
-                        let resp = match req {
-                            Request::Status { .. } => Response::ok(make!(
-                                Status, version: "test", blocks: [blk.clone()],
-                            )),
-                            Request::PauseSchedule { .. } | Request::SkipNextSchedule { .. } => {
-                                Response::refusal(
-                                    ErrorCode::Locked,
-                                    "“Deep” starts in 3 minutes and is committed.",
-                                )
-                            }
-                            _ => Response::err("unexpected request"),
-                        };
-                        let mut out = serde_json::to_vec(&resp).unwrap();
-                        out.push(b'\n');
-                        let _ = stream.write_all(&out);
-                        line.clear();
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => break,
-            }
-        }
+    let mut blk = sample_block("b1", "Deep");
+    blk.config.lock = LockKind::Strict;
+    blk.locked = true;
+    blk.settings_locked = true;
+    blk.commitment_locked = true;
+    let daemon = MockDaemon::start(move |req| match req {
+        Request::Status { .. } => Response::ok(make!(
+            Status, version: "test", blocks: [blk.clone()],
+        )),
+        Request::PauseSchedule { .. } | Request::SkipNextSchedule { .. } => Response::refusal(
+            ErrorCode::Locked,
+            "“Deep” starts in 3 minutes and is committed.",
+        ),
+        _ => Response::err("unexpected request"),
     });
-
-    let client = Client::new(sock_path.to_string_lossy().into_owned());
+    let client = daemon.client();
     assert_eq!(
         run(&client, &["skip-next", "Deep"]),
         Err(CliExit::silent(1))
@@ -2370,11 +2088,6 @@ fn pause_schedule_and_skip_next_handle_commitment_locked_refusal() {
         run(&client, &["pause-schedule", "Deep", "2h"]),
         Err(CliExit::silent(1))
     );
-
-    drop(client);
-    stop.store(true, Ordering::Relaxed);
-    let _ = handle.join();
-    let _ = std::fs::remove_file(&sock_path);
 }
 
 #[test]
@@ -2682,125 +2395,64 @@ fn status_json_and_events_formatting() {
 #[cfg(unix)]
 #[test]
 fn events_follow_skips_history_and_reconnects_after_daemon_restart() {
-    use std::io::{BufReader, Write};
-    use std::os::unix::net::UnixListener;
     use std::sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
     use std::thread;
 
     use deepwork_core::protocol::{Event, Request, Response};
 
-    let sock_path = std::env::temp_dir().join(format!(
-        "deepworkctl-events-follow-test-{}-{:?}.sock",
-        std::process::id(),
-        thread::current().id()
-    ));
-    let _ = std::fs::remove_file(&sock_path);
-
-    let shared_events: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(vec![Event {
-        seq: 10,
+    let event = |seq, kind: &str, name: &str| Event {
+        seq,
         ts: 1_800_000_000.0,
-        kind: "block_started".into(),
-        title: "Old is on".into(),
-        body: "Historical".into(),
-        block_id: Some("old".into()),
-        block_name: Some("Old".into()),
-    }]));
-
-    let phase = Arc::new(AtomicUsize::new(0));
-    let stop_server = Arc::new(AtomicBool::new(false));
-    let stop_client = Arc::new(AtomicBool::new(false));
-
-    let sock_server = sock_path.clone();
-    let events_server = Arc::clone(&shared_events);
-    let phase_server = Arc::clone(&phase);
-    let stop_server_bg = Arc::clone(&stop_server);
-    let stop_client_bg = Arc::clone(&stop_client);
-
-    let server = thread::spawn(move || {
-        let mut listener = Some(UnixListener::bind(&sock_server).unwrap());
-        listener.as_ref().unwrap().set_nonblocking(true).unwrap();
-        let mut polls = 0usize;
-
-        while !stop_server_bg.load(Ordering::Relaxed) {
-            if let Some(ref l) = listener {
-                match l.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let mut reader = BufReader::new(stream.try_clone().unwrap());
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).unwrap_or(0) > 0 {
-                            let req: Request = serde_json::from_str(&line).unwrap();
-                            let resp = match req {
-                                Request::Events { since } => {
-                                    let list: Vec<Event> = events_server
-                                        .lock()
-                                        .unwrap()
-                                        .iter()
-                                        .filter(|e| e.seq > since)
-                                        .cloned()
-                                        .collect();
-                                    Response::ok(list)
-                                }
-                                _ => Response::err("unexpected"),
-                            };
-                            let mut out = serde_json::to_vec(&resp).unwrap();
-                            out.push(b'\n');
-                            let _ = stream.write_all(&out);
-                        }
-                        polls += 1;
-                        match polls {
-                            1 => {
-                                // After initial baseline poll, push a live event seq 11.
-                                events_server.lock().unwrap().push(Event {
-                                    seq: 11,
-                                    ts: 1_800_000_010.0,
-                                    kind: "block_started".into(),
-                                    title: "Live is on".into(),
-                                    body: "Time to focus.".into(),
-                                    block_id: Some("b-live".into()),
-                                    block_name: Some("Live".into()),
-                                });
-                            }
-                            2 => {
-                                // Simulate daemon shutdown & restart with seq reset to 1.
-                                drop(listener.take());
-                                let _ = std::fs::remove_file(&sock_server);
-                                phase_server.store(1, Ordering::SeqCst);
-                                thread::sleep(Duration::from_millis(40));
-                                *events_server.lock().unwrap() = vec![Event {
-                                    seq: 1,
-                                    ts: 1_800_000_050.0,
-                                    kind: "block_ended".into(),
-                                    title: "Restarted is off".into(),
-                                    body: "Distractions are unblocked.".into(),
-                                    block_id: Some("b-restart".into()),
-                                    block_name: Some("Restarted".into()),
-                                }];
-                                let rebound = UnixListener::bind(&sock_server).unwrap();
-                                rebound.set_nonblocking(true).unwrap();
-                                listener = Some(rebound);
-                            }
-                            3 => {
-                                stop_client_bg.store(true, Ordering::SeqCst);
-                            }
-                            _ => {}
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            } else {
-                thread::sleep(Duration::from_millis(5));
-            }
+        kind: kind.into(),
+        title: format!("{name} is on"),
+        body: "Time to focus.".into(),
+        block_id: Some(format!("b-{}", name.to_lowercase())),
+        block_name: Some(name.into()),
+    };
+    // The first poll sets the baseline; the second one gets an event.
+    let polls = Arc::new(AtomicUsize::new(0));
+    let polls_bg = polls.clone();
+    let old = event(10, "block_started", "Old");
+    let live = event(11, "block_started", "Live");
+    let first = MockDaemon::start_at(None, 1, move |req, _, _| {
+        let Request::Events { since } = req else {
+            return Response::err("unexpected");
+        };
+        let mut events = vec![old.clone()];
+        if polls_bg.fetch_add(1, Ordering::SeqCst) > 0 {
+            events.push(live.clone());
         }
+        events.retain(|e| e.seq > since);
+        Response::ok(events)
+    });
+    let client = first.client();
+    let stop_client = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop_client.clone();
+    let restarted = event(1, "block_ended", "Restart");
+    // Then the service restarts and numbers its events from 1 again.
+    let restart = thread::spawn(move || {
+        while polls.load(Ordering::SeqCst) < 2 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let path = first.path().to_owned();
+        drop(first);
+        thread::sleep(Duration::from_millis(40));
+        let dir = path.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        MockDaemon::start_at(Some(&path), 1, move |req, _, _| {
+            let Request::Events { since } = req else {
+                return Response::err("unexpected");
+            };
+            stop_bg.store(true, Ordering::SeqCst);
+            let mut events = vec![restarted.clone()];
+            events.retain(|e| e.seq > since);
+            Response::ok(events)
+        })
     });
 
-    let client = Client::new(sock_path.to_string_lossy().into_owned());
     let mut output = Vec::new();
     let res = run_events(
         &client,
@@ -2814,10 +2466,7 @@ fn events_follow_skips_history_and_reconnects_after_daemon_restart() {
         Some(&stop_client),
     );
     assert_eq!(res, Ok(()));
-
-    stop_server.store(true, Ordering::Relaxed);
-    let _ = server.join();
-    let _ = std::fs::remove_file(&sock_path);
+    drop(restart.join().unwrap());
 
     let text = String::from_utf8(output).unwrap();
     let streamed: Vec<Event> = text
@@ -2871,52 +2520,23 @@ fn diagnostics_usage_and_offline_output() {
 #[cfg(unix)]
 #[test]
 fn diagnostics_online_includes_status_logs_and_excludes_blocks() {
-    use deepwork_core::protocol::{Capabilities, Request, Response};
-    use std::io::Write as _;
-    use std::os::unix::net::UnixListener;
-    use std::thread;
+    use deepwork_core::protocol::{Capabilities, Response};
 
-    let sock_path = std::env::temp_dir().join(format!(
-        "deepworkctl-diag-online-{}-{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_file(&sock_path);
-    let listener = UnixListener::bind(&sock_path).unwrap();
-
-    let server = thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
-            let mut reader = io::BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            let _ = reader.read_line(&mut line);
-            let req: Request = serde_json::from_str(&line).unwrap();
-            let resp = match req {
-                Request::Status { .. } => {
-                    let mut block = sample_block("blk-private", "Secret Block Name");
-                    block.config.websites = vec!["private-site.example".into()];
-                    let status = make!(
-                        Status, version: "0.4.2", capabilities: Capabilities::all("Linux"),
-                        blocks: [block],
-                    );
-                    Response::ok(serde_json::to_value(status).unwrap())
-                }
-                _ => Response::err("unexpected"),
-            };
-            let mut out = serde_json::to_vec(&resp).unwrap();
-            out.push(b'\n');
-            let _ = stream.write_all(&out);
-        }
+    let daemon = MockDaemon::start(|_| {
+        let mut block = sample_block("blk-private", "Secret Block Name");
+        block.config.websites = vec!["private-site.example".into()];
+        Response::ok(make!(
+            Status, version: "0.4.2", capabilities: Capabilities::all("Linux"), blocks: [block],
+        ))
     });
 
-    let client = Client::new(sock_path.to_string_lossy().into_owned());
     let mut out = Vec::new();
-    let res = write_diagnostics(&client, || "daemon started ok".to_string(), &mut out);
+    let res = write_diagnostics(
+        &daemon.client(),
+        || "daemon started ok".to_string(),
+        &mut out,
+    );
     assert_eq!(res, Ok(()));
-    let _ = server.join();
-    let _ = std::fs::remove_file(&sock_path);
 
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("OS: Linux"));
@@ -2972,83 +2592,38 @@ fn format_list_cooldown_lines_includes_countdown_and_merge_tip() {
 #[cfg(unix)]
 #[test]
 fn custom_list_commands_handle_cooldown_refusal() {
-    use std::io::{self, BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::thread;
-    use std::time::Duration;
-
     use crate::custom_lists::submit_list_refresh;
     use deepwork_core::model::{CustomList, ExitCooldownAction};
     use deepwork_core::protocol::{Request, Response, Status};
 
-    let sock_path = std::env::temp_dir().join(format!(
-        "deepworkctl-list-cooldown-{}-{:?}-{}.sock",
-        std::process::id(),
-        thread::current().id(),
-        now().to_bits(),
-    ));
-    let _ = std::fs::remove_file(&sock_path);
-    let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
-    listener.set_nonblocking(true).expect("set_nonblocking");
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_bg = stop.clone();
-
-    let handle = thread::spawn(move || {
-        while !stop_bg.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut line = String::new();
-                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                        let req: Request = serde_json::from_str(&line).unwrap();
-                        let resp = match req {
-                            Request::Status { .. } => {
-                                let mut blk = sample_block("blk-1", "Focus");
-                                blk.active = true;
-                                blk.config.lists = vec!["custom:news".into()];
-                                blk.exit_cooldown_until = now() + 60.0;
-                                blk.exit_cooldown_action = Some(ExitCooldownAction::Update);
-                                Response::ok(make!(
-                                    Status, version: "test", now: now(), blocks: [blk],
-                                    custom_lists: vec![CustomList {
-                                        id: "custom:news".into(),
-                                        name: "News".into(),
-                                        websites: vec![
-                                            "news.ycombinator.com".into(),
-                                            "lobste.rs".into(),
-                                        ],
-                                        source_url: Some("https://example.com/news.txt".into()),
-                                        last_refreshed: None,
-                                    }],
-                                ))
-                            }
-                            Request::UpdateCustomList { .. } | Request::DeleteCustomList { .. } => {
-                                Response::refusal(
-                                    ErrorCode::Cooldown,
-                                    "Weakening “Focus” requires a 60-second cooldown.",
-                                )
-                            }
-                            _ => Response::err("unexpected request"),
-                        };
-                        let mut out = serde_json::to_vec(&resp).unwrap();
-                        out.push(b'\n');
-                        let _ = stream.write_all(&out);
-                        line.clear();
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => break,
-            }
+    let daemon = MockDaemon::start(move |req| match req {
+        Request::Status { .. } => {
+            let mut blk = sample_block("blk-1", "Focus");
+            blk.active = true;
+            blk.config.lists = vec!["custom:news".into()];
+            blk.exit_cooldown_until = now() + 60.0;
+            blk.exit_cooldown_action = Some(ExitCooldownAction::Update);
+            Response::ok(make!(
+                Status, version: "test", now: now(), blocks: [blk],
+                custom_lists: vec![CustomList {
+                    id: "custom:news".into(),
+                    name: "News".into(),
+                    websites: vec![
+                        "news.ycombinator.com".into(),
+                        "lobste.rs".into(),
+                    ],
+                    source_url: Some("https://example.com/news.txt".into()),
+                    last_refreshed: None,
+                }],
+            ))
         }
+        Request::UpdateCustomList { .. } | Request::DeleteCustomList { .. } => Response::refusal(
+            ErrorCode::Cooldown,
+            "Weakening “Focus” requires a 60-second cooldown.",
+        ),
+        _ => Response::err("unexpected request"),
     });
-
-    let client = Client::new(sock_path.to_string_lossy().into_owned());
+    let client = daemon.client();
 
     // `list edit` handles ErrorCode::Cooldown via silent exit 1 (after printing cooldown report).
     assert_eq!(
@@ -3084,11 +2659,6 @@ fn custom_list_commands_handle_cooldown_refusal() {
         ),
         Err(CliExit::silent(1))
     );
-
-    drop(client);
-    stop.store(true, Ordering::Relaxed);
-    let _ = handle.join();
-    let _ = std::fs::remove_file(&sock_path);
 }
 
 #[test]
@@ -3128,93 +2698,41 @@ fn write_status_prints_browser_policy_and_net_error_warnings_and_omits_when_clea
 #[cfg(unix)]
 #[test]
 fn cmd_start_prints_active_browser_policy_and_net_warnings() {
-    use std::io::{BufReader, Write};
-    use std::os::unix::net::UnixListener;
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
-    use std::thread;
 
     use deepwork_core::protocol::{BrowserPolicyStatus, NetStatus, Request, Response, Status};
 
-    let sock_path = std::env::temp_dir().join(format!(
-        "deepworkctl-start-warn-{}-{:?}-{}.sock",
-        std::process::id(),
-        thread::current().id(),
-        now().to_bits(),
-    ));
-    let _ = std::fs::remove_file(&sock_path);
-    let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
-    listener.set_nonblocking(true).expect("set_nonblocking");
-
     let started = Arc::new(AtomicBool::new(false));
     let started_bg = Arc::clone(&started);
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_bg = Arc::clone(&stop);
 
-    let handle = thread::spawn(move || {
-        while !stop_bg.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut line = String::new();
-                    while !stop_bg.load(Ordering::Relaxed) {
-                        match reader.read_line(&mut line) {
-                            Ok(0) => break,
-                            Ok(_) => {}
-                            Err(e)
-                                if matches!(
-                                    e.kind(),
-                                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                                ) =>
-                            {
-                                continue;
-                            }
-                            Err(_) => break,
-                        }
-                        let req: Request = serde_json::from_str(&line).unwrap();
-                        let resp = match req {
-                            Request::Status { .. } => {
-                                let is_started = started_bg.load(Ordering::SeqCst);
-                                let mut blk = make!(
-                                    BlockStatus, id: "blk-1",
-                                    config: make!( BlockConfig, name: "Focus", websites: ["example.com"], lock: LockKind::None, ),
-                                    active: is_started, enforcing: is_started,
-                                );
-                                if is_started {
-                                    blk.session_until = 2_800.0;
-                                }
-                                let status = make!(
-                                    Status, now: 1_000.0, blocks: [blk],
-                                    browser_policies: if is_started {make!(BrowserPolicyStatus, firefox_restart_required: true) } else {Default::default() },
-                                    net: if is_started { NetStatus { error: Some("firewall down".into()), ..Default::default() } } else { Default::default() },
-                                );
-                                Response::ok(status)
-                            }
-                            Request::StartBlock { .. } => {
-                                started_bg.store(true, Ordering::SeqCst);
-                                Response::ok(())
-                            }
-                            _ => Response::err("unexpected request"),
-                        };
-                        let mut out = serde_json::to_vec(&resp).unwrap();
-                        out.push(b'\n');
-                        let _ = stream.write_all(&out);
-                        line.clear();
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => break,
+    let daemon = MockDaemon::start(move |req| match req {
+        Request::Status { .. } => {
+            let is_started = started_bg.load(Ordering::SeqCst);
+            let mut blk = make!(
+                BlockStatus, id: "blk-1",
+                config: make!( BlockConfig, name: "Focus", websites: ["example.com"], lock: LockKind::None, ),
+                active: is_started, enforcing: is_started,
+            );
+            if is_started {
+                blk.session_until = 2_800.0;
             }
+            let status = make!(
+                Status, now: 1_000.0, blocks: [blk],
+                browser_policies: if is_started {make!(BrowserPolicyStatus, firefox_restart_required: true) } else {Default::default() },
+                net: if is_started { NetStatus { error: Some("firewall down".into()), ..Default::default() } } else { Default::default() },
+            );
+            Response::ok(status)
         }
+        Request::StartBlock { .. } => {
+            started_bg.store(true, Ordering::SeqCst);
+            Response::ok(())
+        }
+        _ => Response::err("unexpected request"),
     });
-
-    let client = Client::new(sock_path.to_string_lossy().into_owned());
+    let client = daemon.client();
     let mut out = Vec::new();
     crate::commands::cmd_start_to(&client, &["Focus", "30"], &mut out).unwrap();
     let text = String::from_utf8(out).unwrap();
@@ -3230,9 +2748,4 @@ fn cmd_start_prints_active_browser_policy_and_net_warnings() {
         text.contains("Warning: Website protection error: firewall down"),
         "missing net error warning: {text}"
     );
-
-    drop(client);
-    stop.store(true, Ordering::Relaxed);
-    let _ = handle.join();
-    let _ = std::fs::remove_file(&sock_path);
 }

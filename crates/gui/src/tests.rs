@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use deepwork_core::client::{Client, ClientError};
+use deepwork_core::client::ClientError;
 use deepwork_core::model::LockKind;
 use deepwork_core::protocol::{Capabilities, ErrorCode, Event, Status};
 use gtk::gio;
@@ -498,9 +498,7 @@ fn command_line_options() {
 
 fn app_for_window_lifecycle() -> Rc<super::App> {
     let app = crate::window::tests::test_app();
-    let store = Rc::new(Store::with_client(Client::new(
-        "/nonexistent/deepwork-gui-test.sock",
-    )));
+    let store = Store::offline();
     store.set_ui_visible(true);
     store.set_status(
         Ok(make!(

@@ -577,156 +577,71 @@ mod classification_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::testing::{MockDaemon, temp_dir};
     use std::os::unix::net::UnixListener;
-    use std::path::PathBuf;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
-    struct TempSocket {
-        path: PathBuf,
-    }
-
-    impl TempSocket {
-        fn new(name: &str) -> Self {
-            static SEQ: AtomicUsize = AtomicUsize::new(0);
-            let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "deepwork-client-test-{}-{}-{n}.sock",
-                std::process::id(),
-                name
-            ));
-            let _ = std::fs::remove_file(&path);
-            Self { path }
-        }
-
-        fn path_str(&self) -> String {
-            self.path.to_string_lossy().into_owned()
-        }
-    }
-
-    impl Drop for TempSocket {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-
-    fn spawn_mock_server(
-        path: &PathBuf,
-        accepts: Arc<AtomicUsize>,
-        max_requests_per_conn: Option<usize>,
-        refuse_every_second: bool,
-    ) -> thread::JoinHandle<()> {
-        let listener = UnixListener::bind(path).expect("bind unix socket");
-        thread::spawn(move || {
-            while let Ok((stream, _)) = listener.accept() {
-                let conn_idx = accepts.fetch_add(1, Ordering::SeqCst);
-                thread::spawn(move || {
-                    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-                    let mut writer = stream;
-                    let mut handled = 0usize;
-                    loop {
-                        let mut line = String::new();
-                        match reader.read_line(&mut line) {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {}
-                        }
-                        let req: Request = serde_json::from_str(&line).expect("valid request");
-                        handled += 1;
-                        let resp = if refuse_every_second && handled.is_multiple_of(2) {
-                            Response::err("refused for test")
-                        } else {
-                            match req {
-                                Request::Ping => Response::ok(serde_json::json!({
-                                    "conn": conn_idx,
-                                    "handled": handled
-                                })),
-                                _ => Response::ok(serde_json::Value::Null),
-                            }
-                        };
-                        let mut out = serde_json::to_vec(&resp).expect("serialize resp");
-                        out.push(b'\n');
-                        if writer.write_all(&out).is_err() {
-                            break;
-                        }
-                        if max_requests_per_conn.is_some_and(|m| handled >= m) {
-                            break;
-                        }
-                    }
-                });
+    /// Answers with the numbers of the connection and of the request on it.
+    fn counting(max_requests: usize, refuse_every_second: bool) -> MockDaemon {
+        MockDaemon::start_at(None, max_requests, move |_, conn, handled| {
+            if refuse_every_second && handled.is_multiple_of(2) {
+                Response::err("refused for test")
+            } else {
+                Response::ok([conn, handled])
             }
         })
     }
 
     #[test]
     fn reuses_persistent_connection_across_requests() {
-        let sock = TempSocket::new("reuse");
-        let accepts = Arc::new(AtomicUsize::new(0));
-        let _server = spawn_mock_server(&sock.path, accepts.clone(), None, false);
-
-        let client = Client::new(sock.path_str());
+        let daemon = counting(usize::MAX, false);
+        let client = daemon.client();
         for i in 1..=5 {
             let v = client.call_raw(&Request::Ping).expect("ping succeeds");
-            assert_eq!(v["conn"], 0);
-            assert_eq!(v["handled"], i);
+            assert_eq!(v, serde_json::json!([0, i]));
         }
-        assert_eq!(accepts.load(Ordering::SeqCst), 1);
     }
 
     #[test]
     fn reconnects_once_when_server_drops_idle_connection() {
-        let sock = TempSocket::new("reconnect");
-        let accepts = Arc::new(AtomicUsize::new(0));
         // Server closes each connection right after answering 1 request.
-        let _server = spawn_mock_server(&sock.path, accepts.clone(), Some(1), false);
-
-        let client = Client::new(sock.path_str());
+        let daemon = counting(1, false);
+        let client = daemon.client();
         let v1 = client.call_raw(&Request::Ping).expect("first ping");
-        assert_eq!(v1["conn"], 0);
+        assert_eq!(v1, serde_json::json!([0, 1]));
         // Next request sees EOF/BrokenPipe on the cached socket and
         // transparently reconnects once.
         let v2 = client.call_raw(&Request::Ping).expect("second ping");
-        assert_eq!(v2["conn"], 1);
-        assert_eq!(v2["handled"], 1);
-        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        assert_eq!(v2, serde_json::json!([1, 1]));
     }
 
     #[test]
     fn refused_response_keeps_persistent_connection() {
-        let sock = TempSocket::new("refused");
-        let accepts = Arc::new(AtomicUsize::new(0));
-        let _server = spawn_mock_server(&sock.path, accepts.clone(), None, true);
-
-        let client = Client::new(sock.path_str());
+        let daemon = counting(usize::MAX, true);
+        let client = daemon.client();
         assert!(client.call_raw(&Request::Ping).is_ok());
         assert!(matches!(
             client.call_raw(&Request::Ping),
             Err(ClientError::Refused { .. })
         ));
         let v3 = client.call_raw(&Request::Ping).expect("third ping");
-        assert_eq!(v3["conn"], 0);
-        assert_eq!(v3["handled"], 3);
-        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        assert_eq!(v3, serde_json::json!([0, 3]));
     }
 
     #[test]
     fn cloned_clients_use_independent_connections() {
-        let sock = TempSocket::new("clone");
-        let accepts = Arc::new(AtomicUsize::new(0));
-        let _server = spawn_mock_server(&sock.path, accepts.clone(), None, false);
-
-        let c1 = Client::new(sock.path_str());
+        let daemon = counting(usize::MAX, false);
+        let c1 = daemon.client();
         let c2 = c1.clone();
         let v1 = c1.call_raw(&Request::Ping).expect("c1 ping");
         let v2 = c2.call_raw(&Request::Ping).expect("c2 ping");
-        assert_ne!(v1["conn"], v2["conn"]);
-        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        assert_ne!(v1[0], v2[0]);
     }
 
     #[test]
     fn missing_socket_returns_service_not_running() {
-        let sock = TempSocket::new("missing");
-        let client = Client::new(sock.path_str());
+        let dir = temp_dir();
+        let client = Client::new(dir.join("socket").to_string_lossy());
         assert_eq!(
             client.call_raw(&Request::Ping),
             Err(ClientError::ServiceNotRunning)
@@ -735,8 +650,9 @@ mod tests {
 
     #[test]
     fn invalid_json_response_returns_protocol_error() {
-        let sock = TempSocket::new("bad-json");
-        let listener = UnixListener::bind(&sock.path).expect("bind unix socket");
+        let dir = temp_dir();
+        let path = dir.join("socket");
+        let listener = UnixListener::bind(&path).expect("bind unix socket");
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
             let mut reader = BufReader::new(stream.try_clone().expect("clone"));
@@ -745,7 +661,7 @@ mod tests {
             let _ = stream.write_all(b"not valid json\n");
         });
 
-        let client = Client::new(sock.path_str());
+        let client = Client::new(path.to_string_lossy());
         assert!(matches!(
             client.call_raw(&Request::Ping),
             Err(ClientError::Protocol(_))

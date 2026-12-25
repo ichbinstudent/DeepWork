@@ -1,7 +1,8 @@
+#[cfg(unix)]
+use deepwork_core::testing::MockDaemon;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use deepwork_core::client::Client;
 use deepwork_core::model::{BlockConfig, LockKind};
 use deepwork_core::protocol::{BlockStatus, Capabilities, HardcoreStatus, NetStatus, Status};
 
@@ -109,9 +110,7 @@ pub(crate) fn test_app() -> adw::Application {
 
 pub(crate) fn build_test_ctx(blocks: Vec<BlockStatus>) -> (adw::Application, Rc<Store>, Rc<Ctx>) {
     let app = test_app();
-    let store = Rc::new(Store::with_client(Client::new(
-        "/nonexistent/deepwork-gui-test.sock",
-    )));
+    let store = Store::offline();
     store.set_ui_visible(true);
     store.set_status(Ok(make_status(1, blocks)), false);
     let ctx = build(&app, store.clone(), Rc::new(Cell::new(false)));
@@ -697,9 +696,7 @@ fn settings_page_gates_sections_and_skips_firewall_announcements_on_windows_and_
 
         for caps in [windows_caps(), macos_caps()] {
             let app = test_app();
-            let store = Rc::new(Store::with_client(Client::new(
-                "/nonexistent/deepwork-gui-test.sock",
-            )));
+            let store = Store::offline();
             store.set_ui_visible(true);
             let mut status = make_status(1, vec![]);
             status.capabilities = caps.clone();
@@ -2273,8 +2270,6 @@ fn state_recovery_banner_formats_copy_and_optional_corrupt_path() {
 #[cfg(unix)]
 #[test]
 fn state_recovery_banner_shows_announces_and_dismisses() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -2285,15 +2280,6 @@ fn state_recovery_banner_shows_announces_and_dismisses() {
     use deepwork_core::protocol::{Request, Response};
 
     run_on_gtk_thread(|| {
-        let sock_path = std::env::temp_dir().join(format!(
-            "dw-gui-recovery-test-{}-{:?}.sock",
-            std::process::id(),
-            thread::current().id()
-        ));
-        let _ = std::fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
-        listener.set_nonblocking(true).expect("set_nonblocking");
-
         let notice = StateRecoveryStatus {
             outcome: StateRecoveryOutcome::RestoredFromBackup,
             reason: "Saved state could not be read, so DeepWork restored the previous backup."
@@ -2304,64 +2290,22 @@ fn state_recovery_banner_shows_announces_and_dismisses() {
         let recovery_bg = recovery.clone();
         let dismissed = Arc::new(AtomicBool::new(false));
         let dismissed_bg = dismissed.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = stop.clone();
-
-        let handle = thread::spawn(move || {
-            while !stop_bg.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-                        let mut reader = BufReader::new(stream.try_clone().unwrap());
-                        let mut line = String::new();
-                        while !stop_bg.load(Ordering::Relaxed) {
-                            match reader.read_line(&mut line) {
-                                Ok(0) => break,
-                                Ok(_) => {}
-                                Err(e)
-                                    if matches!(
-                                        e.kind(),
-                                        std::io::ErrorKind::WouldBlock
-                                            | std::io::ErrorKind::TimedOut
-                                    ) =>
-                                {
-                                    continue;
-                                }
-                                Err(_) => break,
-                            }
-                            let req: Request = serde_json::from_str(&line).unwrap();
-                            let resp = match req {
-                                Request::Status { .. } => {
-                                    let mut status = make_status(1, vec![]);
-                                    status.state_recovery = recovery_bg.lock().unwrap().clone();
-                                    Response::ok(status)
-                                }
-                                Request::DismissStateRecovery => {
-                                    dismissed_bg.store(true, Ordering::SeqCst);
-                                    *recovery_bg.lock().unwrap() = None;
-                                    Response::ok(())
-                                }
-                                _ => Response::err("unexpected request"),
-                            };
-                            let mut out = serde_json::to_vec(&resp).unwrap();
-                            out.push(b'\n');
-                            let _ = stream.write_all(&out);
-                            line.clear();
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
+        let daemon = MockDaemon::start(move |req| match req {
+            Request::Status { .. } => {
+                let mut status = make_status(1, vec![]);
+                status.state_recovery = recovery_bg.lock().unwrap().clone();
+                Response::ok(status)
             }
+            Request::DismissStateRecovery => {
+                dismissed_bg.store(true, Ordering::SeqCst);
+                *recovery_bg.lock().unwrap() = None;
+                Response::ok(())
+            }
+            _ => Response::err("unexpected request"),
         });
 
         let app = test_app();
-        let store = Rc::new(Store::with_client(Client::new(
-            sock_path.to_string_lossy().into_owned(),
-        )));
+        let store = Rc::new(Store::with_client(daemon.client()));
         store.set_ui_visible(true);
         let mut initial = make_status(1, vec![]);
         initial.state_recovery = Some(notice.clone());
@@ -2410,10 +2354,6 @@ fn state_recovery_banner_shows_announces_and_dismisses() {
 
         assert!(dismissed.load(Ordering::SeqCst));
         assert!(!banner.is_revealed());
-
-        stop.store(true, Ordering::Relaxed);
-        let _ = handle.join();
-        let _ = std::fs::remove_file(&sock_path);
     });
 }
 
@@ -2521,9 +2461,7 @@ fn browser_policy_banner_shows_announces_opens_settings_and_hides_when_resolved(
 fn focus_search_filters_idle_blocks_shows_empty_state_and_preserves_query_on_poll() {
     run_on_gtk_thread(|| {
         let app = test_app();
-        let store = Rc::new(Store::with_client(Client::new(
-            "/nonexistent/deepwork-test.sock",
-        )));
+        let store = Store::offline();
         store.set_ui_visible(true);
 
         let mut video = make_block("b1", "Video Sites", false, false);
@@ -2628,9 +2566,7 @@ fn focus_search_filters_idle_blocks_shows_empty_state_and_preserves_query_on_pol
 fn focus_search_filters_running_and_idle_blocks_and_stays_available_when_all_run() {
     run_on_gtk_thread(|| {
         let app = test_app();
-        let store = Rc::new(Store::with_client(Client::new(
-            "/nonexistent/deepwork-test.sock",
-        )));
+        let store = Store::offline();
         store.set_ui_visible(true);
 
         let mut running_video = make_block("r1", "Video Sprint", true, false);
@@ -2777,9 +2713,7 @@ fn focus_search_filters_running_and_idle_blocks_and_stays_available_when_all_run
 fn start_session_select_all_scopes_to_visible_rows_and_reports_hidden_selections() {
     run_on_gtk_thread(|| {
         let app = test_app();
-        let store = Rc::new(Store::with_client(Client::new(
-            "/nonexistent/deepwork-test.sock",
-        )));
+        let store = Store::offline();
         store.set_ui_visible(true);
 
         let mut work = make_block("b1", "Work", false, false);
@@ -2897,9 +2831,7 @@ fn start_session_select_all_scopes_to_visible_rows_and_reports_hidden_selections
 fn toast_and_toast_error_emit_single_announcements_with_expected_priority() {
     run_on_gtk_thread(|| {
         let app = test_app();
-        let store = Rc::new(Store::with_client(Client::new(
-            "/nonexistent/deepwork-test.sock",
-        )));
+        let store = Store::offline();
         store.set_ui_visible(true);
         store.set_status(Ok(make_status(1, vec![])), false);
         let ctx = build(&app, store, Rc::new(Cell::new(false)));
@@ -2938,9 +2870,7 @@ fn toast_and_toast_error_emit_single_announcements_with_expected_priority() {
 fn choose_app_toggle_error_displays_inline_banner_and_announces_high() {
     run_on_gtk_thread(|| {
         let app = test_app();
-        let store = Rc::new(Store::with_client(Client::new(
-            "/nonexistent/deepwork-test.sock",
-        )));
+        let store = Store::offline();
         store.set_ui_visible(true);
         store.set_status(Ok(make_status(1, vec![])), false);
         let ctx = build(&app, store, Rc::new(Cell::new(false)));
@@ -3020,99 +2950,6 @@ fn choose_app_toggle_error_displays_inline_banner_and_announces_high() {
     });
 }
 
-#[cfg(unix)]
-struct MockUnlockDaemon {
-    sock_path: std::path::PathBuf,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-#[cfg(unix)]
-impl MockUnlockDaemon {
-    fn start<F>(handler: F) -> Self
-    where
-        F: Fn(deepwork_core::protocol::Request) -> deepwork_core::protocol::Response
-            + Send
-            + 'static,
-    {
-        use std::io::{BufRead, BufReader, Write};
-        use std::os::unix::net::UnixListener;
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicU64, Ordering},
-        };
-        use std::time::Duration;
-
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let sock_path = std::env::temp_dir().join(format!(
-            "dw-gui-unlock-test-{}-{seq}.sock",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path).expect("bind mock unlock socket");
-        listener.set_nonblocking(true).expect("set_nonblocking");
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = stop.clone();
-        let handle = std::thread::spawn(move || {
-            while !stop_bg.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-                        let mut reader = BufReader::new(stream.try_clone().unwrap());
-                        let mut line = String::new();
-                        while !stop_bg.load(Ordering::Relaxed) {
-                            match reader.read_line(&mut line) {
-                                Ok(0) => break,
-                                Ok(_) => {}
-                                Err(e)
-                                    if matches!(
-                                        e.kind(),
-                                        std::io::ErrorKind::WouldBlock
-                                            | std::io::ErrorKind::TimedOut
-                                    ) =>
-                                {
-                                    continue;
-                                }
-                                Err(_) => break,
-                            }
-                            let req: deepwork_core::protocol::Request =
-                                serde_json::from_str(&line).unwrap();
-                            let resp = handler(req);
-                            let mut out = serde_json::to_vec(&resp).unwrap();
-                            out.push(b'\n');
-                            let _ = stream.write_all(&out);
-                            line.clear();
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        Self {
-            sock_path,
-            stop,
-            handle: Some(handle),
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for MockUnlockDaemon {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-        let _ = std::fs::remove_file(&self.sock_path);
-    }
-}
-
 fn pump_until(mut cond: impl FnMut() -> bool, timeout: std::time::Duration) -> bool {
     let main_ctx = gtk::glib::MainContext::default();
     let deadline = std::time::Instant::now() + timeout;
@@ -3169,7 +3006,7 @@ fn standalone_unlock_emits_non_blocking_toast_without_alert_dialog() {
         let initial = make_locked_block("blk-pw", "Deep Focus", LockKind::Password, true);
         let state = Arc::new(Mutex::new(initial.clone()));
         let state_bg = state.clone();
-        let daemon = MockUnlockDaemon::start(move |req| match req {
+        let daemon = MockDaemon::start(move |req| match req {
             Request::Status { .. } => {
                 Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
             }
@@ -3186,9 +3023,7 @@ fn standalone_unlock_emits_non_blocking_toast_without_alert_dialog() {
         });
 
         let app = test_app();
-        let store = Rc::new(Store::with_client(Client::new(
-            daemon.sock_path.to_string_lossy().into_owned(),
-        )));
+        let store = Rc::new(Store::with_client(daemon.client()));
         store.set_ui_visible(true);
         store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
         let ctx = build(&app, store, Rc::new(Cell::new(false)));
@@ -3255,7 +3090,7 @@ fn pause_schedule_unlock_opens_pause_dialog_for_password_and_cooldown() {
             }
             let state = Arc::new(Mutex::new(initial.clone()));
             let state_bg = state.clone();
-            let daemon = MockUnlockDaemon::start(move |req| match req {
+            let daemon = MockDaemon::start(move |req| match req {
                 Request::Status { .. } => {
                     Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
                 }
@@ -3273,9 +3108,7 @@ fn pause_schedule_unlock_opens_pause_dialog_for_password_and_cooldown() {
             });
 
             let app = test_app();
-            let store = Rc::new(Store::with_client(Client::new(
-                daemon.sock_path.to_string_lossy().into_owned(),
-            )));
+            let store = Rc::new(Store::with_client(daemon.client()));
             store.set_ui_visible(true);
             store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
             let ctx = build(&app, store, Rc::new(Cell::new(false)));
@@ -3354,7 +3187,7 @@ fn skip_next_schedule_unlock_avoids_alert_and_preserves_outcome_toast_order() {
             let state_bg = state.clone();
             let skipped = Arc::new(AtomicBool::new(false));
             let skipped_bg = skipped.clone();
-            let daemon = MockUnlockDaemon::start(move |req| match req {
+            let daemon = MockDaemon::start(move |req| match req {
                 Request::Status { .. } => {
                     Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
                 }
@@ -3375,9 +3208,7 @@ fn skip_next_schedule_unlock_avoids_alert_and_preserves_outcome_toast_order() {
             });
 
             let app = test_app();
-            let store = Rc::new(Store::with_client(Client::new(
-                daemon.sock_path.to_string_lossy().into_owned(),
-            )));
+            let store = Rc::new(Store::with_client(daemon.client()));
             store.set_ui_visible(true);
             store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
             let ctx = build(&app, store, Rc::new(Cell::new(false)));
@@ -3431,7 +3262,7 @@ fn skip_next_schedule_unlock_avoids_alert_and_preserves_outcome_toast_order() {
             let initial = make_locked_block("blk-skip-cd", "Deep Focus", LockKind::Password, true);
             let state = Arc::new(Mutex::new(initial.clone()));
             let state_bg = state.clone();
-            let daemon = MockUnlockDaemon::start(move |req| match req {
+            let daemon = MockDaemon::start(move |req| match req {
                 Request::Status { .. } => {
                     Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
                 }
@@ -3451,9 +3282,7 @@ fn skip_next_schedule_unlock_avoids_alert_and_preserves_outcome_toast_order() {
             });
 
             let app = test_app();
-            let store = Rc::new(Store::with_client(Client::new(
-                daemon.sock_path.to_string_lossy().into_owned(),
-            )));
+            let store = Rc::new(Store::with_client(daemon.client()));
             store.set_ui_visible(true);
             store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
             let ctx = build(&app, store, Rc::new(Cell::new(false)));
@@ -3502,7 +3331,7 @@ fn locked_banner_unlock_reopens_editor_with_preserved_draft_and_no_alert() {
         let initial = make_locked_block("blk-ed", "Deep Focus", LockKind::Password, false);
         let state = Arc::new(Mutex::new(initial.clone()));
         let state_bg = state.clone();
-        let daemon = MockUnlockDaemon::start(move |req| match req {
+        let daemon = MockDaemon::start(move |req| match req {
             Request::Status { .. } => {
                 Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
             }
@@ -3519,9 +3348,7 @@ fn locked_banner_unlock_reopens_editor_with_preserved_draft_and_no_alert() {
         });
 
         let app = test_app();
-        let store = Rc::new(Store::with_client(Client::new(
-            daemon.sock_path.to_string_lossy().into_owned(),
-        )));
+        let store = Rc::new(Store::with_client(daemon.client()));
         store.set_ui_visible(true);
         store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
         let ctx = build(&app, store, Rc::new(Cell::new(false)));
@@ -5003,7 +4830,7 @@ fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
             let state_bg = state.clone();
             let calls = Arc::new(Mutex::new(Vec::<&'static str>::new()));
             let calls_bg = calls.clone();
-            let daemon = MockUnlockDaemon::start(move |req| match req {
+            let daemon = MockDaemon::start(move |req| match req {
                 Request::Status { .. } => {
                     Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
                 }
@@ -5025,9 +4852,7 @@ fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
             });
 
             let app = test_app();
-            let store = Rc::new(Store::with_client(Client::new(
-                daemon.sock_path.to_string_lossy().into_owned(),
-            )));
+            let store = Rc::new(Store::with_client(daemon.client()));
             store.set_ui_visible(true);
             store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
             let ctx = build(&app, store, Rc::new(Cell::new(false)));
@@ -5101,7 +4926,7 @@ fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
             let state_bg = state.clone();
             let fail_next = Arc::new(AtomicBool::new(true));
             let fail_bg = fail_next.clone();
-            let daemon = MockUnlockDaemon::start(move |req| match req {
+            let daemon = MockDaemon::start(move |req| match req {
                 Request::Status { .. } => {
                     Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
                 }
@@ -5123,9 +4948,7 @@ fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
             });
 
             let app = test_app();
-            let store = Rc::new(Store::with_client(Client::new(
-                daemon.sock_path.to_string_lossy().into_owned(),
-            )));
+            let store = Rc::new(Store::with_client(daemon.client()));
             store.set_ui_visible(true);
             store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
             let ctx = build(&app, store, Rc::new(Cell::new(false)));
@@ -5216,7 +5039,7 @@ fn unlock_cooldown_zero_crossing_before_poll_confirms_unlock_without_idle_flash(
         let state_bg = state.clone();
         let seen_requests = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_bg = seen_requests.clone();
-        let daemon = MockUnlockDaemon::start(move |req| match req {
+        let daemon = MockDaemon::start(move |req| match req {
             Request::Status { .. } => {
                 Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
             }
@@ -5239,9 +5062,7 @@ fn unlock_cooldown_zero_crossing_before_poll_confirms_unlock_without_idle_flash(
         });
 
         let app = test_app();
-        let store = Rc::new(Store::with_client(Client::new(
-            daemon.sock_path.to_string_lossy().into_owned(),
-        )));
+        let store = Rc::new(Store::with_client(daemon.client()));
         store.set_ui_visible(true);
         store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
         let ctx = build(&app, store, Rc::new(Cell::new(false)));
@@ -5298,7 +5119,7 @@ fn unlock_cooldown_start_and_cancel_errors_render_inline_without_window_toast() 
             initial.config.cooldown_minutes = 5;
             let state = Arc::new(Mutex::new(initial.clone()));
             let state_bg = state.clone();
-            let daemon = MockUnlockDaemon::start(move |req| match req {
+            let daemon = MockDaemon::start(move |req| match req {
                 Request::Status { .. } => {
                     Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
                 }
@@ -5309,9 +5130,7 @@ fn unlock_cooldown_start_and_cancel_errors_render_inline_without_window_toast() 
             });
 
             let app = test_app();
-            let store = Rc::new(Store::with_client(Client::new(
-                daemon.sock_path.to_string_lossy().into_owned(),
-            )));
+            let store = Rc::new(Store::with_client(daemon.client()));
             store.set_ui_visible(true);
             store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
             let ctx = build(&app, store, Rc::new(Cell::new(false)));
@@ -5396,7 +5215,7 @@ fn unlock_cooldown_start_and_cancel_errors_render_inline_without_window_toast() 
             initial.cooldown_unlock_at = deepwork_core::now() + 300.0;
             let state = Arc::new(Mutex::new(initial.clone()));
             let state_bg = state.clone();
-            let daemon = MockUnlockDaemon::start(move |req| match req {
+            let daemon = MockDaemon::start(move |req| match req {
                 Request::Status { .. } => {
                     Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
                 }
@@ -5407,9 +5226,7 @@ fn unlock_cooldown_start_and_cancel_errors_render_inline_without_window_toast() 
             });
 
             let app = test_app();
-            let store = Rc::new(Store::with_client(Client::new(
-                daemon.sock_path.to_string_lossy().into_owned(),
-            )));
+            let store = Rc::new(Store::with_client(daemon.client()));
             store.set_ui_visible(true);
             store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
             let ctx = build(&app, store, Rc::new(Cell::new(false)));

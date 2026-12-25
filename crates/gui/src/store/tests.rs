@@ -2,9 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use deepwork_core::model::BlockConfig;
-use deepwork_core::protocol::{
-    BlockStatus, Capabilities, DayStats, HardcoreStatus, NetStatus, Status,
-};
+use deepwork_core::protocol::{BlockStatus, Capabilities, DayStats, Status};
 
 use super::*;
 
@@ -15,37 +13,31 @@ fn make_status(
     websites: Vec<String>,
 ) -> Status {
     let count = websites.len();
-    Status {
-        version: deepwork_core::VERSION.into(),
-        now: 1_800_000_000.0,
-        frozen_until: 0.0,
-        freeze_skip_until: 0.0,
-        freeze_exit_cooldown_until: 0.0,
-        freeze_guard: Default::default(),
-        blocks: vec![make!(
+    make!(
+        Status, version: deepwork_core::VERSION, now: 1_800_000_000.0,
+        blocks: [make!(
             BlockStatus, id: "blk-1",
             config: if configs_omitted { BlockConfig::default() } else { make!(BlockConfig, name: "Focus", websites: websites) },
             active: active, enforcing: active,
-            effective_website_count: if configs_omitted {10_000 } else {count },
+            effective_website_count: if configs_omitted { 10_000 } else { count },
         )],
-        settings: Default::default(),
-        net: NetStatus::default(),
-        browser_policies: Default::default(),
-        extension: Default::default(),
-        hardcore: HardcoreStatus::default(),
-        capabilities: Capabilities::all("Linux"),
-        config_version,
-        configs_omitted,
-        state_recovery: None,
-        custom_lists: vec![],
+        capabilities: Capabilities::all("Linux"), config_version: config_version,
+        configs_omitted: configs_omitted,
+    )
+}
+
+impl Store {
+    /// A store without a service.
+    pub(crate) fn offline() -> Rc<Self> {
+        Rc::new(Self::with_client(Client::new(
+            "/nonexistent/deepwork-test.sock",
+        )))
     }
 }
 
 #[test]
 fn merges_slim_status_preserving_cached_configs() {
-    let store = Rc::new(Store::with_client(Client::new(
-        "/nonexistent/deepwork-test.sock",
-    )));
+    let store = Store::offline();
     let sites: Vec<String> = (0..10_000)
         .map(|i| format!("site-{i}.example.com"))
         .collect();
@@ -71,9 +63,7 @@ fn merges_slim_status_preserving_cached_configs() {
 
 #[test]
 fn visibility_gates_ui_subscribers_but_not_tray() {
-    let store = Rc::new(Store::with_client(Client::new(
-        "/nonexistent/deepwork-test.sock",
-    )));
+    let store = Store::offline();
     let tray_calls = Rc::new(Cell::new(0usize));
     let ui_calls = Rc::new(Cell::new(0usize));
     {
@@ -105,9 +95,7 @@ fn visibility_gates_ui_subscribers_but_not_tray() {
 
 #[test]
 fn mini_timer_visibility_notifies_listeners_on_transitions() {
-    let store = Rc::new(Store::with_client(Client::new(
-        "/nonexistent/deepwork-test.sock",
-    )));
+    let store = Store::offline();
     let listener_calls = Rc::new(Cell::new(0usize));
     {
         let c = listener_calls.clone();
@@ -132,9 +120,7 @@ fn mini_timer_visibility_notifies_listeners_on_transitions() {
 
 #[test]
 fn exposes_typed_error_while_offline_and_clears_on_success() {
-    let store = Rc::new(Store::with_client(Client::new(
-        "/nonexistent/deepwork-test.sock",
-    )));
+    let store = Store::offline();
     assert_eq!(store.error(), None);
 
     let errors = [
@@ -166,9 +152,7 @@ fn error_updates_and_clears_across_polls() {
     use deepwork_core::client::OfflineKind;
     use deepwork_core::protocol::ErrorCode;
 
-    let store = Rc::new(Store::with_client(Client::new(
-        "/nonexistent/deepwork-test.sock",
-    )));
+    let store = Store::offline();
     assert_eq!(store.error(), None);
 
     // Stopped service error is recorded and classified.
@@ -203,9 +187,7 @@ fn error_updates_and_clears_across_polls() {
 
 #[test]
 fn stats_returns_shared_rc_and_version_stays_constant() {
-    let store = Rc::new(Store::with_client(Client::new(
-        "/nonexistent/deepwork-test.sock",
-    )));
+    let store = Store::offline();
     assert_eq!(store.stats_version(), 0);
     let s1 = store.stats();
     let s2 = store.stats();
@@ -215,9 +197,7 @@ fn stats_returns_shared_rc_and_version_stays_constant() {
 
 #[test]
 fn set_stats_deduplicates_identical_payloads_and_increments_version_on_change() {
-    let store = Rc::new(Store::with_client(Client::new(
-        "/nonexistent/deepwork-test.sock",
-    )));
+    let store = Store::offline();
     store.set_ui_visible(true);
 
     let tray_calls = Rc::new(Cell::new(0usize));
@@ -270,69 +250,30 @@ fn set_stats_deduplicates_identical_payloads_and_increments_version_on_change() 
     assert_eq!(ui_calls.get(), 2);
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 mod unix_tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::time::Instant;
 
     use deepwork_core::protocol::{Request, Response};
+    use deepwork_core::testing::MockDaemon;
 
-    struct TempSocket {
-        path: PathBuf,
+    /// Runs `test` with a main context of its own.
+    fn in_context(test: impl FnOnce(&glib::MainContext)) {
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| test(&ctx)).unwrap();
     }
 
-    impl TempSocket {
-        fn new(name: &str) -> Self {
-            static SEQ: AtomicUsize = AtomicUsize::new(0);
-            let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "deepwork-store-test-{}-{}-{n}.sock",
-                std::process::id(),
-                name
-            ));
-            let _ = std::fs::remove_file(&path);
-            Self { path }
-        }
-
-        fn path_str(&self) -> String {
-            self.path.to_string_lossy().into_owned()
-        }
+    fn store_of(daemon: &MockDaemon) -> Rc<Store> {
+        Rc::new(Store::with_client(daemon.client()))
     }
 
-    impl Drop for TempSocket {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
-        }
+    fn versioned_status(version: &str) -> Status {
+        make!(Status, version: version, config_version: 1)
     }
 
-    fn make_versioned_status(version: &str) -> Status {
-        Status {
-            now: 1000.0,
-            blocks: vec![],
-            settings: deepwork_core::model::Settings::default(),
-            frozen_until: 0.0,
-            freeze_skip_until: 0.0,
-            freeze_exit_cooldown_until: 0.0,
-            freeze_guard: Default::default(),
-            net: NetStatus::default(),
-            browser_policies: Default::default(),
-            extension: Default::default(),
-            hardcore: HardcoreStatus::default(),
-            capabilities: Capabilities::all("Linux"),
-            version: version.to_string(),
-            config_version: 1,
-            configs_omitted: false,
-            state_recovery: None,
-            custom_lists: vec![],
-        }
-    }
-
-    fn run_until(ctx: &glib::MainContext, cond: impl Fn() -> bool, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
+    fn run_until(ctx: &glib::MainContext, cond: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
         while !cond() {
             assert!(Instant::now() < deadline, "timed out waiting for condition");
             ctx.iteration(false);
@@ -340,413 +281,221 @@ mod unix_tests {
         }
     }
 
+    /// Calls `start` with a callback and waits until that has a value.
+    fn wait_for<T: 'static>(ctx: &glib::MainContext, start: impl FnOnce(Box<dyn Fn(T)>)) -> T {
+        let slot: Rc<RefCell<Option<T>>> = Rc::default();
+        let done = slot.clone();
+        start(Box::new(move |value| *done.borrow_mut() = Some(value)));
+        run_until(ctx, || slot.borrow().is_some());
+        slot.take().unwrap()
+    }
+
+    fn refresh_stats(ctx: &glib::MainContext, store: &Rc<Store>) -> client::Result<()> {
+        wait_for(ctx, |done| store.refresh_stats_then(done))
+    }
+
     #[test]
     fn refetches_full_status_on_unknown_config_version() {
-        let main_ctx = glib::MainContext::new();
-        main_ctx
-            .with_thread_default(|| {
-                let sock = TempSocket::new("refetch");
-                let listener = UnixListener::bind(&sock.path).unwrap();
+        in_context(|ctx| {
+            let daemon = MockDaemon::start(|req| {
+                // The client requests a full status (no known_config_version).
+                assert_eq!(serde_json::to_string(&req).unwrap(), r#"{"cmd":"status"}"#);
+                Response::ok(make_status(9, false, true, vec!["reddit.com".into()]))
+            });
+            let store = store_of(&daemon);
+            // Receive a slim status for an unknown version (e.g. after daemon restart).
+            store.set_status(Ok(make_status(9, true, true, vec![])), true);
+            run_until(ctx, || {
+                store.status().is_some_and(|s| s.config_version == 9)
+            });
 
-                let server = std::thread::spawn(move || {
-                    let (stream, _) = listener.accept().unwrap();
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    // Verify the client requested a full status (no known_config_version).
-                    assert_eq!(line.trim(), r#"{"cmd":"status"}"#);
-                    let full = make_status(9, false, true, vec!["reddit.com".into()]);
-                    let mut out = serde_json::to_vec(&Response::typed_ok(full)).unwrap();
-                    out.push(b'\n');
-                    let mut writer = stream;
-                    writer.write_all(&out).unwrap();
-                });
-
-                let store = Rc::new(Store::with_client(Client::new(sock.path_str())));
-                // Receive a slim status for an unknown version (e.g. after daemon restart).
-                store.set_status(Ok(make_status(9, true, true, vec![])), true);
-                run_until(
-                    &main_ctx,
-                    || store.status().is_some_and(|s| s.config_version == 9),
-                    Duration::from_secs(2),
-                );
-                server.join().unwrap();
-
-                let s = store.status().unwrap();
-                assert_eq!(s.config_version, 9);
-                assert!(!s.configs_omitted);
-                assert_eq!(s.blocks[0].config.websites, vec!["reddit.com"]);
-            })
-            .unwrap();
+            let s = store.status().unwrap();
+            assert_eq!(s.config_version, 9);
+            assert!(!s.configs_omitted);
+            assert_eq!(s.blocks[0].config.websites, vec!["reddit.com"]);
+        });
     }
 
     #[test]
     fn stale_refetch_full_status_does_not_overwrite_newer_generation() {
-        let main_ctx = glib::MainContext::new();
-        main_ctx
-            .with_thread_default(|| {
-                let sock = TempSocket::new("stale-refetch");
-                let listener = UnixListener::bind(&sock.path).unwrap();
-                let (req_tx, req_rx) = std::sync::mpsc::channel();
-                let (release_tx, release_rx) = std::sync::mpsc::channel();
+        in_context(|ctx| {
+            let timeout = Duration::from_secs(2);
+            let (req_tx, req_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let daemon = MockDaemon::start(move |req| {
+                assert_eq!(serde_json::to_string(&req).unwrap(), r#"{"cmd":"status"}"#);
+                req_tx.send(()).unwrap();
+                release_rx.recv_timeout(timeout).unwrap();
+                Response::ok(make_status(
+                    9,
+                    false,
+                    true,
+                    vec!["stale.example.com".into()],
+                ))
+            });
+            let store = store_of(&daemon);
+            // Trigger refetch_full_status via slim status with unknown config version.
+            store.set_status(Ok(make_status(9, true, true, vec![])), true);
+            req_rx.recv_timeout(timeout).unwrap();
 
-                let server = std::thread::spawn(move || {
-                    let (stream, _) = listener.accept().unwrap();
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    assert_eq!(line.trim(), r#"{"cmd":"status"}"#);
-                    req_tx.send(()).unwrap();
-                    release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            // While the refetch is in flight, a newer generation is applied.
+            let newer_gen = store.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            store.apply_status(
+                newer_gen,
+                Ok(make_status(
+                    10,
+                    false,
+                    false,
+                    vec!["fresh.example.com".into()],
+                )),
+            );
+            assert_eq!(store.applied_generation.get(), newer_gen);
+            assert_eq!(store.status().unwrap().config_version, 10);
 
-                    let stale = make_status(9, false, true, vec!["stale.example.com".into()]);
-                    let mut out = serde_json::to_vec(&Response::typed_ok(stale)).unwrap();
-                    out.push(b'\n');
-                    let mut writer = stream;
-                    writer.write_all(&out).unwrap();
-                });
+            // Release the stale refetch response and wait for the worker to finish sending it.
+            release_tx.send(()).unwrap();
+            let (worker_done_tx, worker_done_rx) = std::sync::mpsc::channel();
+            let job = move |_: &Client| worker_done_tx.send(()).unwrap();
+            store.worker.send_blocking(Box::new(job)).unwrap();
+            worker_done_rx.recv_timeout(timeout).unwrap();
 
-                let store = Rc::new(Store::with_client(Client::new(sock.path_str())));
-                // Trigger refetch_full_status via slim status with unknown config version.
-                store.set_status(Ok(make_status(9, true, true, vec![])), true);
-                req_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            // Drain pending GLib main context tasks so the refetch future runs to completion.
+            while ctx.iteration(false) {}
 
-                // While the refetch is in flight, a newer generation is applied.
-                let newer_gen = store.generation.fetch_add(1, Ordering::SeqCst) + 1;
-                store.apply_status(
-                    newer_gen,
-                    Ok(make_status(
-                        10,
-                        false,
-                        false,
-                        vec!["fresh.example.com".into()],
-                    )),
-                );
-                assert_eq!(store.applied_generation.get(), newer_gen);
-                assert_eq!(store.status().unwrap().config_version, 10);
-
-                // Release the stale refetch response and wait for the worker to finish sending it.
-                release_tx.send(()).unwrap();
-                server.join().unwrap();
-
-                let (worker_done_tx, worker_done_rx) = std::sync::mpsc::channel();
-                store
-                    .worker
-                    .send_blocking(Box::new(move |_| {
-                        let _ = worker_done_tx.send(());
-                    }))
-                    .unwrap();
-                worker_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-
-                // Drain pending GLib main context tasks so the refetch future runs to completion.
-                while main_ctx.iteration(false) {}
-
-                let s = store.status().unwrap();
-                assert_eq!(store.applied_generation.get(), newer_gen);
-                assert_eq!(s.config_version, 10);
-                assert_eq!(s.blocks[0].config.websites, vec!["fresh.example.com"]);
-            })
-            .unwrap();
+            let s = store.status().unwrap();
+            assert_eq!(store.applied_generation.get(), newer_gen);
+            assert_eq!(s.config_version, 10);
+            assert_eq!(s.blocks[0].config.websites, vec!["fresh.example.com"]);
+        });
     }
 
     #[test]
     fn dispatch_does_not_block_main_thread_when_daemon_is_slow() {
-        let main_ctx = glib::MainContext::new();
-        main_ctx
-            .with_thread_default(|| {
-                let sock = TempSocket::new("async");
-                let listener = UnixListener::bind(&sock.path).expect("bind socket");
-                let delay = Duration::from_millis(200);
-                std::thread::spawn(move || {
-                    while let Ok((stream, _)) = listener.accept() {
-                        std::thread::spawn(move || {
-                            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-                            let mut writer = stream;
-                            loop {
-                                let mut line = String::new();
-                                match reader.read_line(&mut line) {
-                                    Ok(0) | Err(_) => break,
-                                    Ok(_) => {}
-                                }
-                                let req: Request = serde_json::from_str(&line).expect("request");
-                                std::thread::sleep(delay);
-                                let resp = match req {
-                                    Request::Status { .. } => Response::ok(
-                                        serde_json::to_value(make_versioned_status("1.0")).unwrap(),
-                                    ),
-                                    Request::Freeze { .. } => Response::ok(serde_json::Value::Null),
-                                    _ => Response::ok(serde_json::Value::Null),
-                                };
-                                let mut out = serde_json::to_vec(&resp).unwrap();
-                                out.push(b'\n');
-                                if writer.write_all(&out).is_err() {
-                                    break;
-                                }
-                            }
-                        });
-                    }
-                });
+        in_context(|ctx| {
+            let daemon = MockDaemon::start(|req| {
+                std::thread::sleep(Duration::from_millis(200));
+                match req {
+                    Request::Status { .. } => Response::ok(versioned_status("1.0")),
+                    _ => Response::ok(()),
+                }
+            });
+            let store = store_of(&daemon);
+            let done = Rc::new(Cell::new(false));
+            let done2 = done.clone();
 
-                let store = Rc::new(Store::with_client(Client::new(sock.path_str())));
-                let done = Rc::new(Cell::new(false));
-                let done2 = done.clone();
+            let t0 = Instant::now();
+            store.run_and_refresh(
+                |c| c.freeze(15),
+                move |res| {
+                    assert!(res.is_ok());
+                    done2.set(true);
+                },
+            );
+            let dispatch_elapsed = t0.elapsed();
+            assert!(
+                dispatch_elapsed < Duration::from_millis(20),
+                "dispatch blocked main thread for {dispatch_elapsed:?}"
+            );
+            assert!(!done.get(), "command should complete asynchronously");
 
-                let t0 = Instant::now();
-                store.run_and_refresh(
-                    |c| c.freeze(15),
-                    move |res| {
-                        assert!(res.is_ok());
-                        done2.set(true);
-                    },
-                );
-                let dispatch_elapsed = t0.elapsed();
-                assert!(
-                    dispatch_elapsed < Duration::from_millis(20),
-                    "dispatch blocked main thread for {dispatch_elapsed:?}"
-                );
-                assert!(!done.get(), "command should complete asynchronously");
-
-                run_until(&main_ctx, || done.get(), Duration::from_secs(3));
-                assert!(store.loaded());
-                assert!(store.online());
-                assert_eq!(store.status().unwrap().version, "1.0");
-            })
-            .unwrap();
+            run_until(ctx, || done.get());
+            assert!(store.loaded());
+            assert!(store.online());
+            assert_eq!(store.status().unwrap().version, "1.0");
+        });
     }
 
     #[test]
     fn older_poll_does_not_overwrite_newer_mutation_state() {
-        let sock = TempSocket::new("gen");
-        let store = Rc::new(Store::with_client(Client::new(sock.path_str())));
+        let store = Store::offline();
 
         // Simulate a poll that started at generation 0.
         let stale_gen = store.generation.load(Ordering::SeqCst);
         // A user mutation advances generation and applies newer state.
         let newer_gen = store.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        store.apply_status(newer_gen, Ok(make_versioned_status("after-mutation")));
+        store.apply_status(newer_gen, Ok(versioned_status("after-mutation")));
         assert_eq!(store.status().unwrap().version, "after-mutation");
 
         // Now the stale poll arrives with older generation and older state.
         if stale_gen == store.generation.load(Ordering::SeqCst) {
-            store.apply_status(stale_gen, Ok(make_versioned_status("stale-poll")));
+            store.apply_status(stale_gen, Ok(versioned_status("stale-poll")));
         }
         // Even calling apply_status directly with stale_gen must not overwrite.
-        store.apply_status(stale_gen, Ok(make_versioned_status("stale-poll")));
+        store.apply_status(stale_gen, Ok(versioned_status("stale-poll")));
         assert_eq!(store.status().unwrap().version, "after-mutation");
     }
 
     #[test]
     fn worker_recovers_after_daemon_drops_connection() {
-        let main_ctx = glib::MainContext::new();
-        main_ctx
-            .with_thread_default(|| {
-                let sock = TempSocket::new("reconnect");
-                let listener = UnixListener::bind(&sock.path).expect("bind socket");
-                let accepts = Arc::new(AtomicUsize::new(0));
-                let drop_first = Arc::new(AtomicBool::new(true));
-                let accepts_srv = accepts.clone();
-                std::thread::spawn(move || {
-                    while let Ok((stream, _)) = listener.accept() {
-                        let conn = accepts_srv.fetch_add(1, Ordering::SeqCst);
-                        let drop_first = drop_first.clone();
-                        std::thread::spawn(move || {
-                            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-                            let mut writer = stream;
-                            loop {
-                                let mut line = String::new();
-                                match reader.read_line(&mut line) {
-                                    Ok(0) | Err(_) => break,
-                                    Ok(_) => {}
-                                }
-                                let resp = Response::ok(
-                                    serde_json::to_value(make_versioned_status(&format!(
-                                        "conn-{conn}"
-                                    )))
-                                    .unwrap(),
-                                );
-                                let mut out = serde_json::to_vec(&resp).unwrap();
-                                out.push(b'\n');
-                                if writer.write_all(&out).is_err() {
-                                    break;
-                                }
-                                // Close the first connection right after answering.
-                                if drop_first.swap(false, Ordering::SeqCst) {
-                                    break;
-                                }
-                            }
-                        });
-                    }
-                });
-
-                let store = Rc::new(Store::with_client(Client::new(sock.path_str())));
-                let step1 = Rc::new(Cell::new(false));
-                let step1_cb = step1.clone();
-                store.refresh_then(move || step1_cb.set(true));
-                run_until(&main_ctx, || step1.get(), Duration::from_secs(2));
-                assert_eq!(store.status().unwrap().version, "conn-0");
-
-                let step2 = Rc::new(Cell::new(false));
-                let step2_cb = step2.clone();
-                store.refresh_then(move || step2_cb.set(true));
-                run_until(&main_ctx, || step2.get(), Duration::from_secs(2));
-                assert_eq!(store.status().unwrap().version, "conn-1");
-                assert_eq!(accepts.load(Ordering::SeqCst), 2);
-            })
-            .unwrap();
+        in_context(|ctx| {
+            // Each connection is closed right after one answer.
+            let daemon = MockDaemon::start_at(None, 1, |_, conn, _| {
+                Response::ok(versioned_status(&format!("conn-{conn}")))
+            });
+            let store = store_of(&daemon);
+            for version in ["conn-0", "conn-1"] {
+                wait_for(ctx, |done| store.refresh_then(move || done(())));
+                assert_eq!(store.status().unwrap().version, version);
+            }
+        });
     }
 
     #[test]
     fn refresh_stats_then_propagates_errors_and_success() {
-        let main_ctx = glib::MainContext::new();
-        main_ctx
-            .with_thread_default(|| {
-                let sock = TempSocket::new("stats-err");
-                let listener = UnixListener::bind(&sock.path).expect("bind socket");
-                let fail_next = Arc::new(AtomicBool::new(true));
-                let fail_srv = fail_next.clone();
-                std::thread::spawn(move || {
-                    while let Ok((stream, _)) = listener.accept() {
-                        let fail_srv = fail_srv.clone();
-                        std::thread::spawn(move || {
-                            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-                            let mut writer = stream;
-                            loop {
-                                let mut line = String::new();
-                                match reader.read_line(&mut line) {
-                                    Ok(0) | Err(_) => break,
-                                    Ok(_) => {}
-                                }
-                                let resp = if fail_srv.swap(false, Ordering::SeqCst) {
-                                    Response::err("stats storage unavailable")
-                                } else {
-                                    Response::ok(serde_json::to_value(Stats::new()).unwrap())
-                                };
-                                let mut out = serde_json::to_vec(&resp).unwrap();
-                                out.push(b'\n');
-                                if writer.write_all(&out).is_err() {
-                                    break;
-                                }
-                            }
-                        });
-                    }
-                });
-
-                let store = Rc::new(Store::with_client(Client::new(sock.path_str())));
-                let err_seen: Rc<RefCell<Option<client::Result<()>>>> = Rc::default();
-                {
-                    let slot = err_seen.clone();
-                    store.refresh_stats_then(move |res| *slot.borrow_mut() = Some(res));
+        in_context(|ctx| {
+            let mut calls = 0;
+            let daemon = MockDaemon::start(move |_| {
+                calls += 1;
+                if calls == 1 {
+                    Response::err("stats storage unavailable")
+                } else {
+                    Response::ok(Stats::new())
                 }
-                run_until(
-                    &main_ctx,
-                    || err_seen.borrow().is_some(),
-                    Duration::from_secs(2),
-                );
-                let err = err_seen.borrow_mut().take().unwrap().unwrap_err();
-                assert!(
-                    err.to_string().contains("stats storage unavailable"),
-                    "expected daemon error message, got: {err}"
-                );
-
-                let ok_seen: Rc<RefCell<Option<client::Result<()>>>> = Rc::default();
-                {
-                    let slot = ok_seen.clone();
-                    store.refresh_stats_then(move |res| *slot.borrow_mut() = Some(res));
-                }
-                run_until(
-                    &main_ctx,
-                    || ok_seen.borrow().is_some(),
-                    Duration::from_secs(2),
-                );
-                assert!(ok_seen.borrow_mut().take().unwrap().is_ok());
-            })
-            .unwrap();
+            });
+            let store = store_of(&daemon);
+            let err = refresh_stats(ctx, &store).unwrap_err();
+            assert!(
+                err.to_string().contains("stats storage unavailable"),
+                "expected daemon error message, got: {err}"
+            );
+            assert!(refresh_stats(ctx, &store).is_ok());
+        });
     }
 
     #[test]
     fn refresh_stats_then_deduplicates_unchanged_stats() {
-        let main_ctx = glib::MainContext::new();
-        main_ctx
-            .with_thread_default(|| {
-                let sock = TempSocket::new("stats-dedup");
-                let listener = UnixListener::bind(&sock.path).expect("bind socket");
-                let call_count = Arc::new(AtomicUsize::new(0));
-                let call_srv = call_count.clone();
-                std::thread::spawn(move || {
-                    while let Ok((stream, _)) = listener.accept() {
-                        let call_srv = call_srv.clone();
-                        std::thread::spawn(move || {
-                            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-                            let mut writer = stream;
-                            loop {
-                                let mut line = String::new();
-                                match reader.read_line(&mut line) {
-                                    Ok(0) | Err(_) => break,
-                                    Ok(_) => {}
-                                }
-                                let n = call_srv.fetch_add(1, Ordering::SeqCst);
-                                let mut payload = Stats::new();
-                                // Calls 0 and 1 return the same Stats; call 2 returns updated Stats.
-                                let focus = if n < 2 { 900.0 } else { 1500.0 };
-                                payload.insert(
-                                    "2026-12-16".into(),
-                                    make!(DayStats, focus_seconds: focus),
-                                );
-                                let resp = Response::ok(serde_json::to_value(payload).unwrap());
-                                let mut out = serde_json::to_vec(&resp).unwrap();
-                                out.push(b'\n');
-                                if writer.write_all(&out).is_err() {
-                                    break;
-                                }
-                            }
-                        });
-                    }
-                });
+        in_context(|ctx| {
+            let mut calls = 0;
+            let daemon = MockDaemon::start(move |_| {
+                calls += 1;
+                // The first two calls return the same Stats, the third updated ones.
+                let focus = if calls <= 2 { 900.0 } else { 1500.0 };
+                let day = make!(DayStats, focus_seconds: focus);
+                Response::ok(Stats::from([("2026-12-16".to_string(), day)]))
+            });
+            let store = store_of(&daemon);
+            store.set_ui_visible(true);
+            let ui_calls = Rc::new(Cell::new(0usize));
+            let c = ui_calls.clone();
+            store.subscribe_ui(move || c.set(c.get() + 1));
 
-                let store = Rc::new(Store::with_client(Client::new(sock.path_str())));
-                store.set_ui_visible(true);
-                let ui_calls = Rc::new(Cell::new(0usize));
-                {
-                    let c = ui_calls.clone();
-                    store.subscribe_ui(move || c.set(c.get() + 1));
-                }
+            // First refresh: stats changed from empty -> version 1, UI notified.
+            refresh_stats(ctx, &store).unwrap();
+            assert_eq!(store.stats_version(), 1);
+            assert_eq!(ui_calls.get(), 1);
+            let first_rc = store.stats();
 
-                // First refresh: stats changed from empty -> version 1, UI notified.
-                let done = Rc::new(Cell::new(false));
-                let done_cb = done.clone();
-                store.refresh_stats_then(move |res| {
-                    assert!(res.is_ok());
-                    done_cb.set(true);
-                });
-                run_until(&main_ctx, || done.get(), Duration::from_secs(2));
-                assert_eq!(store.stats_version(), 1);
-                assert_eq!(ui_calls.get(), 1);
-                let first_rc = store.stats();
+            // Second refresh: identical stats -> version stays 1, Rc unchanged, UI not notified, on_done still called.
+            refresh_stats(ctx, &store).unwrap();
+            assert_eq!(store.stats_version(), 1);
+            assert_eq!(ui_calls.get(), 1);
+            assert!(Rc::ptr_eq(&first_rc, &store.stats()));
 
-                // Second refresh: identical stats -> version stays 1, Rc unchanged, UI not notified, on_done still called.
-                done.set(false);
-                let done_cb = done.clone();
-                store.refresh_stats_then(move |res| {
-                    assert!(res.is_ok());
-                    done_cb.set(true);
-                });
-                run_until(&main_ctx, || done.get(), Duration::from_secs(2));
-                assert_eq!(store.stats_version(), 1);
-                assert_eq!(ui_calls.get(), 1);
-                assert!(Rc::ptr_eq(&first_rc, &store.stats()));
-
-                // Third refresh: updated stats -> version increments to 2, UI notified.
-                done.set(false);
-                let done_cb = done.clone();
-                store.refresh_stats_then(move |res| {
-                    assert!(res.is_ok());
-                    done_cb.set(true);
-                });
-                run_until(&main_ctx, || done.get(), Duration::from_secs(2));
-                assert_eq!(store.stats_version(), 2);
-                assert_eq!(ui_calls.get(), 2);
-                assert!(!Rc::ptr_eq(&first_rc, &store.stats()));
-            })
-            .unwrap();
+            // Third refresh: updated stats -> version increments to 2, UI notified.
+            refresh_stats(ctx, &store).unwrap();
+            assert_eq!(store.stats_version(), 2);
+            assert_eq!(ui_calls.get(), 2);
+            assert!(!Rc::ptr_eq(&first_rc, &store.stats()));
+        });
     }
 }

@@ -198,8 +198,6 @@ use deepwork_core::{
         StateRecoveryStatus, Status,
     },
 };
-#[cfg(all(test, unix))]
-use std::io::{self, BufRead};
 #[cfg(test)]
 use std::time::{Duration, Instant};
 

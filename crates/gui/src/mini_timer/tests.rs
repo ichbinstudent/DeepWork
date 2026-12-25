@@ -1,7 +1,6 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use deepwork_core::client::Client;
 use deepwork_core::model::{BlockConfig, LockKind, PomodoroDetail, PomodoroPhase};
 use deepwork_core::protocol::{BlockStatus, Capabilities, HardcoreStatus, NetStatus, Status};
 
@@ -310,9 +309,7 @@ fn mini_timer_window_updates_from_store_while_main_ui_hidden() {
     run_on_gtk_thread(|| {
         let app = test_app();
 
-        let store = Rc::new(Store::with_client(Client::new(
-            "/nonexistent/deepwork-mini-timer-test.sock",
-        )));
+        let store = Store::offline();
         store.set_ui_visible(false);
 
         let restored = Rc::new(Cell::new(false));
@@ -482,9 +479,7 @@ fn phase_announcements_cover_all_seven_phases_and_deduplicate_ticks() {
 fn mini_timer_is_resizable_reflowable_and_exposes_status_semantics() {
     run_on_gtk_thread(|| {
         let app = test_app();
-        let store = Rc::new(Store::with_client(Client::new(
-            "/nonexistent/deepwork-mini-timer-a11y-test.sock",
-        )));
+        let store = Store::offline();
         let mini = MiniTimer::new(&app, store.clone(), noop_callbacks());
 
         // Window allows natural resizing for 200% text scaling.
@@ -560,9 +555,7 @@ fn mini_timer_is_resizable_reflowable_and_exposes_status_semantics() {
 fn mini_timer_announces_only_phase_changes_when_visible_and_main_ui_hidden() {
     run_on_gtk_thread(|| {
         let app = test_app();
-        let store = Rc::new(Store::with_client(Client::new(
-            "/nonexistent/deepwork-mini-timer-announce-test.sock",
-        )));
+        let store = Store::offline();
         store.set_ui_visible(false);
         // Seed store in Idle so startup is non-offline.
         store.set_status(Ok(make_status(vec![])), true);
@@ -664,9 +657,7 @@ fn mini_timer_announces_only_phase_changes_when_visible_and_main_ui_hidden() {
 fn mini_timer_announces_initial_offline_on_startup_when_main_ui_hidden() {
     run_on_gtk_thread(|| {
         let app = test_app();
-        let store = Rc::new(Store::with_client(Client::new(
-            "/nonexistent/deepwork-mini-timer-offline-startup-test.sock",
-        )));
+        let store = Store::offline();
         store.set_ui_visible(false);
 
         let mini = MiniTimer::new(&app, store, noop_callbacks());
@@ -690,9 +681,7 @@ fn mini_timer_announces_initial_offline_on_startup_when_main_ui_hidden() {
 fn mini_timer_multi_block_overflow_badge_tooltips_and_a11y_labels() {
     run_on_gtk_thread(|| {
         let app = test_app();
-        let store = Rc::new(Store::with_client(Client::new(
-            "/nonexistent/deepwork-mini-timer-overflow-test.sock",
-        )));
+        let store = Store::offline();
         let mini = MiniTimer::new(&app, store.clone(), noop_callbacks());
         mini.show(false);
 
