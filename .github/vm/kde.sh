@@ -1,5 +1,10 @@
-# install Plasma
-bash /vm/kde-start.sh
-for i in $(seq 60); do ./g true && break; sleep 3; done
-./g 'cat /etc/fedora-release; sudo dnf -y -q group install kde-desktop 2>&1 | tail -3; sudo dnf -y -q install konsole firefox plasma-login-manager python3-dbus 2>&1 | tail -3; systemctl list-unit-files | grep -iE "sddm|login-manager|display-manager"; ls /usr/share/wayland-sessions /usr/share/xsessions; rpm -q plasma-desktop kwin gtk4 libadwaita'
-python3 host.py shot installed
+# sign in, install the package
+ls -R /vm/release | grep -E "rpm|deb|setup" | head
+RPM=$(find /vm/release -name '*.rpm' ! -name '*debug*' | head -1)
+scp -q -i key -P 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null $RPM tester@127.0.0.1:deepwork.rpm
+./g 'ls -la /etc/systemd/system/display-manager.service /etc/plasmalogin* /usr/lib/plasmalogin* 2>&1 | head -20
+sudo dnf -y -q install ./deepwork.rpm 2>&1 | tail -15; systemctl is-active deepwork; id; cat /etc/deepwork/config.json
+sudo mkdir -p /etc/plasmalogin.conf.d; printf "[Autologin]\nUser=tester\nSession=plasma\n" | sudo tee /etc/plasmalogin.conf.d/auto.conf; sudo systemctl set-default graphical.target; sudo reboot'
+sleep 25; for i in $(seq 40); do ./g true && break; sleep 2; done; sleep 25
+python3 host.py shot login
+./g 'loginctl list-sessions; ps aux | grep -E "kwin|plasmashell|deepwork" | grep -v grep | cut -c1-150; systemctl status deepwork --no-pager | tail -12; systemctl is-active firewalld; id; deepworkctl status'
