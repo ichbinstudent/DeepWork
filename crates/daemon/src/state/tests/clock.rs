@@ -342,8 +342,9 @@ fn end_break_after_time_zone_change_does_not_inflate_allowance() {
         "cannot take another break after mid-break zone shift"
     );
 
-    // Normal midnight rollover in `sys` still restores the full allowance.
-    assert_eq!(d.p.blocks[0].allowance_left(t + DAY), 600.0);
+    // Days that weren't today in either zone still have the full allowance.
+    // (Tomorrow is short of the minute used if it was already on in `prev`.)
+    assert_eq!(d.p.blocks[0].allowance_left(t + 2.0 * DAY), 600.0);
 }
 
 #[test]

@@ -1086,7 +1086,7 @@ fn persisted_block_with_existing_usage_limit_remains_editable_without_meterable_
 
 #[test]
 fn periodic_usage_limit_exhausts_and_resets_at_next_local_hour() {
-    let zone = fixed_zone(0);
+    let zone = system_zone();
     // Align to 15 minutes before the next hour boundary so 10 minutes of usage
     // stays strictly inside the first hour before rolling over at `next_hour`.
     let (hour_start, next_hour) =
@@ -1144,7 +1144,7 @@ fn periodic_usage_limit_exhausts_and_resets_at_next_local_hour() {
 
 #[test]
 fn periodic_usage_limit_carries_over_across_clock_jump_and_locks_period() {
-    let zone = fixed_zone(0);
+    let zone = system_zone();
     let mut d = Daemon::new_at(
         Persisted::default(),
         "boot-1".into(),
