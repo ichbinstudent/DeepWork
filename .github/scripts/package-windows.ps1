@@ -89,6 +89,9 @@ foreach ($family in 'chromium', 'firefox') {
     $hostManifest.path = 'deepwork-native-host.cmd' # next to the manifest
     $hostManifest | ConvertTo-Json | Set-Content -Encoding ascii (Join-Path $stage "native-host-$family.json")
 }
+# This computer may have DLLs that a new one doesn't.
+python .github/scripts/check_windows_imports.py $stage
+if ($LASTEXITCODE -ne 0) { throw 'check_windows_imports.py failed' }
 # Version information, icon and manifest in every program (file properties,
 # Task Manager, SmartScreen).
 $rcedit = Join-Path $cacheDir 'rcedit-x64.exe'
