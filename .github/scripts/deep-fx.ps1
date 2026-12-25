@@ -26,15 +26,11 @@ function Firefox([string]$name) {
 }
 function Entries([string[]]$a) { $t = $orig + "`r`n"; foreach ($n in 'example.com', 'discord.com', 'www.youtube.com') { foreach ($x in $a) { $t += "$x $n`r`n" } }; [IO.File]::WriteAllText($hosts, $t); ipconfig /flushdns | Out-Null; Start-Sleep 1 }
 function Restore { [IO.File]::WriteAllText($hosts, $orig); ipconfig /flushdns | Out-Null; Start-Sleep 1 }
-'no entries'; Q example.com; Q www.youtube.com
-$i = 0
-foreach ($a in @('0.0.0.0', '::'), @('255.255.255.255', '::'), @('255.255.255.255'), @('127.0.0.1')) {
-    $i++; Firefox "before-$i"; Now "Firefox runs, then hosts: $($a -join ' + ')"; Entries $a; Q example.com; Q discord.com; node $fx 12 @urls
-    Now 'the same, Firefox started afterwards'; Firefox "after-$i"; Q example.com; node $fx 6 @urls; Restore
-}
 Start-Process $Setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait; Start-Sleep 4; Get-Process deepwork -ErrorAction SilentlyContinue | Stop-Process -Force
 & $ctl add Web --lock none example.com discord.com www.youtube.com
-Firefox 'deepwork'; Now 'the block starts'; & $ctl start Web 30; foreach ($k in 1..6) { Start-Sleep 2; Now ''; Q example.com }; Get-Content $hosts | Select-String 'DeepWork| example.com$'; node $fx 12 @urls
-ipconfig /flushdns | Out-Null; Now 'after another flush'; Q example.com; node $fx 6 @urls
-Get-Process firefox -ErrorAction SilentlyContinue | Stop-Process -Force; Get-ChildItem $out | Where-Object Length -eq 0 | Remove-Item
+Firefox 'deepwork'; Now 'the block starts'; & $ctl start Web 30; foreach ($k in 1..4) { Start-Sleep 2; Now 'status'; & $ctl status }; node $fx 12 @urls
+Now 'Firefox restarted during the block'; Firefox 'restarted'; & $ctl status; node $fx 6 @urls
+Now 'the block ends'; & $ctl stop Web; Start-Sleep 4; & $ctl status; node $fx 6 @urls
+Now 'Firefox restarted after the block'; Firefox 'after'; Start-Sleep 5; & $ctl status; node $fx 6 @urls
+Get-Process firefox -ErrorAction SilentlyContinue | Stop-Process -Force
 exit 0
