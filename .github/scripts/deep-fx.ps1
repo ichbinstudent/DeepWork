@@ -35,7 +35,7 @@ function Rule([string[]]$names, [string]$server, [int]$k = 1) {
 }
 function NoRules { Get-ChildItem $pol -ErrorAction SilentlyContinue | Where-Object PSChildName -like '{D33B*' | Remove-Item }
 function T([scriptblock]$b) { $w = [Diagnostics.Stopwatch]::StartNew(); $r = & $b; "$r ($($w.ElapsedMilliseconds) ms)" }
-function H([string]$n) { "  $n HTTPS: $(T { [D]::Q($n, 65, 0) })" }
+function L65([string]$n) { "  $n HTTPS: $(T { [D]::Q($n, 65, 0) })" }
 function A([string]$n) { "  $n address: $(T { try { [Net.Dns]::GetHostAddresses($n) -join ' ' } catch { $_.Exception.InnerException.Message } })" }
 @'
 const s = require('dgram').createSocket('udp4');
@@ -46,25 +46,21 @@ s.on('error', (e) => { console.log(String(e)); process.exit(1); }); s.bind(53, '
 "rules before: $(@(Get-ChildItem $pol -ErrorAction SilentlyContinue).Count), by policy: $(Test-Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig')"
 Get-NetUDPEndpoint -LocalPort 53 -ErrorAction SilentlyContinue | Format-Table LocalAddress, OwningProcess
 $three = 'example.com', 'discord.com', 'www.youtube.com'
-Now 'rule, nobody answers, no flush'; H example.com; Rule $three '127.68.87.1'; H example.com; H discord.com; Start-Sleep 1; H example.com; H discord.com; ipconfig /flushdns | Out-Null; Now 'flushed'; H example.com; H discord.com; H example.com; H example.org
-Now 'rule gone, no flush'; NoRules; H example.com; Start-Sleep 1; H example.com; ipconfig /flushdns | Out-Null; Now 'flushed'; H example.com
-foreach ($rcode in 0, 3) {
-    $dns = Start-Process node -ArgumentList "$env:RUNNER_TEMP\dns.js", $rcode -PassThru -RedirectStandardOutput "$out\dns-$rcode.txt" -WindowStyle Hidden; Start-Sleep 2
-    Firefox "rule-$rcode"; Now "answers with code $rcode"; Rule $three '127.68.87.1'; Entries '0.0.0.0', '::'; H example.com; H discord.com; A example.com; A www.youtube.com; A www.example.com; H example.org
-    node $fx 8 @urls; Restore; ipconfig /flushdns | Out-Null
-    Now 'without hosts entries'; A example.com; A www.example.com; NoRules; ipconfig /flushdns | Out-Null; Now 'rule gone'; A example.com; H example.com; node $fx 1 https://example.com/
-    if ($rcode -eq 0) { Stop-Process $dns }
+Now 'no rule'; L65 example.com; L65 example.org; ipconfig /flushdns | Out-Null
+Now 'rule, no flush'; L65 example.com; Rule $three '127.68.87.1'; foreach ($i in 1..4) { Now ''; L65 example.com; L65 discord.com; Start-Sleep -Milliseconds 300 }; ipconfig /flushdns | Out-Null; Now 'flushed'; L65 example.com; L65 discord.com; L65 example.org
+Now 'rule gone, no flush'; NoRules; L65 example.com; Start-Sleep 1; L65 example.com; ipconfig /flushdns | Out-Null; Now 'flushed'; L65 example.com
+foreach ($server in '127.68.87.1', '0.0.0.0', '240.0.0.1', '255.255.255.255', '::1', '192.0.2.1', '127.68.87.1;::1') {
+    Rule $three $server; ipconfig /flushdns | Out-Null; Now "server $server"; L65 example.com; L65 discord.com; L65 example.com; A example.com; A discord.com; L65 example.org
+    $r = curl.exe -s -o NUL -m 20 -w '%{http_code}' https://example.com/ 2>&1; "  curl: $r exit $LASTEXITCODE"
 }
-Now 'nobody answers, a running Firefox'; Stop-Process $dns; Firefox 'rule-none'; Rule $three '127.68.87.1'; Entries '0.0.0.0', '::'; H example.com; node $fx 4 @urls; Restore; NoRules; ipconfig /flushdns | Out-Null
-$dns = Start-Process node -ArgumentList "$env:RUNNER_TEMP\dns.js", 0 -PassThru -RedirectStandardOutput "$out\dns-many.txt" -WindowStyle Hidden; Start-Sleep 2
-A example.org; H example.org
-foreach ($rules in 66, 400) {
-    Now "$rules rules with 50 names each"; T { foreach ($r in 1..$rules) { Rule @(1..50 | ForEach-Object { "host$_.site$r.example" }) '127.68.87.1' $r } }
-    ipconfig /flushdns | Out-Null; A example.org; H example.org; A www.python.org; A www.debian.org; H host50.site60.example; H host1.site2.example; ipconfig /flushdns | Out-Null; A example.org
-}
-NoRules; ipconfig /flushdns | Out-Null; A example.org; Stop-Process $dns
+NoRules; ipconfig /flushdns | Out-Null
+$rows = @(); foreach ($rules in 20, 100) { foreach ($r in 1..$rules) { Rule @(1..50 | ForEach-Object { "host$_.site$r.example" }) '127.68.87.1' $r }; ipconfig /flushdns | Out-Null; Now "$rules rules"; A example.org; L65 example.org; A www.debian.org; L65 host50.site9.example; ipconfig /flushdns | Out-Null; A example.org; L65 host1.site2.example }
+NoRules; ipconfig /flushdns | Out-Null
 Start-Process $Setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait; Start-Sleep 4; Get-Process deepwork -ErrorAction SilentlyContinue | Stop-Process -Force
-& $ctl add Web --lock none www.youtube.com reddit.com
-$script:trr = $true; Firefox 'trr'; node $fx 3 https://www.reddit.com/ https://www.youtube.com/ https://example.org/; Now 'the block starts, Firefox with DNS over HTTPS'; & $ctl start Web 30; Start-Sleep 4; node $fx 100 @('https://www.youtube.com/', 'https://m.youtube.com/', 'https://www.reddit.com/')
-Get-Process firefox -ErrorAction SilentlyContinue | Stop-Process -Force; Get-ChildItem $out -Filter *.txt | ForEach-Object { "--- $($_.Name)"; Get-Content $_.FullName | Select-Object -First 40 }
+"sessions: $(query session 2>&1 | Out-String)"; whoami /groups | Select-String 'INTERACTIVE|BATCH|SERVICE|CONSOLE'
+if ($env:PROCESSOR_ARCHITECTURE -eq 'AMD64') {
+    choco install clamav -y --no-progress 2>&1 | Select-Object -Last 3; $cd = (Get-ChildItem "$env:ProgramFiles\ClamAV*" -Directory | Select-Object -First 1).FullName; "clamav: $cd"
+    Copy-Item "$cd\conf_examples\freshclam.conf.sample" "$cd\freshclam.conf"; (Get-Content "$cd\freshclam.conf") -notmatch '^Example' | Set-Content "$cd\freshclam.conf"
+    & "$cd\freshclam.exe" 2>&1 | Select-Object -Last 3; & "$cd\clamscan.exe" -r --infected --detect-pua=yes --max-filesize=500M --max-scansize=1000M "$env:ProgramFiles\DeepWork" "$env:ProgramData\DeepWork"
+}
 exit 0
