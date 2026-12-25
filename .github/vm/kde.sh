@@ -1,8 +1,6 @@
 . ./lib.sh
-k esc; sleep 1; t test; k ret; sleep 3; s a0
-u 'kwriteconfig6 --file kscreenlockerrc --group Daemon --key Autolock false; kwriteconfig6 --file powerdevilrc --group AC --group Display --key TurnOffDisplayWhenIdle false; kwriteconfig6 --file powerdevilrc --group AC --group Display --key DimDisplayWhenIdle false; systemctl --user restart plasma-powerdevil; dbus-send --session --dest=org.freedesktop.ScreenSaver /ScreenSaver org.kde.screensaver.configure'
-./g 'deepworkctl stop Work; sleep 31; deepworkctl stop Work'
-u 'systemd-run --user -q --collect konsole; sleep 4'; s a1
-./g 'deepworkctl start Work 60; sleep 4'; s a2; ./g 'sleep 4; pgrep -a konsole; getent hosts example.com; deepworkctl status'
-u 'systemd-run --user -q --collect konsole; sleep 2'; s a3
-c 982 769 right; sleep 2; s a4; k esc
+./g 'which gwenview okular kcalc kate; deepworkctl events | tail -12'
+u 'systemd-run --user -q --collect konsole'; for i in 1 2 3 4 5; do sleep 0.6; s b$i; done
+./g 'deepworkctl events | tail -5; journalctl -u deepwork --no-pager | tail'
+u 'systemd-run --user -q --collect kwrite'; for i in 6 7 8 9; do sleep 1; s b$i; done
+./g 'deepworkctl events | tail -5; ls /usr/share/applications | grep -i kwr'
