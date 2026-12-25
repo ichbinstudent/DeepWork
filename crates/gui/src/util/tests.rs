@@ -154,7 +154,7 @@ pub(crate) fn run_on_gtk_thread(f: impl FnOnce() + Send + 'static) {
         std::thread::spawn(move || {
             let ok =
                 gtk::init().is_ok() && gdk::Display::default().is_some() && adw::init().is_ok();
-            if let Some(settings) = gtk::Settings::default().filter(|_| ok) {
+            if ok && let Some(settings) = gtk::Settings::default() {
                 settings.set_gtk_enable_animations(false);
             }
             while let Ok((job, done)) = rx.recv() {
