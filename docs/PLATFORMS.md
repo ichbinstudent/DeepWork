@@ -84,14 +84,21 @@ and the service refuses it.
   Linux because Wayland compositors restrict client-initiated always-on-top positioning; under X11
   or Wayland you can use your window manager's "Always on Top" window action if needed.
 
+## Beta
+
+DeepWork 0.x is **beta** on both systems: complete for everyday use, but not yet widely tested.
+On Windows, *beta* also means the installer isn't code-signed yet and DeepWork has had little
+testing on real PCs. The label is used the same way in the README, the app's About dialog and the
+release notes.
+
 ## Versions
 
 DeepWork follows [Semantic Versioning](https://semver.org).
 
-- **Patch** releases (1.0.1) only fix bugs.
-- **Minor** releases (1.1.0) add features.
-- **Major** releases (2.0.0) may change or remove something you rely on, such as a command or the
-  `--json` output of `deepworkctl`, or a supported system.
+- **Patch** releases (0.5.1) only fix bugs.
+- **Minor** releases (0.6.0) add features. While the major version is 0, they may also change or
+  remove something you rely on, such as a command or the `--json` output of `deepworkctl`, or a
+  supported system. The [changelog](../CHANGELOG.md) says so.
 - The app and the service of the same release always work together. The protocol between them may
   change in any release; after an update the app asks to be reopened if an older copy is still
   running.

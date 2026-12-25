@@ -6,10 +6,9 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ## [Unreleased]
 
-## [1.0.0] - 2026-12-24
+## [0.5.0] - 2026-12-25
 
-DeepWork leaves beta. From now on, commands, options and stored data stay compatible within a major
-version (see [Versions](docs/PLATFORMS.md#versions)).
+DeepWork is still in [beta](docs/PLATFORMS.md#beta).
 
 ### Added
 
@@ -113,8 +112,8 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
 - **First window with larger text**: With display scaling of 150 % on Windows, or large text on Linux,
   the app opened too small for its sidebar. Its first size now goes by the text and the screen.
 - ***Until restart* lock on Windows**: It relied on a counter that Windows doesn't document, and would
-  never have ended on a computer where that stands still. (If such a lock is on while you update from a
-  beta version, it ends with the update.)
+  never have ended on a computer where that stands still. (If such a lock is on while you update from an
+  older version, it ends with the update.)
 - **App counts** on blocks and lists covered all systems and counted an app twice when it goes by two
   names. They now count the apps of this system, each once.
 - **Protected browsers on Windows**: The app always listed five browsers. It now names those that are
@@ -553,8 +552,8 @@ First release, in beta.
 - An administrator can always end a block by stopping the service; see the
   [known limitations](https://github.com/ichbinstudent/DeepWork/blob/main/docs/PLATFORMS.md#known-limitations).
 
-[Unreleased]: https://github.com/ichbinstudent/DeepWork/compare/v1.0.0...HEAD
-[1.0.0]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.3...v1.0.0
+[Unreleased]: https://github.com/ichbinstudent/DeepWork/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.3...v0.5.0
 [0.4.3]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.0...v0.4.1

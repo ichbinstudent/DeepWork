@@ -21,7 +21,7 @@ Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`:
    artifact for 90 days; download and keep them if needed longer.
 
 Running the workflow by hand (*Actions → Release → Run workflow*) builds and tests everything
-without publishing. Tags with a hyphen (`v1.1.0-rc.1`) become pre-releases; set the same version
+without publishing. Tags with a hyphen (`v0.6.0-rc.1`) become pre-releases; set the same version
 in `Cargo.toml` for them.
 
 Repository settings the pipeline uses:

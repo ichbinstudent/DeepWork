@@ -156,7 +156,7 @@ end;
 
 { Ask the app to quit (QUIT in crates/gui/src/platform/windows/tray.rs), so
   that it turns notifications back on if a block had them off. Versions
-  before 1.0 ignore this and are ended by StopDeepWork. }
+  before 0.5 ignore this and are ended by StopDeepWork. }
 procedure QuitApp;
 var
   Tray: HWND;

@@ -22,7 +22,8 @@
 Inspired by [Cold Turkey Blocker](https://getcoldturkey.com) (not affiliated). DeepWork enforces its
 blocks from a system service with administrator rights, so closing the app doesn't end a block.
 
-[Install](#install) · [Supported systems and known limitations](docs/PLATFORMS.md) ·
+DeepWork 0.x is in **beta**. [Install](#install) ·
+[Supported systems and known limitations](docs/PLATFORMS.md) ·
 [Troubleshooting](docs/TROUBLESHOOTING.md) · [Privacy](docs/PRIVACY.md) · [Security](SECURITY.md) ·
 [Changelog](CHANGELOG.md)
 
@@ -211,7 +212,7 @@ To remove it, run `/usr/local/lib/deepwork/uninstall.sh` (it's also in the downl
 to also delete your data. Uninstalling is refused while a block is locked or a freeze is running.
 The scripts use `sudo`, or `doas` or `run0` where there's no sudo (or whatever `SUDO=` names).
 
-### Windows
+### Windows (beta)
 
 Download and run **`deepwork-<version>-windows-x64-setup.exe`**, or `-arm64-setup.exe` on ARM PCs
 (each installer refuses the other kind of PC). The installer isn't code-signed yet, so Windows may
@@ -225,7 +226,7 @@ Installing an older version over a newer one is refused (uninstall first).
 
 On Windows, DeepWork blocks websites through the hosts file and browser policies (Chrome, Edge, Brave
 and Firefox), so proxy and VPN extensions in those browsers don't get around a block. Blocked apps
-are closed, and Freeze locks the screen. The network protections and the hardcore lock aren't
+are closed, and Freeze locks the screen. The HTTPS filter, VPN blocking and the hardcore lock aren't
 available yet; the app leaves them out.
 Everything also works from the command line:
 
@@ -252,6 +253,8 @@ For scripted installs: `setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/USE
 [/LOG=<file>]` (`/USER` picks who may control DeepWork, by default whoever started the installer),
 and `"C:\Program Files\DeepWork\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES [/PURGE=1]`.
 Without `/LOG` the installer still writes a log to `%TEMP%\Setup Log <date>.txt`.
+
+DeepWork has had little testing on real Windows PCs so far. Please report what doesn't work.
 
 ## How it works
 
@@ -299,8 +302,8 @@ the lock menu).
 
 [Features per platform](docs/PLATFORMS.md#features-per-platform) shows what works where. An
 end-to-end test in CI installs the package on x64 and ARM Windows runners, blocks a site and apps,
-checks the hosts file and Chrome's policy, updates, and uninstalls again. The macOS backend compiles
-but has never run, and CI doesn't check it. Each module's documentation lists what's still needed.
+checks the hosts file and Chrome's policy, updates, and uninstalls again. It hasn't been used on
+real machines much yet. The macOS backend compiles but has never run, and CI doesn't check it. Each module's documentation lists what's still needed.
 
 ## Honest limitations
 

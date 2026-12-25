@@ -45,9 +45,9 @@
     <control>keyboard</control>
   </supports>
   <releases>
-    <release version="1.0.0" date="2026-12-24">
+    <release version="0.5.0" date="2026-12-25">
       <description>
-        <p>DeepWork leaves beta. New in this version:</p>
+        <p>New in this version:</p>
         <ul>
           <li>Turn off other apps' notifications while a block runs</li>
           <li>Chimes and background sounds</li>
