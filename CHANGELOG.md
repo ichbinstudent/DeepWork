@@ -55,6 +55,9 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
 
 ### Fixed
 
+- **DeepWork didn't work on a new Windows computer** ("VCRUNTIME140.dll was not found") until another
+  program had installed the Visual C++ runtime. It no longer needs it. The installer now also says so
+  if the service doesn't start.
 - **Notifications stayed off for good** if the app was killed during a block with Do Not Disturb, for
   example by an update on Windows or by signing out. The app now turns them on again at its next
   start, and quits properly when the installer or the system asks it to.
@@ -75,6 +78,8 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
 - **Tray menu on Linux**: In GNOME, entries got mixed up after a block started or ended: old names
   stood between the entries, and some couldn't be clicked. In KDE Plasma, submenus could open outside
   the screen. *Show timer in top bar* is gone where the desktop can't show it (KDE Plasma and Xfce).
+- **KDE Plasma**: The tray icon was black on a dark panel, and some symbols in the app were missing or
+  in colour.
 - **Changes of the system clock**: An ended freeze or editing lock came back when the clock was set
   back, for example by a flat clock battery or by another system on the same computer. A clock change
   could also put a running block into a break early; it now keeps its rhythm of focus and breaks.

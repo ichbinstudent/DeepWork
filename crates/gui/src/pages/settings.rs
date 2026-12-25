@@ -96,7 +96,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         &settings_tab_page(&general_box),
         Some("general"),
         "General",
-        "emblem-system-symbolic",
+        "dw-gear-symbolic",
     );
     stack.add_titled_with_icon(
         &settings_tab_page(&protection_box),

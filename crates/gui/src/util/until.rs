@@ -120,7 +120,7 @@ impl UntilPicker {
         let popover = gtk::Popover::builder().child(&pop_box).build();
         popover.set_default_widget(Some(&done_button));
         let date_button = gtk::MenuButton::builder()
-            .icon_name("x-office-calendar-symbolic")
+            .icon_name("dw-calendar-symbolic")
             .tooltip_text(config.date_button_label)
             .popover(&popover)
             .valign(gtk::Align::Center)

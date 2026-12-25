@@ -27,7 +27,7 @@ pub(super) const NAV: &[NavItem] = &[
     NavItem {
         name: "freeze",
         title: "Freeze",
-        icon: "weather-snow-symbolic",
+        icon: "dw-snowflake-symbolic",
         action: "nav-freeze",
     },
     NavItem {
@@ -39,7 +39,7 @@ pub(super) const NAV: &[NavItem] = &[
     NavItem {
         name: "settings",
         title: "Settings",
-        icon: "emblem-system-symbolic",
+        icon: "dw-gear-symbolic",
         action: "nav-settings",
     },
 ];

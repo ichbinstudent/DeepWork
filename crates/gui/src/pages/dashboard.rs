@@ -1073,7 +1073,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
 
     let search = SearchController::new();
     let mini_timer_btn = gtk::ToggleButton::builder()
-        .icon_name("preferences-system-time-symbolic")
+        .icon_name("dw-clock-symbolic")
         .tooltip_text("Floating mini-timer")
         .valign(gtk::Align::Center)
         .active(ctx.store.mini_timer_visible())

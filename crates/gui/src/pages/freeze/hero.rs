@@ -21,7 +21,7 @@ pub(super) struct HeroSection {
 
 impl HeroSection {
     pub(super) fn new() -> Self {
-        let icon = decorative_icon("weather-snow-symbolic");
+        let icon = decorative_icon("dw-snowflake-symbolic");
         icon.set_pixel_size(64);
         icon.set_halign(gtk::Align::Center);
         let title = a11y::heading_label("Freeze", 1, "title-1");

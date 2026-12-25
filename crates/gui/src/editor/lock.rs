@@ -134,7 +134,7 @@ impl ProtectUntilPopover {
         let pop = gtk::Popover::builder().child(&pop_box).build();
         pop.set_default_widget(Some(&apply));
         let date_btn = gtk::MenuButton::builder()
-            .icon_name("x-office-calendar-symbolic")
+            .icon_name("dw-calendar-symbolic")
             .tooltip_text("Choose protect-until date")
             .popover(&pop)
             .valign(gtk::Align::Center)
