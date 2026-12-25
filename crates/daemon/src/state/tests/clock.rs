@@ -287,11 +287,7 @@ fn end_break_after_time_zone_change_does_not_inflate_allowance() {
 
 #[test]
 fn repeated_small_clock_steps_preserve_session_freeze_and_hardcore() {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     let session_id: String = serde_json::from_value(
         d.handle(
             Request::create(make!(BlockConfig, ..sites(), lock: LockKind::Strict)),
@@ -662,11 +658,7 @@ fn clock_jump_shifts_cooldown_unlock_first_ready_at_alongside_unlock_at() {
 
 #[test]
 fn backward_clock_jump_preserves_scheduled_strict_and_hardcore_blocks() {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     let strict_cfg = make!(
         BlockConfig, name: "Strict Scheduled", websites: ["reddit.com"],
         schedule: window_around_t(), schedule_enabled: true, lock: LockKind::Strict,
@@ -1102,13 +1094,12 @@ fn scheduled_freeze_preserved_across_zone_change_and_clock_jump() {
     assert!(m_east >= 60 && m_east + 60 <= WEEK_MINUTES);
 
     // 1. Time zone change preserves active scheduled freeze remaining time.
-    let mut d_zone = Daemon::new(
+    let mut d_zone = Daemon::booted(
+        "boot-1",
         make!(
             Persisted,
             settings: make!(Settings, freeze_schedule: [[m_east - 60, m_east + 60]], freeze_schedule_enabled: true),
         ),
-        "boot-1".into(),
-        Capabilities::all("test"),
     );
     let (_, east_end) = d_zone
         .scheduled_freeze_window_at(T, minute_of_week_in(T, &east))
@@ -1120,13 +1111,12 @@ fn scheduled_freeze_preserved_across_zone_change_and_clock_jump() {
     assert!(d_zone.events.iter().any(|e| e.title.contains("Time zone")));
 
     // 2. Clock jump computes active scheduled freeze before shifting freeze_skip_until.
-    let mut d_jump = Daemon::new(
+    let mut d_jump = Daemon::booted(
+        "boot-1",
         make!(
             Persisted,
             settings: make!(Settings, freeze_schedule: window_around_t(), freeze_schedule_enabled: true),
         ),
-        "boot-1".into(),
-        Capabilities::all("test"),
     );
     let (_, sched_end) = d_jump
         .scheduled_freeze_window_at(T, deepwork_core::model::minute_of_week(T))

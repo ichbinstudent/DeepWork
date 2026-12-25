@@ -36,12 +36,20 @@ mod warnings;
 
 const T: f64 = 1_800_000_000.0;
 
+impl Daemon {
+    /// A service that can do everything, after a start of the computer.
+    pub(crate) fn booted(boot_id: &str, saved: Persisted) -> Self {
+        Self::new(saved, boot_id.into(), Capabilities::all("test"))
+    }
+
+    /// The same without any data.
+    pub(crate) fn fresh() -> Self {
+        Self::booted("boot-1", Default::default())
+    }
+}
+
 fn daemon_with(cfg: BlockConfig, password: Option<&str>) -> (Daemon, String) {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     let r = d.handle(
         Request::CreateBlock {
             config: cfg,

@@ -892,8 +892,8 @@ fn allowlist_flood_caps_blocked_counts_and_aggregates_overflow() {
 #[test]
 #[ignore]
 fn bench_blocked_counts_flood() {
-    use crate::state::{Daemon, Persisted};
-    use deepwork_core::protocol::Capabilities;
+    use crate::state::Daemon;
+
     use std::time::Instant;
 
     let rules = WebRules {
@@ -925,7 +925,7 @@ fn bench_blocked_counts_flood() {
         let drained = shared.drain_blocked_counts_attributed();
         let drain_dur = t1.elapsed();
 
-        let mut daemon = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+        let mut daemon = Daemon::booted("b", Default::default());
         let t2 = Instant::now();
         daemon.record_website_blocks_attributed(t, drained);
         let tick_dur = t2.elapsed();

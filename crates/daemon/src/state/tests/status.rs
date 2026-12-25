@@ -25,11 +25,7 @@ fn refusals_report_machine_readable_codes() {
 
 #[test]
 fn config_version_increments_on_config_and_settings_mutations() {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     let v0 = d.status(T).config_version;
     assert_eq!(v0, 1);
 
@@ -141,11 +137,7 @@ fn status_omits_configs_only_when_known_version_matches() {
 
 #[test]
 fn status_wire_matches_status_across_lock_cooldown_grace_and_count_fields() {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
 
     // 1. Strict block with websites, apps, and break allowance -> active undo grace,
     //    session/settings lock, lock_reason, effective counts, and break cooldown.

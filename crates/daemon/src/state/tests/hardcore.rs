@@ -77,11 +77,7 @@ fn hardcore_blocks_together_stop_after_7_days() {
             BlockConfig, name: name, lock: LockKind::Hardcore, apps: ["steam"],
         )
     };
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     let mut ids = vec![];
     for name in ["A", "B", "C"] {
         let r = d.handle(Request::create(hardcore(name)), T);
@@ -150,11 +146,7 @@ fn hardcore_rights_come_back_after_7_days() {
     assert_eq!(plan.hardcore_until, T + 10.0 * DAY, "then hardcore again");
     // The stretch survives a restart of the service.
     let json = serde_json::to_string(&d.p).unwrap();
-    let mut d2 = Daemon::new(
-        serde_json::from_str(&json).unwrap(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d2 = Daemon::booted("boot-1", serde_json::from_str(&json).unwrap());
     assert_eq!(
         d2.tick(back + 60.0, 1.0, 1.0).hardcore_until,
         T + 10.0 * DAY
@@ -203,11 +195,7 @@ fn hardcore_schedules_leave_time_free() {
             schedule_enabled: true,
         )
     };
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     let create = |d: &mut Daemon, cfg| d.handle(Request::create(cfg), T);
     let r = create(&mut d, week(vec![[0, WEEK_MINUTES]]));
     assert!(!r.ok);

@@ -94,11 +94,7 @@ fn websites_of_locked_blocks_come_first() {
     assert!(plan.priority[3001].ends_with(".example"));
     // Kept through a restart, forgotten once the lock is over.
     let json = serde_json::to_string(&d.p).unwrap();
-    let mut d = Daemon::new(
-        serde_json::from_str(&json).unwrap(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::booted("boot-1", serde_json::from_str(&json).unwrap());
     assert_eq!(
         d.tick(after_grace + 3.0, 1.0, 1.0).priority[0],
         "reddit.com"
@@ -323,11 +319,7 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
     assert_eq!(d.plan_generation, 12);
 
     // Scheduled window start and end transitions.
-    let mut sched_d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut sched_d = Daemon::fresh();
     let r = sched_d.handle(
         Request::create(make!(
             BlockConfig, name: "Scheduled", websites: ["scheduled.example"],
@@ -416,7 +408,7 @@ fn locked_update_places_new_websites_after_existing_in_priority() {
 
 #[test]
 fn build_plan_attaches_block_metadata_per_domain() {
-    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    let mut d = Daemon::booted("b", Default::default());
     let r1 = d.handle(
         Request::create(make!(
             BlockConfig, name: "Morning Focus", websites: ["reddit.com", "news.ycombinator.com"],
@@ -460,11 +452,7 @@ fn build_plan_attaches_block_metadata_per_domain() {
 
 #[test]
 fn website_allowlist_plan_intersection_and_network_protections() {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "b1".into(),
-        Capabilities::all("Linux"),
-    );
+    let mut d = Daemon::booted("b1", Default::default());
     // Even with settings off, enforcing an allowlist block turns on block_doh and https_filter.
     d.p.settings = make!(Settings, block_doh: false, https_filter: false);
 
@@ -532,11 +520,7 @@ fn max_blocks_tick_and_status_wire_do_not_recompile_schedules() {
     };
 
     let week_start = T - minute_of_week_in(T, &system_zone()) * 60.0;
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "perf-boot".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::booted("perf-boot", Default::default());
     let mon_1000 = week_start + 10.0 * 3600.0;
     let mon_0855 = week_start + 8.0 * 3600.0 + 55.0 * 60.0;
     d.follow_zone_with(system_zone(), mon_1000);
@@ -602,11 +586,7 @@ fn compiled_schedule_lifecycle_and_break_resume_warnings() {
     use deepwork_core::model::schedule_compile_count;
 
     let week_start = T - minute_of_week_in(T, &system_zone()) * 60.0;
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     let mon_0900 = week_start + 9.0 * 3600.0;
     d.follow_zone_with(system_zone(), mon_0900);
 
@@ -668,11 +648,7 @@ fn compiled_schedule_lifecycle_and_break_resume_warnings() {
 fn bench_max_blocks_tick_and_status_wire() {
     use std::time::Instant;
 
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "bench-boot".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::booted("bench-boot", Default::default());
     let week_start = T - minute_of_week_in(T, &system_zone()) * 60.0;
     let mon_1000 = week_start + 10.0 * 3600.0;
     d.follow_zone_with(system_zone(), mon_1000);
@@ -963,11 +939,7 @@ fn allowed_priority_empty_mixed_and_boundary_lock_order() {
 fn website_allowlist_parent_with_denied_subdomain_enforces_deny_precedence() {
     use std::collections::HashSet;
 
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "b1".into(),
-        Capabilities::all("Linux"),
-    );
+    let mut d = Daemon::booted("b1", Default::default());
 
     // Block 1: Allow parent domain example.com and unrelated docs.rs.
     let id1: String = serde_json::from_value(
@@ -1071,11 +1043,7 @@ fn website_allowlist_parent_with_denied_subdomain_enforces_deny_precedence() {
 fn block_blocks_nothing_handles_empty_allowlists_exceptions_and_cache_fallback() {
     let start = T + 600.0;
     let local_mow = deepwork_core::model::minute_of_week(start) as u32;
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
 
     // 1. Empty WebsiteMode::Allow block: block_counts is (0, 0), yet it blocks all websites.
     let r = d.handle(
@@ -1167,11 +1135,7 @@ fn block_blocks_nothing_handles_empty_allowlists_exceptions_and_cache_fallback()
 
 #[test]
 fn steady_state_tick_stays_fast_with_large_website_lists() {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
 
     // Two large active enforcing blocks + one idle scheduled block with exceptions.
     for i in 0..2 {
@@ -1221,11 +1185,7 @@ fn steady_state_tick_stays_fast_with_large_website_lists() {
 
 #[test]
 fn plan_partitions_path_rules_and_path_exceptions_from_network_domains() {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot".into(),
-        Capabilities::all("Linux"),
-    );
+    let mut d = Daemon::booted("boot", Default::default());
 
     // Block with a bare domain, a path rule, a wildcard rule, and a bare domain with a path exception.
     let r = d.handle(
@@ -1306,11 +1266,7 @@ fn plan_partitions_path_rules_and_path_exceptions_from_network_domains() {
 
 #[test]
 fn hardcore_list_is_immune_to_path_exceptions_and_user_paths_stay_in_browser_budget() {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot".into(),
-        Capabilities::all("Linux"),
-    );
+    let mut d = Daemon::booted("boot", Default::default());
 
     let vpn_domain = deepwork_core::lists::get(deepwork_core::model::HARDCORE_LIST)
         .unwrap()
@@ -1356,7 +1312,7 @@ fn hardcore_list_is_immune_to_path_exceptions_and_user_paths_stay_in_browser_bud
 
 #[test]
 fn build_plan_attaches_block_id_and_metadata_to_single_and_overlapping_allowlists() {
-    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    let mut d = Daemon::booted("b", Default::default());
 
     let r1 = d.handle(
         Request::create(make!(
@@ -1416,7 +1372,7 @@ fn build_plan_attaches_block_id_and_metadata_to_single_and_overlapping_allowlist
 
 #[test]
 fn plan_resolves_per_block_message_redirect_global_defaults_and_rotating_quotes() {
-    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    let mut d = Daemon::booted("b", Default::default());
 
     // Configure global quotes + global redirect URL (no global block_message).
     assert!(
@@ -1541,11 +1497,7 @@ fn resolve_active_path_exceptions_rejects_unconditional_cross_block_denial() {
 
 #[test]
 fn plan_keeps_domain_and_meta_when_other_active_block_denies_unconditionally() {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot".into(),
-        Capabilities::all("Linux"),
-    );
+    let mut d = Daemon::booted("boot", Default::default());
 
     let r1 = d.handle(
         Request::create(make!(
@@ -1822,11 +1774,7 @@ fn bench_path_exception_plan_rebuild() {
     ];
 
     for (label, num_blocks, total_sites, num_exceptions) in cases {
-        let mut d = Daemon::new(
-            Persisted::default(),
-            "bench-boot".into(),
-            Capabilities::all("test"),
-        );
+        let mut d = Daemon::booted("bench-boot", Default::default());
         let sites_per_block = total_sites / num_blocks;
         for b in 0..num_blocks {
             let start = b * sites_per_block;
@@ -1874,11 +1822,7 @@ fn bench_path_exception_plan_rebuild() {
 fn website_metering_enables_block_doh_when_setting_enabled() {
     // 1. Default settings (block_doh = true): website metering enables both
     //    plan.https_filter and plan.block_doh even when no websites are blocked.
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("Linux"),
-    );
+    let mut d = Daemon::fresh();
     assert!(d.p.settings.block_doh);
     let r = d.handle(
         Request::create(make!(
@@ -1907,11 +1851,7 @@ fn website_metering_enables_block_doh_when_setting_enabled() {
     assert!(!plan.block_doh);
 
     // 3. App-only usage metering does not enable plan.block_doh or plan.https_filter.
-    let mut d_apps = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("Linux"),
-    );
+    let mut d_apps = Daemon::fresh();
     let r = d_apps.handle(
         Request::create(make!(
             BlockConfig, name: "AppMetered", apps: ["discord"], usage_limit_enabled: true,

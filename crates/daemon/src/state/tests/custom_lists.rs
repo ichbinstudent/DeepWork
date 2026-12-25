@@ -3,11 +3,7 @@ use deepwork_core::model::{CustomList, MAX_WEBSITES};
 use deepwork_core::protocol::ErrorCode;
 
 fn make_daemon() -> Daemon {
-    Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    )
+    Daemon::fresh()
 }
 
 fn create_list(d: &mut Daemon, name: &str, websites: &[&str], url: Option<&str>) -> CustomList {

@@ -59,11 +59,7 @@ fn export_redacts_password_hash_and_runtime_and_serves_under_read_lock() {
 
 #[test]
 fn import_into_empty_daemon_restores_blocks_settings_and_stats() {
-    let mut src = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut src = Daemon::fresh();
     let r = src.handle(
         Request::create(make!(
             BlockConfig, name: "Work", websites: ["youtube.com"], lists: ["social"],
@@ -99,11 +95,7 @@ fn import_into_empty_daemon_restores_blocks_settings_and_stats() {
         .unwrap()
         .data;
 
-    let mut dst = Daemon::new(
-        Persisted::default(),
-        "boot-2".into(),
-        Capabilities::all("test"),
-    );
+    let mut dst = Daemon::booted("boot-2", Default::default());
     let v_before = dst.config_version;
     let resp = dst.handle(Request::import(bundle, ImportMode::Replace, true), T + 2.0);
     assert!(resp.ok, "{:?}", resp.error);
@@ -339,11 +331,7 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
     assert_eq!(d.p.blocks[0].config.websites.len(), 3);
 
     // 5. Replace mode during an active freeze -> ErrorCode::Locked.
-    let mut frozen_d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut frozen_d = Daemon::fresh();
     assert!(frozen_d.handle(Request::Freeze { minutes: 10 }, T).ok);
     let r = frozen_d.handle(
         Request::import(replace_bundle, ImportMode::Replace, false),
@@ -355,11 +343,7 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
 
 #[test]
 fn import_downgrades_password_lock_and_warns() {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     let bundle = ExportBundle {
         format_version: EXPORT_FORMAT_VERSION,
         exported_at: Some(T),
@@ -1197,11 +1181,7 @@ fn import_password_preserve_on_merge_and_downgrade_on_replace_and_expired_protec
 #[test]
 fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
     // 1. Merge: protect_boot_id refreshes only when protect_until changes to a future timestamp.
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-new".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::booted("boot-new", Default::default());
     let prot_id = d
         .handle(
             Request::create(make!(
@@ -1277,11 +1257,7 @@ fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
     assert_eq!(dp.p.blocks[0].rt.cycle_start, T + 180.0);
 
     // 3. Replace sets protect_boot_id for newly added protected blocks.
-    let mut dr = Daemon::new(
-        Persisted::default(),
-        "boot-replace".into(),
-        Capabilities::all("test"),
-    );
+    let mut dr = Daemon::booted("boot-replace", Default::default());
     let r = dr.handle(
         Request::import(
             make!(
@@ -1301,11 +1277,7 @@ fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
 fn import_merge_skips_unlocked_weakening_for_same_bundle_duplicates_and_refuses_commitment_weakening()
  {
     // 1. Newly staged active unlocked block updated again in the same Merge bundle skips cooldown.
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     let dup_bundle = make!(
         ExportBundle, format_version: EXPORT_FORMAT_VERSION,
         blocks: [ExportBlock { id: None, config: make!( BlockConfig, name: "Fresh", websites: ["a.com", "b.com"], lock: LockKind::None, schedule_enabled: true, schedule: [[0, WEEK_MINUTES]], ), had_password: false, }, ExportBlock { id: None, config: make!( BlockConfig, name: "fresh", websites: ["a.com"], lock: LockKind::None, schedule_enabled: true, schedule: [[0, WEEK_MINUTES]], ), had_password: false, }],
@@ -1351,11 +1323,7 @@ fn import_merge_skips_unlocked_weakening_for_same_bundle_duplicates_and_refuses_
 
 #[test]
 fn import_replace_and_merge_protect_usage_metering_unlocked_blocks() {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     let list_r = d.handle(
         Request::create_list(CustomList {
             id: String::new(),
@@ -1494,11 +1462,7 @@ fn import_replace_and_merge_honor_pinned_timezone() {
 fn import_rejects_invalid_stats_date_keys_and_block_ids() {
     use deepwork_core::protocol::BlockDayStats;
 
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     d.p.stats
         .insert("2026-01-10".into(), make!(DayStats, focus_seconds: 120.0));
     let orig_stats = d.p.stats.clone();
@@ -1539,11 +1503,7 @@ fn import_rejects_invalid_stats_date_keys_and_block_ids() {
 fn import_rejects_invalid_session_ids_and_allows_safe_ids() {
     use deepwork_core::protocol::{FREEZE_SESSION_BLOCK_ID, SessionRecord, SessionTrigger};
 
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
 
     let make_rec = |id: &str, block_id: &str| SessionRecord {
         id: id.into(),
@@ -1672,11 +1632,7 @@ fn import_merge_guards_metering_and_block_page_settings_and_locked_block_pages()
     assert_eq!(dm.p.settings.idle_timeout_minutes, 0);
 
     // 2. Frozen daemon rejects weakening metering/block-page settings via import.
-    let mut df = Daemon::new(
-        make!(Persisted, settings: base_settings.clone()),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut df = Daemon::booted("boot-1", make!(Persisted, settings: base_settings.clone()));
     assert!(df.handle(Request::Freeze { minutes: 10 }, T).ok);
     let r_frozen = df.handle(
         Request::import(

@@ -4,11 +4,7 @@ use super::*;
 fn tick_emits_block_warning_once_per_lead_time_for_scheduled_start() {
     let start = T + 600.0;
     let local_mow = deepwork_core::model::minute_of_week(start) as u32;
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
 
     // Create a scheduled block with websites, plus an empty scheduled block that must not warn.
     let r = d.handle(
@@ -298,11 +294,7 @@ fn pomodoro_long_break_emits_break_end_warnings_at_long_break_end() {
 fn tick_emits_scheduled_freeze_warning_once_per_lead_time() {
     let start = T + 600.0;
     let local_mow = deepwork_core::model::minute_of_week(start) as u32;
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     let settings = make!(
         Settings, ..d.p.settings.clone(), freeze_schedule: [[local_mow, local_mow + 60]],
         freeze_schedule_enabled: true,
@@ -354,11 +346,7 @@ fn tick_emits_scheduled_freeze_warning_once_per_lead_time() {
 fn clock_jump_suppresses_scheduled_freeze_warning_without_re_emitting() {
     let start = T + 1800.0;
     let local_mow = deepwork_core::model::minute_of_week(start) as u32;
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     let settings = make!(
         Settings, ..d.p.settings.clone(), freeze_schedule: [[local_mow, local_mow + 60]],
         freeze_schedule_enabled: true,

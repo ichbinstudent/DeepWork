@@ -230,11 +230,7 @@ fn restart_on_same_boot_reconciles_clock_and_timezone_changes() {
     let mono0 = 5_000.0;
 
     // First daemon run: start a strict 60-minute session with 10m break allowance, exhaust it.
-    let mut d1 = Daemon::new(
-        Persisted::default(),
-        "boot-42".into(),
-        Capabilities::all("test"),
-    );
+    let mut d1 = Daemon::booted("boot-42", Default::default());
     d1.sync_clock_and_zone(t0, mono0, utc.clone());
     let id: String = serde_json::from_value(
         d1.handle(
@@ -274,7 +270,7 @@ fn restart_on_same_boot_reconciles_clock_and_timezone_changes() {
     // (only 5s of monotonic time passed) AND a time-zone change (UTC -> UTC+5).
     let t_restart = t_save + 7205.0;
     let mono_restart = mono_save + 5.0;
-    let mut d2 = Daemon::new(loaded.clone(), "boot-42".into(), Capabilities::all("test"));
+    let mut d2 = Daemon::booted("boot-42", loaded.clone());
     d2.sync_clock_and_zone(t_restart, mono_restart, east.clone());
 
     // Session deadline was shifted by +7200s so ~58m50s remain.
@@ -289,7 +285,7 @@ fn restart_on_same_boot_reconciles_clock_and_timezone_changes() {
 
     // Restarting on a DIFFERENT boot (real power-off for 2 hours) does not treat
     // elapsed wall time as a forward clock jump, but still detects the time-zone change.
-    let mut d3 = Daemon::new(loaded, "boot-99".into(), Capabilities::all("test"));
+    let mut d3 = Daemon::booted("boot-99", loaded);
     d3.sync_clock_and_zone(t_restart, 10.0, east);
     assert!(
         !d3.p.blocks[0].session_active(t_restart),
@@ -317,11 +313,7 @@ fn restart_on_different_boot_backward_clock_jump_preserves_scheduled_block_and_f
     let mono0 = 5_000.0;
 
     // First daemon run on boot-42: configure an active scheduled Strict block and scheduled freeze.
-    let mut d1 = Daemon::new(
-        Persisted::default(),
-        "boot-42".into(),
-        Capabilities::all("Linux"),
-    );
+    let mut d1 = Daemon::booted("boot-42", Default::default());
     d1.sync_clock_and_zone(base, mono0, utc.clone());
     let id: String = serde_json::from_value(
         d1.handle(
@@ -360,7 +352,7 @@ fn restart_on_different_boot_backward_clock_jump_preserves_scheduled_block_and_f
 
     // Restart on a DIFFERENT boot with the wall clock set 3 hours backward (before the schedule).
     let t_restart = t_save - 3.0 * 3600.0;
-    let mut d2 = Daemon::new(loaded, "boot-99".into(), Capabilities::all("Linux"));
+    let mut d2 = Daemon::booted("boot-99", loaded);
     d2.sync_clock_and_zone(t_restart, 10.0, utc);
 
     let plan_after = d2.tick(t_restart, 1.0, 1.0);
@@ -811,11 +803,7 @@ fn partial_migration_from_legacy_state_preserves_both_halves() {
     assert_eq!(loaded.blocks.len(), 2);
 
     // Perform a runtime-only mutation (Freeze) and commit: only runtime.json is written.
-    let daemon = Arc::new(RwLock::new(Daemon::new(
-        loaded,
-        "boot-1".into(),
-        Capabilities::all("test"),
-    )));
+    let daemon = Arc::new(RwLock::new(Daemon::booted("boot-1", loaded)));
     let saver = Saver::new(path.clone(), daemon.clone());
     assert!(
         daemon
@@ -974,11 +962,7 @@ fn config_write_failure_prevents_runtime_write_ahead_of_config() {
     // Make config.json a directory so writing config.json fails.
     fs::create_dir(&cfg_file).unwrap();
 
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     d.p.frozen_until = 999.0;
     d.config_dirty = true;
     d.runtime_dirty = true;

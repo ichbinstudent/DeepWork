@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn kills_are_counted() {
-    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    let mut d = Daemon::booted("b", Default::default());
     d.record_kills(
         T,
         vec![
@@ -40,11 +40,7 @@ fn update_stats_tracks_stats_dirty() {
     assert!(!d.runtime_dirty);
 
     // Trimming old stats marks stats_dirty even when idle.
-    let mut idle = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut idle = Daemon::fresh();
     for i in 0..405 {
         idle.p
             .stats
@@ -58,7 +54,7 @@ fn update_stats_tracks_stats_dirty() {
 fn website_blocks_are_counted_capped_and_mark_stats_dirty() {
     use crate::platform::BlockedWebsiteCounts;
 
-    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    let mut d = Daemon::booted("b", Default::default());
     assert!(!d.config_dirty);
     assert!(!d.runtime_dirty);
     assert!(!d.stats_dirty);
@@ -124,7 +120,7 @@ fn website_blocks_are_counted_capped_and_mark_stats_dirty() {
 fn website_blocks_overflow_updates_totals_and_dirty_flag() {
     use crate::platform::{AttributedBlockedWebsiteCounts, BlockedWebsiteCounts};
 
-    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    let mut d = Daemon::booted("b", Default::default());
 
     // Empty batch with overflow == 0 leaves stats_dirty false and creates no DayStats.
     d.record_website_blocks(T, BlockedWebsiteCounts::default());
@@ -191,11 +187,7 @@ fn concurrent_block_transitions_emit_distinct_sequence_numbers() {
     let b2 = Block::new(make!(BlockConfig, name: "Second", websites: ["example.org"]));
     let id1 = b1.id.clone();
     let id2 = b2.id.clone();
-    let mut d = Daemon::new(
-        make!(Persisted, blocks: [b1, b2]),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::booted("boot-1", make!(Persisted, blocks: [b1, b2]));
     assert!(d.handle(Request::start(id1, 10), T).ok);
     assert!(d.handle(Request::start(id2, 10), T).ok);
     d.tick(T, 1.0, 1.0);
@@ -207,7 +199,7 @@ fn concurrent_block_transitions_emit_distinct_sequence_numbers() {
 
 #[test]
 fn record_site_blocks_emits_events_and_respects_max_events() {
-    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    let mut d = Daemon::booted("b", Default::default());
     d.record_site_blocks(
         T,
         vec![
@@ -256,7 +248,7 @@ fn record_site_blocks_emits_events_and_respects_max_events() {
 
 #[test]
 fn record_site_blocks_formats_single_and_merged_allowlist_metadata() {
-    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    let mut d = Daemon::booted("b", Default::default());
     let single_meta = make!(
         BlockMeta, block_name: "Docs Only", unblock_at: Some(T + 1800.0), break_available: true,
     );
@@ -299,7 +291,7 @@ fn record_site_blocks_formats_single_and_merged_allowlist_metadata() {
 
 #[test]
 fn record_site_blocks_includes_custom_message_in_notification_body() {
-    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    let mut d = Daemon::booted("b", Default::default());
     d.record_site_blocks(
         T,
         vec![SiteBlockEvent {

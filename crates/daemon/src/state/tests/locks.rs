@@ -79,7 +79,7 @@ fn password_lock_flow() {
 
 #[test]
 fn password_lock_requires_password() {
-    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    let mut d = Daemon::booted("b", Default::default());
     let r = d.handle(
         Request::create(make!(BlockConfig, ..sites(), lock: LockKind::Password)),
         T,
@@ -110,11 +110,7 @@ fn restart_lock_survives_until_new_boot() {
     assert!(!d.handle(Request::stop(&id), T + 1.0).ok);
     // simulate reboot: reload persisted state with a new boot id
     let json = serde_json::to_string(&d.p).unwrap();
-    let mut d2 = Daemon::new(
-        serde_json::from_str(&json).unwrap(),
-        "boot-2".into(),
-        Capabilities::all("test"),
-    );
+    let mut d2 = Daemon::booted("boot-2", serde_json::from_str(&json).unwrap());
     d2.tick(T + 100.0, 1.0, 1.0);
     assert!(d2.handle(Request::stop(id), T + 101.0).ok);
 }
@@ -168,11 +164,7 @@ fn restart_lock_manual_start_during_rebooted_schedule_relocks() {
 
     // Simulate reboot while the scheduled window is still active.
     let json = serde_json::to_string(&d.p).unwrap();
-    let mut d2 = Daemon::new(
-        serde_json::from_str(&json).unwrap(),
-        "boot-2".into(),
-        Capabilities::all("test"),
-    );
+    let mut d2 = Daemon::booted("boot-2", serde_json::from_str(&json).unwrap());
     d2.tick(T + 100.0, 1.0, 1.0);
     assert!(!d2.p.blocks[0].locked(T + 100.0, "boot-2"));
 
@@ -182,11 +174,7 @@ fn restart_lock_manual_start_during_rebooted_schedule_relocks() {
 
     // Another reboot unlocks it again.
     let json = serde_json::to_string(&d2.p).unwrap();
-    let mut d3 = Daemon::new(
-        serde_json::from_str(&json).unwrap(),
-        "boot-3".into(),
-        Capabilities::all("test"),
-    );
+    let mut d3 = Daemon::booted("boot-3", serde_json::from_str(&json).unwrap());
     d3.tick(T + 200.0, 1.0, 1.0);
     assert!(d3.handle(Request::stop(id), T + 201.0).ok);
 }
@@ -199,11 +187,7 @@ fn restart_lock_manual_start_relocks_reboot_unlocked_session() {
 
     // Simulate reboot: the manual session is still active, but unlocked on the new boot.
     let json = serde_json::to_string(&d.p).unwrap();
-    let mut d2 = Daemon::new(
-        serde_json::from_str(&json).unwrap(),
-        "boot-2".into(),
-        Capabilities::all("test"),
-    );
+    let mut d2 = Daemon::booted("boot-2", serde_json::from_str(&json).unwrap());
     d2.tick(T + 100.0, 1.0, 1.0);
     assert!(!d2.p.blocks[0].locked(T + 100.0, "boot-2"));
 
@@ -213,11 +197,7 @@ fn restart_lock_manual_start_relocks_reboot_unlocked_session() {
 
     // Another reboot unlocks it again.
     let json = serde_json::to_string(&d2.p).unwrap();
-    let mut d3 = Daemon::new(
-        serde_json::from_str(&json).unwrap(),
-        "boot-3".into(),
-        Capabilities::all("test"),
-    );
+    let mut d3 = Daemon::booted("boot-3", serde_json::from_str(&json).unwrap());
     d3.tick(T + 200.0, 1.0, 1.0);
     assert!(d3.handle(Request::stop(id), T + 201.0).ok);
 }
@@ -533,7 +513,7 @@ fn legacy_short_random_length_persisted_state_loads_and_unlocks() {
     let loaded: Persisted = serde_json::from_str(&json).unwrap();
     assert_eq!(loaded.blocks[0].config.random_length, 8);
 
-    let mut d = Daemon::new(loaded, "boot-1".into(), Capabilities::all("test"));
+    let mut d = Daemon::booted("boot-1", loaded);
     let text = d
         .handle(Request::challenge(&id, UnlockScope::Session), T + 1.0)
         .data
@@ -810,7 +790,7 @@ fn legacy_state_format_1_with_unlocked_until_loads_cleanly() {
         }]
     }"#;
     let persisted: Persisted = serde_json::from_str(raw).unwrap();
-    let d = Daemon::new(persisted, "boot-1".into(), Capabilities::all("test"));
+    let d = Daemon::booted("boot-1", persisted);
     let st = &d.status(1_750_000_000.0).blocks[0];
     assert!(st.session_locked);
     assert!(st.settings_locked);
@@ -857,11 +837,7 @@ fn cooldown_unlock_persists_across_restart_and_requires_claim_window() {
 
     // Simulated daemon restart preserves the persisted cooldown timestamp.
     let saved = serde_json::to_string(&d.p).unwrap();
-    let mut d = Daemon::new(
-        serde_json::from_str(&saved).unwrap(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::booted("boot-1", serde_json::from_str(&saved).unwrap());
     assert!(d.tick(T + 500.0, 1.0, 1.0).domains.contains("reddit.com"));
     assert!(
         !d.handle(Request::unlock(&id, "", UnlockScope::Session), T + 500.0)

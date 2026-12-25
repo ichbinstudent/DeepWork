@@ -10,11 +10,7 @@ fn protection_date_follows_the_lock_type() {
     };
 
     // A date needs a lock.
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     let r = d.handle(Request::create(protect(LockKind::None)), T);
     assert!(!r.ok);
 
@@ -80,11 +76,7 @@ fn protection_date_follows_the_lock_type() {
     let (d, _) = daemon_with(protect(LockKind::Restart), None);
     assert!(d.status(T).blocks[0].locked);
     let json = serde_json::to_string(&d.p).unwrap();
-    let d2 = Daemon::new(
-        serde_json::from_str(&json).unwrap(),
-        "boot-2".into(),
-        Capabilities::all("test"),
-    );
+    let d2 = Daemon::booted("boot-2", serde_json::from_str(&json).unwrap());
     assert!(!d2.status(T).blocks[0].locked);
 }
 
@@ -216,7 +208,7 @@ fn unsupported_features_are_refused() {
 
 #[test]
 fn freeze_limits() {
-    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    let mut d = Daemon::booted("b", Default::default());
     assert!(!d.handle(Request::Freeze { minutes: 0 }, T).ok);
     assert!(!d.handle(Request::Freeze { minutes: 13 * 60 }, T).ok);
     assert!(d.handle(Request::Freeze { minutes: 5 }, T).ok);
@@ -305,11 +297,7 @@ fn global_website_cap_rejects_oversized_create_and_update() {
     let make_sites = |prefix: &str, n: usize| -> Vec<String> {
         (0..n).map(|i| format!("{prefix}{i}.example")).collect()
     };
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
 
     let r1 = d.handle(
         Request::create(make!(BlockConfig, name: "B1", websites: make_sites("a", 20_000))),
@@ -384,7 +372,7 @@ fn legacy_over_cap_state_loads_and_allows_non_increasing_updates() {
         .collect();
     let b0_id = blocks[0].id.clone();
     let persisted = make!(Persisted, blocks: blocks);
-    let mut d = Daemon::new(persisted, "boot-1".into(), Capabilities::all("test"));
+    let mut d = Daemon::booted("boot-1", persisted);
     assert_eq!(d.p.blocks.len(), 3);
 
     // Keeping the website count unchanged is allowed even when already over cap.
@@ -1140,11 +1128,7 @@ fn undo_grace_caps_on_schedule_session_and_ends_on_one_off_window() {
 
 #[test]
 fn daemon_rejects_protect_until_beyond_90_days() {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     let too_far = d.handle(
         Request::create(make!(
             BlockConfig, ..sites(), lock: LockKind::Strict, protect_until: T + 91.0 * DAY,
@@ -1636,11 +1620,7 @@ fn window_titles_plan_propagation_capability_gating_and_lock_protection() {
 
 #[test]
 fn start_blocks_starts_multiple_blocks_with_shared_end_time_and_deduplicates() {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     let create = |d: &mut Daemon, name: &str, site: &str, lock: LockKind| {
         d.handle(
             Request::create(make!(
@@ -1681,11 +1661,7 @@ fn start_blocks_starts_multiple_blocks_with_shared_end_time_and_deduplicates() {
 
 #[test]
 fn start_blocks_is_atomic_on_missing_empty_invalid_or_hardcore_limit() {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     let valid_id = d
         .handle(
             Request::create(make!(
@@ -2147,11 +2123,7 @@ fn extend_exit_caps_at_ten_extensions_and_enforces_lifetime_limit() {
 
 #[test]
 fn extend_exit_is_refused_during_freeze_and_freeze_clears_armed_cooldowns() {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("Linux"),
-    );
+    let mut d = Daemon::fresh();
     let mut cfg1 = make!(BlockConfig, ..sites(), name: "One", lock: LockKind::None);
     let mut cfg2 = make!(BlockConfig, ..sites(), name: "Two", lock: LockKind::None);
     cfg1.websites = vec!["reddit.com".into()];
@@ -2739,11 +2711,7 @@ fn apply_block_update_transition_parity_password_guesses_boot_id_pomodoro_and_lo
     assert!(d.runtime_dirty);
 
     // 2. protect_boot_id refreshes only when protect_until changes to a future timestamp.
-    let mut dp = Daemon::new(
-        Persisted::default(),
-        "boot-new".into(),
-        Capabilities::all("test"),
-    );
+    let mut dp = Daemon::booted("boot-new", Default::default());
     let prot_id = dp
         .handle(
             Request::create(make!(
@@ -3220,21 +3188,13 @@ fn metering_and_block_page_settings_guarded_when_locked_active_metering_or_froze
     assert!(r_stricter.ok, "{:?}", r_stricter.error);
 
     // 4. Frozen daemon with no blocks.
-    let mut d_frozen = Daemon::new(
-        make!(Persisted, settings: base_settings.clone()),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d_frozen = Daemon::booted("boot-1", make!(Persisted, settings: base_settings.clone()));
     assert!(d_frozen.handle(Request::Freeze { minutes: 10 }, T).ok);
     assert_all_weakening_rejected(&mut d_frozen, &base_settings, T + 1.0, "frozen");
 
     // 5. Idle daemon (not locked, active, usage-metering-protected, or frozen)
     // allows all metering and global block-page edits.
-    let mut d_idle = Daemon::new(
-        make!(Persisted, settings: base_settings.clone()),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d_idle = Daemon::booted("boot-1", make!(Persisted, settings: base_settings.clone()));
     for (label, candidate) in weakening_cases(&base_settings) {
         let r = d_idle.handle(Request::set_settings(candidate), T);
         assert!(r.ok, "idle daemon should allow {label}: {:?}", r.error);

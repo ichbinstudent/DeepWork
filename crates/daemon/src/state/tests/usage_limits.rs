@@ -2,11 +2,7 @@ use super::*;
 
 #[test]
 fn usage_limit_metering_activates_enforcement_and_emits_events() {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("Linux"),
-    );
+    let mut d = Daemon::fresh();
     let r = d.handle(
         Request::create(make!(
             BlockConfig, name: "Social", websites: ["reddit.com"], apps: ["discord"],
@@ -149,11 +145,7 @@ fn usage_limit_clock_jump_and_monotonic_delta_safety() {
 
 #[test]
 fn usage_limit_persists_across_restart() {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("Linux"),
-    );
+    let mut d = Daemon::fresh();
     let r = d.handle(
         Request::create(make!(
             BlockConfig, name: "Social", apps: ["discord"], usage_limit_enabled: true,
@@ -170,7 +162,7 @@ fn usage_limit_persists_across_restart() {
     // Round-trip Persisted state through JSON to simulate daemon restart.
     let saved = serde_json::to_string(&d.p).unwrap();
     let restored: Persisted = serde_json::from_str(&saved).unwrap();
-    let d2 = Daemon::new(restored, "boot-1".into(), Capabilities::all("Linux"));
+    let d2 = Daemon::booted("boot-1", restored);
     let st = d2.block_status(&d2.p.blocks[0], T + 10.0);
     assert!((st.usage_left - 590.0).abs() < 0.01);
 }
@@ -430,7 +422,7 @@ fn restart_lock_initializes_boot_id_on_first_metered_usage_and_lifts_after_reboo
     // After rebooting into boot-2, metering protection is lifted and stays lifted across ticks.
     let saved = serde_json::to_string(&d.p).unwrap();
     let restored: Persisted = serde_json::from_str(&saved).unwrap();
-    let mut d2 = Daemon::new(restored, "boot-2".into(), Capabilities::all("Linux"));
+    let mut d2 = Daemon::booted("boot-2", restored);
     d2.tick(t + 10.0, 9.0, 9.0);
     assert_eq!(d2.p.blocks[0].rt.lock_boot_id, "boot-1");
     assert!(!d2.block_status(&d2.p.blocks[0], t + 10.0).settings_locked);
@@ -499,11 +491,7 @@ fn idle_and_locked_ticks_pause_focus_stats_and_metered_usage() {
 
     use crate::platform::UserActivity;
 
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("Linux"),
-    );
+    let mut d = Daemon::fresh();
 
     // Default idle_timeout_minutes is 3 (180s).
     assert!(d.is_user_active(None));
@@ -779,7 +767,7 @@ fn persisted_block_with_existing_usage_limit_remains_editable_without_meterable_
     ));
     let id = legacy.id.clone();
     let persisted = make!(Persisted, blocks: [legacy]);
-    let mut d = Daemon::new(persisted, "boot-1".into(), Capabilities::all("Linux"));
+    let mut d = Daemon::booted("boot-1", persisted);
 
     let mut edited = (*d.p.blocks[0].config).clone();
     edited.name = "LegacyPathLimit Renamed".into();

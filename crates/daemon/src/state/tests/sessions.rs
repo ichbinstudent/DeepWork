@@ -7,11 +7,7 @@ use std::collections::BTreeMap;
 
 #[test]
 fn overlapping_blocks_do_not_double_count_union_focus_seconds() {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     let r1 = d.handle(
         Request::create(make!(
             BlockConfig, name: "Deep Code", websites: ["reddit.com"], apps: ["steam"],
@@ -59,11 +55,7 @@ fn overlapping_blocks_do_not_double_count_union_focus_seconds() {
 
 #[test]
 fn per_block_app_kills_and_website_blocks_are_attributed_and_capped() {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     let id1 = d
         .handle(
             Request::create(make!(
@@ -140,11 +132,7 @@ fn per_block_app_kills_and_website_blocks_are_attributed_and_capped() {
 
 #[test]
 fn session_lifecycle_notes_search_pagination_and_delete_preservation() {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     let id = d
         .handle(
             Request::create(make!(BlockConfig, name: "Deep Focus", websites: ["reddit.com"])),
@@ -332,11 +320,7 @@ fn a_service_restart_does_not_split_a_session() {
 
 #[test]
 fn session_history_enforces_1000_entry_cap_and_export_import_roundtrips() {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     for i in 0..1_050u32 {
         d.sessions.push(SessionRecord {
             id: format!("s-{i}"),
@@ -397,11 +381,7 @@ fn session_history_enforces_1000_entry_cap_and_export_import_roundtrips() {
             .contains_key("b1")
     );
 
-    let mut d2 = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d2 = Daemon::fresh();
     let imp = d2.handle(Request::import(exported, ImportMode::Replace, true), T);
     assert!(imp.ok, "{:?}", imp.error);
     let report: ImportReport = serde_json::from_value(imp.data).unwrap();
@@ -412,11 +392,7 @@ fn session_history_enforces_1000_entry_cap_and_export_import_roundtrips() {
 
 #[test]
 fn freeze_ticks_populate_day_blocks_without_double_counting_total_focus() {
-    let mut d = Daemon::new(
-        Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    );
+    let mut d = Daemon::fresh();
     let block_id = d
         .handle(
             Request::create(make!(BlockConfig, name: "Work", websites: ["reddit.com"])),

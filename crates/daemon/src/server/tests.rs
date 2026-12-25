@@ -175,13 +175,9 @@ fn connections_are_shared_fairly() {
 #[test]
 fn slim_status_omits_large_website_lists_on_the_wire() {
     use deepwork_core::model::BlockConfig;
-    use deepwork_core::protocol::{Capabilities, Status};
+    use deepwork_core::protocol::Status;
 
-    let daemon = Arc::new(RwLock::new(Daemon::new(
-        crate::state::Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    )));
+    let daemon = Arc::new(RwLock::new(Daemon::fresh()));
     {
         let mut d = daemon.write().unwrap();
         for b in 0..2 {
@@ -252,13 +248,8 @@ fn status_ipc_roundtrip_20k_websites() {
 
     use deepwork_core::client::Client;
     use deepwork_core::model::BlockConfig;
-    use deepwork_core::protocol::Capabilities;
 
-    let daemon = Arc::new(RwLock::new(Daemon::new(
-        crate::state::Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    )));
+    let daemon = Arc::new(RwLock::new(Daemon::fresh()));
     {
         let mut d = daemon.write().unwrap();
         for b in 0..2 {
@@ -398,13 +389,8 @@ fn password_hash_rate_limiter_is_per_caller_and_refills() {
 #[test]
 fn rate_limit_rejects_password_burst_without_blocking_other_callers() {
     use deepwork_core::model::{BlockConfig, LockKind};
-    use deepwork_core::protocol::Capabilities;
 
-    let daemon = Arc::new(RwLock::new(Daemon::new(
-        crate::state::Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    )));
+    let daemon = Arc::new(RwLock::new(Daemon::fresh()));
     let limiter = HashRateLimiter::new(1, Duration::from_secs(60));
     let pw_cfg = make!(
         BlockConfig, name: "Pw", websites: ["example.com"], lock: LockKind::Password,
@@ -467,13 +453,8 @@ fn rate_limit_rejects_password_burst_without_blocking_other_callers() {
 #[test]
 fn update_block_enforces_password_rate_limit_and_empty_password_bypass() {
     use deepwork_core::model::{BlockConfig, LockKind};
-    use deepwork_core::protocol::Capabilities;
 
-    let daemon = Arc::new(RwLock::new(Daemon::new(
-        crate::state::Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    )));
+    let daemon = Arc::new(RwLock::new(Daemon::fresh()));
     let limiter = HashRateLimiter::new(1, Duration::from_secs(60));
     let mut cfg = make!(
         BlockConfig, name: "Editable", websites: ["example.com"], lock: LockKind::None,
@@ -614,13 +595,8 @@ fn concurrent_reads_stay_fast_during_password_operations() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use deepwork_core::model::{BlockConfig, LockKind};
-    use deepwork_core::protocol::Capabilities;
 
-    let daemon = Arc::new(RwLock::new(Daemon::new(
-        crate::state::Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    )));
+    let daemon = Arc::new(RwLock::new(Daemon::fresh()));
     let limiter = Arc::new(HashRateLimiter::new(10, Duration::from_secs(1)));
 
     let create = send_req(
@@ -784,13 +760,8 @@ fn parallel_wrong_unlocks_enforce_backoff_without_bypass() {
     use std::sync::Barrier;
 
     use deepwork_core::model::{BlockConfig, LockKind};
-    use deepwork_core::protocol::Capabilities;
 
-    let daemon = Arc::new(RwLock::new(Daemon::new(
-        crate::state::Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    )));
+    let daemon = Arc::new(RwLock::new(Daemon::fresh()));
     let limiter = Arc::new(HashRateLimiter::new(10, Duration::from_secs(1)));
 
     let create = send_req(
@@ -877,13 +848,8 @@ fn parallel_wrong_unlocks_enforce_backoff_without_bypass() {
 #[test]
 fn password_create_update_and_unlock_over_ipc() {
     use deepwork_core::model::{BlockConfig, LockKind};
-    use deepwork_core::protocol::Capabilities;
 
-    let daemon = Arc::new(RwLock::new(Daemon::new(
-        crate::state::Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    )));
+    let daemon = Arc::new(RwLock::new(Daemon::fresh()));
     let limiter = HashRateLimiter::new(10, Duration::from_secs(1));
 
     let cfg = make!(
@@ -956,17 +922,13 @@ fn password_create_update_and_unlock_over_ipc() {
 #[test]
 fn ipc_dispatch_compensates_clock_jump_before_next_tick() {
     use deepwork_core::model::{BlockConfig, LockKind, fixed_zone};
-    use deepwork_core::protocol::{Capabilities, Status, UnlockScope};
+    use deepwork_core::protocol::{Status, UnlockScope};
 
     let utc = fixed_zone(0);
     let t0 = 1_800_000_000.0;
     let mono0 = 10_000.0;
 
-    let daemon = Arc::new(RwLock::new(Daemon::new(
-        crate::state::Persisted::default(),
-        "boot-ipc".into(),
-        Capabilities::all("test"),
-    )));
+    let daemon = Arc::new(RwLock::new(Daemon::booted("boot-ipc", Default::default())));
     let limiter = HashRateLimiter::new(HASH_BURST, HASH_REFILL_INTERVAL);
 
     let dispatch = |req: Request, wall: f64, mono: f64| -> Response {
@@ -1102,7 +1064,6 @@ fn ipc_dispatch_compensates_clock_jump_before_next_tick() {
 #[test]
 fn critical_ipc_mutations_commit_synchronously_before_reply() {
     use deepwork_core::model::{BlockConfig, LockKind, Settings};
-    use deepwork_core::protocol::Capabilities;
 
     let dir = std::env::temp_dir().join(format!("dw-server-sync-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1113,11 +1074,7 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
     let runtime_path = crate::persist::runtime_path(&state_path);
     let runtime_backup = runtime_path.with_extension("json.bak");
 
-    let daemon = Arc::new(RwLock::new(Daemon::new(
-        crate::state::Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    )));
+    let daemon = Arc::new(RwLock::new(Daemon::fresh()));
     let saver = Arc::new(crate::persist::Saver::new(
         state_path.clone(),
         daemon.clone(),
@@ -1207,11 +1164,7 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
     assert_eq!(persisted_after_guesses.guesses[&id].0, 5);
 
     // Simulate immediate daemon restart from state.json: backoff is enforced on next attempt.
-    let mut restarted = Daemon::new(
-        persisted_after_guesses,
-        "boot-2".into(),
-        Capabilities::all("test"),
-    );
+    let mut restarted = Daemon::booted("boot-2", persisted_after_guesses);
     let blocked = restarted.handle(
         Request::unlock(
             id,
@@ -1246,8 +1199,6 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
 
 #[test]
 fn ipc_reports_error_when_synchronous_save_fails() {
-    use deepwork_core::protocol::Capabilities;
-
     let missing_dir = std::env::temp_dir().join(format!(
         "dw-server-sync-fail-{}/nonexistent",
         std::process::id()
@@ -1255,11 +1206,7 @@ fn ipc_reports_error_when_synchronous_save_fails() {
     let _ = std::fs::remove_dir_all(missing_dir.parent().unwrap());
     let state_path = missing_dir.join("state.json");
 
-    let daemon = Arc::new(RwLock::new(Daemon::new(
-        crate::state::Persisted::default(),
-        "boot-1".into(),
-        Capabilities::all("test"),
-    )));
+    let daemon = Arc::new(RwLock::new(Daemon::fresh()));
     let saver = Arc::new(crate::persist::Saver::new(state_path, daemon.clone()));
 
     let mut line = serde_json::to_vec(&Request::Freeze { minutes: 5 }).unwrap();
