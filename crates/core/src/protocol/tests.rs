@@ -212,3 +212,28 @@ fn statistics_of_one_block() {
         assert_eq!(day.project_block("missing", retain), DayStats::default());
     }
 }
+
+/// Scripts rely on what `deepworkctl status --json` prints.
+#[test]
+fn the_status_has_fields_for_empty_values() {
+    fn fields(value: &impl Serialize) -> String {
+        let value = serde_json::to_value(value).unwrap();
+        let fields: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
+        fields.join(" ")
+    }
+    let config = make!(BlockConfig, name: "Work");
+    let block = make!(BlockStatus, id: "b1", config: config);
+    assert_eq!(
+        fields(&block),
+        "active allowance_left break_cooldown_until config cooldown_claim_until \
+         cooldown_unlock_at effective_app_count effective_website_count enforcing \
+         exit_cooldown_until has_password id lock_reason locked on_break pause_until paused \
+         pomodoro protected session_locked session_until settings_locked undo_grace_until \
+         usage_exhausted usage_left usage_metering window_end window_start"
+    );
+    assert_eq!(
+        fields(&Status::default()),
+        "blocks browser_policies capabilities config_version custom_lists frozen_until \
+         hardcore net now settings version"
+    );
+}

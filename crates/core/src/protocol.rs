@@ -390,9 +390,7 @@ pub struct BlockStatus {
     pub on_break: bool,
     pub paused: bool,
     pub session_until: f64,
-    #[serde(skip_serializing_if = "is_default")]
     pub window_start: Option<f64>,
-    #[serde(skip_serializing_if = "is_default")]
     pub window_end: Option<f64>,
     /// Effective schedule pause or skip deadline (`0.0` when inactive).
     #[serde(skip_serializing_if = "is_default")]
@@ -412,23 +410,18 @@ pub struct BlockStatus {
     /// Cooldown deadline before another break may start (0 = none).
     pub break_cooldown_until: f64,
     /// `(on_break, seconds_until_switch)` for pomodoro blocks.
-    #[serde(skip_serializing_if = "is_default")]
     pub pomodoro: Option<(bool, f64)>,
     /// Detailed pomodoro phase, break duration, and cycle progress.
     #[serde(skip_serializing_if = "is_default")]
     pub pomodoro_detail: Option<PomodoroDetail>,
     pub allowance_left: f64,
     /// Remaining daily usage seconds before automatic enforcement activates.
-    #[serde(skip_serializing_if = "is_default")]
     pub usage_left: f64,
     /// Whether the daemon is actively metering app or website usage for this block right now.
-    #[serde(skip_serializing_if = "is_default")]
     pub usage_metering: bool,
     /// Whether this block has exhausted its daily usage quota today.
-    #[serde(skip_serializing_if = "is_default")]
     pub usage_exhausted: bool,
     /// Why the lock is held, e.g. "random" or "protected".
-    #[serde(skip_serializing_if = "is_default")]
     pub lock_reason: Option<LockKind>,
     pub protected: bool,
     /// Precomputed count of effective websites (own + filter lists).
@@ -505,7 +498,6 @@ pub struct Status {
     #[serde(skip_serializing_if = "is_default")]
     pub freeze_guard: FreezeGuardStatus,
     pub blocks: Vec<BlockStatus>,
-    #[serde(skip_serializing_if = "is_default")]
     pub custom_lists: Vec<CustomList>,
     pub settings: Settings,
     pub net: NetStatus,
