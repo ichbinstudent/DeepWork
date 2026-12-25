@@ -26,7 +26,8 @@ and the service refuses it.
 | Browser policies (URL blocklist, secure DNS off) | ✅ | ✅ |
 | App blocking | ✅ | ✅ |
 | Blocking all apps except some | ✅ | — |
-| Encrypted DNS blocking, HTTPS filter, VPN blocking | ✅ | — |
+| Encrypted DNS blocking | ✅ | ✅ |
+| HTTPS filter, VPN blocking | ✅ | — |
 | Freeze (lock the screen) | ✅ | ✅ |
 | Locks: random text, password, strict, protected settings | ✅ | ✅ |
 | *Until restart* lock | ✅ | ✅ |
@@ -45,11 +46,11 @@ and the service refuses it.
   can't make it impossible for an administrator. Use a standard account for everyday work, or
   hardcore mode on Linux.
 - Browsers that use their own encrypted DNS or a proxy can get around the hosts file. DeepWork
-  turns secure DNS off in the browsers it manages policies for, and on Linux it also blocks
-  well-known encrypted-DNS servers. Proxy and VPN extensions in the Chromium family and Firefox are
+  turns secure DNS off in the browsers it manages policies for, and blocks well-known encrypted-DNS
+  servers. Proxy and VPN extensions in the Chromium family and Firefox are
   covered by the URL blocklist.
-- A Firefox that was already open when a block starts can still reach some sites until it is
-  restarted or the DeepWork extension is connected.
+- A Firefox that was already open when a block starts can still open a site it visited just before for
+  up to five minutes, unless the DeepWork extension is connected.
 - A page that is already open loses its connection when a block starts, but its tab stays open
   (it shows the site's own "offline" state until it is reloaded).
 - Schedules follow the computer's time zone (on Windows any user may change it). Changing it
@@ -59,7 +60,7 @@ and the service refuses it.
 - Firefox only gets its policy when it's installed for all users in the usual folder
   (`C:\Program Files\Mozilla Firefox`). Copies from the Microsoft Store or in other folders are covered
   by the hosts file alone, so blocks that allow only some websites don't work in them.
-- The network protections and hardcore mode aren't available yet.
+- The HTTPS filter, VPN blocking and hardcore mode aren't available yet.
 - Windows Fast Startup (hybrid shutdown) preserves kernel session state across a normal *Shut down*,
   so unlocking an *Until restart* lock requires a full **Restart** (not *Shut down* followed by
   turning the PC back on).

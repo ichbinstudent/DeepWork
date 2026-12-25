@@ -153,6 +153,17 @@ fn settings_error_clears_on_unlock_freeze_end_or_settings_change() {
 }
 
 #[test]
+fn firewall_status_ignores_a_filter_that_does_not_exist_here() {
+    let settings = Settings {
+        block_doh: false,
+        https_filter: true,
+        ..Default::default()
+    };
+    let fw = firewall_status_display(&net_available(), &settings, "Windows");
+    assert_eq!(fw.text, "Off");
+}
+
+#[test]
 fn website_blocking_section_hidden_on_non_linux_without_firewall_capabilities() {
     for os in ["Windows", "macOS"] {
         let caps = Capabilities {

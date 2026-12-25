@@ -214,6 +214,12 @@ pub trait NetGuard: Send {
     fn drain_site_blocks(&mut self) -> Vec<SiteBlockEvent> {
         Vec::new()
     }
+    /// Refuse lookups of exactly these names, most important first. The
+    /// hosts file only answers programs that ask the system for an address.
+    /// Newer browsers also ask DNS for a site's HTTPS record, which can hold
+    /// addresses too, and Firefox then goes there whatever the hosts file
+    /// says (it only checks that file when it starts).
+    fn hide_names(&mut self, _names: Vec<String>) {}
     fn status(&self) -> NetStatus;
     /// Return and reset per-domain website block counts since the last drain.
     fn drain_blocked_websites(&mut self) -> BlockedWebsiteCounts {

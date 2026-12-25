@@ -45,6 +45,20 @@ function Blocklist {
     $p = Get-ItemProperty $key
     @($p.PSObject.Properties | Where-Object { $_.Name -match '^\d+$' } | ForEach-Object Value)
 }
+# Names whose lookups Windows refuses because of DeepWork.
+function HiddenNames {
+    $table = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig'
+    Get-ChildItem $table -ErrorAction SilentlyContinue |
+        Where-Object PSChildName -like '{DEE9B10C-*' | ForEach-Object { $_.GetValue('Name') }
+}
+# Whether Windows finds DNS records that the hosts file doesn't cover.
+function FindsRecord([string]$name) {
+    [bool](Resolve-DnsName $name -Type TXT -DnsOnly -ErrorAction SilentlyContinue)
+}
+function CanConnect([string]$ip) {
+    $client = New-Object System.Net.Sockets.TcpClient
+    try { $client.ConnectAsync($ip, 443).Wait(3000) } catch { $false } finally { $client.Dispose() }
+}
 function Ctl {
     $ErrorActionPreference = 'Continue'
     $out = & $ctl @args 2>&1 | Out-String
@@ -368,6 +382,8 @@ $agedStart = Get-Date
 
 $out = Ctl status
 Check ($out -match 'No blocks yet') 'status answers'
+$online = (FindsRecord 'example.com') -and (CanConnect '1.1.1.1')
+Write-Host "DNS and 1.1.1.1 can be reached: $online"
 $out = Ctl add Test --lock none list:gambling example.com
 Check ($out -match 'deepworkctl start Test') 'add suggests the name'
 Ctl start Test 5 | Out-Null
@@ -376,6 +392,12 @@ Wait-Until {
 } 15 | Out-Null
 Check ((Get-Content $hosts -Raw) -match '0\.0\.0\.0\s+example\.com') 'hosts file blocks example.com'
 Check ((Blocklist) -contains 'example.com') 'Chrome blocklist has example.com'
+Check ((HiddenNames) -contains 'www.example.com') 'lookups around the hosts file are refused'
+if ($online) {
+    Check (Wait-Until { -not (FindsRecord 'example.com') } 10) 'DNS records of example.com are not found'
+    Check (Wait-Until { FindsRecord 'example.org' } 10) 'other DNS records are found'
+}
+Check (-not (CanConnect '1.1.1.1') -and -not (CanConnect '9.9.9.9')) 'encrypted DNS servers cannot be reached'
 Check ((Get-ItemProperty $chrome).DnsOverHttpsMode -eq 'off') "Chrome's secure DNS is off"
 Check ((Get-Acl $data).Owner -match 'Administrators|S-1-5-32-544') 'data folder belongs to administrators'
 Check ((Get-Content "$data\deepwork.log" -Raw) -match 'service started') 'the service writes a readable log'
@@ -564,6 +586,11 @@ Wait-Until {
 } 10 | Out-Null
 Check (-not ((Get-Content $hosts -Raw) -match 'example\.com')) 'hosts file is clean again'
 Check (-not ((Blocklist) -contains 'example.com')) 'Chrome blocklist is clean again'
+Check (-not (HiddenNames)) 'no lookups are refused any more'
+if ($online) {
+    Check (Wait-Until { FindsRecord 'example.com' } 10) 'DNS records of example.com are found again'
+    Check (Wait-Until { CanConnect '1.1.1.1' } 10) 'encrypted DNS servers can be reached again'
+}
 if (-not $chromeBefore) { Check (-not (Test-Path $chrome)) "Chrome's policy key is gone" }
 
 # Updating keeps blocks and a running lock. Use a random lock so it locks
@@ -669,5 +696,6 @@ if (-not $hostsClean) {
     }
 }
 Check (-not ((Get-Content $hosts -Raw) -match 'example\.(com|org)')) 'hosts file clean'
+Check (-not (HiddenNames)) 'name lookup rules removed'
 Check (-not ([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' -contains $dir)) 'PATH cleaned'
 Write-Host 'All Windows end-to-end checks passed.' -ForegroundColor Green

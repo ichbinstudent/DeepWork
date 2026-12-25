@@ -780,11 +780,11 @@ impl RegistryPolicies {
     }
 }
 
-fn wide(s: &str) -> Vec<u16> {
+pub(super) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-fn check(code: u32) -> io::Result<()> {
+pub(super) fn check(code: u32) -> io::Result<()> {
     if code == ERROR_SUCCESS {
         Ok(())
     } else {
@@ -793,7 +793,7 @@ fn check(code: u32) -> io::Result<()> {
 }
 
 /// An open registry key, closed on drop.
-struct Key(HKEY);
+pub(super) struct Key(pub(super) HKEY);
 
 impl Drop for Key {
     fn drop(&mut self) {
@@ -803,7 +803,7 @@ impl Drop for Key {
 }
 
 impl Key {
-    fn open(parent: HKEY, path: &str, write: bool) -> Option<Key> {
+    pub(super) fn open(parent: HKEY, path: &str, write: bool) -> Option<Key> {
         let sam = KEY_READ | KEY_WOW64_64KEY | if write { KEY_WRITE } else { 0 };
         let mut h: HKEY = null_mut();
         // SAFETY: valid path and out pointer.
@@ -811,7 +811,7 @@ impl Key {
         (code == ERROR_SUCCESS).then_some(Key(h))
     }
 
-    fn create(parent: HKEY, path: &str) -> io::Result<Key> {
+    pub(super) fn create(parent: HKEY, path: &str) -> io::Result<Key> {
         let mut h: HKEY = null_mut();
         // SAFETY: valid path and out pointer.
         check(unsafe {
@@ -937,7 +937,7 @@ impl Key {
         }
     }
 
-    fn set_sz(&self, name: &str, value: &str) -> io::Result<()> {
+    pub(super) fn set_sz(&self, name: &str, value: &str) -> io::Result<()> {
         let data = wide(value);
         // SAFETY: `data` is a NUL-terminated UTF-16 string of the given size.
         check(unsafe {
@@ -952,7 +952,7 @@ impl Key {
         })
     }
 
-    fn set_dword(&self, name: &str, value: u32) -> io::Result<()> {
+    pub(super) fn set_dword(&self, name: &str, value: u32) -> io::Result<()> {
         // SAFETY: four bytes of data.
         check(unsafe {
             RegSetValueExW(
@@ -971,7 +971,7 @@ impl Key {
         unsafe { RegDeleteValueW(self.0, wide(name).as_ptr()) };
     }
 
-    fn delete_tree(&self, name: &str) {
+    pub(super) fn delete_tree(&self, name: &str) {
         // SAFETY: valid name; a missing subkey is fine.
         unsafe { RegDeleteTreeW(self.0, wide(name).as_ptr()) };
     }

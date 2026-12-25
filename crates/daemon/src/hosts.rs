@@ -2,7 +2,9 @@
 
 use std::cmp::Ordering;
 #[cfg(test)]
+#[cfg(test)]
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 
 pub const BEGIN: &str = "# >>> deepwork >>> (managed automatically, do not edit)";
 pub const END: &str = "# <<< deepwork <<<";
@@ -20,6 +22,10 @@ const FULL_EXPANSION_LIMIT: usize = 2000;
 /// Defensive cap on how many domains from `domains` are expanded into the
 /// hosts file, matching the daemon's global website limit.
 pub const MAX_HOSTS_DOMAINS: usize = crate::state::MAX_TOTAL_WEBSITES;
+
+/// Every lookup on the computer is compared with the [`main_names`], so they
+/// can't be as many as the names in the file.
+pub const MAX_MAIN_NAMES: usize = 5000;
 
 /// Compare two `(prefix, domain)` byte pairs in the exact lexicographic order
 /// of their concatenation `prefix + domain`, without allocating.
@@ -336,6 +342,33 @@ pub fn render_section_bytes(domains: &[String], exact: &[&str]) -> Vec<u8> {
     out
 }
 
+/// The first [`MAX_MAIN_NAMES`] names in the section for `domains` and
+/// `exact` (see [`render_section_bytes`]), most important first.
+pub fn main_names(domains: &[String], exact: &[&str]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let exact = exact.iter().map(|host| (*host).to_string());
+    exact
+        .chain(expanded(domains))
+        .filter(|name| seen.insert(name.clone()))
+        .take(MAX_MAIN_NAMES)
+        .collect()
+}
+
+fn expanded(domains: &[String]) -> impl Iterator<Item = String> {
+    domains
+        .iter()
+        .take(MAX_HOSTS_DOMAINS)
+        .enumerate()
+        .flat_map(|(i, domain)| {
+            let prefixes = if i < FULL_EXPANSION_LIMIT {
+                PREFIXES
+            } else {
+                &PREFIXES[..2]
+            };
+            prefixes.iter().map(move |p| format!("{p}{domain}"))
+        })
+}
+
 /// The full hosts file bytes with any existing section replaced by `section`
 /// (from [`render_section_bytes`], or empty to remove it).
 pub fn apply_section_bytes(content: &[u8], section: &[u8]) -> Vec<u8> {
@@ -359,28 +392,7 @@ pub fn apply_section_bytes(content: &[u8], section: &[u8]) -> Vec<u8> {
 /// subdomains away from domains that were blocked already.
 #[cfg(test)]
 pub fn expand(domains: &[String]) -> BTreeSet<String> {
-    domains
-        .iter()
-        .take(MAX_HOSTS_DOMAINS)
-        .enumerate()
-        .flat_map(|(i, d)| {
-            let prefixes = if i < FULL_EXPANSION_LIMIT {
-                PREFIXES
-            } else {
-                &PREFIXES[..2]
-            };
-            prefixes.iter().map(move |p| {
-                if p.is_empty() {
-                    d.clone()
-                } else {
-                    let mut s = String::with_capacity(p.len() + d.len());
-                    s.push_str(p);
-                    s.push_str(d);
-                    s
-                }
-            })
-        })
-        .collect()
+    expanded(domains).collect()
 }
 
 /// The hosts file's bytes as text, one character per byte (Latin-1), so

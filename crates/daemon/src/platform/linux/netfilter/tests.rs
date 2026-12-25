@@ -548,3 +548,40 @@ table inet deepwork_cut {
     let v6 = http3_ruleset(&ips(&["2001:db8::7"]), 0);
     assert!(!v6.contains("v4"), "{v6}");
 }
+
+#[test]
+fn names_ruleset_matches_whole_names() {
+    let names = |list: &[&str]| -> Vec<String> { list.iter().map(|n| (*n).into()).collect() };
+    let long = format!("{}.{}.example", "a".repeat(26), "b".repeat(27));
+    let too_long = format!("a{long}");
+    assert_eq!(dns_name(&long).len(), LONGEST_NAME);
+    let both = names_ruleset(&names(&["x.com", "ab.example", "y.net", &too_long]), 1000);
+    assert_eq!(
+        both,
+        "table inet deepwork_names {}
+delete table inet deepwork_names
+table inet deepwork_names {
+    set names7 {
+        typeof @th,160,56
+        elements = { 0x017803636f6d00, 0x0179036e657400 }
+    }
+    set names12 {
+        typeof @th,160,96
+        elements = { 0x026162076578616d706c6500 }
+    }
+    chain lookups {
+        type filter hook output priority -150; policy accept;
+        udp dport != 53 return
+        meta skuid < 1000 return
+        @th,160,56 @names7 reject
+        @th,160,96 @names12 reject
+    }
+}
+"
+    );
+    let all = names_ruleset(&names(&[&long]), 0);
+    assert!(
+        all.contains("set names64") && !all.contains("skuid"),
+        "{all}"
+    );
+}

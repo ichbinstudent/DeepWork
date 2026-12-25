@@ -36,7 +36,8 @@ blocks from a system service with administrator rights, so closing the app doesn
   websites and block all others.
 - **Encrypted DNS blocking** (on by default): while websites are blocked, well-known DNS-over-HTTPS/TLS
   servers are blocked by name and address for your apps. Browsers can't look up blocked sites
-  around `/etc/hosts`. System services (e.g. systemd-resolved with DNS over TLS) are not affected.
+  around the hosts file. System services (e.g. systemd-resolved with DNS over TLS, or Windows' own
+  secure DNS) are not affected.
 - **HTTPS filtering** (optional, Settings page): while websites are blocked, your web traffic goes
   through a filter inside the service. It reads the site name of each connection (TLS SNI, or the
   `Host` of every plain-HTTP request) and refuses blocked sites. The name must lead to the address
@@ -169,8 +170,8 @@ cd deepwork-*-linux-x86_64
 ```
 
 The binaries need systemd, GTK ≥ 4.14 and libadwaita ≥ 1.7 (Debian 13, Ubuntu 25.04, Fedora 42,
-Arch or newer); `nftables` for the encrypted-DNS blocking and HTTPS filtering, and
-`curl` to refresh custom lists.
+Arch or newer); `nftables` for the encrypted-DNS blocking, the HTTPS filter and keeping browsers
+from looking up blocked sites around the hosts file; and `curl` to refresh custom lists.
 
 ### Linux, from source
 
@@ -287,7 +288,7 @@ protocol are shared.
 | --- | --- | --- |
 | `System` | hosts file, DNS cache, cutting connections, screen lock, boot id | `/etc/hosts`, `resolvectl`, `ss -K` and nftables, `loginctl` |
 | `ProcessTable` | list and close processes | `/proc`, signals |
-| `NetGuard` | encrypted DNS, web filter, VPN tunnels | nftables + transparent SNI filter |
+| `NetGuard` | encrypted DNS, lookups around the hosts file, web filter, VPN tunnels | nftables + transparent SNI filter |
 | `AdminLockout` | hardcore mode | sudoers, doas, polkit, root password |
 | `Layout` (data) | where browsers read policies | Chromium JSON dirs, Firefox `policies.json` |
 
@@ -320,10 +321,9 @@ unless a hardcore block is running. Other limits:
   `old.`, …), the first 2,000 sites fully and the rest with `www.` only. Chromium-based browsers
   block all subdomains through policy, for up to 1,000 sites. Sites of locked blocks come first,
   so adding sites to a locked block never takes coverage away from the ones it had.
-- Firefox reads policies only at start-up. Until it's restarted, only the hosts file blocks new
-  websites in it, and new versions of Firefox get around that for some sites: they can take the
-  address from a second DNS record, which the hosts file has no say in (Discord and other sites
-  behind Cloudflare have one). A Firefox that was started during a block keeps blocking after the end.
+- Firefox reads policies only at start-up. One that was already open when a block starts shows a
+  connection error instead of a proper "blocked" page, and can still open a site it visited just
+  before for up to five minutes. One that was started during a block keeps blocking after the end.
   DeepWork tells you when Firefox needs a restart. With the browser extension connected, blocks start
   and end in Firefox right away.
 - Blocking part of a website (`example.com/sport`) works in browsers with policies only, and by the

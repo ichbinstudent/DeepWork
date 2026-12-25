@@ -10,8 +10,9 @@ use super::*;
 type SetBlockedCall = (WebRules, HashMap<String, BlockMeta>);
 
 #[derive(Default)]
-struct RecordingNet {
+pub(super) struct RecordingNet {
     calls: Arc<Mutex<Vec<SetBlockedCall>>>,
+    pub(super) hidden: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
 impl NetGuard for RecordingNet {
@@ -27,6 +28,10 @@ impl NetGuard for RecordingNet {
 
     fn set_blocked(&mut self, rules: WebRules, meta: HashMap<String, BlockMeta>) {
         self.calls.lock().unwrap().push((rules, meta));
+    }
+
+    fn hide_names(&mut self, names: Vec<String>) {
+        self.hidden.lock().unwrap().push(names);
     }
 
     fn status(&self) -> NetStatus {

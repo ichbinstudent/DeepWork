@@ -84,7 +84,7 @@ pub(super) fn firewall_status_display(
             priority: gtk::AccessibleAnnouncementPriority::Medium,
             alert: false,
         }
-    } else if settings.block_doh || settings.https_filter {
+    } else if settings.block_doh || (settings.https_filter && os == "Linux") {
         FirewallStatusDisplay {
             icon: "security-low-symbolic",
             text: "Waiting for the next website block".to_string(),

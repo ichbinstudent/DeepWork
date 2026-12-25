@@ -8,6 +8,8 @@ use crate::platform::Options;
 
 struct MockFirewallState {
     live_json: Mutex<Option<String>>,
+    names: Mutex<Option<Vec<String>>>,
+    hides: AtomicUsize,
     applies: AtomicUsize,
     removes: AtomicUsize,
 }
@@ -18,6 +20,8 @@ impl MockFirewall {
     fn new() -> (Self, Arc<MockFirewallState>) {
         let state = Arc::new(MockFirewallState {
             live_json: Mutex::new(None),
+            names: Mutex::new(None),
+            hides: AtomicUsize::new(0),
             applies: AtomicUsize::new(0),
             removes: AtomicUsize::new(0),
         });
@@ -47,6 +51,17 @@ impl Firewall for MockFirewall {
     fn remove(&self) {
         self.0.removes.fetch_add(1, Ordering::SeqCst);
         *self.0.live_json.lock().unwrap() = None;
+    }
+
+    fn hides_names(&self) -> bool {
+        self.0.names.lock().unwrap().is_some()
+    }
+
+    fn hide_names(&self, names: &[String], uid_min: u32) -> Result<(), String> {
+        assert_eq!(uid_min, test_opts().filter_uid_min);
+        self.0.hides.fetch_add(1, Ordering::SeqCst);
+        *self.0.names.lock().unwrap() = (!names.is_empty()).then(|| names.to_vec());
+        Ok(())
     }
 }
 
@@ -202,6 +217,14 @@ impl Firewall for BlockingFirewall {
     fn remove(&self) {
         self.0.removes.fetch_add(1, Ordering::SeqCst);
     }
+
+    fn hides_names(&self) -> bool {
+        true
+    }
+
+    fn hide_names(&self, _names: &[String], _uid_min: u32) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[test]
@@ -302,4 +325,45 @@ fn apply_is_non_blocking_coalesces_transitions_and_publishes_status() {
     // Dropping LinuxNet stops and joins its worker thread cleanly.
     drop(net);
     assert_eq!(live.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn hidden_names_come_back_when_somebody_removed_the_rules() {
+    let (fw, state) = MockFirewall::new();
+    let mut net = LinuxNet::with_firewall(&test_opts(), Box::new(fw));
+    let idle = NetWant::default();
+    let hides = || state.hides.load(Ordering::SeqCst);
+    let live = || state.names.lock().unwrap().clone();
+    let check = |net: &mut LinuxNet| {
+        net.last_names_check = Instant::now() - RECHECK - Duration::from_secs(1);
+        net.apply(idle);
+        net.wait_idle();
+    };
+
+    // Works without any other protection being on.
+    let names = vec!["example.com".to_string(), "www.example.com".to_string()];
+    net.hide_names(names.clone());
+    net.apply(idle);
+    net.wait_idle();
+    assert_eq!((hides(), live().as_ref()), (1, Some(&names)));
+    check(&mut net);
+    assert_eq!(hides(), 1, "still there");
+    *state.names.lock().unwrap() = None;
+    net.apply(idle);
+    net.wait_idle();
+    assert_eq!(hides(), 1, "checked only now and then");
+    check(&mut net);
+    assert_eq!((hides(), live().as_ref()), (2, Some(&names)));
+
+    net.hide_names(Vec::new());
+    net.wait_idle();
+    assert_eq!((hides(), live()), (3, None));
+    check(&mut net);
+    assert_eq!(hides(), 3, "nothing to look after");
+
+    net.hide_names(names);
+    net.cleanup();
+    assert_eq!(live(), None);
+    check(&mut net);
+    assert_eq!(live(), None);
 }

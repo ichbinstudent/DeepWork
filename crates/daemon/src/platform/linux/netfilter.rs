@@ -1,13 +1,15 @@
-//! nftables rules for encrypted-DNS blocking and HTTPS filtering, and for
-//! ending open HTTP/3 connections.
+//! nftables rules for encrypted-DNS blocking and HTTPS filtering, for
+//! refusing lookups of blocked names, and for ending open HTTP/3 connections.
 //!
 //! Protections live in one table, `inet deepwork`, which is replaced
-//! atomically and deleted when nothing needs it. `inet deepwork_cut` only
-//! exists for a moment after a block started ([`refuse_http3`]). Only processes of regular
-//! users (uid >= `uid_min`) are affected, so system services such as
-//! systemd-resolved (including DNS over TLS configured there) keep working.
+//! atomically and deleted when nothing needs it. So is
+//! `inet deepwork_names`, which refuses lookups ([`hide_names`]).
+//! `inet deepwork_cut` only exists for a moment after a block started
+//! ([`refuse_http3`]). Only processes of regular users (uid >= `uid_min`) are
+//! affected, so system services such as systemd-resolved (including DNS over
+//! TLS configured there) keep working.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -24,6 +26,11 @@ const NFT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const TABLE: &str = "deepwork";
 
 const CUT_TABLE: &str = "deepwork_cut";
+
+const NAMES_TABLE: &str = "deepwork_names";
+
+/// The most bytes nft compares at once.
+const LONGEST_NAME: usize = 64;
 
 /// How long [`refuse_http3`] lasts: longer than the time between two rounds
 /// of cutting connections, each of which starts it again.
@@ -173,6 +180,70 @@ pub fn apply(cfg: &Config, want: NetWant) -> Result<(), String> {
 
 pub fn remove() {
     let _ = nft(None, &["delete", "table", "inet", TABLE]);
+}
+
+/// `name` the way DNS queries write it: the length of each part before it,
+/// and a zero at the end.
+fn dns_name(name: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(name.len() + 2);
+    for part in name.split('.') {
+        out.push(part.len() as u8);
+        out.extend(part.as_bytes());
+    }
+    out.push(0);
+    out
+}
+
+pub fn names_ruleset(names: &[String], uid_min: u32) -> String {
+    let mut by_length: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for name in names {
+        let name = dns_name(name);
+        if name.len() <= LONGEST_NAME {
+            let hex = name.iter().map(|byte| format!("{byte:02x}")).collect();
+            by_length.entry(name.len()).or_default().push(hex);
+        }
+    }
+    let mut s = format!(
+        "table inet {NAMES_TABLE} {{}}\ndelete table inet {NAMES_TABLE}\ntable inet {NAMES_TABLE} {{\n"
+    );
+    // The name comes after the headers of UDP (8 bytes) and DNS (12 bytes).
+    let field = |length: usize| format!("@th,160,{}", length * 8);
+    for (length, names) in &by_length {
+        s.push_str(&format!(
+            "    set names{length} {{\n        typeof {}\n        elements = {{ 0x{} }}\n    }}\n",
+            field(*length),
+            names.join(", 0x")
+        ));
+    }
+    s.push_str("    chain lookups {\n        type filter hook output priority -150; policy accept;\n        udp dport != 53 return\n");
+    if uid_min > 0 {
+        s.push_str(&format!("        meta skuid < {uid_min} return\n"));
+    }
+    for length in by_length.keys() {
+        s.push_str(&format!(
+            "        {} @names{length} reject\n",
+            field(*length)
+        ));
+    }
+    s.push_str("    }\n}\n");
+    s
+}
+
+/// Refuse people's DNS queries for exactly these names, whichever server
+/// they go to.
+pub fn hide_names(names: &[String], uid_min: u32) -> Result<(), String> {
+    if names.is_empty() {
+        let _ = nft(None, &["delete", "table", "inet", NAMES_TABLE]);
+        Ok(())
+    } else {
+        nft(Some(&names_ruleset(names, uid_min)), &["-f", "-"])
+    }
+}
+
+/// Whether the rules of [`hide_names`] are (still) there.
+pub fn hides_names() -> bool {
+    nft_output(None, &["list", "chain", "inet", NAMES_TABLE, "lookups"])
+        .is_ok_and(|rules| rules.contains(" @names"))
 }
 
 pub fn http3_ruleset(ips: &HashSet<IpAddr>, uid_min: u32) -> String {

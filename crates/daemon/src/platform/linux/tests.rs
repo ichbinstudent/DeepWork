@@ -613,6 +613,14 @@ fn enforcer_tick_does_not_block_when_all_linux_subprocesses_stall() {
             Ok(())
         }
         fn remove(&self) {}
+        fn hides_names(&self) -> bool {
+            std::thread::sleep(self.0);
+            true
+        }
+        fn hide_names(&self, _names: &[String], _uid_min: u32) -> Result<(), String> {
+            std::thread::sleep(self.0);
+            Ok(())
+        }
     }
 
     struct SlowRunner(Duration);

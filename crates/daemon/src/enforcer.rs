@@ -514,6 +514,9 @@ impl Enforcer {
                 let exact: &[&str] = if plan.block_doh { DOH_HOSTS } else { &[] };
                 self.hosts.cached_section =
                     Some(hosts::render_section_bytes(&plan.priority, exact));
+                if let Some(net) = self.platform.net.as_mut() {
+                    net.hide_names(hosts::main_names(&plan.priority, exact));
+                }
             }
             match self.hosts.sync_hosts(force_hosts) {
                 Ok(true) => self.platform.system.flush_dns(),

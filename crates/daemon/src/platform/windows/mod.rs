@@ -1,30 +1,33 @@
 //! Windows: website blocking through the hosts file and
 //! browser policies (Chrome, Edge, Brave and Chromium in the registry,
-//! Firefox's `policies.json`), closing open connections to blocked sites,
+//! Firefox's `policies.json`), refusing lookups that go around the hosts
+//! file ([`net`]), closing open connections to blocked sites ([`tcp`], [`http3`]),
 //! closing apps ([`procs`]), Freeze screen locking and boot tracking ([`session`]),
 //! and the named pipe the app and `deepworkctl` talk to. It runs as the
 //! `DeepWork` Windows service ([`service`]), installed by `windows/deepwork.iss`.
 //!
 //! Still to do, roughly in order:
-//! - network ([`NetGuard`](super::NetGuard)): Windows Filtering Platform for
-//!   encrypted DNS and tunnels; the web filter can drop connections by SNI
-//!   with the WinDivert driver.
+//! - network ([`NetGuard`](super::NetGuard)): tunnels; the web filter can
+//!   drop connections by SNI with the WinDivert driver.
 //! - hardcore ([`AdminLockout`](super::AdminLockout)): removing users from
 //!   Administrators only takes effect at the next sign-in, so it is weak.
 
 use std::path::{Path, PathBuf};
 
-use super::{Options, Paths, Platform, System, spawn_quiet};
+use super::{NetGuard, Options, Paths, Platform, System, spawn_quiet};
 use crate::browser::{Layout, PolicyStore};
 
 mod acl;
 mod chromium;
 mod http3;
+mod names;
+mod net;
 mod pipe;
 pub mod procs;
 pub mod service;
 mod session;
 mod tcp;
+mod wfp;
 pub use pipe::serve;
 pub use session::{LOCK_SCREEN, lock_screen_command};
 
@@ -80,7 +83,7 @@ pub fn platform(opts: &Options) -> Platform {
         }),
         processes: Some(Box::new(procs::Processes::default())),
         windows: Some(Box::new(procs::WindowsWindowGuard::new())),
-        net: None,
+        net: (!opts.sandbox).then(|| Box::<net::WindowsNet>::default() as Box<dyn NetGuard>),
         admin: None,
     }
 }

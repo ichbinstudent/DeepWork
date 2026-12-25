@@ -28,6 +28,9 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
 - **Help for each command**: `deepworkctl help <command>` and `deepworkctl <command> --help` show that
   command's options. A wrong command or option says what's wrong instead of printing all of the help.
 - **Man pages and app store metadata** come with `install.sh` too.
+- **Encrypted DNS blocking on Windows**: As on Linux, browsers and other apps can't look up blocked
+  sites at well-known DNS-over-HTTPS/TLS servers while websites are blocked. *Block encrypted DNS* in
+  Settings turns it off.
 - **A notice when Firefox has to be restarted to open sites again**: Firefox keeps the blocked sites
   it read when it started, even after the block has ended.
 
@@ -78,6 +81,12 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
 - **Hardcore mode** also refuses GRE tunnels over IPv6.
 - **Missing icons on Debian and Ubuntu** when recommended packages aren't installed: the package now
   asks for the library that draws them.
+- **Firefox that was already open got around blocks**: New versions of Firefox can take a site's
+  address from a second DNS record, which the hosts file has no say in, so Discord and other sites
+  behind Cloudflare stayed reachable until a restart. Lookups of blocked sites are now refused as
+  well, on Linux and Windows.
+- **Missing encrypted DNS servers**: The addresses that Chrome and Firefox use for Cloudflare today,
+  and those of a few other services, weren't blocked.
 - **Pages open over HTTP/3 stayed usable** when a block started, for as long as the browser kept the
   connection, for example on YouTube. HTTP/3 to newly blocked sites is now refused for a moment, on
   Linux and Windows, so that browsers have to connect again.
