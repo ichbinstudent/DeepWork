@@ -474,7 +474,7 @@ test("the background script replaces blocked pages, but not preloaded ones", asy
 // More would mean a longer store review and a frightening message for users.
 test("the Chromium extension asks for no access to websites", () => {
   const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
-  assert.deepEqual(manifest.permissions, ["webNavigation", "nativeMessaging", "alarms"]);
+  assert.deepEqual(manifest.permissions, ["webNavigation", "nativeMessaging", "alarms", "tabs"]);
   assert.equal(manifest.host_permissions, undefined);
   assert.equal(manifest.content_scripts, undefined);
 });

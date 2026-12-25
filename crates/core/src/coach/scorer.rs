@@ -1,0 +1,764 @@
+//! Phase 1 rule- and keyword-based drift classifier.
+//!
+//! Matches the active desktop window or browser tab against:
+//! 1. Session-level allowlist overrides (`BelongsToTask`),
+//! 2. Explicit keyword overlap with the `Session-Intent`,
+//! 3. Built-in workflow tag profiles (`coding`, `writing`, `research`, …),
+//! 4. DeepWork's built-in distraction filter lists (`crate::lists::LISTS`),
+//! 5. Distraction title/path hints (shorts, reels, feeds, shopping checkout…).
+
+use std::collections::HashSet;
+
+use crate::lists;
+use crate::model::{domain_matches_set, is_protected_process};
+
+use super::model::{
+    ContextClassification, ContextSample, ContextSource, TargetKind, normalize_app_id,
+    normalize_domain,
+};
+
+/// Result of scoring a single [`ContextSample`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DriftScore {
+    pub classification: ContextClassification,
+    /// `0.0` = clearly on-task, `0.5` = neutral, `1.0` = strong distraction.
+    pub score: f64,
+    pub target_kind: TargetKind,
+    pub target_key: String,
+    pub display_label: String,
+    pub is_search_query: bool,
+}
+
+/// English and German stopwords excluded from intent keyword extraction.
+const STOPWORDS: &[&str] = &[
+    // English
+    "the", "and", "for", "with", "that", "this", "from", "into", "onto", "over", "under", "about",
+    "your", "our", "their", "have", "has", "had", "will", "would", "could", "should", "make",
+    "work", "task", "today", "some", "more", "less", "just", "then", "than", "when", "what",
+    "where", "which", "while", "after", "before", "finish", "start", "continue", "session",
+    // German
+    "der", "die", "das", "den", "dem", "des", "ein", "eine", "einer", "einem", "einen", "eines",
+    "und", "oder", "aber", "mit", "für", "fuer", "von", "vom", "zum", "zur", "bei", "aus", "auf",
+    "über", "ueber", "unter", "nach", "vor", "durch", "gegen", "ohne", "nicht", "kein", "keine",
+    "heute", "noch", "mal", "weiter", "fertig", "machen", "arbeiten", "aufgabe", "projekt",
+];
+
+/// Short technical acronyms kept even though they have only 2 characters.
+const SHORT_TECH_TOKENS: &[&str] = &[
+    "ai", "ml", "ui", "ux", "db", "go", "js", "ts", "ci", "cd", "pr", "qa", "os", "io", "ip", "vm",
+    "k8", "py", "rs", "cv",
+];
+
+/// Built-in DeepWork filter lists whose entries count as prior distraction
+/// signals during a Focus Coach session.
+const DISTRACTION_LIST_IDS: &[&str] = &[
+    "social",
+    "video",
+    "games",
+    "news",
+    "shopping",
+    "rabbit_holes",
+    "dating",
+    "gambling",
+    "adult",
+    "chat",
+];
+
+/// Browser process names whose desktop window is superseded by browser-extension
+/// tab telemetry whenever a fresh tab event is available.
+const BROWSER_APPS: &[&str] = &[
+    "chrome",
+    "chromium",
+    "chromium-browser",
+    "google-chrome",
+    "msedge",
+    "brave",
+    "brave-browser",
+    "vivaldi",
+    "vivaldi-bin",
+    "firefox",
+    "firefox-esr",
+    "librewolf",
+    "zen",
+    "opera",
+    "arc",
+    "safari",
+];
+
+/// Domains always treated as local/work infrastructure.
+const LOCAL_WORK_DOMAINS: &[&str] = &["localhost", "127.0.0.1", "::1"];
+
+/// Neutral/system desktop apps that should never trigger drift alerts.
+const NEUTRAL_SYSTEM_APPS: &[&str] = &[
+    "deepwork",
+    "deepwork-daemon",
+    "explorer",
+    "finder",
+    "nautilus",
+    "dolphin",
+    "thunar",
+    "files",
+    "settings",
+    "systemsettings",
+    "control",
+    "taskmgr",
+    "searchhost",
+    "shellexperiencehost",
+    "startmenuexperiencehost",
+    "lockapp",
+    "screenlocker",
+    "1password",
+    "bitwarden",
+    "keepassxc",
+];
+
+/// Title/URL distraction hints when no intent keyword matches.
+const DISTRACTION_TITLE_HINTS: &[&str] = &[
+    "shorts",
+    "reels",
+    "tiktok",
+    "livestream",
+    "highlights",
+    "memes",
+    "gossip",
+    "breaking news",
+    "shopping cart",
+    "warenkorb",
+    "checkout",
+    "kasse",
+    "black friday",
+    "flash sale",
+];
+
+struct TagProfile {
+    tag: &'static str,
+    domains: &'static [&'static str],
+    apps: &'static [&'static str],
+    keywords: &'static [&'static str],
+    allow_chat_list: bool,
+}
+
+const TAG_PROFILES: &[TagProfile] = &[
+    TagProfile {
+        tag: "coding",
+        domains: &[
+            "github.com",
+            "gitlab.com",
+            "codeberg.org",
+            "bitbucket.org",
+            "docs.rs",
+            "crates.io",
+            "rust-lang.org",
+            "stackoverflow.com",
+            "stackexchange.com",
+            "developer.mozilla.org",
+            "npmjs.com",
+            "pypi.org",
+            "pkg.go.dev",
+            "learn.microsoft.com",
+            "devdocs.io",
+            "linear.app",
+            "atlassian.net",
+        ],
+        apps: &[
+            "code",
+            "code-insiders",
+            "codium",
+            "cursor",
+            "zed",
+            "windsurf",
+            "nvim",
+            "neovim",
+            "vim",
+            "helix",
+            "emacs",
+            "sublime_text",
+            "idea",
+            "idea64",
+            "rustrover",
+            "rustrover64",
+            "clion",
+            "clion64",
+            "pycharm",
+            "pycharm64",
+            "goland",
+            "webstorm",
+            "devenv",
+            "wt",
+            "windowsterminal",
+            "alacritty",
+            "kitty",
+            "wezterm",
+            "wezterm-gui",
+            "ghostty",
+            "gnome-terminal",
+            "konsole",
+            "foot",
+            "powershell",
+            "pwsh",
+            "cmd",
+            "bash",
+            "zsh",
+            "fish",
+            "docker",
+            "postman",
+            "insomnia",
+        ],
+        keywords: &[
+            "code", "coding", "rust", "cargo", "git", "github", "gitlab", "commit", "pull",
+            "request", "debug", "test", "compile", "build", "api", "docs", "terminal", "issue",
+            "refactor", "schema", "sqlite", "function", "module", "crate",
+        ],
+        allow_chat_list: false,
+    },
+    TagProfile {
+        tag: "writing",
+        domains: &[
+            "docs.google.com",
+            "overleaf.com",
+            "notion.so",
+            "deepl.com",
+            "linguee.de",
+            "linguee.com",
+            "duden.de",
+            "languagetool.org",
+            "scholar.google.com",
+            "zotero.org",
+            "grammarly.com",
+            "word.cloud.microsoft",
+        ],
+        apps: &[
+            "obsidian",
+            "logseq",
+            "typora",
+            "winword",
+            "soffice",
+            "soffice.bin",
+            "libreoffice",
+            "writer",
+            "zotero",
+            "texstudio",
+            "texmaker",
+            "lyx",
+            "scrivener",
+            "ulysses",
+            "iawriter",
+            "notepad",
+            "notepad++",
+            "kate",
+            "gedit",
+        ],
+        keywords: &[
+            "thesis",
+            "expose",
+            "exposé",
+            "paper",
+            "draft",
+            "entwurf",
+            "kapitel",
+            "chapter",
+            "write",
+            "writing",
+            "schreiben",
+            "edit",
+            "überarbeiten",
+            "ueberarbeiten",
+            "essay",
+            "article",
+            "artikel",
+            "blog",
+            "report",
+            "bericht",
+            "zitat",
+            "citation",
+            "literatur",
+            "markdown",
+            "latex",
+            "document",
+            "dokument",
+        ],
+        allow_chat_list: false,
+    },
+    TagProfile {
+        tag: "research",
+        domains: &[
+            "scholar.google.com",
+            "arxiv.org",
+            "pubmed.ncbi.nlm.nih.gov",
+            "semanticscholar.org",
+            "doi.org",
+            "ieeexplore.ieee.org",
+            "dl.acm.org",
+            "springer.com",
+            "link.springer.com",
+            "sciencedirect.com",
+            "jstor.org",
+            "nature.com",
+            "science.org",
+            "wikipedia.org",
+            "zotero.org",
+            "connectedpapers.com",
+            "researchgate.net",
+            "docs.rs",
+            "developer.mozilla.org",
+        ],
+        apps: &[
+            "zotero",
+            "obsidian",
+            "logseq",
+            "evince",
+            "okular",
+            "sumatrapdf",
+            "acrobat",
+            "acrord32",
+            "foxitpdfreader",
+            "mendeley",
+            "jabref",
+            "calibre",
+        ],
+        keywords: &[
+            "paper",
+            "study",
+            "studie",
+            "research",
+            "recherche",
+            "source",
+            "quelle",
+            "pdf",
+            "journal",
+            "review",
+            "abstract",
+            "citation",
+            "literatur",
+            "survey",
+            "benchmark",
+            "dataset",
+            "analysis",
+            "analyse",
+        ],
+        allow_chat_list: false,
+    },
+    TagProfile {
+        tag: "design",
+        domains: &[
+            "figma.com",
+            "dribbble.com",
+            "behance.net",
+            "fonts.google.com",
+            "coolors.co",
+            "canva.com",
+            "miro.com",
+            "excalidraw.com",
+        ],
+        apps: &[
+            "figma",
+            "inkscape",
+            "gimp",
+            "blender",
+            "krita",
+            "photoshop",
+            "illustrator",
+            "affinity",
+            "penpot",
+        ],
+        keywords: &[
+            "design",
+            "layout",
+            "mockup",
+            "wireframe",
+            "svg",
+            "icon",
+            "ui",
+            "ux",
+            "color",
+            "font",
+            "prototype",
+            "figma",
+        ],
+        allow_chat_list: false,
+    },
+    TagProfile {
+        tag: "communication",
+        domains: &[
+            "mail.google.com",
+            "outlook.live.com",
+            "outlook.office.com",
+            "fastmail.com",
+            "mail.proton.me",
+            "calendar.google.com",
+            "slack.com",
+            "teams.microsoft.com",
+            "meet.google.com",
+            "zoom.us",
+        ],
+        apps: &[
+            "thunderbird",
+            "outlook",
+            "olk",
+            "slack",
+            "teams",
+            "ms-teams",
+            "zoom",
+            "geary",
+            "evolution",
+            "signal",
+            "element",
+        ],
+        keywords: &[
+            "mail",
+            "email",
+            "inbox",
+            "posteingang",
+            "reply",
+            "antworten",
+            "meeting",
+            "call",
+            "calendar",
+            "kalender",
+            "slack",
+            "teams",
+            "message",
+            "nachricht",
+        ],
+        allow_chat_list: true,
+    },
+    TagProfile {
+        tag: "admin",
+        domains: &[
+            "calendar.google.com",
+            "notion.so",
+            "linear.app",
+            "trello.com",
+            "todoist.com",
+            "docs.google.com",
+            "sheets.google.com",
+        ],
+        apps: &[
+            "excel",
+            "calc",
+            "soffice",
+            "soffice.bin",
+            "obsidian",
+            "thunderbird",
+            "outlook",
+        ],
+        keywords: &[
+            "invoice",
+            "rechnung",
+            "tax",
+            "steuer",
+            "budget",
+            "plan",
+            "planung",
+            "schedule",
+            "termin",
+            "admin",
+            "orga",
+            "steuererklärung",
+            "finance",
+        ],
+        allow_chat_list: false,
+    },
+];
+
+/// Whether `app_id` belongs to a known web browser process.
+pub fn is_browser_app(app_id: &str) -> bool {
+    let Some(norm) = normalize_app_id(app_id) else {
+        return false;
+    };
+    BROWSER_APPS.contains(&norm.as_str())
+}
+
+/// Extract normalized lowercase keywords from free text (intent or title).
+pub fn extract_keywords(text: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in text.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_') {
+        let token = raw.trim_matches(['-', '_']).to_lowercase();
+        let len = token.chars().count();
+        if len < 2 {
+            continue;
+        }
+        if len == 2 && !SHORT_TECH_TOKENS.contains(&token.as_str()) {
+            continue;
+        }
+        if STOPWORDS.contains(&token.as_str()) {
+            continue;
+        }
+        if seen.insert(token.clone()) {
+            out.push(token);
+        }
+    }
+    out
+}
+
+/// Detect whether a browser navigation looks like a search query page (used for
+/// the Tab-Spiral heuristic).
+pub fn is_search_url(domain: &str, url: Option<&str>, title: &str) -> bool {
+    let domain = normalize_domain(domain).unwrap_or_default();
+    let url_lower = url.unwrap_or_default().to_ascii_lowercase();
+    let title_lower = title.to_lowercase();
+
+    if domain.starts_with("google.")
+        && (url_lower.contains("/search?")
+            || title_lower.ends_with(" - google search")
+            || title_lower.ends_with(" - google suche"))
+    {
+        return true;
+    }
+    if matches!(
+        domain.as_str(),
+        "duckduckgo.com"
+            | "bing.com"
+            | "search.brave.com"
+            | "kagi.com"
+            | "ecosia.org"
+            | "startpage.com"
+    ) && (url_lower.contains("q=")
+        || url_lower.contains("/search")
+        || title_lower.contains("search")
+        || title_lower.contains("suche"))
+    {
+        return true;
+    }
+    if domain == "youtube.com" && url_lower.contains("/results?") {
+        return true;
+    }
+    if domain == "reddit.com" && url_lower.contains("/search") {
+        return true;
+    }
+    if domain.ends_with("wikipedia.org") && url_lower.contains("search=") {
+        return true;
+    }
+    false
+}
+
+/// Pure Phase 1 rule/keyword drift scorer constructed once per Coach session.
+#[derive(Debug, Clone)]
+pub struct RuleDriftScorer {
+    intent_keywords: Vec<String>,
+    workflow_tag: Option<String>,
+    distraction_domains: HashSet<&'static str>,
+    distraction_apps: HashSet<String>,
+}
+
+impl RuleDriftScorer {
+    pub fn new(intent: &str, workflow_tag: Option<&str>) -> Self {
+        let intent_keywords = extract_keywords(intent);
+        let tag_norm = workflow_tag
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let profile = tag_norm.as_deref().and_then(find_profile);
+        let allow_chat = profile.is_some_and(|p| p.allow_chat_list);
+
+        let mut distraction_domains = HashSet::new();
+        let mut distraction_apps = HashSet::new();
+        for list in lists::LISTS {
+            if !DISTRACTION_LIST_IDS.contains(&list.id) {
+                continue;
+            }
+            if list.id == "chat" && allow_chat {
+                continue;
+            }
+            // Rabbit holes include wikis; during explicit Research sessions, keep
+            // Wikipedia / wikis out of the prior distraction set.
+            if list.id == "rabbit_holes" && tag_norm.as_deref() == Some("research") {
+                continue;
+            }
+            for &site in list.websites {
+                distraction_domains.insert(site);
+            }
+            for app in list.apps {
+                if let Some(norm) = normalize_app_id(app.rule) {
+                    distraction_apps.insert(norm);
+                }
+            }
+        }
+
+        Self {
+            intent_keywords,
+            workflow_tag: tag_norm,
+            distraction_domains,
+            distraction_apps,
+        }
+    }
+
+    pub fn intent_keywords(&self) -> &[String] {
+        &self.intent_keywords
+    }
+
+    /// Score a foreground sample against the session intent, tag profile,
+    /// built-in distraction lists, and session-level allowlist overrides.
+    pub fn score(
+        &self,
+        sample: &ContextSample,
+        session_allowed: &HashSet<(TargetKind, String)>,
+    ) -> DriftScore {
+        let (target_kind, target_key, display_label) = resolve_target(sample);
+        let is_search = sample.source == ContextSource::Browser
+            && sample
+                .domain
+                .as_deref()
+                .is_some_and(|d| is_search_url(d, sample.url.as_deref(), &sample.title));
+
+        if target_key.is_empty() {
+            return DriftScore {
+                classification: ContextClassification::Neutral,
+                score: 0.4,
+                target_kind,
+                target_key,
+                display_label,
+                is_search_query: is_search,
+            };
+        }
+
+        // 1. Session-level "Gehört zum Task" override always wins.
+        if session_allowed.contains(&(target_kind, target_key.clone())) {
+            return DriftScore {
+                classification: ContextClassification::OnTask,
+                score: 0.0,
+                target_kind,
+                target_key,
+                display_label,
+                is_search_query: is_search,
+            };
+        }
+
+        // 2. Protected system processes, DeepWork itself, or localhost.
+        if target_kind == TargetKind::App
+            && (is_protected_process(&target_key)
+                || NEUTRAL_SYSTEM_APPS.contains(&target_key.as_str()))
+        {
+            return DriftScore {
+                classification: ContextClassification::Neutral,
+                score: 0.2,
+                target_kind,
+                target_key,
+                display_label,
+                is_search_query: false,
+            };
+        }
+        if target_kind == TargetKind::Domain && LOCAL_WORK_DOMAINS.contains(&target_key.as_str()) {
+            return DriftScore {
+                classification: ContextClassification::OnTask,
+                score: 0.1,
+                target_kind,
+                target_key,
+                display_label,
+                is_search_query: false,
+            };
+        }
+
+        // 3. Explicit overlap with the user's Session-Intent tokens.
+        let haystack = format!("{} {}", sample.title, target_key).to_lowercase();
+        let intent_hits = count_keyword_hits(&self.intent_keywords, &haystack);
+
+        // 4. Workflow-tag profile signals.
+        let profile = self.workflow_tag.as_deref().and_then(find_profile);
+        let tag_target_match = profile.is_some_and(|p| match target_kind {
+            TargetKind::Domain => domain_in_slice(&target_key, p.domains),
+            TargetKind::App => p.apps.contains(&target_key.as_str()),
+            TargetKind::Session => false,
+        });
+        let tag_keyword_hits = profile.map_or(0, |p| count_str_hits(p.keywords, &haystack));
+
+        // 5. Built-in distraction list prior.
+        let is_known_distraction = match target_kind {
+            TargetKind::Domain => domain_matches_set(&target_key, &self.distraction_domains),
+            TargetKind::App => self.distraction_apps.contains(&target_key),
+            TargetKind::Session => false,
+        };
+        let title_distraction_hint = DISTRACTION_TITLE_HINTS
+            .iter()
+            .any(|hint| haystack.contains(hint));
+
+        // Combine signals conservatively to avoid false positives.
+        let (classification, score) = if intent_hits >= 1 && !title_distraction_hint {
+            // Direct match with the user's explicit session intent (even on
+            // YouTube/Reddit if the intent mentions them or the exact topic).
+            let score = if is_known_distraction && intent_hits == 1 {
+                0.35
+            } else {
+                0.1
+            };
+            (ContextClassification::OnTask, score)
+        } else if tag_target_match && !is_known_distraction {
+            (ContextClassification::OnTask, 0.15)
+        } else if is_known_distraction {
+            (ContextClassification::Drift, 0.85)
+        } else if title_distraction_hint && intent_hits == 0 && !tag_target_match {
+            (ContextClassification::Drift, 0.72)
+        } else if tag_keyword_hits >= 1 {
+            (ContextClassification::OnTask, 0.25)
+        } else {
+            (ContextClassification::Neutral, 0.45)
+        };
+
+        DriftScore {
+            classification,
+            score,
+            target_kind,
+            target_key,
+            display_label,
+            is_search_query: is_search,
+        }
+    }
+}
+
+fn find_profile(tag: &str) -> Option<&'static TagProfile> {
+    TAG_PROFILES.iter().find(|p| p.tag == tag)
+}
+
+fn domain_in_slice(host: &str, domains: &[&str]) -> bool {
+    domains
+        .iter()
+        .any(|&d| host == d || host.ends_with(&format!(".{d}")))
+}
+
+fn count_keyword_hits(keywords: &[String], haystack: &str) -> usize {
+    keywords
+        .iter()
+        .filter(|kw| {
+            kw.len() >= 3 && haystack.contains(kw.as_str())
+                || kw.len() == 2 && has_word(haystack, kw)
+        })
+        .count()
+}
+
+fn count_str_hits(keywords: &[&str], haystack: &str) -> usize {
+    keywords
+        .iter()
+        .filter(|&&kw| {
+            kw.len() >= 3 && haystack.contains(kw) || kw.len() == 2 && has_word(haystack, kw)
+        })
+        .count()
+}
+
+fn has_word(haystack: &str, word: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|part| part == word)
+}
+
+fn resolve_target(sample: &ContextSample) -> (TargetKind, String, String) {
+    if sample.source == ContextSource::Browser
+        && let Some(domain) = sample.domain.as_deref().and_then(normalize_domain)
+    {
+        return (TargetKind::Domain, domain.clone(), domain);
+    }
+    if let Some(app) = sample.app_id.as_deref().and_then(normalize_app_id) {
+        let label = sample
+            .app_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&app)
+            .to_string();
+        return (TargetKind::App, app, label);
+    }
+    if let Some(domain) = sample.domain.as_deref().and_then(normalize_domain) {
+        return (TargetKind::Domain, domain.clone(), domain);
+    }
+    (TargetKind::Session, String::new(), String::new())
+}

@@ -18,7 +18,7 @@ use deepwork_core::model::{is_protected_process, window_title_matches};
 
 use super::procs::{is_user_account, read_small_file};
 use crate::platform::unix_ipc::peer;
-use crate::platform::{WindowClose, WindowGuard};
+use crate::platform::{ForegroundWindow, WindowClose, WindowGuard};
 
 const SOCKET_TIMEOUT: Duration = Duration::from_millis(500);
 /// How often to look for displays, without and with a connection to one.
@@ -303,6 +303,36 @@ impl WindowGuard for X11WindowGuard {
         }
         pids
     }
+
+    fn supports_foreground_context(&self) -> bool {
+        self.available()
+    }
+
+    fn foreground_window(&mut self) -> Option<ForegroundWindow> {
+        for display in self.displays() {
+            if let Ok(Some(Some((pid, title)))) = self.ask(&display, Connection::active_window_info)
+            {
+                return Some(ForegroundWindow { pid, title });
+            }
+        }
+        None
+    }
+
+    fn minimize_pid(&mut self, target_pid: u32) -> bool {
+        if target_pid == 0 || self.is_protected(target_pid) {
+            return false;
+        }
+        let mut minimized = false;
+        for display in self.displays() {
+            if self
+                .ask(&display, |x| x.minimize_windows_for_pid(target_pid))
+                .is_ok_and(|did| did)
+            {
+                minimized = true;
+            }
+        }
+        minimized
+    }
 }
 
 /// The display that this process was started on, from its environment: none on
@@ -438,6 +468,7 @@ struct Connection {
     active_window: u32,
     client_list: u32,
     close_window: u32,
+    change_state: u32,
     /// The kinds of titles with their types; 0 is any.
     titles: [(u32, u32); 2],
     /// The opcode of X-Resource.
@@ -493,6 +524,7 @@ impl Connection {
             active_window: 0,
             client_list: 0,
             close_window: 0,
+            change_state: 0,
             titles: [(0, 0); 2],
             xres: None,
         };
@@ -502,6 +534,7 @@ impl Connection {
         x.active_window = x.atom("_NET_ACTIVE_WINDOW")?;
         x.client_list = x.atom("_NET_CLIENT_LIST")?;
         x.close_window = x.atom("_NET_CLOSE_WINDOW")?;
+        x.change_state = x.atom("WM_CHANGE_STATE")?;
         x.titles = [
             (x.atom("_NET_WM_NAME")?, x.atom("UTF8_STRING")?),
             (x.atom("WM_NAME")?, 0),
@@ -608,6 +641,58 @@ impl Connection {
             Some(0) => Ok(Some(None)),
             Some(window) => Ok(self.pid(window)?.map(Some)),
         }
+    }
+
+    /// The process and title of the active window: `None` if unknown,
+    /// `Some(None)` if no window is active.
+    fn active_window_info(&mut self) -> io::Result<Option<Option<(u32, String)>>> {
+        let window = self.property(self.root, (self.active_window, WINDOW), 32, 1)?;
+        match word(&window, 0) {
+            None => Ok(None),
+            Some(0) => Ok(Some(None)),
+            Some(window) => {
+                let Some(pid) = self.pid(window)? else {
+                    return Ok(None);
+                };
+                let title = self.title(window)?;
+                Ok(Some(Some((pid, title))))
+            }
+        }
+    }
+
+    fn minimize_windows_for_pid(&mut self, target_pid: u32) -> io::Result<bool> {
+        if self.change_state == 0 {
+            return Ok(false);
+        }
+        let windows = self.property(self.root, (self.client_list, WINDOW), 32, 4096)?;
+        let mut minimized = false;
+        for window in windows
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|id| u32::from_le_bytes(*id))
+        {
+            if self.pid(window)? == Some(target_pid) {
+                // ICCCM WM_CHANGE_STATE with IconicState (3).
+                let event = [
+                    CLIENT_MESSAGE | 32 << 8,
+                    window,
+                    self.change_state,
+                    3,
+                    0,
+                    0,
+                    0,
+                    0,
+                ];
+                self.send(
+                    SEND_EVENT,
+                    0,
+                    &words(&[&[self.root, ROOT_EVENTS], &event[..]].concat()),
+                )?;
+                minimized = true;
+            }
+        }
+        Ok(minimized)
     }
 
     fn title(&mut self, window: u32) -> io::Result<String> {

@@ -621,6 +621,7 @@ pub struct Killer {
     last_report: HashMap<String, Instant>,
     cached_rules: Option<(AppRules, CompiledAppRules)>,
     cached_meter: Option<(MeterAppRules, CompiledMeterAppRules)>,
+    cached_fg_app: Option<(u32, String)>,
 }
 
 impl Killer {
@@ -632,7 +633,31 @@ impl Killer {
             last_report: HashMap::new(),
             cached_rules: None,
             cached_meter: None,
+            cached_fg_app: None,
         }
+    }
+
+    /// Resolve a normalized app/process name for `pid`, caching the most recent
+    /// foreground PID so repeated Coach polls avoid unnecessary process scans.
+    pub fn resolve_app_id(&mut self, pid: u32) -> Option<String> {
+        if let Some((cached_pid, app)) = &self.cached_fg_app
+            && *cached_pid == pid
+        {
+            return Some(app.clone());
+        }
+        let all = self.table.list();
+        let found = all.into_iter().find(|p| p.pid == pid).and_then(|p| {
+            let name = if !p.comm.is_empty() {
+                p.comm
+            } else if !p.exe.is_empty() {
+                p.exe
+            } else {
+                p.app_id.unwrap_or_default()
+            };
+            deepwork_core::coach::normalize_app_id(&name)
+        });
+        self.cached_fg_app = found.as_ref().map(|app| (pid, app.clone()));
+        found
     }
 
     pub fn process_table(&self) -> &dyn ProcessTable {

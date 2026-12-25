@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::platform::{UserActivity, WindowClose};
+use crate::platform::{ForegroundWindow, UserActivity, WindowClose};
 
 /// Minimum interval between Session 0 polls for user activity / foreground PID.
 pub const ACTIVITY_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -45,6 +45,8 @@ const WORKER_CHANNEL_CAPACITY: usize = 4;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionActivityReport {
     pub foreground_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_title: Option<String>,
     pub idle_ms: Option<u64>,
     pub locked: bool,
 }
@@ -84,6 +86,7 @@ impl From<WireWindowClose> for WindowClose {
 pub enum GuardRequest {
     QueryActivity,
     CloseTitles { rules: Vec<(String, String)> },
+    MinimizePid { pid: u32 },
 }
 
 /// Response sent from a persistent per-session helper back to Session 0 as a
@@ -93,6 +96,7 @@ pub enum GuardRequest {
 pub enum GuardResponse {
     Activity { report: SessionActivityReport },
     ClosedTitles { closed: Vec<WireWindowClose> },
+    Minimized { ok: bool },
 }
 
 /// Read a single newline-delimited UTF-8 line without allocating beyond
@@ -150,16 +154,34 @@ pub fn write_bounded_line<W: Write>(
 /// [`GuardResponse`] JSON lines to `writer`. Exits cleanly with `Ok(())` when
 /// `reader` reaches EOF.
 pub fn run_session_guard_loop<R, W, FActivity, FClose>(
-    mut reader: R,
-    mut writer: W,
-    mut query_activity: FActivity,
-    mut close_titles: FClose,
+    reader: R,
+    writer: W,
+    query_activity: FActivity,
+    close_titles: FClose,
 ) -> io::Result<()>
 where
     R: BufRead,
     W: Write,
     FActivity: FnMut() -> SessionActivityReport,
     FClose: FnMut(&[(String, String)]) -> Vec<WindowClose>,
+{
+    run_session_guard_loop_with_minimize(reader, writer, query_activity, close_titles, |_| false)
+}
+
+/// Like [`run_session_guard_loop`], also handling [`GuardRequest::MinimizePid`].
+pub fn run_session_guard_loop_with_minimize<R, W, FActivity, FClose, FMinimize>(
+    mut reader: R,
+    mut writer: W,
+    mut query_activity: FActivity,
+    mut close_titles: FClose,
+    mut minimize_pid: FMinimize,
+) -> io::Result<()>
+where
+    R: BufRead,
+    W: Write,
+    FActivity: FnMut() -> SessionActivityReport,
+    FClose: FnMut(&[(String, String)]) -> Vec<WindowClose>,
+    FMinimize: FnMut(u32) -> bool,
 {
     while let Some(line) = read_bounded_line(&mut reader, MAX_REQUEST_LINE_BYTES)? {
         if line.trim().is_empty() {
@@ -180,6 +202,9 @@ where
                     .into_iter()
                     .map(WireWindowClose::from)
                     .collect(),
+            },
+            GuardRequest::MinimizePid { pid } => GuardResponse::Minimized {
+                ok: minimize_pid(pid),
             },
         };
         let encoded = serde_json::to_string(&resp).map_err(|e| {
@@ -221,6 +246,12 @@ pub trait SessionGuardBackend: Send {
     /// Close matching windows directly in the current interactive session.
     fn close_titles_local(&self, rules: &[(String, String)]) -> Vec<WindowClose>;
 
+    /// Minimize visible windows belonging to `pid` directly in the current
+    /// interactive session.
+    fn minimize_pid_local(&self, _pid: u32) -> bool {
+        false
+    }
+
     /// Spawn a persistent `--session-guard` helper inside `session_id`.
     fn spawn_helper(&self, session_id: u32) -> Result<SpawnedHelper, String>;
 
@@ -244,6 +275,10 @@ enum WorkerEvent {
         session: u32,
         worker_id: u64,
         closed: Vec<WindowClose>,
+    },
+    Minimized {
+        session: u32,
+        worker_id: u64,
     },
     Exited {
         session: u32,
@@ -323,6 +358,14 @@ impl<B: SessionGuardBackend> SessionGuardManager<B> {
         self.user_activity_at(Instant::now())
     }
 
+    pub fn foreground_window(&mut self) -> Option<ForegroundWindow> {
+        self.foreground_window_at(Instant::now())
+    }
+
+    pub fn minimize_pid(&mut self, pid: u32) -> bool {
+        self.minimize_pid_at(pid, Instant::now())
+    }
+
     pub(crate) fn close_matching_at(
         &mut self,
         rules: &[(String, String)],
@@ -386,6 +429,53 @@ impl<B: SessionGuardBackend> SessionGuardManager<B> {
             }
         }
         Some(pids)
+    }
+
+    pub(crate) fn foreground_window_at(&mut self, now: Instant) -> Option<ForegroundWindow> {
+        self.poll_session_activity_at(now);
+        self.cached_reports
+            .values()
+            .filter(|(_, report)| !report.locked)
+            .min_by_key(|(_, report)| report.idle_ms.unwrap_or(u64::MAX))
+            .and_then(|(_, report)| {
+                let pid = report.foreground_pid?;
+                let title = report.foreground_title.clone().unwrap_or_default();
+                Some(ForegroundWindow { pid, title })
+            })
+    }
+
+    pub(crate) fn minimize_pid_at(&mut self, pid: u32, now: Instant) -> bool {
+        self.drain_events(now);
+        if self.backend.current_session_id().is_some() {
+            return self.backend.minimize_pid_local(pid);
+        }
+        let Some(sessions) = self.sync_active_sessions(now) else {
+            return false;
+        };
+        let mut dispatched = false;
+        for session in sessions {
+            if !self.ensure_worker(session, now, true) {
+                continue;
+            }
+            let failed = {
+                let Some(worker) = self.workers.get_mut(&session) else {
+                    continue;
+                };
+                match worker.req_tx.try_send(GuardRequest::MinimizePid { pid }) {
+                    Ok(()) => {
+                        worker.busy_since.get_or_insert(now);
+                        dispatched = true;
+                        false
+                    }
+                    Err(mpsc::TrySendError::Full(_)) => false,
+                    Err(mpsc::TrySendError::Disconnected(_)) => true,
+                }
+            };
+            if failed {
+                self.remove_failed_worker(session, now, false, false);
+            }
+        }
+        dispatched
     }
 
     pub(crate) fn user_activity_at(&mut self, now: Instant) -> Option<UserActivity> {
@@ -515,6 +605,15 @@ impl<B: SessionGuardBackend> SessionGuardManager<B> {
                     self.pending_closes.append(&mut closed);
                     self.backoff.remove(&session);
                     self.last_fallback_close.remove(&session);
+                }
+                WorkerEvent::Minimized { session, worker_id } => {
+                    if let Some(worker) = self.workers.get_mut(&session)
+                        && worker.id == worker_id
+                    {
+                        worker.busy_since =
+                            (worker.activity_pending || worker.close_pending).then_some(now);
+                        worker.healthy = true;
+                    }
                 }
                 WorkerEvent::Exited { session, worker_id } => {
                     let matches = self
@@ -731,6 +830,7 @@ fn run_worker_thread(
                     worker_id,
                     closed: Vec::new(),
                 },
+                GuardRequest::MinimizePid { .. } => WorkerEvent::Minimized { session, worker_id },
             };
             if event_tx.send(event).is_err() {
                 break;
@@ -757,6 +857,7 @@ fn run_worker_thread(
                 worker_id,
                 closed: closed.into_iter().map(WindowClose::from).collect(),
             },
+            GuardResponse::Minimized { .. } => WorkerEvent::Minimized { session, worker_id },
         };
         if event_tx.send(event).is_err() {
             break;

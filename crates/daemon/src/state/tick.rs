@@ -25,7 +25,7 @@ impl Daemon {
     pub fn needs_user_activity(&self, now: f64) -> bool {
         self.pin();
         let needs = |b: &Block| b.usage_limit_active() || b.enforcing(now);
-        self.p.blocks.iter().any(needs) || self.is_frozen(now)
+        self.p.blocks.iter().any(needs) || self.is_frozen(now) || self.is_coach_active()
     }
 
     /// Whether the user counts as active under the configured idle timeout.

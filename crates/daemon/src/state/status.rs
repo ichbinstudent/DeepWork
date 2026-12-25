@@ -114,6 +114,7 @@ impl Daemon {
             config_version: self.config_version,
             configs_omitted,
             state_recovery: self.state_recovery.clone(),
+            coach: self.coach_status(now),
         };
         if configs_omitted {
             status

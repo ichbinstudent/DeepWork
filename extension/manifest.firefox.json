@@ -29,7 +29,9 @@
     "declarativeNetRequest",
     "webNavigation",
     "nativeMessaging",
-    "alarms"
+    "alarms",
+    "tabs",
+    "scripting"
   ],
   "host_permissions": [
     "http://*/*",
@@ -42,6 +44,7 @@
         "tokens.css",
         "block.css",
         "block.js",
+        "src/coach_overlay.js",
         "icons/icon.svg"
       ],
       "matches": [

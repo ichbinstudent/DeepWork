@@ -242,7 +242,26 @@ fn accessible_desc_covers_all_six_icon_states() {
     assert!(frozen.accessible_desc.contains("Frozen until"));
     assert!(frozen.accessible_desc.contains("30m left"));
 
-    let looks = [offline, idle, active, locked, brk, frozen];
+    let mut coach_warn_status = status(vec![]);
+    coach_warn_status.coach = Some(deepwork_core::coach::CoachStatus {
+        session_id: "c1".into(),
+        intent: "Thesis Expose".into(),
+        started_at: 0.0,
+        planned_end_at: 1800.0,
+        visual_state: deepwork_core::coach::CoachVisualState::AmbientDrift,
+        ..Default::default()
+    });
+    let (coach_warn, coach_items) = compute(Some(&coach_warn_status), None, 0.0, Some(true), false);
+    assert_eq!(coach_warn.icon, "coach-warn");
+    assert!(coach_warn.accessible_desc.contains("Focus Coach check-in"));
+    assert!(coach_warn.accessible_desc.contains("30m left"));
+    assert!(
+        coach_items
+            .iter()
+            .any(|i| i.action == Some(Action::StopCoach))
+    );
+
+    let looks = [offline, idle, active, locked, brk, frozen, coach_warn];
     let icons: std::collections::BTreeSet<&str> = looks.iter().map(|l| l.icon).collect();
     let expected_icons: std::collections::BTreeSet<&str> = ICONS.iter().copied().collect();
     assert_eq!(icons, expected_icons);
@@ -428,6 +447,7 @@ fn freeze_item_omitted_when_unsupported_on_windows() {
         usage_limit_websites: false,
         idle_detection: true,
         foreground_metering: true,
+        foreground_context: true,
     };
     let (_, items) = compute(Some(&s), None, 0.0, None, false);
     assert!(!items.iter().any(|i| {

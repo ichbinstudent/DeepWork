@@ -744,3 +744,89 @@ fn sites_with_exceptions_are_left_to_browsers() {
     assert_eq!(plan.browser_priority.len(), 5);
     assert_eq!(plan.browser_exceptions, exceptions);
 }
+
+#[test]
+fn coach_stage3_hard_blocks_merge_into_plan_and_clear_on_session_stop() {
+    use deepwork_core::coach::{
+        CoachActionKind, CoachConfig, CoachSessionSetup, CoachTabEvent, TabEventKind,
+    };
+
+    let mut d = Daemon::fresh();
+    d.set_coach(crate::coach::CoachRuntime::with_config(CoachConfig {
+        grace_seconds: 5.0,
+        stage1_drift_seconds: 10.0,
+        stage2_drift_seconds: 15.0,
+        snooze_expiry_grace_seconds: 5.0,
+        ..CoachConfig::default()
+    }));
+
+    let resp = d.handle(
+        Request::StartCoachSession {
+            setup: CoachSessionSetup {
+                intent: "Thesis Exposé".into(),
+                workflow_tag: Some("writing".into()),
+                duration_minutes: 30,
+                block_ids: vec![],
+            },
+        },
+        T,
+    );
+    assert!(resp.ok, "{resp:?}");
+
+    d.handle(
+        Request::ExtensionCoachTabEvent {
+            event: CoachTabEvent {
+                tab_id: 5,
+                domain: "www.reddit.com".into(),
+                url: Some("https://www.reddit.com/r/all".into()),
+                title: "Reddit".into(),
+                browser: Some("Chrome".into()),
+                version: Some("0.5.0".into()),
+                event_kind: TabEventKind::Activated,
+            },
+        },
+        T,
+    );
+
+    // Advance past Stage 2 friction.
+    let mut now = T + 1.0;
+    for _ in 0..18 {
+        d.tick_coach(now, 1.0, true, None);
+        now += 1.0;
+    }
+    let nudge_id = d
+        .coach_status(now)
+        .and_then(|c| c.pending_intervention)
+        .expect("stage 2 active")
+        .id;
+
+    // Snooze for 1 minute, then stay actively on Reddit past snooze expiry -> Stage 3 Hard Block.
+    let snooze = d.handle(
+        Request::CoachAction {
+            intervention_id: nudge_id,
+            action: CoachActionKind::Snooze { minutes: 1 },
+        },
+        now,
+    );
+    assert!(snooze.ok, "{snooze:?}");
+
+    now += 61.0;
+    for _ in 0..6 {
+        d.tick_coach(now, 1.0, true, None);
+        now += 1.0;
+    }
+
+    let plan = d.step(now);
+    assert!(plan.domains.contains("reddit.com"));
+    assert_eq!(plan.domain_meta["reddit.com"].block_name, "Focus Coach");
+    assert!(plan.browser_priority.iter().any(|r| r == "reddit.com"));
+    let ext = d.extension_state(now, Some("chrome"), Some("0.5.0"));
+    assert!(ext.active);
+    assert!(ext.blocked_rules.iter().any(|r| r == "reddit.com"));
+
+    // Stopping Coach session immediately removes the ephemeral Stage 3 hard block.
+    let stop = d.handle(Request::StopCoachSession, now + 1.0);
+    assert!(stop.ok, "{stop:?}");
+    let plan_after = d.step(now + 2.0);
+    assert!(!plan_after.domains.contains("reddit.com"));
+}

@@ -192,6 +192,7 @@ struct SessionDialog {
     ctx: Rc<Ctx>,
     checklist: Rc<Checklist>,
     timer: Rc<Timer>,
+    coach: Rc<crate::coach::OptionalCoachFields>,
     lock: adw::ActionRow,
     lock_icon: gtk::Image,
 }
@@ -229,8 +230,11 @@ impl SessionDialog {
             return None;
         }
         let ids: Vec<_> = blocks.iter().map(|b| b.id.clone()).collect();
-        ctx.act(with!([ids], move |c| c.start_blocks(&ids, minutes)))
-            .await?;
+        let coach_setup = self.coach.build_setup(minutes, ids.clone());
+        ctx.act(with!([ids], move |c| {
+            c.start_blocks_with_coach(&ids, minutes, coach_setup)
+        }))
+        .await?;
         if let Some(chosen) = chosen {
             prefs::save_last_start(&first.id, chosen);
         }
@@ -257,6 +261,8 @@ pub fn start_session(ctx: &Rc<Ctx>, blocks: &[BlockStatus]) {
     let (none, minutes) = (BlockStatus::default(), prefs::last_duration_minutes());
     let timer = Timer::new(ctx, MODE_CHOICES, minutes, &none, &go);
     timer.append_to(&content, None);
+    let coach = Rc::new(crate::coach::OptionalCoachFields::new());
+    content.append(&coach.group);
     let lock_icon = decorative_icon("changes-allow-symbolic");
     let lock = adw::ActionRow::new();
     lock.add_prefix(&lock_icon);
@@ -276,6 +282,7 @@ pub fn start_session(ctx: &Rc<Ctx>, blocks: &[BlockStatus]) {
         ctx: ctx.clone(),
         checklist,
         timer,
+        coach,
         lock,
         lock_icon,
     });

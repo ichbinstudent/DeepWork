@@ -10,6 +10,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::coach::{
+    CoachActionKind, CoachExtensionState, CoachResetScope, CoachSessionSetup, CoachStatus,
+    CoachTabEvent, ParkingItemStatus,
+};
 use crate::is_default;
 use crate::model::{
     BlockConfig, COOLDOWN_CLAIM_WINDOW, CustomList, LockKind, PomodoroDetail, PomodoroOverride,
@@ -169,10 +173,41 @@ pub enum Request {
         minutes: u32,
         #[serde(skip_serializing_if = "is_default")]
         pomodoro: Option<PomodoroOverride>,
+        #[serde(default, skip_serializing_if = "is_default")]
+        coach: Option<CoachSessionSetup>,
     },
     StartBlocks {
         ids: Vec<String>,
         minutes: u32,
+        #[serde(default, skip_serializing_if = "is_default")]
+        coach: Option<CoachSessionSetup>,
+    },
+    StartCoachSession {
+        setup: CoachSessionSetup,
+    },
+    StopCoachSession,
+    CoachAction {
+        intervention_id: String,
+        action: CoachActionKind,
+    },
+    CoachReview {
+        #[serde(default, skip_serializing_if = "is_default")]
+        session_id: Option<String>,
+    },
+    CoachParkingLot {
+        #[serde(default)]
+        include_archived: bool,
+    },
+    CoachUpdateParkingItem {
+        id: i64,
+        status: ParkingItemStatus,
+    },
+    CoachDeleteParkingItem {
+        id: i64,
+    },
+    CoachResetData {
+        #[serde(default)]
+        scope: CoachResetScope,
     },
     ScheduleSession {
         id: String,
@@ -266,6 +301,27 @@ pub enum Request {
         #[serde(skip_serializing_if = "is_default")]
         version: Option<String>,
     },
+    /// Active tab context reported by the companion extension during a Focus Coach session.
+    ExtensionCoachTabEvent {
+        event: CoachTabEvent,
+    },
+    /// User response to an active Stage 2 Focus Coach nudge from the companion extension.
+    ExtensionCoachAction {
+        intervention_id: String,
+        action: CoachActionKind,
+        #[serde(skip_serializing_if = "is_default")]
+        browser: Option<String>,
+        #[serde(skip_serializing_if = "is_default")]
+        version: Option<String>,
+    },
+    /// Acknowledge that the companion extension executed a queued tab-close command.
+    ExtensionCoachAckClose {
+        command_id: String,
+        #[serde(skip_serializing_if = "is_default")]
+        browser: Option<String>,
+        #[serde(skip_serializing_if = "is_default")]
+        version: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,7 +360,7 @@ requests! {
     update_list(id: impl Into<String>, list: CustomList) => UpdateCustomList { id: id.into(), list: list, merge_only: false };
     delete_list(id: impl Into<String>) => DeleteCustomList { id: id.into() };
     /// With the block's own Pomodoro rhythm.
-    start(id: impl Into<String>, minutes: u32) => StartBlock { id: id.into(), minutes: minutes, pomodoro: None };
+    start(id: impl Into<String>, minutes: u32) => StartBlock { id: id.into(), minutes: minutes, pomodoro: None, coach: None };
     schedule(id: impl Into<String>, start_ts: f64, end_ts: f64) => ScheduleSession { id: id.into(), start_ts: start_ts, end_ts: end_ts };
     cancel_scheduled(id: impl Into<String>, start_ts: f64) => CancelScheduledSession { id: id.into(), start_ts: start_ts };
     stop(id: impl Into<String>) => StopBlock { id: id.into() };
@@ -511,6 +567,8 @@ pub struct Status {
     pub configs_omitted: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub state_recovery: Option<StateRecoveryStatus>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub coach: Option<CoachStatus>,
 }
 
 /// Why a block is currently preventing freeze schedule weakening or skipping.
@@ -641,6 +699,8 @@ pub struct Capabilities {
     pub idle_detection: bool,
     /// Inspect the active foreground window PID so app usage limits meter only foreground apps.
     pub foreground_metering: bool,
+    /// Inspect the active foreground window title and PID for Focus Coach desktop tracking.
+    pub foreground_context: bool,
 }
 
 impl Capabilities {
@@ -667,6 +727,7 @@ impl Capabilities {
             usage_limit_websites: true,
             idle_detection: true,
             foreground_metering: true,
+            foreground_context: true,
         }
     }
 
@@ -858,6 +919,8 @@ pub struct ExtensionState {
     pub domain_meta: BTreeMap<String, ExtensionBlockMeta>,
     #[serde(skip_serializing_if = "is_default")]
     pub rule_meta: BTreeMap<String, ExtensionBlockMeta>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub coach: Option<CoachExtensionState>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
