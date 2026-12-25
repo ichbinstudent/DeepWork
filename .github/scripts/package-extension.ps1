@@ -12,6 +12,7 @@ function Assert-ExtensionZip {
     param(
         [Parameter(Mandatory)][string]$ZipPath,
         [Parameter(Mandatory)][string[]]$RequiredFiles,
+        [string[]]$ForbiddenFiles = @(),
         [bool]$RequireGecko = $false,
         [bool]$ForbidKey = $false
     )
@@ -27,6 +28,11 @@ function Assert-ExtensionZip {
         foreach ($req in $RequiredFiles) {
             if (-not $entries.ContainsKey($req)) {
                 throw "$ZipPath is missing required file: $req"
+            }
+        }
+        foreach ($unused in $ForbiddenFiles) {
+            if ($entries.ContainsKey($unused)) {
+                throw "$ZipPath must not include $unused"
             }
         }
         $reader = New-Object System.IO.StreamReader($entries['manifest.json'].Open())
@@ -51,6 +57,9 @@ $stage = Join-Path ([IO.Path]::GetTempPath()) "deepwork-extension-$PID"
 New-Item -ItemType Directory $stage, $Output -Force | Out-Null
 try {
     Copy-Item extension/*.html, extension/*.css, extension/*.js, extension/icons, extension/src $stage -Recurse
+    # Only Firefox shows the coach's question in the page.
+    $overlay = Join-Path (Join-Path $stage 'src') 'coach_overlay.js'
+    Remove-Item $overlay
     # The stores give the extension its key.
     $manifest.PSObject.Properties.Remove('key')
     $manifest | ConvertTo-Json -Depth 10 | Set-Content -Encoding ascii (Join-Path $stage 'manifest.json')
@@ -58,10 +67,12 @@ try {
     Compress-Archive (Join-Path $stage '*') $chromiumZip -Force
     Assert-ExtensionZip -ZipPath $chromiumZip `
         -RequiredFiles @('manifest.json', 'popup.html', 'block.html', 'src/background.js', 'src/coach.js') `
+        -ForbiddenFiles @('src/coach_overlay.js') `
         -ForbidKey $true
     Write-Host "Built $chromiumZip"
 
     Copy-Item extension/manifest.firefox.json (Join-Path $stage 'manifest.json') -Force
+    Copy-Item extension/src/coach_overlay.js $overlay
     $version = (Get-Content extension/manifest.firefox.json -Raw | ConvertFrom-Json).version
     $firefoxZip = Join-Path $Output "deepwork-extension-firefox-$version.zip"
     Compress-Archive (Join-Path $stage '*') $firefoxZip -Force

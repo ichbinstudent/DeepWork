@@ -88,6 +88,8 @@ foreach ($folder in @{ Name = 'browser-extension'; Manifest = 'manifest.json' },
     Copy-Item extension/*.html, extension/*.css, extension/*.js, extension/icons, extension/src $extension -Recurse
     Copy-Item "extension/$($folder.Manifest)" (Join-Path $extension 'manifest.json')
 }
+# Only Firefox shows the coach's question in the page.
+Remove-Item (Join-Path $stage 'browser-extension/src/coach_overlay.js')
 Copy-Item extension/native-messaging/deepwork-native-host.cmd $stage
 foreach ($family in 'chromium', 'firefox') {
     $hostManifest = Get-Content "extension/native-messaging/io.github.ichbinstudent.deepwork.$family.json" -Raw | ConvertFrom-Json

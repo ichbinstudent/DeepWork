@@ -25,6 +25,8 @@ for browser in chromium firefox; do
     install -Dm644 -t "$dir" extension/*.html extension/*.css extension/*.js
     install -Dm644 -t "$dir/icons" extension/icons/*
     install -Dm644 -t "$dir/src" extension/src/*
+    # Only Firefox shows the coach's question in the page.
+    [[ $browser == firefox ]] || rm "$dir/src/coach_overlay.js"
     sed "s|\"path\": .*|\"path\": \"$lib/deepwork-native-host.sh\",|" \
         "extension/native-messaging/$host.$browser.json" >"$root$lib/native-host-$browser.json"
     chmod 644 "$root$lib/native-host-$browser.json"
