@@ -79,6 +79,9 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
 - **Tray menu on Linux**: In GNOME, entries got mixed up after a block started or ended: old names
   stood between the entries, and some couldn't be clicked. In KDE Plasma, submenus could open outside
   the screen. *Show timer in top bar* is gone where the desktop can't show it (KDE Plasma and Xfce).
+- **Window titles and active windows on Linux with X11**: The service looked only once, before anyone
+  had signed in, whether they are available, so they seldom were. On Wayland, where they aren't,
+  the app could offer them.
 - **KDE Plasma**: The tray icon was black on a dark panel, and some symbols in the app were missing or
   in colour. When a blocked app or site was opened again, no notification showed.
 - **Outdated notifications on Linux**: Warnings such as "Starting in 5 min" or "Your computer will stay
@@ -117,7 +120,8 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
   example by *End task*.
 - **Window titles in Store apps** (Windows) are found, also in programs that run as administrator.
 - **DeepWork couldn't be removed while its service was stopped**: The uninstallers and packages start
-  the service to ask whether a block is locked. If it doesn't start, the saved blocks decide.
+  the service to ask whether a block is locked. If it doesn't start, the saved blocks decide. The
+  Linux packages also close the app.
 - **`install.sh`** waits until the service answers, finds `nft` in `/usr/sbin`, and refuses to install
   over a package. `--help` shows how to use the scripts instead of running them.
 - **Fedora package** asks for the right sound library.

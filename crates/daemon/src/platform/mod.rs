@@ -316,16 +316,7 @@ impl Platform {
         let chromium_policies = self.browsers.as_ref().is_some_and(Layout::has_chromium);
         let firefox_policies = self.browsers.as_ref().is_some_and(Layout::has_firefox);
         let browser_policies = chromium_policies || firefox_policies;
-        let idle_detection = self.system.supports_idle_detection()
-            || self
-                .windows
-                .as_ref()
-                .is_some_and(|w| w.supports_idle_detection());
-        let foreground_metering = self
-            .windows
-            .as_ref()
-            .is_some_and(|w| w.supports_foreground_pids());
-        Capabilities {
+        let mut caps = Capabilities {
             os: self.os.into(),
             websites: self.system.hosts_file().is_some(),
             website_allowlist: browser_policies || net.filter,
@@ -335,7 +326,6 @@ impl Platform {
             firefox_policies,
             apps: self.processes.is_some(),
             app_allowlist: self.processes.as_ref().is_some_and(|p| p.knows_apps()),
-            window_titles: self.windows.as_ref().is_some_and(|w| w.available()),
             encrypted_dns: net.doh,
             https_filter: net.filter,
             tunnels: net.tunnels,
@@ -344,9 +334,20 @@ impl Platform {
             hardcore: self.admin.is_some(),
             usage_limit_apps: self.processes.is_some(),
             usage_limit_websites: net.filter,
-            idle_detection,
-            foreground_metering,
-        }
+            ..Capabilities::default()
+        };
+        self.refresh_session_capabilities(&mut caps);
+        caps
+    }
+
+    /// Bring those parts of `caps` up to date that depend on who is signed in.
+    /// The service starts before that.
+    pub fn refresh_session_capabilities(&self, caps: &mut Capabilities) {
+        let windows = self.windows.as_ref();
+        caps.window_titles = windows.is_some_and(|w| w.available());
+        caps.idle_detection = self.system.supports_idle_detection()
+            || windows.is_some_and(|w| w.supports_idle_detection());
+        caps.foreground_metering = windows.is_some_and(|w| w.supports_foreground_pids());
     }
 }
 

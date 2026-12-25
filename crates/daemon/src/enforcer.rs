@@ -338,6 +338,11 @@ impl Enforcer {
         caps
     }
 
+    /// See [`Platform::refresh_session_capabilities`].
+    pub fn refresh_session_capabilities(&self, caps: &mut Capabilities) {
+        self.platform.refresh_session_capabilities(caps);
+    }
+
     pub fn boot_id(&self) -> String {
         self.platform.system.boot_id().unwrap_or_default()
     }

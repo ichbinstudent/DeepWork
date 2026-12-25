@@ -93,6 +93,13 @@ contents:
     dst: /usr/share/man/man8/deepwork-daemon.8.gz
     type: doc
     packager: rpm
+  # RPM only removes folders that belong to a package.
+  - dst: /usr/share/licenses/deepwork
+    type: dir
+    packager: rpm
+  - dst: /usr/share/doc/deepwork
+    type: dir
+    packager: rpm
   - src: LICENSE
     dst: /usr/share/licenses/deepwork/LICENSE
     type: license

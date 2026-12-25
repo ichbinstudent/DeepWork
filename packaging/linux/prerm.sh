@@ -28,6 +28,8 @@ elif [ "$lock_rc" -ne 1 ]; then
     # --cleanup refuses by itself while a lock is on.
     echo "DeepWork: the service doesn't answer. Looking at the saved blocks instead." >&2
 fi
+# The app quits properly on this signal (and turns notifications back on).
+pkill -x deepwork >/dev/null 2>&1 || true
 if [ -d /run/systemd/system ]; then
     systemctl stop deepwork.service >/dev/null 2>&1 || true
     # Take the blocks out of the hosts file, browsers and firewall.

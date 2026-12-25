@@ -1103,7 +1103,8 @@ fn persistent_connection_reuses_socket_and_caches_atoms_across_ticks() {
         m.accept_count, 1,
         "consecutive foreground_pids and close_matching calls must reuse one UnixStream"
     );
-    assert_eq!(m.query_extension_count, 1);
+    // XWAYLAND (this test isn't an X server by its name) and X-Resource.
+    assert_eq!(m.query_extension_count, 2);
     assert_eq!(m.xres_query_version_count, 1);
     for atom in [
         "_NET_ACTIVE_WINDOW",
@@ -1537,12 +1538,13 @@ fn steady_state_round_trips_stay_bounded_across_ten_ticks() {
     // Over 10 ticks (10 windows, 1 matching, 9 non-matching):
     // - 1 socket connection (vs 20 before)
     // - 6 InternAtom total (vs 60 before)
-    // - 1 QueryExtension + 1 XResQueryVersion (vs 20 + 20 before)
+    // - 2 QueryExtension + 1 XResQueryVersion (vs 20 + 20 before)
     // - 20 XResQueryClientIds = 1 active + 1 matching per tick (vs 110 before)
     // - 120 GetProperty = 1 active + 1 client_list + 10 titles per tick
     assert_eq!(m.accept_count, 1);
     assert_eq!(total_interns, 6);
-    assert_eq!(m.query_extension_count, 1);
+    // XWAYLAND (this test isn't an X server by its name) and X-Resource.
+    assert_eq!(m.query_extension_count, 2);
     assert_eq!(m.xres_query_version_count, 1);
     assert_eq!(m.xres_client_id_queries.len(), 20);
     assert_eq!(m.get_property_count, 120);
@@ -1577,59 +1579,66 @@ fn xwayland_peer_detection_and_query_extension_fallback() {
         None
     );
     assert_eq!(is_xwayland_server_pid(Path::new("/proc"), 0), None);
+    // A program that isn't an X server by its name (this test) can't tell either.
+    assert_eq!(
+        is_xwayland_server_pid(Path::new("/proc"), std::process::id()),
+        None
+    );
 
     // Spawn a mock X11 server that advertises XWAYLAND and verify fallback rejects it.
-    let spawn_ext_server = |sock_path: &Path, advertise_xwayland: bool| {
+    let spawn_ext_server = |sock_path: &Path, advertise_xwayland: bool, connections: usize| {
         let listener = UnixListener::bind(sock_path).unwrap();
         thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let mut init = [0u8; 12];
-            if s.read_exact(&mut init).is_err() {
-                return;
-            }
-            let mut setup = vec![0u8; 8 + 32 + 4];
-            setup[0] = 1;
-            let words = ((setup.len() - 8) / 4) as u16;
-            setup[6..8].copy_from_slice(&words.to_le_bytes());
-            setup[8 + 20] = 1;
-            setup[8 + 32..8 + 36].copy_from_slice(&0x100u32.to_le_bytes());
-            if s.write_all(&setup).is_err() {
-                return;
-            }
-
-            let mut head = [0u8; 4];
-            while s.read_exact(&mut head).is_ok() {
-                let opcode = head[0];
-                let req_words = usize::from(u16::from_le_bytes([head[2], head[3]]));
-                let mut rest = vec![0u8; req_words * 4 - 4];
-                if s.read_exact(&mut rest).is_err() {
-                    break;
+            for _ in 0..connections {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut init = [0u8; 12];
+                if s.read_exact(&mut init).is_err() {
+                    continue;
                 }
-                match opcode {
-                    OPCODE_QUERY_EXTENSION => {
-                        let nlen = usize::from(u16::from_le_bytes([rest[0], rest[1]]));
-                        let name = std::str::from_utf8(&rest[4..4 + nlen]).unwrap_or("");
-                        let mut reply = [0u8; 32];
-                        reply[0] = 1;
-                        if name == XWAYLAND_EXTENSION_NAME && advertise_xwayland {
-                            reply[8] = 1;
-                            reply[9] = 150;
+                let mut setup = vec![0u8; 8 + 32 + 4];
+                setup[0] = 1;
+                let words = ((setup.len() - 8) / 4) as u16;
+                setup[6..8].copy_from_slice(&words.to_le_bytes());
+                setup[8 + 20] = 1;
+                setup[8 + 32..8 + 36].copy_from_slice(&0x100u32.to_le_bytes());
+                if s.write_all(&setup).is_err() {
+                    continue;
+                }
+
+                let mut head = [0u8; 4];
+                while s.read_exact(&mut head).is_ok() {
+                    let opcode = head[0];
+                    let req_words = usize::from(u16::from_le_bytes([head[2], head[3]]));
+                    let mut rest = vec![0u8; req_words * 4 - 4];
+                    if s.read_exact(&mut rest).is_err() {
+                        break;
+                    }
+                    match opcode {
+                        OPCODE_QUERY_EXTENSION => {
+                            let nlen = usize::from(u16::from_le_bytes([rest[0], rest[1]]));
+                            let name = std::str::from_utf8(&rest[4..4 + nlen]).unwrap_or("");
+                            let mut reply = [0u8; 32];
+                            reply[0] = 1;
+                            if name == XWAYLAND_EXTENSION_NAME && advertise_xwayland {
+                                reply[8] = 1;
+                                reply[9] = 150;
+                            }
+                            let _ = s.write_all(&reply);
                         }
-                        let _ = s.write_all(&reply);
+                        OPCODE_INTERN_ATOM => {
+                            let mut reply = [0u8; 32];
+                            reply[0] = 1;
+                            let _ = s.write_all(&reply);
+                        }
+                        other => panic!("unexpected opcode {other}"),
                     }
-                    OPCODE_INTERN_ATOM => {
-                        let mut reply = [0u8; 32];
-                        reply[0] = 1;
-                        let _ = s.write_all(&reply);
-                    }
-                    other => panic!("unexpected opcode {other}"),
                 }
             }
         })
     };
 
     let sock_wl = dir.join("X60");
-    let srv_wl = spawn_ext_server(&sock_wl, true);
+    let srv_wl = spawn_ext_server(&sock_wl, true, 1);
     let err = match X11Connection::connect_with_timeout_in(
         &sock_wl,
         None,
@@ -1643,8 +1652,33 @@ fn xwayland_peer_detection_and_query_extension_fallback() {
     assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     srv_wl.join().unwrap();
 
+    // KWin and GNOME Shell make the socket and start XWayland on a connection:
+    // the display isn't X11, and has to be left alone once that's known.
+    let sock_kwin = dir.join("X62");
+    // `available` looks at the other end first, then asks the server.
+    let srv_kwin = spawn_ext_server(&sock_kwin, true, 2);
+    let mut guard = X11WindowGuard::new(0);
+    guard.socket_dir = dir.clone();
+    fs::remove_file(&sock_wl).unwrap();
+    guard.test_targets = Some(vec![X11Target {
+        display: ":62".into(),
+        xauthority: None,
+        uid: None,
+    }]);
+    assert!(!guard.available());
+    srv_kwin.join().unwrap();
+    assert!(guard.only_xwayland());
+    assert!(!guard.available());
+    assert_eq!(guard.foreground_pids(), None);
+    fs::remove_file(&sock_kwin).unwrap();
+
+    // An X server that starts later at the same place is found.
+    let srv_x11 = spawn_ext_server(&sock_kwin, false, 2);
+    assert!(guard.available());
+    srv_x11.join().unwrap();
+
     let sock_xorg = dir.join("X61");
-    let srv_xorg = spawn_ext_server(&sock_xorg, false);
+    let srv_xorg = spawn_ext_server(&sock_xorg, false, 1);
     let conn =
         X11Connection::connect_with_timeout_in(&sock_xorg, None, None, SOCKET_TIMEOUT, &empty_proc)
             .expect("native X11 display without XWAYLAND extension should connect");
