@@ -273,7 +273,7 @@ fn pomodoro_long_break_emits_break_end_warnings_at_long_break_end() {
         ),
         None,
     );
-    assert!(d.handle(Request::start(id, 120), T,).ok);
+    assert!(d.handle(Request::start(id, 120), T).ok);
 
     // Cycle 2 long break spans [T + 55m, T + 70m].
     // At T + 58m (12m left in long break): no warning yet.
@@ -405,7 +405,7 @@ fn pause_extending_past_active_window_warns_only_for_unpaused_next_schedule() {
     );
     // Enter window 1, then take a 5-minute break at start + 7m -> pause_until = start + 12m.
     d.tick(start + 7.0 * 60.0, 1.0, 1.0);
-    assert!(d.handle(Request::take_break(id, 5), start + 7.0 * 60.0,).ok);
+    assert!(d.handle(Request::take_break(id, 5), start + 7.0 * 60.0).ok);
     // At start + 8m (still inside window 1, 5 minutes before window 2 start):
     // must emit a Schedule warning for window 2, not a BreakEnd warning.
     d.tick(window2_start - 300.0, 1.0, 1.0);
@@ -425,7 +425,7 @@ fn pause_extending_past_active_window_warns_only_for_unpaused_next_schedule() {
     // Enter window 1, then take a 10-minute break at start + 7m -> pause_until = start + 17m.
     d2.tick(start + 7.0 * 60.0, 1.0, 1.0);
     assert!(
-        d2.handle(Request::take_break(id2, 10), start + 7.0 * 60.0,)
+        d2.handle(Request::take_break(id2, 10), start + 7.0 * 60.0)
             .ok
     );
     d2.tick(window2_start - 300.0, 1.0, 1.0);

@@ -177,7 +177,7 @@ fn import_report_clauses_formats_all_fields_and_plurals() {
             "3 updated",
             "4 unchanged",
             "settings applied",
-            "5 days of statistics merged",
+            "5 days of statistics merged"
         ]
     );
 }
@@ -223,7 +223,7 @@ fn competitor_summary_clauses_formats_optional_fields_and_nouns() {
             "1 window title",
             "1 app",
             "1 usage limit",
-            "1 unsupported rule skipped",
+            "1 unsupported rule skipped"
         ]
     );
 
@@ -246,7 +246,7 @@ fn competitor_summary_clauses_formats_optional_fields_and_nouns() {
             "2 window titles",
             "3 apps",
             "2 usage limits",
-            "4 unsupported rules skipped",
+            "4 unsupported rules skipped"
         ]
     );
 

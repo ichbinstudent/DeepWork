@@ -230,7 +230,7 @@ fn hardcore_break_keeps_tunnel_blocking_while_unblocking_sites_and_apps() {
         ),
         None,
     );
-    assert!(d.handle(Request::start(&id, 60), T,).ok);
+    assert!(d.handle(Request::start(&id, 60), T).ok);
     // Advance past the 60s undo grace window so Hardcore enforcement is active.
     let plan = d.tick(T + 61.0, 1.0, 1.0);
     assert!(plan.block_tunnels);
@@ -238,7 +238,7 @@ fn hardcore_break_keeps_tunnel_blocking_while_unblocking_sites_and_apps() {
     assert!(plan.apps.block.iter().any(|(a, _)| a == "steam"));
 
     // Start an allowance break: websites and apps unblock, VPN tunnels stay blocked.
-    assert!(d.handle(Request::take_break(&id, 5), T + 70.0,).ok);
+    assert!(d.handle(Request::take_break(&id, 5), T + 70.0).ok);
     let plan = d.tick(T + 71.0, 1.0, 1.0);
     assert!(plan.block_tunnels);
     assert!(plan.domains.is_empty());

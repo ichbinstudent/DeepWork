@@ -247,8 +247,8 @@ fn restart_on_same_boot_reconciles_clock_and_timezone_changes() {
         .data,
     )
     .unwrap();
-    assert!(d1.handle(Request::start(&id, 60), t0,).ok);
-    assert!(d1.handle(Request::take_break(&id, 10), t0,).ok);
+    assert!(d1.handle(Request::start(&id, 60), t0).ok);
+    assert!(d1.handle(Request::take_break(&id, 10), t0).ok);
     assert_eq!(d1.p.blocks[0].allowance_left(t0), 0.0);
 
     // Advance past the 60s Strict undo grace window before saving so the block is armed and locked.
@@ -337,9 +337,9 @@ fn restart_on_different_boot_backward_clock_jump_preserves_scheduled_block_and_f
     assert!(
         d1.handle(
             Request::set_settings(make!(
-                Settings, freeze_schedule: window, freeze_schedule_enabled: true,
+                Settings, freeze_schedule: window, freeze_schedule_enabled: true
             )),
-            base,
+            base
         )
         .ok
     );
@@ -534,7 +534,7 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
         daemon
             .write()
             .unwrap()
-            .handle(Request::update(&id, updated_cfg), now,)
+            .handle(Request::update(&id, updated_cfg), now)
             .ok
     );
     saver.save_sync(&daemon).unwrap();
@@ -553,7 +553,7 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
         daemon
             .write()
             .unwrap()
-            .handle(Request::start(&id, 30), now,)
+            .handle(Request::start(&id, 30), now)
             .ok
     );
     saver.save_sync(&daemon).unwrap();
@@ -569,7 +569,7 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
         daemon
             .write()
             .unwrap()
-            .handle(Request::take_break(&id, 2), now + 32.0,)
+            .handle(Request::take_break(&id, 2), now + 32.0)
             .ok
     );
     saver.save_sync(&daemon).unwrap();
@@ -910,7 +910,7 @@ fn large_blocklist_50k_domains_runtime_and_stats_saves_stay_compact_and_share_ar
         daemon
             .write()
             .unwrap()
-            .handle(Request::start(&first_id, 90), now + 3.0,)
+            .handle(Request::start(&first_id, 90), now + 3.0)
             .ok
     );
     saver.save_sync(&daemon).unwrap();
@@ -918,7 +918,7 @@ fn large_blocklist_50k_domains_runtime_and_stats_saves_stay_compact_and_share_ar
         daemon
             .write()
             .unwrap()
-            .handle(Request::take_break(first_id, 2), now + 4.0,)
+            .handle(Request::take_break(first_id, 2), now + 4.0)
             .ok
     );
     saver.save_sync(&daemon).unwrap();

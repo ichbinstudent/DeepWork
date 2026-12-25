@@ -84,20 +84,20 @@ fn earlier_schedule_time_keeps_the_break_rhythm() {
 #[test]
 fn early_break_end_charges_minimum_minute_and_requires_full_minute_to_start() {
     let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), allowance_minutes: 10), None);
-    assert!(d.handle(Request::start(&id, 120), T,).ok);
+    assert!(d.handle(Request::start(&id, 120), T).ok);
 
     // Ending a 10-minute break after 2 seconds still charges 60 seconds.
-    assert!(d.handle(Request::take_break(&id, 10), T,).ok);
+    assert!(d.handle(Request::take_break(&id, 10), T).ok);
     assert!(d.handle(Request::end_break(&id), T + 2.0).ok);
     assert!((d.p.blocks[0].allowance_left(T + 2.0) - 540.0).abs() < 1e-6);
 
     // Ending a 1-minute break after 2 seconds refunds nothing (full 60s grant charged).
-    assert!(d.handle(Request::take_break(&id, 1), T + 10.0,).ok);
+    assert!(d.handle(Request::take_break(&id, 1), T + 10.0).ok);
     assert!(d.handle(Request::end_break(&id), T + 12.0).ok);
     assert!((d.p.blocks[0].allowance_left(T + 12.0) - 480.0).abs() < 1e-6);
 
     // Ending after more than 60 seconds keeps exact refund behavior.
-    assert!(d.handle(Request::take_break(&id, 5), T + 20.0,).ok);
+    assert!(d.handle(Request::take_break(&id, 5), T + 20.0).ok);
     assert!(d.handle(Request::end_break(&id), T + 110.0).ok);
     assert!((d.p.blocks[0].allowance_left(T + 110.0) - 390.0).abs() < 1e-6);
 
@@ -107,7 +107,7 @@ fn early_break_end_charges_minimum_minute_and_requires_full_minute_to_start() {
         .allowance_used
         .insert(today_key(T + 120.0), 541.0);
     assert!((d.p.blocks[0].allowance_left(T + 120.0) - 59.0).abs() < 1e-6);
-    assert!(!d.handle(Request::take_break(&id, 1), T + 120.0,).ok);
+    assert!(!d.handle(Request::take_break(&id, 1), T + 120.0).ok);
 }
 
 #[test]
@@ -117,10 +117,10 @@ fn break_cooldown_enforced_for_strict_and_hardcore_blocks() {
             make!(BlockConfig, ..sites(), lock: lock, allowance_minutes: 10),
             None,
         );
-        assert!(d.handle(Request::start(&id, 120), T,).ok);
+        assert!(d.handle(Request::start(&id, 120), T).ok);
 
         // Early end sets a 5-minute cooldown.
-        assert!(d.handle(Request::take_break(&id, 2), T + 10.0,).ok);
+        assert!(d.handle(Request::take_break(&id, 2), T + 10.0).ok);
         assert!(d.handle(Request::end_break(&id), T + 12.0).ok);
         let status = d.status(T + 12.0);
         assert!((status.blocks[0].break_cooldown_until - (T + 312.0)).abs() < 1e-6);
@@ -138,14 +138,14 @@ fn break_cooldown_enforced_for_strict_and_hardcore_blocks() {
         );
 
         // Once cooldown passes, another break is allowed.
-        assert!(d.handle(Request::take_break(&id, 1), T + 312.0,).ok);
+        assert!(d.handle(Request::take_break(&id, 1), T + 312.0).ok);
 
         // Natural break expiry sets cooldown from pause_until + 300s, not now + 300s.
         // Break ends at T + 372.0; tick arrives 20 seconds late at T + 392.0.
         d.tick(T + 392.0, 1.0, 1.0);
         assert!((d.p.blocks[0].rt.break_cooldown_until - (T + 672.0)).abs() < 1e-6);
-        assert!(!d.handle(Request::take_break(&id, 1), T + 671.0,).ok);
-        assert!(d.handle(Request::take_break(&id, 1), T + 672.0,).ok);
+        assert!(!d.handle(Request::take_break(&id, 1), T + 671.0).ok);
+        assert!(d.handle(Request::take_break(&id, 1), T + 672.0).ok);
     }
 
     // Unlocked blocks do not get the 5-minute locked break cooldown,
@@ -154,24 +154,24 @@ fn break_cooldown_enforced_for_strict_and_hardcore_blocks() {
         make!(BlockConfig, ..sites(), lock: LockKind::None, allowance_minutes: 10),
         None,
     );
-    assert!(d.handle(Request::start(&id, 120), T,).ok);
+    assert!(d.handle(Request::start(&id, 120), T).ok);
     assert_eq!(
-        d.handle(Request::take_break(&id, 1), T + 1.0,).error_code,
+        d.handle(Request::take_break(&id, 1), T + 1.0).error_code,
         Some(ErrorCode::Cooldown)
     );
     let t_break1 = T + 1.0 + EXIT_COOLDOWN_SECONDS;
-    assert!(d.handle(Request::take_break(&id, 1), t_break1,).ok);
+    assert!(d.handle(Request::take_break(&id, 1), t_break1).ok);
     assert!(d.handle(Request::end_break(&id), t_break1 + 4.0).ok);
     assert_eq!(d.status(t_break1 + 4.0).blocks[0].break_cooldown_until, 0.0);
     assert_eq!(
-        d.handle(Request::take_break(&id, 1), t_break1 + 5.0,)
+        d.handle(Request::take_break(&id, 1), t_break1 + 5.0)
             .error_code,
         Some(ErrorCode::Cooldown)
     );
     assert!(
         d.handle(
             Request::take_break(&id, 1),
-            t_break1 + 5.0 + EXIT_COOLDOWN_SECONDS,
+            t_break1 + 5.0 + EXIT_COOLDOWN_SECONDS
         )
         .ok
     );
@@ -188,7 +188,7 @@ fn manual_break_emits_break_events_without_block_ended_or_duplicate_start() {
     );
     // Advance break-end warnings are tested separately; keep this test focused on lifecycle events.
     d.p.settings.warning_minutes.clear();
-    assert!(d.handle(Request::start(&id, 60), T,).ok);
+    assert!(d.handle(Request::start(&id, 60), T).ok);
     d.tick(T, 1.0, 1.0);
     assert_eq!(
         d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
@@ -202,12 +202,12 @@ fn manual_break_emits_break_events_without_block_ended_or_duplicate_start() {
     assert_eq!(
         d.handle(
             Request::take_break(&id, 5),
-            break_start - EXIT_COOLDOWN_SECONDS,
+            break_start - EXIT_COOLDOWN_SECONDS
         )
         .error_code,
         Some(ErrorCode::Cooldown)
     );
-    assert!(d.handle(Request::take_break(&id, 5), break_start,).ok);
+    assert!(d.handle(Request::take_break(&id, 5), break_start).ok);
     d.tick(break_start + 1.0, 1.0, 1.0);
     assert_eq!(
         d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
@@ -233,12 +233,11 @@ fn manual_break_emits_break_events_without_block_ended_or_duplicate_start() {
     // Take another break and let it expire naturally: emits break_started then break_ended.
     let break2_arm = end_early + 10.0;
     assert_eq!(
-        d.handle(Request::take_break(&id, 5), break2_arm,)
-            .error_code,
+        d.handle(Request::take_break(&id, 5), break2_arm).error_code,
         Some(ErrorCode::Cooldown)
     );
     let break2 = break2_arm + EXIT_COOLDOWN_SECONDS;
-    assert!(d.handle(Request::take_break(&id, 5), break2,).ok);
+    assert!(d.handle(Request::take_break(&id, 5), break2).ok);
     d.tick(break2 + 1.0, 1.0, 1.0);
     assert_eq!(
         d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
@@ -328,17 +327,17 @@ fn stopping_or_expiring_during_break_emits_block_ended() {
     );
     // Advance break-end warnings are tested separately; keep this test focused on lifecycle events.
     d.p.settings.warning_minutes.clear();
-    assert!(d.handle(Request::start(&id, 10), T,).ok);
+    assert!(d.handle(Request::start(&id, 10), T).ok);
     d.tick(T, 1.0, 1.0);
     assert_eq!(
         d.handle(
             Request::take_break(&id, 5),
-            T + 60.0 - EXIT_COOLDOWN_SECONDS,
+            T + 60.0 - EXIT_COOLDOWN_SECONDS
         )
         .error_code,
         Some(ErrorCode::Cooldown)
     );
-    assert!(d.handle(Request::take_break(&id, 5), T + 60.0,).ok);
+    assert!(d.handle(Request::take_break(&id, 5), T + 60.0).ok);
     d.tick(T + 61.0, 1.0, 1.0);
     d.events.clear();
 
@@ -358,17 +357,17 @@ fn stopping_or_expiring_during_break_emits_block_ended() {
 
     // Start again, take a break that outlasts the window, let window expire -> block_ended.
     let t2 = stop_done + 60.0;
-    assert!(d.handle(Request::start(&id, 3), t2,).ok);
+    assert!(d.handle(Request::start(&id, 3), t2).ok);
     d.tick(t2, 1.0, 1.0);
     assert_eq!(
         d.handle(
             Request::take_break(&id, 5),
-            t2 + 60.0 - EXIT_COOLDOWN_SECONDS,
+            t2 + 60.0 - EXIT_COOLDOWN_SECONDS
         )
         .error_code,
         Some(ErrorCode::Cooldown)
     );
-    assert!(d.handle(Request::take_break(id, 5), t2 + 60.0,).ok);
+    assert!(d.handle(Request::take_break(id, 5), t2 + 60.0).ok);
     d.tick(t2 + 61.0, 1.0, 1.0);
     d.events.clear();
 
@@ -388,7 +387,7 @@ fn pomodoro_long_break_enforcement_and_status_detail() {
         ),
         None,
     );
-    assert!(d.handle(Request::start(&id, 120), T,).ok);
+    assert!(d.handle(Request::start(&id, 120), T).ok);
 
     // Cycle 1 focus (at +10m): enforcing.
     let s1 = d.status(T + 10.0 * 60.0);
@@ -445,7 +444,7 @@ fn start_block_pomodoro_override_is_temporary_and_cleaned_up() {
                 minutes: 40,
                 pomodoro: Some(ov),
             },
-            T,
+            T
         )
         .ok
     );
@@ -479,7 +478,7 @@ fn start_block_rejects_weakening_pomodoro_override_on_active_locked_block() {
         make!(BlockConfig, name: "StrictWork", lock: LockKind::Strict, websites: ["reddit.com"]),
         None,
     );
-    assert!(d.handle(Request::start(&id, 60), T,).ok);
+    assert!(d.handle(Request::start(&id, 60), T).ok);
 
     // Attempting to inject a Pomodoro override while extending an active locked block is refused.
     let resp = d.handle(
@@ -525,7 +524,7 @@ fn start_block_override_overlapping_schedule_falls_back_to_block_config() {
                 minutes: 40,
                 pomodoro: Some(ov),
             },
-            T,
+            T
         )
         .ok
     );
@@ -561,14 +560,14 @@ fn updating_long_break_fields_resets_cycle_start_on_running_block() {
         ),
         None,
     );
-    assert!(d.handle(Request::start(&id, 120), T,).ok);
+    assert!(d.handle(Request::start(&id, 120), T).ok);
     assert_eq!(d.p.blocks[0].rt.cycle_start, T);
 
     // Changing only long_break_length (stricter: 15 -> 10) must reset cycle_start.
     let t_update = T + 600.0;
     let mut cfg = (*d.p.blocks[0].config).clone();
     cfg.long_break_length = 10;
-    assert!(d.handle(Request::update(&id, cfg), t_update,).ok);
+    assert!(d.handle(Request::update(&id, cfg), t_update).ok);
     assert_eq!(d.p.blocks[0].rt.cycle_start, t_update);
 }
 
@@ -597,7 +596,7 @@ fn prestarted_extreme_pomodoro_override_cannot_suspend_scheduled_one_off_or_usag
                 minutes: 300,
                 pomodoro: Some(extreme_ov),
             },
-            T,
+            T
         )
         .ok
     );
@@ -626,7 +625,7 @@ fn prestarted_extreme_pomodoro_override_cannot_suspend_scheduled_one_off_or_usag
                 minutes: 300,
                 pomodoro: Some(extreme_ov),
             },
-            T,
+            T
         )
         .ok
     );
@@ -650,7 +649,7 @@ fn prestarted_extreme_pomodoro_override_cannot_suspend_scheduled_one_off_or_usag
                 minutes: 300,
                 pomodoro: Some(extreme_ov),
             },
-            T,
+            T
         )
         .ok
     );
@@ -776,7 +775,7 @@ fn start_block_enforces_exit_cooldown_for_weakening_override_on_active_unlocked_
         make!(BlockConfig, name: "UnlockedWork", lock: LockKind::None, websites: ["reddit.com"]),
         None,
     );
-    assert!(d.handle(Request::start(&id, 60), T,).ok);
+    assert!(d.handle(Request::start(&id, 60), T).ok);
 
     // First weakening StartBlock arms the 30-second exit cooldown and does not apply override.
     let r1 = d.handle(
@@ -846,7 +845,7 @@ fn chained_start_block_cannot_drift_away_from_saved_pomodoro_config() {
                 minutes: 60,
                 pomodoro: Some(ov),
             },
-            T,
+            T
         )
         .ok
     );
@@ -863,5 +862,5 @@ fn chained_start_block_cannot_drift_away_from_saved_pomodoro_config() {
     assert_eq!(r.error_code, Some(ErrorCode::Locked));
 
     // Extending without an override (None) still works.
-    assert!(d.handle(Request::start(&id, 90), T + 120.0,).ok);
+    assert!(d.handle(Request::start(&id, 90), T + 120.0).ok);
 }

@@ -195,7 +195,7 @@ fn allow_only_closes_every_other_app() {
         vec![
             ("firefox".to_string(), "Heptabase only".to_string()),
             ("Alacritty".to_string(), "Heptabase only".to_string()),
-            ("steam".to_string(), "Games".to_string()),
+            ("steam".to_string(), "Games".to_string())
         ]
     );
     // The desktop starts every app, but allowing it allows none of them.

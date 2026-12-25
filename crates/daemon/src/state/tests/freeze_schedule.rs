@@ -238,9 +238,9 @@ fn clock_jump_shifts_freeze_skip_until_and_preserves_active_scheduled_freeze() {
     assert!(
         d.handle(
             Request::set_settings(make!(
-                Settings, freeze_schedule: [[m + 10, m + 70]], freeze_schedule_enabled: true,
+                Settings, freeze_schedule: [[m + 10, m + 70]], freeze_schedule_enabled: true
             )),
-            base,
+            base
         )
         .ok
     );
@@ -375,9 +375,9 @@ fn skip_next_freeze_refused_when_block_locked_or_active() {
         d1.handle(
             Request::create(make!(
                 BlockConfig, name: "Guarded", websites: ["reddit.com"], lock: LockKind::Random,
-                protect_until: base + DAY,
+                protect_until: base + DAY
             )),
-            base,
+            base
         )
         .ok
     );
@@ -556,9 +556,9 @@ fn toggling_or_importing_freeze_schedule_preserves_freeze_skip_until_and_enforce
         d.handle(
             Request::set_settings(make!(
                 Settings, ..schedule.clone(), freeze_schedule: vec![],
-                freeze_schedule_enabled: false,
+                freeze_schedule_enabled: false
             )),
-            base + 10.0,
+            base + 10.0
         )
         .ok
     );
@@ -594,7 +594,7 @@ fn toggling_or_importing_freeze_schedule_preserves_freeze_skip_until_and_enforce
     // Re-enable, advance into imminent window (5m before second window at m+180),
     // and verify ImportConfig cannot bypass pre-freeze cooldown.
     assert!(
-        d.handle(Request::set_settings(schedule.clone()), base + 125.0 * 60.0,)
+        d.handle(Request::set_settings(schedule.clone()), base + 125.0 * 60.0)
             .ok
     );
     let imminent_second = base + 175.0 * 60.0;
@@ -625,9 +625,9 @@ fn backward_clock_jump_preserves_active_scheduled_freeze_and_respects_skip() {
     assert!(
         d.handle(
             Request::set_settings(make!(
-                Settings, freeze_schedule: [[m + 10, m + 70]], freeze_schedule_enabled: true,
+                Settings, freeze_schedule: [[m + 10, m + 70]], freeze_schedule_enabled: true
             )),
-            base,
+            base
         )
         .ok
     );
@@ -661,9 +661,9 @@ fn backward_clock_jump_preserves_active_scheduled_freeze_and_respects_skip() {
         d_skip
             .handle(
                 Request::set_settings(make!(
-                    Settings, freeze_schedule: [[m + 10, m + 70]], freeze_schedule_enabled: true,
+                    Settings, freeze_schedule: [[m + 10, m + 70]], freeze_schedule_enabled: true
                 )),
-                base,
+                base
             )
             .ok
     );
@@ -859,9 +859,9 @@ fn freeze_guard_status_distinguishes_weaken_skip_and_imminent_and_omits_default_
             .handle(
                 Request::create(make!(
                     BlockConfig, name: "Protected", websites: ["reddit.com"],
-                    lock: LockKind::Random, protect_until: base + DAY,
+                    lock: LockKind::Random, protect_until: base + DAY
                 )),
-                base,
+                base
             )
             .ok
     );
@@ -899,9 +899,9 @@ fn resume_freeze_schedule_clears_skip_and_warnings_under_locks_and_locks_immedia
         d.handle(
             Request::create(make!(
                 BlockConfig, name: "Locked Block", websites: ["reddit.com"],
-                lock: LockKind::Random, protect_until: base + DAY,
+                lock: LockKind::Random, protect_until: base + DAY
             )),
-            base,
+            base
         )
         .ok
     );

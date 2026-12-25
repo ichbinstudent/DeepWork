@@ -60,7 +60,7 @@ fn run_as_user(test_name: &str, f: impl FnOnce()) {
     assert!(
         output.status.success() && stdout.contains("1 passed"),
         "child test {full_name} failed (status: {}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
-        output.status,
+        output.status
     );
 }
 
@@ -906,7 +906,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &fp_mountinfo,
         &fp_root,
         Some(&app_files),
-        uid,
+        uid
     ));
 
     // Legitimate Flatpak runtime interpreter under /usr/bin mounted from /var/lib/flatpak/runtime/.
@@ -917,7 +917,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &fp_mountinfo,
         &fp_root,
         Some(&app_files),
-        uid,
+        uid
     ));
 
     // Btrfs subvolume prefix in mountinfo root is stripped using super_options.
@@ -932,7 +932,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &fp_btrfs_mountinfo,
         &fp_root,
         Some(&app_files),
-        uid,
+        uid
     ));
 
     // Non-root-owned executable (system_exe = false) fails.
@@ -947,7 +947,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &fp_mountinfo,
         &fp_root,
         Some(&app_files),
-        uid,
+        uid
     ));
 
     // Writable /.flatpak-info inside a private rw tmpfs (unshare -rm spoof) fails.
@@ -962,7 +962,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &fp_rw_info_mountinfo,
         &fp_root,
         Some(&app_files),
-        uid,
+        uid
     ));
 
     // Host binary executed outside /app and verified Flatpak runtime fails.
@@ -979,7 +979,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &fp_mountinfo,
         &fp_root,
         Some(&app_files),
-        uid,
+        uid
     ));
 
     // Decoy executable with mismatched (dev, ino) at /app/bin/firefox fails.
@@ -996,7 +996,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &fp_mountinfo,
         &fp_root,
         Some(&app_files),
-        uid,
+        uid
     ));
 
     // Wrong UID (simulating user-installed ~/.local/share/flatpak) fails.
@@ -1007,7 +1007,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &fp_mountinfo,
         &fp_root,
         Some(&app_files),
-        wrong_uid,
+        wrong_uid
     ));
 
     // Mismatched .flatpak-info name fails.
@@ -1018,7 +1018,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &fp_mountinfo,
         &fp_root,
         Some(&app_files),
-        uid,
+        uid
     ));
 
     // Untrusted tmpfs or spoofed prefix fails.
@@ -1033,7 +1033,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &spoofed_tmpfs,
         &fp_root,
         Some(&app_files),
-        uid,
+        uid
     ));
     let spoofed_prefix = format!(
         "20 10 0:51 /info /.flatpak-info ro,nosuid,nodev - tmpfs tmpfs rw\n\
@@ -1046,7 +1046,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &spoofed_prefix,
         &fp_root,
         Some(&app_files),
-        uid,
+        uid
     ));
 
     // Mismatched /proc/<pid>/root/app inode fails.
@@ -1059,7 +1059,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &fp_mountinfo,
         &fp_root,
         Some(&decoy_app),
-        uid,
+        uid
     ));
 
     // --- Snap ---
@@ -1093,7 +1093,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &strict_user_exe,
         &strict_snap_mountinfo,
         &snap_root,
-        uid,
+        uid
     ));
 
     // User-owned blocked binary with squashfs root spoof -> REJECTED!
@@ -1109,7 +1109,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &strict_spoof_user_bin,
         &strict_snap_mountinfo,
         &snap_root,
-        uid,
+        uid
     ));
 
     // Host root-owned binary on ext4 (dev 8:1 != squashfs root 7:1) -> REJECTED!
@@ -1125,7 +1125,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &strict_spoof_host_bin,
         &strict_snap_mountinfo,
         &snap_root,
-        uid,
+        uid
     ));
 
     // Approved root-owned base snap runtime binary on the squashfs root device -> ACCEPTED!
@@ -1141,7 +1141,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &strict_base_exe,
         &strict_snap_mountinfo,
         &snap_root,
-        uid,
+        uid
     ));
 
     // Classic snap: ext4 `/` + root-owned exe under snap mount + squashfs `/snap/<pkg>/<rev>`.
@@ -1162,7 +1162,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &classic_snap_exe,
         &classic_snap_mountinfo,
         &snap_root,
-        uid,
+        uid
     ));
 
     // Spoofed user scope on a host where `/snap/obsidian/42` is mounted: ext4 `/` + non-snap exe -> REJECTED!
@@ -1178,7 +1178,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &host_game_exe,
         &classic_snap_mountinfo,
         &snap_root,
-        uid,
+        uid
     ));
     // Non-root-owned exe even with matching path string -> REJECTED!
     let classic_user_exe = ExeIdentity {
@@ -1191,7 +1191,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &classic_user_exe,
         &classic_snap_mountinfo,
         &snap_root,
-        uid,
+        uid
     ));
     // Mismatched (dev, ino) at snap path -> REJECTED!
     let classic_mismatched_ino = ExeIdentity {
@@ -1206,7 +1206,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &classic_mismatched_ino,
         &classic_snap_mountinfo,
         &snap_root,
-        uid,
+        uid
     ));
     // Non-squashfs mount at `/snap/obsidian/42` -> REJECTED!
     let fake_snap_fs = format!(
@@ -1219,7 +1219,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &strict_base_exe,
         &fake_snap_fs,
         &snap_root,
-        uid,
+        uid
     ));
     // Wrong UID owner -> REJECTED!
     assert!(!verify_snap_sandbox(
@@ -1228,7 +1228,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &strict_base_exe,
         &strict_snap_mountinfo,
         &snap_root,
-        wrong_uid,
+        wrong_uid
     ));
 
     let _ = fs::remove_dir_all(&base);
@@ -1741,7 +1741,7 @@ plugs:
             [
                 "snap/command-chain/desktop-launch".to_string(),
                 "bin/wrapper".to_string(),
-                "bin/primary".to_string(),
+                "bin/primary".to_string()
             ]
             .as_slice()
         )
@@ -1816,7 +1816,7 @@ fn verify_snap_sandbox_rejects_non_squashfs_overmount_shadowing() {
         &exe,
         &overmounted,
         &snap_root,
-        uid,
+        uid
     ));
 
     let _ = fs::remove_dir_all(&base);

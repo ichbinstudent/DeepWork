@@ -249,7 +249,7 @@ fn build_target_options_handles_offline_matching_and_deleted_blocks() {
             TargetBlockOption {
                 id: Some("gone-id".into()),
                 label: "Missing block (deleted)".into(),
-            },
+            }
         ]
     );
 
@@ -273,7 +273,7 @@ fn build_target_options_handles_offline_matching_and_deleted_blocks() {
             TargetBlockOption {
                 id: Some("study".into()),
                 label: "Study".into(),
-            },
+            }
         ]
     );
 

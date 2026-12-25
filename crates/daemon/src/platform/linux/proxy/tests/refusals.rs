@@ -490,7 +490,7 @@ fn metered_tls_and_http_observe_hosts_without_blocking_and_respect_inactivity_ti
         !shared_time
             .active_metered_blocks_at(
                 t0 + USAGE_INACTIVITY_TIMEOUT + Duration::from_secs(1),
-                USAGE_INACTIVITY_TIMEOUT,
+                USAGE_INACTIVITY_TIMEOUT
             )
             .contains("b-social")
     );
@@ -559,7 +559,7 @@ fn match_host_resolves_allowlists_merges_overlaps_and_prefers_denylist() {
             rule: "allowlist:a-docs,b-strict".into(),
             meta: Some(make!(
                 BlockMeta, block_name: "Strict Study", unblock_at: Some(1_700_003_600.0),
-                break_available: false,
+                break_available: false
             )),
         })
     );
@@ -746,7 +746,7 @@ fn allowlist_http_tls_and_keepalive_refusals_include_metadata_and_throttle_by_ru
                 ("first.blocked.example".into(), 1),
                 ("reddit.com".into(), 1),
                 ("second.blocked.example".into(), 1),
-                ("third.blocked.example".into(), 1),
+                ("third.blocked.example".into(), 1)
             ]),
             overflow: 0,
         }

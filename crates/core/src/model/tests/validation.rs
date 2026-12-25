@@ -1324,7 +1324,7 @@ fn validates_custom_block_messages_quotes_and_redirect_urls() {
         &format!("https://example.com/{}", "a".repeat(MAX_REDIRECT_URL_CHARS)),
     ] {
         assert!(
-            validate_config_at(make!(BlockConfig, redirect_url: bad), 1_700_000_000.0,).is_err(),
+            validate_config_at(make!(BlockConfig, redirect_url: bad), 1_700_000_000.0).is_err(),
             "validate_config_at should reject {bad:?}"
         );
         assert!(
@@ -1355,7 +1355,7 @@ fn validates_custom_block_messages_quotes_and_redirect_urls() {
         vec![
             "change the block message",
             "change the block quotes",
-            "change the redirect URL",
+            "change the redirect URL"
         ]
     );
     assert_eq!(
@@ -1363,7 +1363,7 @@ fn validates_custom_block_messages_quotes_and_redirect_urls() {
         vec![
             "change the block message",
             "change the block quotes",
-            "change the redirect URL",
+            "change the redirect URL"
         ]
     );
 }
@@ -1522,7 +1522,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
     assert_eq!(
         make!(
             UsageLimitMeterability, platform_supports_apps: true,
-            platform_supports_websites: true,
+            platform_supports_websites: true
         )
         .unsupported_reason("Linux")
         .as_deref(),
@@ -1533,7 +1533,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
     assert_eq!(
         make!(
             UsageLimitMeterability, platform_supports_apps: true,
-            platform_supports_websites: false,
+            platform_supports_websites: false
         )
         .unsupported_reason("Windows")
         .as_deref(),
@@ -1542,7 +1542,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
     assert_eq!(
         make!(
             UsageLimitMeterability, platform_supports_apps: false,
-            platform_supports_websites: true,
+            platform_supports_websites: true
         )
         .unsupported_reason("BSD")
         .as_deref(),
@@ -1553,7 +1553,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
     assert_eq!(
         make!(
             UsageLimitMeterability, platform_supports_apps: true,
-            platform_supports_websites: false, has_bare_domain_rules: true,
+            platform_supports_websites: false, has_bare_domain_rules: true
         )
         .unsupported_reason("Windows")
         .as_deref(),
@@ -1564,7 +1564,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
     assert_eq!(
         make!(
             UsageLimitMeterability, platform_supports_apps: false,
-            platform_supports_websites: true, has_app_rules: true,
+            platform_supports_websites: true, has_app_rules: true
         )
         .unsupported_reason("BSD")
         .as_deref(),
@@ -1577,7 +1577,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
     assert_eq!(
         make!(
             UsageLimitMeterability, platform_supports_apps: true,
-            platform_supports_websites: true, has_path_or_wildcard_rules: true,
+            platform_supports_websites: true, has_path_or_wildcard_rules: true
         )
         .unsupported_reason("Linux")
         .as_deref(),
@@ -1588,7 +1588,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
     assert_eq!(
         make!(
             UsageLimitMeterability, platform_supports_apps: true,
-            platform_supports_websites: true, has_window_title_rules: true,
+            platform_supports_websites: true, has_window_title_rules: true
         )
         .unsupported_reason("Linux")
         .as_deref(),
@@ -1600,7 +1600,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
         make!(
             UsageLimitMeterability, platform_supports_apps: true,
             platform_supports_websites: true, has_path_or_wildcard_rules: true,
-            has_window_title_rules: true,
+            has_window_title_rules: true
         )
         .unsupported_reason("Linux")
         .as_deref(),
@@ -1614,7 +1614,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
         make!(
             UsageLimitMeterability, platform_supports_apps: true,
             platform_supports_websites: false, has_bare_domain_rules: true,
-            has_path_or_wildcard_rules: true,
+            has_path_or_wildcard_rules: true
         )
         .unsupported_reason("Windows")
         .as_deref(),
@@ -1626,7 +1626,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
         make!(
             UsageLimitMeterability, platform_supports_apps: true,
             platform_supports_websites: false, has_bare_domain_rules: true,
-            has_window_title_rules: true,
+            has_window_title_rules: true
         )
         .unsupported_reason("Windows")
         .as_deref(),
@@ -1638,7 +1638,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
         make!(
             UsageLimitMeterability, platform_supports_apps: true,
             platform_supports_websites: false, has_bare_domain_rules: true,
-            has_path_or_wildcard_rules: true, has_window_title_rules: true,
+            has_path_or_wildcard_rules: true, has_window_title_rules: true
         )
         .unsupported_reason("Windows")
         .as_deref(),
@@ -1652,7 +1652,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
         make!(
             UsageLimitMeterability, platform_supports_apps: false,
             platform_supports_websites: true, has_app_rules: true,
-            has_path_or_wildcard_rules: true,
+            has_path_or_wildcard_rules: true
         )
         .unsupported_reason("BSD")
         .as_deref(),
@@ -1663,7 +1663,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
     assert_eq!(
         make!(
             UsageLimitMeterability, platform_supports_apps: false,
-            platform_supports_websites: true, has_app_rules: true, has_window_title_rules: true,
+            platform_supports_websites: true, has_app_rules: true, has_window_title_rules: true
         )
         .unsupported_reason("BSD")
         .as_deref(),
@@ -1675,7 +1675,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
         make!(
             UsageLimitMeterability, platform_supports_apps: false,
             platform_supports_websites: true, has_app_rules: true,
-            has_path_or_wildcard_rules: true, has_window_title_rules: true,
+            has_path_or_wildcard_rules: true, has_window_title_rules: true
         )
         .unsupported_reason("BSD")
         .as_deref(),
@@ -1780,7 +1780,7 @@ fn try_visit_effective_websites_tagged_short_circuits_and_tags_sources() {
             ("youtube.com/shorts".to_string(), true),
             ("news.ycombinator.com".to_string(), true),
             ("example.org".to_string(), false),
-            ("example.org/feed".to_string(), false),
+            ("example.org/feed".to_string(), false)
         ]
     );
 

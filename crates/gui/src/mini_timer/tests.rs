@@ -529,7 +529,7 @@ fn mini_timer_is_resizable_reflowable_and_exposes_status_semantics() {
         // Countdown is linked to title_label and phase_pill via LabelledBy.
         assert!(gtk::test_accessible_has_relation(
             &mini.countdown_label,
-            gtk::AccessibleRelation::LabelledBy,
+            gtk::AccessibleRelation::LabelledBy
         ));
 
         // Decorative status dot has Presentation role and Hidden state.
@@ -539,7 +539,7 @@ fn mini_timer_is_resizable_reflowable_and_exposes_status_semantics() {
         );
         assert!(gtk::test_accessible_has_state(
             &mini.dot,
-            gtk::AccessibleState::Hidden,
+            gtk::AccessibleState::Hidden
         ));
 
         // Full block title syncs to tooltip and accessible label without 14-char cap.

@@ -160,9 +160,9 @@ fn status_wire_matches_status_across_lock_cooldown_grace_and_count_fields() {
         .data,
     )
     .unwrap();
-    assert!(d.handle(Request::start(&strict_id, 60), T,).ok);
-    assert!(d.handle(Request::take_break(&strict_id, 2), T + 1.0,).ok);
-    assert!(d.handle(Request::end_break(&strict_id), T + 2.0,).ok);
+    assert!(d.handle(Request::start(&strict_id, 60), T).ok);
+    assert!(d.handle(Request::take_break(&strict_id, 2), T + 1.0).ok);
+    assert!(d.handle(Request::end_break(&strict_id), T + 2.0).ok);
 
     // 2. Cooldown-locked block with an active claim window -> cooldown_unlock_at
     //    and cooldown_claim_until populated.
@@ -177,8 +177,8 @@ fn status_wire_matches_status_across_lock_cooldown_grace_and_count_fields() {
         .data,
     )
     .unwrap();
-    assert!(d.handle(Request::start(&cooldown_id, 60), T,).ok);
-    assert!(d.handle(Request::cooldown(&cooldown_id), T + 2.0,).ok);
+    assert!(d.handle(Request::start(&cooldown_id, 60), T).ok);
+    assert!(d.handle(Request::cooldown(&cooldown_id), T + 2.0).ok);
 
     // 3. Unlocked block with pending exit cooldown -> exit_cooldown_until populated.
     let exit_id: String = serde_json::from_value(
@@ -192,7 +192,7 @@ fn status_wire_matches_status_across_lock_cooldown_grace_and_count_fields() {
         .data,
     )
     .unwrap();
-    assert!(d.handle(Request::start(&exit_id, 60), T,).ok);
+    assert!(d.handle(Request::start(&exit_id, 60), T).ok);
     // First stop triggers the exit cooldown instead of stopping immediately.
     assert_eq!(
         d.handle(Request::stop(exit_id), T + 2.0).error_code,

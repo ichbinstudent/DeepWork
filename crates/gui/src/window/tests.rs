@@ -1265,7 +1265,7 @@ fn debug_shot_captures_when_ready_and_times_out_at_deadline() {
         decide_debug_shot(
             unready,
             DEBUG_SHOT_DEADLINE + Duration::from_millis(250),
-            DEBUG_SHOT_DEADLINE,
+            DEBUG_SHOT_DEADLINE
         ),
         DebugShotAction::Timeout
     );
@@ -1301,7 +1301,7 @@ fn debug_shot_plan_parses_batch_pages_and_preserves_single_page_mode() {
             DebugShotTarget {
                 page: Some("settings".into()),
                 path: PathBuf::from("/tmp/shots").join("settings.png"),
-            },
+            }
         ]
     );
 
@@ -2394,7 +2394,7 @@ fn state_recovery_banner_shows_announces_and_dismisses() {
                 "state_recovery",
                 &expected_banner.alert_state,
                 Some(&expected_banner.title),
-                gtk::AccessibleAnnouncementPriority::High,
+                gtk::AccessibleAnnouncementPriority::High
             ),
             "state_recovery alert should already have been recorded on initial status update"
         );
@@ -2501,7 +2501,7 @@ fn browser_policy_banner_shows_announces_opens_settings_and_hides_when_resolved(
                 "browser_policy",
                 &expected.alert_state,
                 Some(&expected.title),
-                expected.priority,
+                expected.priority
             ),
             "browser_policy alert should already have been recorded on status update"
         );
@@ -4319,7 +4319,7 @@ fn stats_page_custom_date_range_error_uses_form_error_widget() {
                 start_entry
                     .upcast_ref::<gtk::Widget>()
                     .upcast_ref::<gtk::Accessible>(),
-                gtk::AccessibleRelation::ErrorMessage,
+                gtk::AccessibleRelation::ErrorMessage
             ),
             "expected start_entry to expose AccessibleRelation::ErrorMessage"
         );

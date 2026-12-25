@@ -276,7 +276,7 @@ fn end_break_after_time_zone_change_does_not_inflate_allowance() {
     assert_eq!(d.p.blocks[0].rt.allowance_used[&sys_key], 600.0);
     assert_eq!(d.p.blocks[0].allowance_left(t + 60.0), 0.0);
     assert!(
-        !d.handle(Request::take_break(&id, 1), t + 61.0,).ok,
+        !d.handle(Request::take_break(&id, 1), t + 61.0).ok,
         "cannot take another break after mid-break zone shift"
     );
 
@@ -466,8 +466,8 @@ fn clock_jump_preserves_break_cooldown() {
         make!(BlockConfig, ..sites(), lock: LockKind::Strict, allowance_minutes: 10),
         None,
     );
-    assert!(d.handle(Request::start(&id, 120), T,).ok);
-    assert!(d.handle(Request::take_break(&id, 1), T + 1.0,).ok);
+    assert!(d.handle(Request::start(&id, 120), T).ok);
+    assert!(d.handle(Request::take_break(&id, 1), T + 1.0).ok);
     assert!(d.handle(Request::end_break(&id), T + 10.0).ok);
     // Cooldown ends at T + 310.0.
     d.tick(T + 11.0, 1.0, 1.0);
@@ -476,7 +476,7 @@ fn clock_jump_preserves_break_cooldown() {
     let jumped = T + 12.0 + 600.0;
     d.tick(jumped, 601.0, 1.0);
     assert!((d.p.blocks[0].rt.break_cooldown_until - (T + 310.0 + 600.0)).abs() < 1.0);
-    assert!(!d.handle(Request::take_break(&id, 1), jumped + 1.0,).ok);
+    assert!(!d.handle(Request::take_break(&id, 1), jumped + 1.0).ok);
 }
 
 #[test]
@@ -514,7 +514,7 @@ fn clock_jump_shifts_all_per_action_exit_cooldowns() {
         BlockConfig, ..sites(), lock: LockKind::None, websites: ["reddit.com", "youtube.com"],
     );
     let (mut d, id) = daemon_with(base.clone(), None);
-    assert!(d.handle(Request::start(&id, 30), T,).ok);
+    assert!(d.handle(Request::start(&id, 30), T).ok);
 
     // Arm both Stop and Update cooldowns.
     assert_eq!(
@@ -524,7 +524,7 @@ fn clock_jump_shifts_all_per_action_exit_cooldowns() {
     let mut weaker = base.clone();
     weaker.websites.retain(|w| w != "reddit.com");
     assert_eq!(
-        d.handle(Request::update(&id, weaker.clone()), T + 2.0,)
+        d.handle(Request::update(&id, weaker.clone()), T + 2.0)
             .error_code,
         Some(ErrorCode::Cooldown)
     );
@@ -539,7 +539,7 @@ fn clock_jump_shifts_all_per_action_exit_cooldowns() {
         Some(ErrorCode::Cooldown)
     );
     assert_eq!(
-        d.handle(Request::update(&id, weaker.clone()), jumped,)
+        d.handle(Request::update(&id, weaker.clone()), jumped)
             .error_code,
         Some(ErrorCode::Cooldown)
     );
@@ -547,7 +547,7 @@ fn clock_jump_shifts_all_per_action_exit_cooldowns() {
     // After the shifted cooldowns elapse, Update succeeds and Stop also succeeds.
     let shifted_update_until = d.status(jumped).blocks[0].exit_cooldown_until;
     assert!(
-        d.handle(Request::update(&id, weaker), shifted_update_until,)
+        d.handle(Request::update(&id, weaker), shifted_update_until)
             .ok
     );
     assert!(d.handle(Request::stop(id), shifted_update_until).ok);
@@ -558,7 +558,7 @@ fn clock_jump_shifts_exit_cooldown_first_ready_at_alongside_until() {
     use deepwork_core::model::{EXIT_COOLDOWN_MAX_EXTENSIONS, EXIT_COOLDOWN_MAX_LIFETIME};
 
     let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::None), None);
-    assert!(d.handle(Request::start(&id, 120), T,).ok);
+    assert!(d.handle(Request::start(&id, 120), T).ok);
 
     // Arm Stop cooldown, wait until ready, and perform 1 extension.
     assert_eq!(
@@ -613,7 +613,7 @@ fn clock_jump_shifts_cooldown_unlock_first_ready_at_alongside_unlock_at() {
         make!(BlockConfig, ..sites(), lock: LockKind::Cooldown, cooldown_minutes: 5),
         None,
     );
-    assert!(d.handle(Request::start(&id, 120), T,).ok);
+    assert!(d.handle(Request::start(&id, 120), T).ok);
 
     // Arm cooldown unlock, wait until ready, and perform 1 extension.
     let first_ready = d
@@ -716,13 +716,13 @@ fn backward_clock_jump_preserves_scheduled_strict_and_hardcore_blocks() {
         "strict block must stay locked after backward jump"
     );
     assert!(
-        !d.handle(Request::stop(&hardcore_id), jumped,).ok,
+        !d.handle(Request::stop(&hardcore_id), jumped).ok,
         "hardcore block must stay locked after backward jump"
     );
     let mut disabled = strict_cfg;
     disabled.schedule_enabled = false;
     assert!(
-        !d.handle(Request::update(&strict_id, disabled), jumped,).ok,
+        !d.handle(Request::update(&strict_id, disabled), jumped).ok,
         "strict settings must remain protected after backward jump"
     );
     assert!(
@@ -730,7 +730,7 @@ fn backward_clock_jump_preserves_scheduled_strict_and_hardcore_blocks() {
         "strict block must not be deletable after backward jump"
     );
     assert!(
-        !d.handle(Request::delete(&hardcore_id), jumped,).ok,
+        !d.handle(Request::delete(&hardcore_id), jumped).ok,
         "hardcore block must not be deletable after backward jump"
     );
 
@@ -989,7 +989,7 @@ fn shift_block_config_timers_is_lazy_and_shifts_only_pending_entries() {
         vec![
             [T - 600.0, T - 60.0],
             [T - 30.0 + 7200.0, T + 300.0 + 7200.0],
-            [T + 600.0 + 7200.0, T + 1800.0 + 7200.0],
+            [T + 600.0 + 7200.0, T + 1800.0 + 7200.0]
         ]
     );
 
@@ -1198,7 +1198,7 @@ fn backward_zone_shift_pins_zone_during_imminent_commitment_lock() {
     let mut disabled = cfg;
     disabled.schedule_enabled = false;
     assert!(
-        !d.handle(Request::update(&id, disabled), base + 3.0,).ok,
+        !d.handle(Request::update(&id, disabled), base + 3.0).ok,
         "schedule weakening must remain commitment-locked"
     );
     assert!(

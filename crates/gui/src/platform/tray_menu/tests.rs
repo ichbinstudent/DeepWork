@@ -610,7 +610,7 @@ fn locked_blocks_use_ellipsis_for_duration_and_add_time_labels() {
         assert_eq!(
             [
                 active_sub.children[0].label.as_str(),
-                active_sub.children[1].label.as_str(),
+                active_sub.children[1].label.as_str()
             ],
             expected_add,
             "active lock {lock:?}"
@@ -624,7 +624,7 @@ fn locked_blocks_use_ellipsis_for_duration_and_add_time_labels() {
     assert_eq!(
         [
             locked_none_sub.children[0].label.as_str(),
-            locked_none_sub.children[1].label.as_str(),
+            locked_none_sub.children[1].label.as_str()
         ],
         ["Add 15 minutes…", "Add 1 hour…"]
     );

@@ -59,7 +59,7 @@ fn custom_list_shared_by_two_blocks_propagates_updates_to_plan() {
         ),
     );
 
-    assert!(d.handle(Request::start(&b1, 30), T,).ok);
+    assert!(d.handle(Request::start(&b1, 30), T).ok);
     let plan = d.tick(T, 1.0, 1.0);
     assert!(plan.domains.contains("news.ycombinator.com"));
     assert!(plan.domains.contains("lobste.rs"));
@@ -121,7 +121,7 @@ fn locked_block_prevents_custom_list_delete_and_domain_removal_but_allows_merge(
         &mut d,
         make!(BlockConfig, name: "StrictWork", lists: [list.id.clone()], lock: LockKind::Strict),
     );
-    assert!(d.handle(Request::start(b1, 60), T,).ok);
+    assert!(d.handle(Request::start(b1, 60), T).ok);
 
     // Past the strict undo grace window, the block is locked.
     let locked_t = T + STRICT_UNDO_GRACE + 10.0;
@@ -381,7 +381,7 @@ fn active_unlocked_block_requires_exit_cooldown_for_weakening_custom_list_edit_a
             lock: LockKind::None,
         ),
     );
-    assert!(d.handle(Request::start(&b_id, 30), T,).ok);
+    assert!(d.handle(Request::start(&b_id, 30), T).ok);
 
     // 1. Additive / non-weakening edit succeeds immediately without cooldown.
     let mut add_only = list.clone();
@@ -473,7 +473,7 @@ fn custom_list_shared_by_multiple_active_unlocked_blocks_arms_all_cooldowns_in_o
         make!(BlockConfig, name: "Work B", lists: [list.id.clone()], lock: LockKind::None),
     );
     for id in [&b1, &b2] {
-        assert!(d.handle(Request::start(id, 30), T,).ok);
+        assert!(d.handle(Request::start(id, 30), T).ok);
     }
 
     let mut weakened = list.clone();

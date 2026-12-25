@@ -18,7 +18,7 @@ fn sddl(path: &Path) -> String {
                 null_mut(),
                 null_mut(),
                 null_mut(),
-                &mut sd,
+                &mut sd
             ),
             0
         );
@@ -28,7 +28,7 @@ fn sddl(path: &Path) -> String {
                 SDDL_REVISION_1,
                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                 &mut text,
-                null_mut(),
+                null_mut()
             ),
             0
         );

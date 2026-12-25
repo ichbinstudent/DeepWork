@@ -165,7 +165,7 @@ fn lock_order_tracks_dirty_dedup_and_resets_across_updates_and_ticks() {
     let mut cfg = (*d.p.blocks[0].config).clone();
     cfg.websites.push("alpha.example".into());
     cfg.websites.push("alpha.example".into());
-    assert!(d.handle(Request::update(id, cfg), T + 2.0,).ok);
+    assert!(d.handle(Request::update(id, cfg), T + 2.0).ok);
     d.config_dirty = false;
     d.tick(T + 3.0, 1.0, 1.0);
     assert!(
@@ -409,7 +409,7 @@ fn locked_update_places_new_websites_after_existing_in_priority() {
             "middle.example",
             "zeta.example",
             "alpha.example",
-            "beta.example",
+            "beta.example"
         ]
     );
 }
@@ -506,7 +506,7 @@ fn website_allowlist_plan_intersection_and_network_protections() {
     .unwrap();
 
     for id in [&id1, &id2, &id3] {
-        assert!(d.handle(Request::start(id, 60), T,).ok);
+        assert!(d.handle(Request::start(id, 60), T).ok);
     }
 
     let plan = d.tick(T + STRICT_UNDO_GRACE + 1.0, 0.0, 0.0);
@@ -650,7 +650,7 @@ fn compiled_schedule_lifecycle_and_break_resume_warnings() {
     assert!(!r.ok);
     assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
     let update_at = mon_0925 + 1.0 + EXIT_COOLDOWN_SECONDS;
-    assert!(d.handle(Request::update(&id, updated), update_at,).ok);
+    assert!(d.handle(Request::update(&id, updated), update_at).ok);
     let c1 = schedule_compile_count();
     let _ = d.tick(update_at + 1.0, 1.0, 1.0);
     assert_eq!(schedule_compile_count(), c1);
@@ -795,7 +795,7 @@ fn plan_priority_unlocked_empty_lock_order_is_alphabetical() {
             "a.example".to_string(),
             "b.example".to_string(),
             "m.example".to_string(),
-            "z.example".to_string(),
+            "z.example".to_string()
         ]
     );
 }
@@ -824,7 +824,7 @@ fn plan_priority_mixed_locked_unlocked_and_boundary_lock_order() {
         .to_string();
 
     for id in [&locked_id, &unlocked_id] {
-        assert!(d.handle(Request::start(id, 60), T,).ok);
+        assert!(d.handle(Request::start(id, 60), T).ok);
     }
 
     // Seed persisted lock_order with non-alphabetical order, duplicate keys,
@@ -850,7 +850,7 @@ fn plan_priority_mixed_locked_unlocked_and_boundary_lock_order() {
             "d.example".to_string(),
             "a.example".to_string(),
             "c.example".to_string(),
-            "e.example".to_string(),
+            "e.example".to_string()
         ]
     );
     assert_eq!(plan.priority, expected);
@@ -874,7 +874,7 @@ fn allowed_priority_empty_mixed_and_boundary_lock_order() {
         vec![
             "a.example".to_string(),
             "m.example".to_string(),
-            "z.example".to_string(),
+            "z.example".to_string()
         ]
     );
 
@@ -917,7 +917,7 @@ fn allowed_priority_empty_mixed_and_boundary_lock_order() {
         .to_string();
 
     for id in [&locked_id, &unlocked_allow_id] {
-        assert!(d.handle(Request::start(id, 60), T,).ok);
+        assert!(d.handle(Request::start(id, 60), T).ok);
     }
 
     let after_grace = T + STRICT_UNDO_GRACE + 1.0;
@@ -953,7 +953,7 @@ fn allowed_priority_empty_mixed_and_boundary_lock_order() {
             "d.example".to_string(),
             "a.parent.example".to_string(),
             "c.example".to_string(),
-            "e.parent.example".to_string(),
+            "e.parent.example".to_string()
         ]
     );
     assert_eq!(plan.allowed_priority, expected);
@@ -995,7 +995,7 @@ fn website_allowlist_parent_with_denied_subdomain_enforces_deny_precedence() {
     .unwrap();
 
     for id in [&id1, &id2] {
-        assert!(d.handle(Request::start(id, 60), T,).ok);
+        assert!(d.handle(Request::start(id, 60), T).ok);
     }
 
     let plan = d.tick(T + 1.0, 0.0, 0.0);
@@ -1147,21 +1147,15 @@ fn block_blocks_nothing_handles_empty_allowlists_exceptions_and_cache_fallback()
 
     // Starting empty allowlist and hardcore blocks succeeds; starting all-excepted fails.
     assert!(
-        d.handle(Request::start(&web_allow_id, 10), start - 250.0,)
+        d.handle(Request::start(&web_allow_id, 10), start - 250.0)
             .ok
     );
     assert!(
-        d.handle(Request::start(&app_allow_id, 10), start - 250.0,)
+        d.handle(Request::start(&app_allow_id, 10), start - 250.0)
             .ok
     );
-    assert!(
-        d.handle(Request::start(&hardcore_id, 10), start - 250.0,)
-            .ok
-    );
-    assert!(
-        !d.handle(Request::start(&excepted_id, 10), start - 250.0,)
-            .ok
-    );
+    assert!(d.handle(Request::start(&hardcore_id, 10), start - 250.0).ok);
+    assert!(!d.handle(Request::start(&excepted_id, 10), start - 250.0).ok);
 
     // Fallback when block_counts lacks an entry still returns exact results.
     d.block_counts.clear();
@@ -1385,7 +1379,7 @@ fn build_plan_attaches_block_id_and_metadata_to_single_and_overlapping_allowlist
     let id2: String = serde_json::from_value(r2.data).unwrap();
 
     // Start single allowlist block first.
-    assert!(d.handle(Request::start(&id1, 30), T,).ok);
+    assert!(d.handle(Request::start(&id1, 30), T).ok);
     let plan = d.tick(T + 1.0, 0.0, 0.0);
     assert_eq!(plan.allow_domains.len(), 1);
     assert_eq!(plan.allow_domains[0].block_id, id1);
@@ -1397,12 +1391,12 @@ fn build_plan_attaches_block_id_and_metadata_to_single_and_overlapping_allowlist
         plan.allow_domains[0].meta,
         make!(
             BlockMeta, block_id: id1.clone(), block_name: "Docs Focus",
-            unblock_at: Some(T + 30.0 * 60.0), break_available: true,
+            unblock_at: Some(T + 30.0 * 60.0), break_available: true
         )
     );
 
     // Start second overlapping allowlist block with longer duration and no break allowance.
-    assert!(d.handle(Request::start(&id2, 60), T,).ok);
+    assert!(d.handle(Request::start(&id2, 60), T).ok);
     let plan = d.tick(T + 2.0, 0.0, 0.0);
     assert_eq!(plan.allow_domains.len(), 2);
     assert_eq!(plan.allow_domains[0].block_id, id1);
@@ -1415,7 +1409,7 @@ fn build_plan_attaches_block_id_and_metadata_to_single_and_overlapping_allowlist
         plan.allow_domains[1].meta,
         make!(
             BlockMeta, block_id: id2, block_name: "Strict Research",
-            unblock_at: Some(T + 60.0 * 60.0), break_available: false,
+            unblock_at: Some(T + 60.0 * 60.0), break_available: false
         )
     );
 }
@@ -1430,10 +1424,10 @@ fn plan_resolves_per_block_message_redirect_global_defaults_and_rotating_quotes(
             Request::SetSettings {
                 settings: make!(
                     Settings, block_quotes: ["Quote One", "Quote Two"],
-                    redirect_url: "https://tasks.example.com",
+                    redirect_url: "https://tasks.example.com"
                 ),
             },
-            T,
+            T
         )
         .ok
     );
@@ -1464,7 +1458,7 @@ fn plan_resolves_per_block_message_redirect_global_defaults_and_rotating_quotes(
     );
 
     for id in [&id0, &id1, &id2] {
-        assert!(d.handle(Request::start(id, 30), T,).ok);
+        assert!(d.handle(Request::start(id, 30), T).ok);
     }
 
     let plan = d.tick(T + 1.0, 0.0, 0.0);
@@ -1498,15 +1492,15 @@ fn plan_resolves_per_block_message_redirect_global_defaults_and_rotating_quotes(
                 settings: make!(
                     Settings, block_message: "Global reminder",
                     block_quotes: ["Quote One", "Quote Two"],
-                    redirect_url: "https://tasks.example.com",
+                    redirect_url: "https://tasks.example.com"
                 ),
             },
-            t_after,
+            t_after
         )
         .ok
     );
     for id in [&id0, &id1, &id2] {
-        assert!(d.handle(Request::start(id, 30), t_after,).ok);
+        assert!(d.handle(Request::start(id, 30), t_after).ok);
     }
     let plan2 = d.tick(t_after + 1.0, 0.0, 0.0);
     assert_eq!(
@@ -1571,7 +1565,7 @@ fn plan_keeps_domain_and_meta_when_other_active_block_denies_unconditionally() {
     let id2: String = serde_json::from_value(r2.data).unwrap();
 
     // Start only Study first: youtube.com is demoted from network domains and domain_meta.
-    assert!(d.handle(Request::start(id1, 60), T,).ok);
+    assert!(d.handle(Request::start(id1, 60), T).ok);
     let plan_single = d.tick(T + 1.0, 1.0, 1.0);
     assert!(!plan_single.domains.contains("youtube.com"));
     assert!(!plan_single.domain_meta.contains_key("youtube.com"));
@@ -1579,7 +1573,7 @@ fn plan_keeps_domain_and_meta_when_other_active_block_denies_unconditionally() {
 
     // Now start Hard Focus, which denies youtube.com unconditionally:
     // the exception is dropped and youtube.com returns to network domains + domain_meta.
-    assert!(d.handle(Request::start(id2, 60), T + 2.0,).ok);
+    assert!(d.handle(Request::start(id2, 60), T + 2.0).ok);
     let plan_both = d.tick(T + 3.0, 1.0, 1.0);
     assert!(plan_both.domains.contains("youtube.com"));
     assert!(plan_both.domain_meta.contains_key("youtube.com"));
@@ -1625,7 +1619,7 @@ fn indexed_path_exception_handles_subdomain_bare_domain_denial() {
         ),
         None,
     );
-    assert!(d.handle(Request::start(id, 60), T,).ok);
+    assert!(d.handle(Request::start(id, 60), T).ok);
 
     let plan = d.tick(T + 1.0, 1.0, 1.0);
     assert_eq!(plan.browser_exceptions, vec!["docs.example.com/a"]);
@@ -1663,7 +1657,7 @@ fn indexed_path_exception_handles_subdomain_path_rule_denial() {
         active,
         vec![
             "old.reddit.com/r/rust/top/week",
-            "sub.example.com/docs/guide",
+            "sub.example.com/docs/guide"
         ]
     );
 
@@ -1682,7 +1676,7 @@ fn indexed_path_exception_handles_subdomain_path_rule_denial() {
         active_with_broader_ex,
         vec![
             "old.reddit.com/r/rust/top/week",
-            "sub.example.com/docs/guide",
+            "sub.example.com/docs/guide"
         ]
     );
 
@@ -1748,7 +1742,7 @@ fn indexed_path_exception_preserves_hardcore_list_immunity() {
         ),
         None,
     );
-    assert!(d.handle(Request::start(id, 60), T,).ok);
+    assert!(d.handle(Request::start(id, 60), T).ok);
 
     let plan = d.tick(T + 1.0, 1.0, 1.0);
     assert_eq!(plan.browser_exceptions, vec!["example.com/allowed"]);
@@ -1853,7 +1847,7 @@ fn bench_path_exception_plan_rebuild() {
             let r = d.handle(Request::create(cfg), T);
             assert!(r.ok, "{:?}", r.error);
             let id: String = serde_json::from_value(r.data).unwrap();
-            assert!(d.handle(Request::start(id, 60), T,).ok);
+            assert!(d.handle(Request::start(id, 60), T).ok);
         }
 
         // Warmup rebuild.

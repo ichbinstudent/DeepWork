@@ -636,9 +636,9 @@ fn concurrent_reads_stay_fast_during_password_operations() {
     );
     assert!(create.ok);
     let id = create.data.as_str().unwrap().to_string();
-    assert!(send_req(&daemon, Caller::Admin, &limiter, &Request::start(&id, 30),).ok);
+    assert!(send_req(&daemon, Caller::Admin, &limiter, &Request::start(&id, 30)).ok);
     // Prime time zone once so subsequent Status polls take the shared read path.
-    assert!(send_req(&daemon, Caller::Admin, &limiter, &Request::status(),).ok);
+    assert!(send_req(&daemon, Caller::Admin, &limiter, &Request::status()).ok);
 
     let done = Arc::new(AtomicBool::new(false));
     let start_barrier = Arc::new(Barrier::new(3));
@@ -805,7 +805,7 @@ fn parallel_wrong_unlocks_enforce_backoff_without_bypass() {
         },
     );
     let id = create.data.as_str().unwrap().to_string();
-    assert!(send_req(&daemon, Caller::Admin, &limiter, &Request::start(&id, 30),).ok);
+    assert!(send_req(&daemon, Caller::Admin, &limiter, &Request::start(&id, 30)).ok);
 
     // 4 wrong guesses leave 1 free guess before exponential backoff activates.
     for _ in 0..4 {
@@ -928,7 +928,7 @@ fn password_create_update_and_unlock_over_ipc() {
     assert!(!missing.ok);
 
     // Start block: old password fails, new password unlocks.
-    assert!(send_req(&daemon, Caller::Admin, &limiter, &Request::start(&id, 30),).ok);
+    assert!(send_req(&daemon, Caller::Admin, &limiter, &Request::start(&id, 30)).ok);
     assert!(
         !send_req(
             &daemon,
@@ -938,7 +938,7 @@ fn password_create_update_and_unlock_over_ipc() {
                 &id,
                 "pass-v1",
                 deepwork_core::protocol::UnlockScope::Session
-            ),
+            )
         )
         .ok
     );
@@ -947,7 +947,7 @@ fn password_create_update_and_unlock_over_ipc() {
             &daemon,
             Caller::Admin,
             &limiter,
-            &Request::unlock(id, "pass-v2", deepwork_core::protocol::UnlockScope::Session),
+            &Request::unlock(id, "pass-v2", deepwork_core::protocol::UnlockScope::Session)
         )
         .ok
     );
@@ -990,7 +990,7 @@ fn ipc_dispatch_compensates_clock_jump_before_next_tick() {
     let strict_id: String =
         serde_json::from_value(dispatch(Request::create(strict_cfg.clone()), t0, mono0).data)
             .unwrap();
-    assert!(dispatch(Request::start(&strict_id, 10), t0, mono0,).ok);
+    assert!(dispatch(Request::start(&strict_id, 10), t0, mono0).ok);
 
     let pw_cfg = make!(
         BlockConfig, name: "Pw", websites: ["news.ycombinator.com"], lock: LockKind::Password,
@@ -1007,7 +1007,7 @@ fn ipc_dispatch_compensates_clock_jump_before_next_tick() {
         .data,
     )
     .unwrap();
-    assert!(dispatch(Request::start(&pw_id, 10), t0, mono0,).ok);
+    assert!(dispatch(Request::start(&pw_id, 10), t0, mono0).ok);
 
     // Advance past the 60s Strict undo grace window so the strict block is armed and locked.
     let t1 = t0 + 65.0;

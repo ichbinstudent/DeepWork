@@ -8,7 +8,7 @@ fn export_redacts_password_hash_and_runtime_and_serves_under_read_lock() {
         make!(BlockConfig, name: "Secret", websites: ["reddit.com"], lock: LockKind::Password),
         Some(&password),
     );
-    assert!(d.handle(Request::start(&id, 30), T,).ok);
+    assert!(d.handle(Request::start(&id, 30), T).ok);
     d.p.stats.insert(
         "2026-01-01".into(),
         make!(
@@ -75,7 +75,7 @@ fn import_into_empty_daemon_restores_blocks_settings_and_stats() {
     assert!(
         src.handle(
             Request::set_settings(make!(Settings, block_doh: true, https_filter: true)),
-            T,
+            T
         )
         .ok
     );
@@ -234,11 +234,11 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
     assert!(
         d.handle(
             Request::set_settings(make!(Settings, block_doh: true, https_filter: true)),
-            T,
+            T
         )
         .ok
     );
-    assert!(d.handle(Request::start(&id, 30), T,).ok);
+    assert!(d.handle(Request::start(&id, 30), T).ok);
 
     let snapshot_blocks = d.p.blocks.clone();
     let snapshot_settings = d.p.settings.clone();
@@ -630,7 +630,7 @@ fn import_replace_refuses_active_unlocked_block() {
         ),
         None,
     );
-    assert!(d.handle(Request::start(id, 30), T,).ok);
+    assert!(d.handle(Request::start(id, 30), T).ok);
     let snapshot_blocks = d.p.blocks.clone();
     let ver_before = d.config_version;
 
@@ -662,7 +662,7 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
         ),
         None,
     );
-    assert!(d.handle(Request::start(&id, 30), T,).ok);
+    assert!(d.handle(Request::start(&id, 30), T).ok);
 
     // Non-weakening merge update (adding a site) succeeds immediately without cooldown.
     let strengthen_bundle = ExportBundle {
@@ -819,8 +819,8 @@ fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
     assert!(r2.ok);
     let id2 = r2.data.as_str().unwrap().to_string();
 
-    assert!(d.handle(Request::start(&id1, 30), T,).ok);
-    assert!(d.handle(Request::start(&id2, 30), T,).ok);
+    assert!(d.handle(Request::start(&id1, 30), T).ok);
+    assert!(d.handle(Request::start(&id2, 30), T).ok);
 
     // Arm only First's Update cooldown at t1.
     let t1 = T + 5.0;
@@ -927,7 +927,7 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
         ),
         None,
     );
-    assert!(d.handle(Request::start(&rand_id, 30), T,).ok);
+    assert!(d.handle(Request::start(&rand_id, 30), T).ok);
     let after_grace = T + STRICT_UNDO_GRACE + 1.0;
     let ch = d.handle(
         Request::challenge(&rand_id, UnlockScope::Session),
@@ -1001,7 +1001,7 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
         .to_string();
 
     // Start Rand briefly to issue a real RandomChallenge, then let the session end.
-    assert!(d2.handle(Request::start(&rand_id2, 10), T,).ok);
+    assert!(d2.handle(Request::start(&rand_id2, 10), T).ok);
     let ch2 = d2.handle(
         Request::challenge(&rand_id2, UnlockScope::Session),
         after_grace,
@@ -1098,7 +1098,7 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
         ),
         None,
     );
-    assert!(d3.handle(Request::start(&replace_rand_id, 10), T,).ok);
+    assert!(d3.handle(Request::start(&replace_rand_id, 10), T).ok);
     let ch3 = d3.handle(
         Request::challenge(&replace_rand_id, UnlockScope::Session),
         after_grace,
@@ -1248,7 +1248,7 @@ fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
         ),
         None,
     );
-    assert!(dp.handle(Request::start(&pomo_id, 60), T,).ok);
+    assert!(dp.handle(Request::start(&pomo_id, 60), T).ok);
     let initial_cycle_start = dp.p.blocks[0].rt.cycle_start;
     assert_eq!(initial_cycle_start, T);
 
@@ -1804,7 +1804,7 @@ fn import_merge_guards_metering_and_block_page_settings_and_locked_block_pages()
         block_message: "Before", redirect_url: "https://before.example.com",
     );
     let (mut du, uid) = daemon_with(unlocked_cfg.clone(), None);
-    assert!(du.handle(Request::start(&uid, 30), T,).ok);
+    assert!(du.handle(Request::start(&uid, 30), T).ok);
     let r_unlocked = du.handle(
         Request::ImportConfig {
             bundle: make!(

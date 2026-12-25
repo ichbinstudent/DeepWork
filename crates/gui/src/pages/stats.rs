@@ -998,7 +998,7 @@ mod tests {
             vec![
                 ("youtube.com".into(), 9),
                 ("reddit.com".into(), 4),
-                ("x.com".into(), 4),
+                ("x.com".into(), 4)
             ]
         );
         assert_eq!(top_blocked_websites(&stats, SAMPLE_NOW, 2).len(), 2);
@@ -1473,7 +1473,7 @@ mod tests {
             export_dialog_metadata(
                 ExportDataKind::SessionHistory,
                 ExportFormat::Csv,
-                "2026-12-16",
+                "2026-12-16"
             ),
             ExportDialogMetadata {
                 filter_name: "CSV files",
@@ -1483,7 +1483,7 @@ mod tests {
             }
         );
         assert_eq!(
-            export_dialog_metadata(ExportDataKind::DailyStats, ExportFormat::Json, "2026-12-16",),
+            export_dialog_metadata(ExportDataKind::DailyStats, ExportFormat::Json, "2026-12-16"),
             ExportDialogMetadata {
                 filter_name: "JSON files",
                 mime_type: "application/json",
@@ -1495,7 +1495,7 @@ mod tests {
             export_dialog_metadata(
                 ExportDataKind::SessionHistory,
                 ExportFormat::Json,
-                "2026-12-16",
+                "2026-12-16"
             ),
             ExportDialogMetadata {
                 filter_name: "JSON files",

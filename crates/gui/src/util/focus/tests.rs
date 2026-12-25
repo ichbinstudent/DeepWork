@@ -143,8 +143,8 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
                 invisible_fb.upcast_ref(),
                 insensitive_fb.upcast_ref(),
                 fb_list.upcast_ref(),
-                fb_btn.upcast_ref(),
-            ],
+                fb_btn.upcast_ref()
+            ]
         ));
         pump_events();
         assert!(!hidden_target.is_visible());
@@ -158,7 +158,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(set_visible_with_fallback(
             &hidden_target,
             false,
-            &[fb_list.upcast_ref(), fb_btn.upcast_ref()],
+            &[fb_list.upcast_ref(), fb_btn.upcast_ref()]
         ));
         pump_events();
         assert!(has_focus_within(&fb_btn));
@@ -170,7 +170,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(!set_visible_with_fallback(
             &hidden_target,
             false,
-            &[fb_btn.upcast_ref()],
+            &[fb_btn.upcast_ref()]
         ));
         pump_events();
         assert!(has_focus_within(&btn_b));
@@ -208,7 +208,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
             invisible_fb.upcast_ref(),
             insensitive_fb.upcast_ref(),
             fb_list.upcast_ref(),
-            fb_btn.upcast_ref(),
+            fb_btn.upcast_ref()
         ]));
         pump_events();
         assert!(
@@ -262,8 +262,8 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
             &[
                 invisible_fb.upcast_ref(),
                 insensitive_fb.upcast_ref(),
-                fb_btn.upcast_ref(),
-            ],
+                fb_btn.upcast_ref()
+            ]
         ));
         pump_events();
         assert!(!btn_a.is_sensitive());
@@ -272,7 +272,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(!set_sensitive_with_fallback(
             &btn_a,
             true,
-            &[btn_b.upcast_ref()],
+            &[btn_b.upcast_ref()]
         ));
         assert!(btn_a.is_sensitive());
         assert!(has_focus_within(&fb_btn));
@@ -280,7 +280,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(!set_sensitive_with_fallback(
             &btn_a,
             false,
-            &[btn_b.upcast_ref()],
+            &[btn_b.upcast_ref()]
         ));
         pump_events();
         assert!(
@@ -303,7 +303,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(set_banner_revealed_with_fallback(
             &banner,
             false,
-            &[fb_btn.upcast_ref()],
+            &[fb_btn.upcast_ref()]
         ));
         pump_events();
         assert!(!banner.is_revealed());
@@ -312,7 +312,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(!set_banner_revealed_with_fallback(
             &banner,
             true,
-            &[btn_a.upcast_ref()],
+            &[btn_a.upcast_ref()]
         ));
         pump_events();
         assert!(banner.is_revealed());
@@ -321,7 +321,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(!set_banner_revealed_with_fallback(
             &banner,
             false,
-            &[fb_btn.upcast_ref()],
+            &[fb_btn.upcast_ref()]
         ));
         pump_events();
         assert!(
@@ -425,7 +425,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(set_sensitive_with_fallback(
             &btn_b,
             false,
-            &[invisible_fb.upcast_ref(), fb_btn.upcast_ref()],
+            &[invisible_fb.upcast_ref(), fb_btn.upcast_ref()]
         ));
         pump_events();
         assert!(!btn_b.is_sensitive());
@@ -438,7 +438,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(!set_sensitive_with_fallback(
             &btn_b,
             false,
-            &[fb_btn.upcast_ref()],
+            &[fb_btn.upcast_ref()]
         ));
         pump_events();
         assert!(has_focus_within(&btn_a));
@@ -458,7 +458,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(set_visible_with_fallback(
             &primary_btn,
             false,
-            &[cancel_btn.upcast_ref(), extend_btn.upcast_ref()],
+            &[cancel_btn.upcast_ref(), extend_btn.upcast_ref()]
         ));
         pump_events();
         assert!(has_focus_within(&cancel_btn));
@@ -469,7 +469,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(set_visible_with_fallback(
             &extend_btn,
             false,
-            &[primary_btn.upcast_ref(), cancel_btn.upcast_ref()],
+            &[primary_btn.upcast_ref(), cancel_btn.upcast_ref()]
         ));
         pump_events();
         assert!(has_focus_within(&primary_btn));
@@ -479,7 +479,7 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         assert!(set_visible_with_fallback(
             &cancel_btn,
             false,
-            &[primary_btn.upcast_ref(), extend_btn.upcast_ref()],
+            &[primary_btn.upcast_ref(), extend_btn.upcast_ref()]
         ));
         pump_events();
         assert!(has_focus_within(&primary_btn));

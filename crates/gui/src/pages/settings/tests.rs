@@ -85,35 +85,35 @@ fn settings_error_clears_on_unlock_freeze_end_or_settings_change() {
     assert!(!should_clear_settings_error(
         &status_with(s_on.clone(), true, true, false),
         Some(s_on.clone()),
-        true,
+        true
     ));
 
     // Clears once the locked block unlocks (even if still enforcing).
     assert!(should_clear_settings_error(
         &status_with(s_on.clone(), false, true, false),
         Some(s_on.clone()),
-        true,
+        true
     ));
 
     // Remains visible while a freeze is active.
     assert!(!should_clear_settings_error(
         &status_with(s_on.clone(), false, false, true),
         Some(s_on.clone()),
-        false,
+        false
     ));
 
     // Clears once the freeze ends and no block is locked/enforcing.
     assert!(should_clear_settings_error(
         &status_with(s_on.clone(), false, false, false),
         Some(s_on.clone()),
-        false,
+        false
     ));
 
     // Clears immediately when daemon settings change externally.
     assert!(should_clear_settings_error(
         &status_with(s_off, true, true, false),
         Some(s_on),
-        true,
+        true
     ));
 }
 
@@ -696,7 +696,7 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
                 "Notifications",
                 "Sound and ambience",
                 "Activity and focus tracking",
-                "Keyboard shortcuts",
+                "Keyboard shortcuts"
             ]
         );
         assert_eq!(
@@ -705,7 +705,7 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
                 "Hardcore mode",
                 "Website blocking",
                 "Browser protection",
-                "Block page",
+                "Block page"
             ]
         );
         assert_eq!(

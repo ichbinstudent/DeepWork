@@ -489,7 +489,7 @@ fn confirmation_prompt_suffixes_and_case_insensitive_strict_replies() {
             false,
             true,
             &mut input,
-            &mut out,
+            &mut out
         ),
         Ok(false)
     );
@@ -532,7 +532,7 @@ fn confirmation_prompt_suffixes_and_case_insensitive_strict_replies() {
                 1_700_000_000.0,
                 1_700_003_600.0,
                 &mut sched_in,
-                &mut sched_out,
+                &mut sched_out
             )
             .unwrap(),
             expected,
@@ -1926,7 +1926,7 @@ fn freeze_schedule_confirmation_helper() {
             true,
             false,
             &mut input,
-            &mut out,
+            &mut out
         ),
         Ok(true)
     );
@@ -1966,7 +1966,7 @@ fn freeze_schedule_confirmation_helper() {
                 false,
                 true,
                 &mut input,
-                &mut out,
+                &mut out
             ),
             Ok(expected)
         );
@@ -2109,7 +2109,7 @@ fn parse_list_subcommands_cover_create_edit_delete_refresh() {
             "Distractions",
             "reddit.com",
             "--url",
-            "https://example.com/list.txt",
+            "https://example.com/list.txt"
         ]),
         Ok(ListCmd::Create {
             name,
@@ -2131,7 +2131,7 @@ fn parse_list_subcommands_cover_create_edit_delete_refresh() {
             "lobste.rs",
             "--remove",
             "reddit.com",
-            "--clear-url",
+            "--clear-url"
         ]),
         Ok(ListCmd::Edit {
             key,
@@ -3080,7 +3080,7 @@ fn custom_list_commands_handle_cooldown_refusal() {
             "https://example.com/news.txt",
             1,
             0,
-            false,
+            false
         ),
         Err(CliExit::silent(1))
     );

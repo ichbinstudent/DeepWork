@@ -27,8 +27,8 @@ fn overlapping_blocks_do_not_double_count_union_focus_seconds() {
     );
     let id2 = r2.data.as_str().unwrap().to_string();
 
-    assert!(d.handle(Request::start(&id1, 30), T,).ok);
-    assert!(d.handle(Request::start(&id2, 30), T,).ok);
+    assert!(d.handle(Request::start(&id1, 30), T).ok);
+    assert!(d.handle(Request::start(&id2, 30), T).ok);
 
     // First tick initializes enforcement; advance 60s in 5s ticks (under single-tick clamp).
     d.tick(T, 0.0, 0.0);
@@ -87,8 +87,8 @@ fn per_block_app_kills_and_website_blocks_are_attributed_and_capped() {
         .unwrap()
         .to_string();
 
-    assert!(d.handle(Request::start(&id1, 30), T,).ok);
-    assert!(d.handle(Request::start(&id2, 30), T,).ok);
+    assert!(d.handle(Request::start(&id1, 30), T).ok);
+    assert!(d.handle(Request::start(&id2, 30), T).ok);
     d.tick(T, 0.0, 0.0);
 
     d.record_kills(
@@ -156,7 +156,7 @@ fn session_lifecycle_notes_search_pagination_and_delete_preservation() {
         .to_string();
 
     // 1. Manual session start, focus, and natural completion after 1 minute.
-    assert!(d.handle(Request::start(&id, 1), T,).ok);
+    assert!(d.handle(Request::start(&id, 1), T).ok);
     d.tick(T, 0.0, 0.0);
     for i in 1..=6 {
         d.tick(T + i as f64 * 5.0, 5.0, 5.0);
@@ -197,7 +197,7 @@ fn session_lifecycle_notes_search_pagination_and_delete_preservation() {
     assert!(
         d.handle(
             Request::note(&manual_id, "  Shipped RFC draft  "),
-            T + 605.0,
+            T + 605.0
         )
         .ok
     );
@@ -205,7 +205,7 @@ fn session_lifecycle_notes_search_pagination_and_delete_preservation() {
     assert!(
         !d.handle(
             Request::note(&manual_id, "x".repeat(MAX_SESSION_NOTE_CHARS + 1)),
-            T + 606.0,
+            T + 606.0
         )
         .ok
     );
@@ -227,7 +227,7 @@ fn session_lifecycle_notes_search_pagination_and_delete_preservation() {
     assert_eq!(searched.sessions[0].note, "Shipped RFC draft");
 
     // Deleting the block preserves its historical stats and session records.
-    assert!(d.handle(Request::delete(&id), T + 610.0,).ok);
+    assert!(d.handle(Request::delete(&id), T + 610.0).ok);
     let after_del: SessionHistoryPage = serde_json::from_value(
         d.handle(
             Request::SessionHistory {
@@ -291,7 +291,7 @@ fn a_service_restart_does_not_split_a_session() {
         )
     };
     let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), allowance_minutes: 10), None);
-    assert!(d.handle(Request::start(&id, 60), T,).ok);
+    assert!(d.handle(Request::start(&id, 60), T).ok);
     d.tick(T + 1.0, 1.0, 1.0);
     d.tick(T + 2.0, 1.0, 1.0);
     assert_eq!(events(&d), ["block_started"]);
@@ -306,7 +306,7 @@ fn a_service_restart_does_not_split_a_session() {
     assert!(events(&d).is_empty(), "{:?}", events(&d));
 
     // The same during a break.
-    assert!(d.handle(Request::take_break(&id, 10), T + 20.0,).ok);
+    assert!(d.handle(Request::take_break(&id, 10), T + 20.0).ok);
     d.tick(T + 20.0, 1.0, 1.0);
     d.finalize_open_sessions(T + 30.0);
     let mut d = restart(&d, T + 31.0);
@@ -445,7 +445,7 @@ fn freeze_ticks_populate_day_blocks_without_double_counting_total_focus() {
     // 2. Start a regular block while still frozen for 15s (3 ticks of 5s).
     // Total day.focus_seconds must advance by 15s (not 30s), while both
     // block_id and FREEZE_SESSION_BLOCK_ID record 15s each.
-    assert!(d.handle(Request::start(&block_id, 5), T + 25.0,).ok);
+    assert!(d.handle(Request::start(&block_id, 5), T + 25.0).ok);
     d.tick(T + 25.0, 0.0, 0.0);
     for i in 1..=3 {
         d.tick(T + 25.0 + i as f64 * 5.0, 5.0, 5.0);
@@ -692,7 +692,7 @@ fn merge_day_stats_merges_monotonically_and_enforces_website_cap() {
         BTreeMap::from([
             ("discord".into(), 3),
             ("slack".into(), 2),
-            ("steam".into(), 4),
+            ("steam".into(), 4)
         ])
     );
     assert_eq!(cur.blocked_websites, 8);

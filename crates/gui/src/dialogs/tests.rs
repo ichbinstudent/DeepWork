@@ -330,7 +330,7 @@ fn custom_list_website_editor_disables_tab_capture_and_links_heading() {
                 sites_heading
                     .upcast_ref::<gtk::Widget>()
                     .upcast_ref::<gtk::Accessible>(),
-                gtk::AccessibleProperty::Level,
+                gtk::AccessibleProperty::Level
             ),
             "expected sites_heading to expose AccessibleProperty::Level"
         );
@@ -964,7 +964,7 @@ fn validate_custom_list_form_checks_name_url_and_website_limit() {
         validated.list.websites,
         vec![
             "ads.example.com".to_string(),
-            "tracker.example.org".to_string(),
+            "tracker.example.org".to_string()
         ]
     );
     assert_eq!(validated.skipped, 1);

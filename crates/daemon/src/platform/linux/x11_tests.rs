@@ -33,7 +33,7 @@ fn run_as_user(test_name: &str, f: impl FnOnce()) {
     assert!(
         output.status.success() && stdout.contains("1 passed"),
         "child test {full_name} failed (status: {}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
-        output.status,
+        output.status
     );
 }
 
@@ -478,7 +478,7 @@ fn mock_x11_server_closes_only_matching_non_protected_windows() {
                 title: "Legacy Sports Chat".into(),
                 rule: "*sports*".into(),
                 block: "Focus".into(),
-            },
+            }
         ]
     );
     assert_eq!(
@@ -715,7 +715,7 @@ fn discover_proc_x11_targets_records_uid_and_resists_wayland_env_poisoning() {
                         display: ":20".into(),
                         xauthority: None,
                         uid: Some(uid),
-                    },
+                    }
                 ]
             );
 
@@ -1471,7 +1471,7 @@ fn single_pass_parse_environ_and_deduplicated_home_xauthority() {
                         display: ":20".into(),
                         xauthority: Some(home_xauth),
                         uid: Some(uid),
-                    },
+                    }
                 ]
             );
 

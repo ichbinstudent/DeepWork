@@ -69,11 +69,11 @@ fn non_admin_token_is_classified_as_sid_and_checked_against_allowed_users() {
             OpenProcessToken(
                 GetCurrentProcess(),
                 TOKEN_QUERY | TOKEN_DUPLICATE,
-                &mut proc_token,
+                &mut proc_token
             ),
             0,
             "OpenProcessToken failed: {}",
-            io::Error::last_os_error(),
+            io::Error::last_os_error()
         );
         let proc_token = OwnedHandle::from_raw_handle(proc_token as RawHandle);
 
@@ -85,11 +85,11 @@ fn non_admin_token_is_classified_as_sid_and_checked_against_allowed_users() {
                 TokenUser,
                 user_buf.as_mut_ptr() as *mut c_void,
                 size_of_val(&user_buf) as u32,
-                &mut len,
+                &mut len
             ),
             0,
             "GetTokenInformation(TokenUser) failed: {}",
-            io::Error::last_os_error(),
+            io::Error::last_os_error()
         );
         let user_sid = (*(user_buf.as_ptr() as *const TOKEN_USER)).User.Sid;
         let is_system = IsWellKnownSid(user_sid, WinLocalSystemSid) != 0;
@@ -101,11 +101,11 @@ fn non_admin_token_is_classified_as_sid_and_checked_against_allowed_users() {
                 WinBuiltinAdministratorsSid,
                 null_mut(),
                 admin_sid.as_mut_ptr() as PSID,
-                &mut admin_sid_len,
+                &mut admin_sid_len
             ),
             0,
             "CreateWellKnownSid failed: {}",
-            io::Error::last_os_error(),
+            io::Error::last_os_error()
         );
 
         let disable_admin = SID_AND_ATTRIBUTES {
@@ -123,11 +123,11 @@ fn non_admin_token_is_classified_as_sid_and_checked_against_allowed_users() {
                 null(),
                 0,
                 null(),
-                &mut restricted,
+                &mut restricted
             ),
             0,
             "CreateRestrictedToken failed: {}",
-            io::Error::last_os_error(),
+            io::Error::last_os_error()
         );
         let restricted = OwnedHandle::from_raw_handle(restricted as RawHandle);
 
@@ -136,11 +136,11 @@ fn non_admin_token_is_classified_as_sid_and_checked_against_allowed_users() {
             DuplicateToken(
                 restricted.as_raw_handle() as HANDLE,
                 SecurityImpersonation,
-                &mut imp,
+                &mut imp
             ),
             0,
             "DuplicateToken failed: {}",
-            io::Error::last_os_error(),
+            io::Error::last_os_error()
         );
         (OwnedHandle::from_raw_handle(imp as RawHandle), is_system)
     };
@@ -160,7 +160,7 @@ fn non_admin_token_is_classified_as_sid_and_checked_against_allowed_users() {
     assert!(!permitted(caller.as_ref(), Some(&[])));
     assert!(!permitted(
         caller.as_ref(),
-        Some(&[UserId::Sid("S-1-5-21-0-0-0-9999".into())]),
+        Some(&[UserId::Sid("S-1-5-21-0-0-0-9999".into())])
     ));
     assert!(permitted(caller.as_ref(), Some(&[UserId::Sid(sid)])));
 }

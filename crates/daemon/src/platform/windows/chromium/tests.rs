@@ -719,13 +719,13 @@ fn desired_values_for_path_translates_supported_types_and_merges_lists() {
                     "example.net",
                     "corp.internal",
                     "reddit.com",
-                    "youtube.com",
+                    "youtube.com"
                 ])),
             ),
             (
                 "URLAllowlist".to_string(),
                 WrittenValue::List(domains(&["docs.rs"])),
-            ),
+            )
         ])
     );
 
@@ -736,7 +736,7 @@ fn desired_values_for_path_translates_supported_types_and_merges_lists() {
         Some(&WrittenValue::List(domains(&[
             "reddit.com",
             "example.net",
-            "youtube.com",
+            "youtube.com"
         ])))
     );
     assert!(!without_backup.contains_key("UnsupportedNumber"));
@@ -784,7 +784,7 @@ fn removed_policy_names_collects_stale_cached_and_backup_keys() {
         BTreeSet::from([
             "StaleBackupOnly".to_string(),
             "StaleCachedOnly".to_string(),
-            "URLAllowlist".to_string(),
+            "URLAllowlist".to_string()
         ])
     );
 
@@ -792,7 +792,7 @@ fn removed_policy_names_collects_stale_cached_and_backup_keys() {
     // from `desired` are still scheduled for restoration.
     assert_eq!(
         removed_policy_names(&BTreeMap::new(), Some(&backup), &desired),
-        BTreeSet::from(["StaleBackupOnly".to_string(), "URLAllowlist".to_string(),])
+        BTreeSet::from(["StaleBackupOnly".to_string(), "URLAllowlist".to_string()])
     );
 
     // Without backup values, only stale keys from `prev` are returned.

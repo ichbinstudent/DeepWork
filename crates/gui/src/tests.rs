@@ -462,7 +462,7 @@ fn app_accelerators_define_all_unique_shortcuts() {
             ("win.nav-focus", &["<Control>1"][..]),
             ("win.nav-freeze", &["<Control>2"][..]),
             ("win.nav-stats", &["<Control>3"][..]),
-            ("win.nav-settings", &["<Control>4"][..]),
+            ("win.nav-settings", &["<Control>4"][..])
         ]
     );
 

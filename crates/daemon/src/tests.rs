@@ -393,7 +393,7 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
                 utc.clone(),
                 "boot-1",
                 false,
-                false,
+                false
             )
             .is_err(),
             "forward clock jump on same boot must not bypass locked session"
@@ -412,7 +412,7 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
             utc.clone(),
             "boot-2",
             false,
-            false,
+            false
         )
         .is_ok(),
         "elapsed time across a different boot should allow cleanup after expiry"
@@ -438,7 +438,7 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
                 utc.clone(),
                 "boot-1",
                 false,
-                false,
+                false
             )
             .is_err(),
             "forward clock jump must not bypass active scheduled block"
@@ -453,7 +453,7 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
             utc.clone(),
             "boot-1",
             false,
-            false,
+            false
         )
         .is_err(),
         "backward clock jump on same boot must not bypass active scheduled block"
@@ -466,7 +466,7 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
             utc.clone(),
             "boot-2",
             false,
-            false,
+            false
         )
         .is_err(),
         "backward clock jump across boots must not bypass active scheduled block"
@@ -482,7 +482,7 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
             east.clone(),
             "boot-1",
             false,
-            false,
+            false
         )
         .is_err(),
         "time zone change must not bypass active scheduled block"
@@ -496,7 +496,7 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
             east.clone(),
             "boot-2",
             false,
-            false,
+            false
         )
         .is_err(),
         "time zone change across boots must not bypass active scheduled block"
@@ -517,7 +517,7 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
             east.clone(),
             "boot-1",
             false,
-            false,
+            false
         )
         .is_err(),
         "time zone change must not bypass active scheduled freeze"
@@ -530,7 +530,7 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
             utc.clone(),
             "boot-2",
             false,
-            false,
+            false
         )
         .is_err(),
         "backward clock jump must not bypass active scheduled freeze"
@@ -544,7 +544,7 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
                 utc,
                 "boot-1",
                 false,
-                false,
+                false
             )
             .is_err(),
             "forward clock jump must not bypass active scheduled freeze"
@@ -730,7 +730,7 @@ fn parse_cli_args_one_shot_commands_and_version_short_circuit() {
     assert!(matches!(
         parse_cli_args(
             ["--force-recovery", "--version", "--unknown-flag"],
-            test_defaults(),
+            test_defaults()
         ),
         Ok(CliAction::Version)
     ));

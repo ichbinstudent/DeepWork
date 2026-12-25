@@ -26,7 +26,7 @@ garbage
             ("10.0.0.5:52360", "203.0.113.7:443"),
             ("10.0.0.5:52361", "203.0.113.7:443"),
             ("[2001:db8::5]:40000", "[2001:db8::7]:80"),
-            ("[::ffff:10.0.0.5]:40001", "[::ffff:203.0.113.7]:443"),
+            ("[::ffff:10.0.0.5]:40001", "[::ffff:203.0.113.7]:443")
         ]
     );
 }
@@ -97,19 +97,19 @@ fn input_monitor_device_filtering_and_trust_checks() {
     assert!(input::is_virtual_uinput_device(input::BUS_VIRTUAL, None));
     assert!(input::is_virtual_uinput_device(
         0x03, // spoofed BUS_USB on uinput
-        Some(Path::new("/sys/devices/virtual/input/input9")),
+        Some(Path::new("/sys/devices/virtual/input/input9"))
     ));
     assert!(!input::is_virtual_uinput_device(
         0x03,
         Some(Path::new(
             "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-2/input/input3"
-        )),
+        ))
     ));
     assert!(!input::is_virtual_uinput_device(
         0x05, // BUS_BLUETOOTH via uhid
         Some(Path::new(
             "/sys/devices/virtual/misc/uhid/0005:046D:B35B.0001/input/input7"
-        )),
+        ))
     ));
 
     let set_bit = |mask: &mut [u8], bit: usize| {
@@ -141,7 +141,7 @@ fn input_monitor_device_filtering_and_trust_checks() {
         &rel_ev,
         &[0u8; input::KEY_BITS_LEN],
         &rel_axes,
-        &abs,
+        &abs
     ));
 
     // Multi-touch touchpad accepted.
@@ -154,7 +154,7 @@ fn input_monitor_device_filtering_and_trust_checks() {
         &abs_ev,
         &[0u8; input::KEY_BITS_LEN],
         &rel,
-        &abs_axes,
+        &abs_axes
     ));
 
     // Real user event types vs non-user feedback events.
@@ -1229,7 +1229,7 @@ fn lock_screen_batches_show_session_into_at_most_one_call() {
                 "State".to_string(),
                 "-p".to_string(),
                 "LockedHint".to_string(),
-                "--no-pager".to_string(),
+                "--no-pager".to_string()
             ]));
         }
     }

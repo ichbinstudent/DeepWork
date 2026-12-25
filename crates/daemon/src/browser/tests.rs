@@ -1679,7 +1679,7 @@ fn is_firefox_process_matches_all_distributions_and_rejects_unrelated() {
         "/app/lib/firefox/firefox-bin"
     )));
     assert!(is_firefox_process(&make!(
-        Proc, pid: 15, start_time: 100, app_id: Some("org.mozilla.firefox".into()),
+        Proc, pid: 15, start_time: 100, app_id: Some("org.mozilla.firefox".into())
     )));
     // Snap Firefox
     assert!(is_firefox_process(&proc_entry(
@@ -1689,7 +1689,7 @@ fn is_firefox_process_matches_all_distributions_and_rejects_unrelated() {
         "/snap/firefox/4848/usr/lib/firefox/firefox"
     )));
     assert!(is_firefox_process(&make!(
-        Proc, pid: 17, start_time: 100, app_id: Some("firefox_firefox".into()),
+        Proc, pid: 17, start_time: 100, app_id: Some("firefox_firefox".into())
     )));
     // Windows Firefox
     assert!(is_firefox_process(&proc_entry(
@@ -1721,7 +1721,7 @@ fn is_firefox_process_matches_all_distributions_and_rejects_unrelated() {
     // Privileged processes must not match
     assert!(!is_firefox_process(&make!(
         Proc, pid: 23, start_time: 100, privileged: true, comm: "firefox",
-        exe: "/usr/lib/firefox/firefox",
+        exe: "/usr/lib/firefox/firefox"
     )));
 }
 

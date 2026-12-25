@@ -192,7 +192,7 @@ not a domain
             "youtube.com/shorts",
             "reddit.com/r/*",
             "example.com/watch?v=123",
-            "plain.example.net",
+            "plain.example.net"
         ]
     );
     assert_eq!(
@@ -203,7 +203,7 @@ not a domain
             "mail.google.com",
             "sub.allowed.org",
             "youtube.com/@mitocw",
-            "reddit.com/r/rust",
+            "reddit.com/r/rust"
         ]
     );
     assert_eq!(parsed.url_patterns, vec!["/regex.*pattern/", "*wildcard*"]);
@@ -256,7 +256,7 @@ plain-only.example.com$third-party
         vec![
             "allowed.example.com",
             "first-allow.example.com",
-            "second-allow.example.com",
+            "second-allow.example.com"
         ]
     );
     // `plain-only.example.com$third-party` lacks `||` or `^`, so strict normalization rejects `$`.

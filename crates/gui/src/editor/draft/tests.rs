@@ -134,7 +134,7 @@ fn import_unique_exceptions_deduplicates_and_enforces_limit() {
         draft.import_unique_exceptions(vec![
             "existing.example.com".into(),
             "alpha.example.com".into(),
-            "beta.example.com".into(),
+            "beta.example.com".into()
         ]),
         (2, 0)
     );
@@ -187,7 +187,7 @@ fn schedule_range_editor_splits_overnight_ranges_and_wraps_sunday_to_monday() {
             [1440 + 1320, 2 * 1440 + 420],
             [2 * 1440 + 1320, 3 * 1440 + 420],
             [3 * 1440 + 1320, 4 * 1440 + 420],
-            [4 * 1440 + 1320, 5 * 1440 + 420],
+            [4 * 1440 + 1320, 5 * 1440 + 420]
         ]
     );
 
@@ -333,7 +333,7 @@ fn import_sites_handles_max_websites_overflow_and_duplicates() {
     assert_eq!(
         draft.import_sites(vec![
             "over-1.example.com".into(),
-            "over-2.example.com".into(),
+            "over-2.example.com".into()
         ]),
         (1, 1)
     );
@@ -543,7 +543,7 @@ fn add_sites_and_exceptions_preserve_paths_wildcards_and_flag_browser_scope() {
             "youtube.com/shorts",
             "reddit.com/r/*/top",
             "youtube.com",
-            "example.com",
+            "example.com"
         ]
     );
     assert!(
@@ -827,20 +827,20 @@ fn assert_browser_scope_parity(draft: &BlockDraft, probes: &[&str]) {
         "has_browser_scoped_rules mismatch for mode={:?}, websites={:?}, exceptions={:?}",
         draft.config.website_mode,
         draft.config.websites,
-        draft.config.website_exceptions,
+        draft.config.website_exceptions
     );
     for site in draft.config.websites.iter().map(String::as_str) {
         assert_eq!(
             draft.browser_scoped_site_reason(site),
             reference_browser_scoped_site_reason(&draft.config, site),
-            "browser_scoped_site_reason mismatch for configured site {site:?}",
+            "browser_scoped_site_reason mismatch for configured site {site:?}"
         );
     }
     for &site in probes {
         assert_eq!(
             draft.browser_scoped_site_reason(site),
             reference_browser_scoped_site_reason(&draft.config, site),
-            "browser_scoped_site_reason mismatch for probe site {site:?}",
+            "browser_scoped_site_reason mismatch for probe site {site:?}"
         );
     }
 }
@@ -978,7 +978,7 @@ fn browser_scope_indexes_stay_consistent_across_all_draft_lifecycle_and_mutation
     assert!(draft.has_browser_scoped_rules());
     assert_browser_scope_parity(&draft, &probes);
     assert_eq!(
-        draft.import_unique_sites(vec!["docs.rs/gtk4".into(), "docs.rs/libadwaita/*".into(),]),
+        draft.import_unique_sites(vec!["docs.rs/gtk4".into(), "docs.rs/libadwaita/*".into()]),
         (1, 0)
     );
     assert_browser_scope_parity(&draft, &probes);
@@ -1003,7 +1003,7 @@ fn browser_scope_indexes_stay_consistent_across_all_draft_lifecycle_and_mutation
         draft.import_sites(vec![
             "example.com".into(),
             "example.com/news".into(),
-            "example.com/news".into(),
+            "example.com/news".into()
         ]),
         (1, 0)
     );
@@ -1014,7 +1014,7 @@ fn browser_scope_indexes_stay_consistent_across_all_draft_lifecycle_and_mutation
         draft.import_unique_exceptions(vec![
             "m.youtube.com/@mitocw".into(),
             "news.example.com/live".into(),
-            "plain.example.org".into(),
+            "plain.example.org".into()
         ]),
         (2, 0)
     );
@@ -1024,7 +1024,7 @@ fn browser_scope_indexes_stay_consistent_across_all_draft_lifecycle_and_mutation
     assert_eq!(
         fresh.import_unique_exceptions(vec![
             "plain.example.org".into(),
-            "m.youtube.com/@mitocw".into(),
+            "m.youtube.com/@mitocw".into()
         ]),
         (2, 0)
     );

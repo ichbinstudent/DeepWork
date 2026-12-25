@@ -49,7 +49,7 @@ fn protection_date_follows_the_lock_type() {
         .unwrap()
         .to_string();
     assert!(
-        d.handle(Request::unlock(&id, text, UnlockScope::Settings), T + 10.0,)
+        d.handle(Request::unlock(&id, text, UnlockScope::Settings), T + 10.0)
             .ok
     );
     assert!(!d.status(T + 60.0).blocks[0].locked);
@@ -437,9 +437,9 @@ fn legacy_over_cap_state_loads_and_allows_non_increasing_updates() {
 fn freeze_blocks_mutations_and_allows_safe_requests() {
     let cfg = make!(BlockConfig, ..sites(), lock: LockKind::Random, allowance_minutes: 10);
     let (mut d, id) = daemon_with(cfg.clone(), None);
-    assert!(d.handle(Request::start(&id, 60), T,).ok);
+    assert!(d.handle(Request::start(&id, 60), T).ok);
     // Start a break before the freeze so we can verify EndBreak is still allowed during freeze.
-    assert!(d.handle(Request::take_break(&id, 5), T + 1.0,).ok);
+    assert!(d.handle(Request::take_break(&id, 5), T + 1.0).ok);
 
     // Freeze for 10 minutes.
     assert!(d.handle(Request::Freeze { minutes: 10 }, T + 2.0).ok);
@@ -514,12 +514,12 @@ fn freeze_blocks_mutations_and_allows_safe_requests() {
     );
     assert!(created.ok);
     let extra_id = created.data.as_str().unwrap().to_string();
-    assert!(d.handle(Request::start(&extra_id, 5), now + 1.0,).ok);
+    assert!(d.handle(Request::start(&extra_id, 5), now + 1.0).ok);
     assert!(d.handle(Request::Freeze { minutes: 15 }, now + 1.0).ok);
 
     // Once the freeze expires, mutations succeed again.
     let after = now + 1.0 + 16.0 * 60.0;
-    assert!(d.handle(Request::stop(&extra_id), after,).ok);
+    assert!(d.handle(Request::stop(&extra_id), after).ok);
     assert!(d.handle(Request::delete(extra_id), after).ok);
 }
 
@@ -664,7 +664,7 @@ fn set_settings_refuses_weakening_while_unlocked_block_is_active_including_on_br
         Some(ExitCooldownAction::Break)
     );
     let break_ready = T + 2.0 + EXIT_COOLDOWN_SECONDS;
-    assert!(d.handle(Request::take_break(&id, 5), break_ready,).ok);
+    assert!(d.handle(Request::take_break(&id, 5), break_ready).ok);
     assert!(d.status(break_ready + 1.0).blocks[0].on_break);
     assert!(!d.status(break_ready + 1.0).blocks[0].enforcing);
     assert!(d.status(break_ready + 1.0).blocks[0].active);
@@ -687,7 +687,7 @@ fn set_settings_refuses_weakening_while_unlocked_block_is_active_including_on_br
     let stop_done = stop_arm + EXIT_COOLDOWN_SECONDS;
     assert!(d.handle(Request::stop(id), stop_done).ok);
     assert!(
-        d.handle(Request::set_settings(off_https), stop_done + 1.0,)
+        d.handle(Request::set_settings(off_https), stop_done + 1.0)
             .ok
     );
 }
@@ -699,7 +699,7 @@ fn unlocked_active_weakening_update_requires_cooldown_and_respects_grace_window(
         websites: ["reddit.com", "news.ycombinator.com"], allowance_minutes: 0,
     );
     let (mut d, id) = daemon_with(base.clone(), None);
-    assert!(d.handle(Request::start(&id, 30), T,).ok);
+    assert!(d.handle(Request::start(&id, 30), T).ok);
 
     // Strengthening edits (adding a website) succeed immediately with no cooldown.
     let mut stronger = base.clone();
@@ -757,7 +757,7 @@ fn per_action_exit_cooldowns_are_isolated() {
         allowance_minutes: 10,
     );
     let (mut d, id) = daemon_with(base.clone(), None);
-    assert!(d.handle(Request::start(&id, 30), T,).ok);
+    assert!(d.handle(Request::start(&id, 30), T).ok);
 
     // Arm StopBlock at T + 1.0; it becomes ready at T + 31.0.
     let r_stop = d.handle(Request::stop(&id), T + 1.0);
@@ -827,7 +827,7 @@ fn strict_and_hardcore_undo_grace_window() {
         .to_string();
 
     // Start Strict block: blocking starts immediately, undo grace lasts 60s.
-    assert!(d.handle(Request::start(&strict_id, 30), T,).ok);
+    assert!(d.handle(Request::start(&strict_id, 30), T).ok);
     assert!(d.tick(T + 10.0, 1.0, 1.0).domains.contains("reddit.com"));
     assert!(!d.status(T + 10.0).blocks[0].locked);
     assert_eq!(
@@ -839,7 +839,7 @@ fn strict_and_hardcore_undo_grace_window() {
     assert!(d.tick(T + 31.0, 1.0, 1.0).domains.is_empty());
 
     // Start again and let 60s grace expire: stopping after grace fails with Locked.
-    assert!(d.handle(Request::start(&strict_id, 30), T + 100.0,).ok);
+    assert!(d.handle(Request::start(&strict_id, 30), T + 100.0).ok);
     let after = T + 100.0 + STRICT_UNDO_GRACE + 1.0;
     assert!(d.status(after).blocks[0].locked);
     assert_eq!(d.status(after).blocks[0].undo_grace_until, 0.0);
@@ -848,19 +848,19 @@ fn strict_and_hardcore_undo_grace_window() {
     assert_eq!(stop.error_code, Some(ErrorCode::Locked));
 
     // Extending an already-running strict block does NOT grant a new undo grace window.
-    assert!(d.handle(Request::start(&strict_id, 60), after + 10.0,).ok);
+    assert!(d.handle(Request::start(&strict_id, 60), after + 10.0).ok);
     assert!(d.status(after + 11.0).blocks[0].locked);
     assert_eq!(d.status(after + 11.0).blocks[0].undo_grace_until, 0.0);
 
     // Hardcore block: admin revocation is deferred during 60s grace, stop succeeds inside grace,
     // and arms after 60s.
-    assert!(d.handle(Request::start(&hc_id, 30), T + 500.0,).ok);
+    assert!(d.handle(Request::start(&hc_id, 30), T + 500.0).ok);
     let plan_grace = d.tick(T + 530.0, 1.0, 1.0);
     assert_eq!(plan_grace.hardcore_until, 0.0);
     assert!(!plan_grace.block_tunnels);
     assert!(d.handle(Request::stop(&hc_id), T + 540.0).ok);
 
-    assert!(d.handle(Request::start(&hc_id, 30), T + 600.0,).ok);
+    assert!(d.handle(Request::start(&hc_id, 30), T + 600.0).ok);
     let hc_after = T + 600.0 + STRICT_UNDO_GRACE + 1.0;
     let plan_armed = d.tick(hc_after, 1.0, 1.0);
     assert_eq!(plan_armed.hardcore_until, T + 600.0 + 30.0 * 60.0);
@@ -891,7 +891,7 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
         .expect("upcoming scheduled window");
     let start_at = sched_start - 10.0;
 
-    assert!(d.handle(Request::start(&strict_id, 30), start_at,).ok);
+    assert!(d.handle(Request::start(&strict_id, 30), start_at).ok);
     let during_grace = d.status(start_at + 1.0).blocks[0].clone();
     assert!((during_grace.undo_grace_until - sched_start).abs() < 1e-6);
     assert!(!during_grace.session_locked);
@@ -900,7 +900,7 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
 
     // Stopping before the schedule starts cancels only the manual session and
     // does not write skip_until.
-    assert!(d.handle(Request::stop(&strict_id), start_at + 5.0,).ok);
+    assert!(d.handle(Request::stop(&strict_id), start_at + 5.0).ok);
     assert_eq!(d.p.blocks[0].rt.skip_until, 0.0);
     let at_sched_after_undo = d.status(sched_start).blocks[0].clone();
     assert!(at_sched_after_undo.active);
@@ -917,7 +917,7 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
         ),
         None,
     );
-    assert!(d2.handle(Request::start(&strict2_id, 30), start_at,).ok);
+    assert!(d2.handle(Request::start(&strict2_id, 30), start_at).ok);
     let at_sched = d2.status(sched_start).blocks[0].clone();
     assert_eq!(at_sched.undo_grace_until, 0.0);
     assert!(at_sched.session_locked);
@@ -945,7 +945,7 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
         ),
         None,
     );
-    assert!(d3.handle(Request::start(&hc_id, 30), start_at,).ok);
+    assert!(d3.handle(Request::start(&hc_id, 30), start_at).ok);
     assert!((d3.status(start_at + 1.0).blocks[0].undo_grace_until - sched_start).abs() < 1e-6);
     let plan_before = d3.tick(start_at + 5.0, 1.0, 1.0);
     assert_eq!(plan_before.hardcore_until, 0.0);
@@ -968,7 +968,7 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
         None,
     );
     d4.p.blocks[0].rt.skip_until = T + 300.0;
-    assert!(d4.handle(Request::start(&skipped_sched_id, 30), T,).ok);
+    assert!(d4.handle(Request::start(&skipped_sched_id, 30), T).ok);
     assert_eq!(d4.p.blocks[0].rt.skip_until, 0.0);
     assert_eq!(d4.p.blocks[0].rt.undo_grace_until, 0.0);
     let stop_sched = d4.handle(Request::stop(skipped_sched_id), T + 1.0);
@@ -987,7 +987,7 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
         .usage_used
         .insert(today_key(T), 30.0 * 60.0);
     d5.p.blocks[0].rt.skip_until = T + 300.0;
-    assert!(d5.handle(Request::start(&usage_id, 30), T,).ok);
+    assert!(d5.handle(Request::start(&usage_id, 30), T).ok);
     assert_eq!(d5.p.blocks[0].rt.skip_until, 0.0);
     assert_eq!(d5.p.blocks[0].rt.undo_grace_until, 0.0);
     let stop_usage = d5.handle(Request::stop(usage_id), T + 1.0);
@@ -1004,7 +1004,7 @@ fn undo_grace_caps_on_schedule_session_and_ends_on_one_off_window() {
         make!(BlockConfig, ..sites(), name: "OneOffStrict", lock: LockKind::Strict),
         None,
     );
-    assert!(d.handle(Request::start(&strict_id, 30), T,).ok);
+    assert!(d.handle(Request::start(&strict_id, 30), T).ok);
     let initial_grace = T + STRICT_UNDO_GRACE;
     assert_eq!(d.p.blocks[0].rt.undo_grace_until, initial_grace);
 
@@ -1013,7 +1013,7 @@ fn undo_grace_caps_on_schedule_session_and_ends_on_one_off_window() {
     let far_start = initial_grace + 3600.0;
     let far_end = far_start + 1800.0;
     assert!(
-        d.handle(Request::schedule(&strict_id, far_start, far_end), T + 5.0,)
+        d.handle(Request::schedule(&strict_id, far_start, far_end), T + 5.0)
             .ok
     );
     assert_eq!(d.p.blocks[0].rt.undo_grace_until, initial_grace);
@@ -1025,7 +1025,7 @@ fn undo_grace_caps_on_schedule_session_and_ends_on_one_off_window() {
     assert!(
         d.handle(
             Request::schedule(&strict_id, near_start, near_end),
-            T + 10.0,
+            T + 10.0
         )
         .ok
     );
@@ -1078,13 +1078,13 @@ fn undo_grace_caps_on_schedule_session_and_ends_on_one_off_window() {
         make!(BlockConfig, name: "OneOffHardcore", lock: LockKind::Hardcore, apps: ["steam"]),
         None,
     );
-    assert!(d2.handle(Request::start(&hc_id, 30), T,).ok);
+    assert!(d2.handle(Request::start(&hc_id, 30), T).ok);
     let hc_one_off_start = T + 20.0;
     let hc_one_off_end = hc_one_off_start + 2400.0;
     assert!(
         d2.handle(
             Request::schedule(&hc_id, hc_one_off_start, hc_one_off_end),
-            T + 5.0,
+            T + 5.0
         )
         .ok
     );
@@ -1112,7 +1112,7 @@ fn undo_grace_caps_on_schedule_session_and_ends_on_one_off_window() {
         ),
         None,
     );
-    assert!(d3.handle(Request::start(&active_one_off_id, 30), T,).ok);
+    assert!(d3.handle(Request::start(&active_one_off_id, 30), T).ok);
     assert_eq!(d3.p.blocks[0].rt.undo_grace_until, 0.0);
     let stop_active = d3.handle(Request::stop(active_one_off_id), T + 1.0);
     assert!(!stop_active.ok);
@@ -1787,7 +1787,7 @@ fn locked_block_prevents_block_page_edits_while_global_settings_remain_editable(
         block_message: "Initial message", redirect_url: "https://tasks.example.com",
     );
     let (mut d, id) = daemon_with(base.clone(), None);
-    assert!(d.handle(Request::start(&id, 30), T,).ok);
+    assert!(d.handle(Request::start(&id, 30), T).ok);
 
     // Editing block_message on a locked block is refused.
     let mut msg_edit = base.clone();
@@ -1842,7 +1842,7 @@ fn commitment_horizon_locks_strict_and_hardcore_inside_boundary_without_early_en
         assert!(!st_out.blocks[0].locked);
         assert!(d.handle(Request::skip_next(&id), outside).ok);
         assert!(d.handle(Request::resume(&id), outside).ok);
-        assert!(d.handle(Request::pause(&id, end), outside,).ok);
+        assert!(d.handle(Request::pause(&id, end), outside).ok);
         assert!(d.handle(Request::resume(&id), outside).ok);
 
         // Exactly at the 5-minute horizon boundary: committed and locked, but not active/enforcing.
@@ -1866,7 +1866,7 @@ fn commitment_horizon_locks_strict_and_hardcore_inside_boundary_without_early_en
 
         // pause_schedule, skip_next_schedule, delete, and schedule-weakening update all return Locked.
         assert_eq!(
-            d.handle(Request::pause(&id, end), boundary,).error_code,
+            d.handle(Request::pause(&id, end), boundary).error_code,
             Some(ErrorCode::Locked)
         );
         assert_eq!(
@@ -1880,18 +1880,18 @@ fn commitment_horizon_locks_strict_and_hardcore_inside_boundary_without_early_en
         let mut weaker = (*d.p.blocks[0].config).clone();
         weaker.schedule_enabled = false;
         assert_eq!(
-            d.handle(Request::update(&id, weaker), inside,).error_code,
+            d.handle(Request::update(&id, weaker), inside).error_code,
             Some(ErrorCode::Locked)
         );
 
         // Strengthening update (adding a website) is still permitted.
         let mut stronger = (*d.p.blocks[0].config).clone();
         stronger.websites.push("news.ycombinator.com".into());
-        assert!(d.handle(Request::update(&id, stronger), inside,).ok);
+        assert!(d.handle(Request::update(&id, stronger), inside).ok);
 
         // Strict/Hardcore cannot unlock during the commitment horizon.
         assert_eq!(
-            d.handle(Request::challenge(&id, UnlockScope::Settings), inside,)
+            d.handle(Request::challenge(&id, UnlockScope::Settings), inside)
                 .error_code,
             Some(ErrorCode::Locked)
         );
@@ -1915,7 +1915,7 @@ fn commitment_horizon_unlockable_locks_require_settings_unlock_flow() {
     );
     assert_eq!(
         d_rand
-            .handle(Request::skip_next(&id_rand), inside,)
+            .handle(Request::skip_next(&id_rand), inside)
             .error_code,
         Some(ErrorCode::Locked)
     );
@@ -1929,7 +1929,7 @@ fn commitment_horizon_unlockable_locks_require_settings_unlock_flow() {
     );
     assert!(unlocked.ok, "{:?}", unlocked.error);
     assert!(!d_rand.status(typed_at).blocks[0].commitment_locked);
-    assert!(d_rand.handle(Request::skip_next(&id_rand), typed_at,).ok);
+    assert!(d_rand.handle(Request::skip_next(&id_rand), typed_at).ok);
 
     // 2. Password lock: refused directly, succeeds after UnlockScope::Settings password unlock.
     let (pw, _) = test_password();
@@ -1941,7 +1941,7 @@ fn commitment_horizon_unlockable_locks_require_settings_unlock_flow() {
         Some(&pw),
     );
     assert_eq!(
-        d_pw.handle(Request::pause(&id_pw, end), inside,).error_code,
+        d_pw.handle(Request::pause(&id_pw, end), inside).error_code,
         Some(ErrorCode::Locked)
     );
     let step = d_pw.begin_unlock(&id_pw, &pw, UnlockScope::Settings, inside);
@@ -1951,7 +1951,7 @@ fn commitment_horizon_unlockable_locks_require_settings_unlock_flow() {
     };
     let done = d_pw.finish_password_unlock(&id_pw, &hash, true, UnlockScope::Settings, inside);
     assert!(done.ok, "{:?}", done.error);
-    assert!(d_pw.handle(Request::pause(&id_pw, end), inside,).ok);
+    assert!(d_pw.handle(Request::pause(&id_pw, end), inside).ok);
 
     // 3. Cooldown lock: refused directly, survives tick while counting down, succeeds after confirm.
     let (mut d_cd, id_cd) = daemon_with(
@@ -1964,8 +1964,7 @@ fn commitment_horizon_unlockable_locks_require_settings_unlock_flow() {
     d_cd.p.settings.warning_minutes = vec![15, 5];
     let cd_start = start - 600.0;
     assert_eq!(
-        d_cd.handle(Request::skip_next(&id_cd), cd_start,)
-            .error_code,
+        d_cd.handle(Request::skip_next(&id_cd), cd_start).error_code,
         Some(ErrorCode::Locked)
     );
     let req = d_cd.handle(Request::cooldown(&id_cd), cd_start);
@@ -1992,14 +1991,12 @@ fn commitment_horizon_unlockable_locks_require_settings_unlock_flow() {
         None,
     );
     assert_eq!(
-        d_rst
-            .handle(Request::skip_next(&id_rst), inside,)
-            .error_code,
+        d_rst.handle(Request::skip_next(&id_rst), inside).error_code,
         Some(ErrorCode::Locked)
     );
     assert_eq!(
         d_rst
-            .handle(Request::challenge(&id_rst, UnlockScope::Settings), inside,)
+            .handle(Request::challenge(&id_rst, UnlockScope::Settings), inside)
             .error_code,
         Some(ErrorCode::Locked)
     );
@@ -2044,11 +2041,7 @@ fn commitment_horizon_respects_custom_warning_minutes_floor_none_lock_and_timezo
         None,
     );
     assert!(!d_none.status(start - 60.0).blocks[0].commitment_locked);
-    assert!(
-        d_none
-            .handle(Request::skip_next(&id_none), start - 60.0,)
-            .ok
-    );
+    assert!(d_none.handle(Request::skip_next(&id_none), start - 60.0).ok);
 
     // 4. Non-UTC fixed timezone offset (+05:30) and DST-observing IANA timezone.
     let tz_plus530 = fixed_zone(5 * 3600 + 1800);
@@ -2105,7 +2098,7 @@ fn extend_exit_caps_at_ten_extensions_and_enforces_lifetime_limit() {
     };
 
     let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::None), None);
-    assert!(d.handle(Request::start(&id, 120), T,).ok);
+    assert!(d.handle(Request::start(&id, 120), T).ok);
 
     // Arm and wait until the cooldown is ready.
     let arm = d.handle(Request::stop(&id), T + 5.0);
@@ -2136,7 +2129,7 @@ fn extend_exit_caps_at_ten_extensions_and_enforces_lifetime_limit() {
     // Restart the block and verify the lifetime cap also blocks extensions even if
     // the extension count is below EXIT_COOLDOWN_MAX_EXTENSIONS.
     let t2 = eleventh_at + 10.0;
-    assert!(d.handle(Request::start(&id, 120), t2,).ok);
+    assert!(d.handle(Request::start(&id, 120), t2).ok);
     let ready2 = t2 + EXIT_COOLDOWN_SECONDS;
     d.p.blocks[0].rt.exit_cooldowns.insert(
         ExitCooldownAction::Stop,
@@ -2163,12 +2156,12 @@ fn extend_exit_is_refused_during_freeze_and_freeze_clears_armed_cooldowns() {
     let mut cfg2 = make!(BlockConfig, ..sites(), name: "Two", lock: LockKind::None);
     cfg1.websites = vec!["reddit.com".into()];
     cfg2.websites = vec!["youtube.com".into()];
-    assert!(d.handle(Request::create(cfg1), T,).ok);
-    assert!(d.handle(Request::create(cfg2), T,).ok);
+    assert!(d.handle(Request::create(cfg1), T).ok);
+    assert!(d.handle(Request::create(cfg2), T).ok);
     let b1 = d.p.blocks[0].id.clone();
     let b2 = d.p.blocks[1].id.clone();
-    assert!(d.handle(Request::start(&b1, 120), T,).ok);
-    assert!(d.handle(Request::start(&b2, 120), T,).ok);
+    assert!(d.handle(Request::start(&b1, 120), T).ok);
+    assert!(d.handle(Request::start(&b2, 120), T).ok);
 
     // Arm ready exit cooldowns on both blocks.
     assert_eq!(
@@ -2439,7 +2432,7 @@ fn one_off_session_commitment_horizon_enforces_locks_without_weekly_schedule() {
             ),
             password,
         );
-        assert!(d.handle(Request::schedule(&id, start_ts, end_ts), now,).ok);
+        assert!(d.handle(Request::schedule(&id, start_ts, end_ts), now).ok);
 
         // Outside the 5-minute commitment horizon: not committed, cancelling succeeds.
         let st_out = d.status(outside);
@@ -2452,7 +2445,7 @@ fn one_off_session_commitment_horizon_enforces_locks_without_weekly_schedule() {
 
         // Re-schedule and verify commitment lock inside the horizon.
         assert!(
-            d.handle(Request::schedule(&id, start_ts, end_ts), outside,)
+            d.handle(Request::schedule(&id, start_ts, end_ts), outside)
                 .ok
         );
 
@@ -2464,7 +2457,7 @@ fn one_off_session_commitment_horizon_enforces_locks_without_weekly_schedule() {
         assert!(!st_in.blocks[0].enforcing, "{lock:?}");
 
         assert_eq!(
-            d.handle(Request::cancel_scheduled(&id, start_ts), inside,)
+            d.handle(Request::cancel_scheduled(&id, start_ts), inside)
                 .error_code,
             Some(ErrorCode::Locked),
             "{lock:?} must reject CancelScheduledSession inside commitment horizon"
@@ -2477,7 +2470,7 @@ fn one_off_session_commitment_horizon_enforces_locks_without_weekly_schedule() {
         let mut weaker = (*d.p.blocks[0].config).clone();
         weaker.one_off_sessions.clear();
         assert_eq!(
-            d.handle(Request::update(&id, weaker), inside,).error_code,
+            d.handle(Request::update(&id, weaker), inside).error_code,
             Some(ErrorCode::Locked),
             "{lock:?} must reject weakening UpdateBlock inside commitment horizon"
         );
@@ -2488,7 +2481,7 @@ fn one_off_session_commitment_horizon_enforces_locks_without_weekly_schedule() {
         assert!(st_active.blocks[0].active, "{lock:?}");
         assert!(st_active.blocks[0].settings_locked, "{lock:?}");
         assert_eq!(
-            d.handle(Request::cancel_scheduled(&id, start_ts), active,)
+            d.handle(Request::cancel_scheduled(&id, start_ts), active)
                 .error_code,
             Some(ErrorCode::Locked),
             "{lock:?} must reject CancelScheduledSession once active"
@@ -2513,7 +2506,7 @@ fn one_off_session_cancel_succeeds_for_none_lock_and_after_settings_unlock() {
     );
     assert!(
         d_none
-            .handle(Request::schedule(&id_none, start_ts, end_ts), now,)
+            .handle(Request::schedule(&id_none, start_ts, end_ts), now)
             .ok
     );
     assert!(!d_none.status(inside).blocks[0].commitment_locked);
@@ -2530,12 +2523,12 @@ fn one_off_session_cancel_succeeds_for_none_lock_and_after_settings_unlock() {
     );
     assert!(
         d_rand
-            .handle(Request::schedule(&id_rand, start_ts, end_ts), now,)
+            .handle(Request::schedule(&id_rand, start_ts, end_ts), now)
             .ok
     );
     assert_eq!(
         d_rand
-            .handle(Request::cancel_scheduled(&id_rand, start_ts), inside,)
+            .handle(Request::cancel_scheduled(&id_rand, start_ts), inside)
             .error_code,
         Some(ErrorCode::Locked)
     );
@@ -2547,7 +2540,7 @@ fn one_off_session_cancel_succeeds_for_none_lock_and_after_settings_unlock() {
         d_rand
             .handle(
                 Request::unlock(&id_rand, text, UnlockScope::Settings),
-                typed_at,
+                typed_at
             )
             .ok
     );
@@ -2565,11 +2558,11 @@ fn one_off_session_cancel_succeeds_for_none_lock_and_after_settings_unlock() {
         Some(&pw),
     );
     assert!(
-        d_pw.handle(Request::schedule(&id_pw, start_ts, end_ts), now,)
+        d_pw.handle(Request::schedule(&id_pw, start_ts, end_ts), now)
             .ok
     );
     assert_eq!(
-        d_pw.handle(Request::cancel_scheduled(&id_pw, start_ts), inside,)
+        d_pw.handle(Request::cancel_scheduled(&id_pw, start_ts), inside)
             .error_code,
         Some(ErrorCode::Locked)
     );
@@ -2595,12 +2588,12 @@ fn one_off_session_cancel_succeeds_for_none_lock_and_after_settings_unlock() {
     );
     d_cd.p.settings.warning_minutes = vec![15, 5];
     assert!(
-        d_cd.handle(Request::schedule(&id_cd, start_ts, end_ts), now,)
+        d_cd.handle(Request::schedule(&id_cd, start_ts, end_ts), now)
             .ok
     );
     let cd_start = start_ts - 600.0;
     assert_eq!(
-        d_cd.handle(Request::cancel_scheduled(&id_cd, start_ts), cd_start,)
+        d_cd.handle(Request::cancel_scheduled(&id_cd, start_ts), cd_start)
             .error_code,
         Some(ErrorCode::Locked)
     );
@@ -2613,7 +2606,7 @@ fn one_off_session_cancel_succeeds_for_none_lock_and_after_settings_unlock() {
     assert!(
         d_cd.handle(
             Request::unlock(&id_cd, "", UnlockScope::Settings),
-            confirm_at,
+            confirm_at
         )
         .ok
     );
@@ -2635,9 +2628,9 @@ fn cancel_scheduled_session_enforces_exit_cooldown_on_active_unlocked_blocks() {
         ),
         None,
     );
-    assert!(d.handle(Request::start(&id, 30), now,).ok);
+    assert!(d.handle(Request::start(&id, 30), now).ok);
     assert!(
-        d.handle(Request::schedule(&id, future_start, future_end), now,)
+        d.handle(Request::schedule(&id, future_start, future_end), now)
             .ok
     );
 
@@ -2692,9 +2685,9 @@ fn cancel_scheduled_session_enforces_exit_cooldown_on_active_unlocked_blocks() {
         ),
         Some(&pw),
     );
-    assert!(d_pw.handle(Request::start(&id_pw, 30), now,).ok);
+    assert!(d_pw.handle(Request::start(&id_pw, 30), now).ok);
     assert!(
-        d_pw.handle(Request::schedule(&id_pw, future_start, future_end), now,)
+        d_pw.handle(Request::schedule(&id_pw, future_start, future_end), now)
             .ok
     );
     // Locked attempt fails with Locked and does not arm exit cooldown.
@@ -2769,14 +2762,14 @@ fn apply_block_update_transition_parity_password_guesses_boot_id_pomodoro_and_lo
     let mut same_prot = (*dp.p.blocks[0].config).clone();
     same_prot.websites.push("x.com".into());
     assert!(
-        dp.handle(Request::update(&prot_id, same_prot.clone()), T + 5.0,)
+        dp.handle(Request::update(&prot_id, same_prot.clone()), T + 5.0)
             .ok
     );
     assert_eq!(dp.p.blocks[0].rt.protect_boot_id, "boot-old");
     assert!(!dp.runtime_dirty);
 
     same_prot.protect_until = T + 2.0 * DAY;
-    assert!(dp.handle(Request::update(prot_id, same_prot), T + 10.0,).ok);
+    assert!(dp.handle(Request::update(prot_id, same_prot), T + 10.0).ok);
     assert_eq!(dp.p.blocks[0].rt.protect_boot_id, "boot-new");
     assert!(dp.runtime_dirty);
 
@@ -2788,7 +2781,7 @@ fn apply_block_update_transition_parity_password_guesses_boot_id_pomodoro_and_lo
         ),
         None,
     );
-    assert!(dpomo.handle(Request::start(&pomo_id, 60), T,).ok);
+    assert!(dpomo.handle(Request::start(&pomo_id, 60), T).ok);
     assert_eq!(dpomo.p.blocks[0].rt.cycle_start, T);
     dpomo.runtime_dirty = false;
 
@@ -2796,7 +2789,7 @@ fn apply_block_update_transition_parity_password_guesses_boot_id_pomodoro_and_lo
     same_pomo.websites.push("x.com".into());
     assert!(
         dpomo
-            .handle(Request::update(&pomo_id, same_pomo.clone()), T + 120.0,)
+            .handle(Request::update(&pomo_id, same_pomo.clone()), T + 120.0)
             .ok
     );
     assert_eq!(dpomo.p.blocks[0].rt.cycle_start, T);
@@ -2805,7 +2798,7 @@ fn apply_block_update_transition_parity_password_guesses_boot_id_pomodoro_and_lo
     same_pomo.break_every = 30;
     assert!(
         dpomo
-            .handle(Request::update(pomo_id, same_pomo), T + 180.0,)
+            .handle(Request::update(pomo_id, same_pomo), T + 180.0)
             .ok
     );
     assert_eq!(dpomo.p.blocks[0].rt.cycle_start, T + 180.0);
@@ -2831,12 +2824,12 @@ fn apply_block_update_transition_parity_password_guesses_boot_id_pomodoro_and_lo
         .as_str()
         .unwrap()
         .to_string();
-    assert!(dl.handle(Request::start(&rand_id, 10), T,).ok);
+    assert!(dl.handle(Request::start(&rand_id, 10), T).ok);
     let after_grace = T + STRICT_UNDO_GRACE + 1.0;
     assert!(
         dl.handle(
             Request::challenge(&rand_id, UnlockScope::Session),
-            after_grace,
+            after_grace
         )
         .ok
     );
@@ -2857,10 +2850,10 @@ fn apply_block_update_transition_parity_password_guesses_boot_id_pomodoro_and_lo
             Request::update(
                 &rand_id,
                 make!(
-                    BlockConfig, name: "Rand", websites: ["reddit.com"], lock: LockKind::Strict,
+                    BlockConfig, name: "Rand", websites: ["reddit.com"], lock: LockKind::Strict
                 )
             ),
-            after_session,
+            after_session
         )
         .ok
     );
@@ -2875,7 +2868,7 @@ fn apply_block_update_transition_parity_password_guesses_boot_id_pomodoro_and_lo
                 &cool_id,
                 make!(BlockConfig, name: "Cool", websites: ["x.com"], lock: LockKind::Strict)
             ),
-            after_session,
+            after_session
         )
         .ok
     );
@@ -3058,7 +3051,7 @@ fn shrinking_commitment_horizon_respects_one_off_sessions_none_lock_and_settings
     d_none.p.settings.warning_minutes = vec![60];
     assert!(
         d_none
-            .handle(Request::schedule(id_none, start_ts, end_ts), now,)
+            .handle(Request::schedule(id_none, start_ts, end_ts), now)
             .ok
     );
     let r_none = d_none.handle(
@@ -3081,7 +3074,7 @@ fn shrinking_commitment_horizon_respects_one_off_sessions_none_lock_and_settings
     d_rand.p.settings.warning_minutes = vec![60];
     assert!(
         d_rand
-            .handle(Request::schedule(&id_rand, start_ts, end_ts), now,)
+            .handle(Request::schedule(&id_rand, start_ts, end_ts), now)
             .ok
     );
     assert!(d_rand.status(now).blocks[0].commitment_locked);
@@ -3103,7 +3096,7 @@ fn shrinking_commitment_horizon_respects_one_off_sessions_none_lock_and_settings
         d_rand
             .handle(
                 Request::unlock(id_rand, text, UnlockScope::Settings),
-                typed_at,
+                typed_at
             )
             .ok
     );
@@ -3173,7 +3166,7 @@ fn metering_and_block_page_settings_guarded_when_locked_active_metering_or_froze
     let (mut d_active, id_active) =
         daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::None), None);
     d_active.p.settings = base_settings.clone();
-    assert!(d_active.handle(Request::start(id_active, 30), T,).ok);
+    assert!(d_active.handle(Request::start(id_active, 30), T).ok);
     assert_all_weakening_rejected(&mut d_active, &base_settings, T + 1.0, "active block");
 
     // 3. Usage-metering-protected unlocked block (not yet exhausted / not in window).

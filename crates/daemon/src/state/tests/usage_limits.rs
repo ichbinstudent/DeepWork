@@ -764,12 +764,8 @@ fn rule_aware_usage_limit_validation_across_platforms() {
         websites: ["youtube.com/shorts", "reddit.com"], window_titles: ["*sports*"],
         usage_limit_enabled: true, usage_limit_minutes: 20,
     );
-    assert!(
-        d_linux
-            .handle(Request::create(mixed_app_web.clone()), T,)
-            .ok
-    );
-    assert!(d_win.handle(Request::create(mixed_app_web.clone()), T,).ok);
+    assert!(d_linux.handle(Request::create(mixed_app_web.clone()), T).ok);
+    assert!(d_win.handle(Request::create(mixed_app_web.clone()), T).ok);
     let r_mac = d_mac.handle(Request::create(mixed_app_web), T);
     assert!(!r_mac.ok);
     assert_eq!(r_mac.error_code, Some(ErrorCode::Unsupported));
