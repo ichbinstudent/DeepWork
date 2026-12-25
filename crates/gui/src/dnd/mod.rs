@@ -64,12 +64,11 @@ impl DndController {
         self.reconcile(store.status());
 
         let weak_store = Rc::downgrade(self);
-        let store_ref = store.clone();
-        store.subscribe(move || {
+        store.subscribe(with!([store], move || {
             if let Some(ctrl) = weak_store.upgrade() {
-                ctrl.reconcile(store_ref.status());
+                ctrl.reconcile(store.status());
             }
-        });
+        }));
     }
 
     pub fn status(&self) -> DndStatus {

@@ -35,33 +35,23 @@ impl HooksSection {
 
         let state = Rc::new(RefCell::new(initial));
 
-        {
-            let state = state.clone();
-            timeout_row.connect_value_notify(move |r| {
-                let mut guard = state.borrow_mut();
-                guard.timeout_secs = prefs::clamp_hook_timeout(r.value() as u32);
-                prefs::save_global_hooks(guard.global.clone(), guard.timeout_secs);
-            });
-        }
+        timeout_row.connect_value_notify(with!([state], move |r| {
+            let mut guard = state.borrow_mut();
+            guard.timeout_secs = prefs::clamp_hook_timeout(r.value() as u32);
+            prefs::save_global_hooks(guard.global.clone(), guard.timeout_secs);
+        }));
 
-        let on_change = {
-            let state = state.clone();
-            let ctx = ctx.clone();
-            Rc::new(move |kind: &str, command: String| {
-                let mut guard = state.borrow_mut();
-                guard.global.set_for(kind, command);
-                prefs::save_global_hooks(guard.global.clone(), guard.timeout_secs);
-                ctx.toast("Saved hook");
-            })
-        };
+        let on_change = Rc::new(with!([state, ctx], move |kind: &str, command: String| {
+            let mut guard = state.borrow_mut();
+            guard.global.set_for(kind, command);
+            prefs::save_global_hooks(guard.global.clone(), guard.timeout_secs);
+            ctx.toast("Saved hook");
+        }));
 
-        let test_context = {
-            let state = state.clone();
-            Rc::new(move || {
-                let timeout = state.borrow().effective_timeout_secs();
-                (None, None, timeout)
-            })
-        };
+        let test_context = Rc::new(with!([state], move || {
+            let timeout = state.borrow().effective_timeout_secs();
+            (None, None, timeout)
+        }));
 
         let initial_global = state.borrow().global.clone();
         populate_hook_rows(&group, &initial_global, true, on_change, test_context);

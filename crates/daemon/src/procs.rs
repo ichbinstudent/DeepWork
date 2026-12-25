@@ -528,9 +528,7 @@ impl<'a> Allowed<'a> {
             let Some(unit) = p.app_unit.as_deref() else {
                 continue;
             };
-            let Some(norm) = norm.as_ref() else {
-                continue;
-            };
+            let Some(norm) = norm.as_ref() else { continue };
             if !rules.matches(p, norm) {
                 continue;
             }
@@ -637,10 +635,6 @@ impl Killer {
         }
     }
 
-    pub fn knows_apps(&self) -> bool {
-        self.table.knows_apps()
-    }
-
     pub fn process_table(&self) -> &dyn ProcessTable {
         self.table.as_ref()
     }
@@ -735,9 +729,7 @@ impl Killer {
                     &mut metered_active,
                 );
             }
-            let Some(compiled) = compiled else {
-                continue;
-            };
+            let Some(compiled) = compiled else { continue };
             let Some(matched) =
                 match_blocked_process(p, &mut norm, rules, compiled, &mut ctx.allowed, &ctx.by_pid)
             else {

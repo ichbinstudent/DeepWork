@@ -1,4 +1,4 @@
-//! Focus-preserving `gtk::ListBox` helpers and list rebuild signatures.
+//! Focus-preserving `gtk::ListBox` helpers.
 
 use adw::prelude::*;
 
@@ -16,6 +16,11 @@ pub fn set_row_key(row: &impl IsA<gtk::ListBoxRow>, key: &str) {
 /// Tag an interactive descendant inside a `gtk::ListBoxRow` with a stable control name.
 pub fn set_control_name(widget: &impl IsA<gtk::Widget>, name: &str) {
     widget.set_widget_name(&format!("{CONTROL_NAME_PREFIX}{name}"));
+}
+
+/// The rows of `list`, from top to bottom.
+pub fn list_rows(list: &gtk::ListBox) -> impl Iterator<Item = gtk::ListBoxRow> {
+    (0..).map_while(|i| list.row_at_index(i))
 }
 
 pub fn row_key(row: &gtk::ListBoxRow) -> Option<String> {
@@ -103,12 +108,7 @@ fn capture_list_focus(list: &gtk::ListBox) -> Option<SavedListFocus> {
 }
 
 fn restore_list_focus(list: &gtk::ListBox, saved: SavedListFocus, fallbacks: &[&gtk::Widget]) {
-    let mut rows = Vec::new();
-    let mut i = 0;
-    while let Some(row) = list.row_at_index(i) {
-        rows.push(row);
-        i += 1;
-    }
+    let rows: Vec<_> = list_rows(list).collect();
 
     if list.is_visible() && !rows.is_empty() {
         if let Some(key) = &saved.row_key
@@ -197,11 +197,6 @@ pub fn rebuild_listbox(
     if let Some(saved) = saved {
         restore_list_focus(list, saved, fallbacks);
     }
-}
-
-/// Signature used to decide whether a list needs rebuilding.
-pub fn signature<T: serde::Serialize>(v: &T) -> String {
-    serde_json::to_string(v).unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -10,41 +10,11 @@ use std::collections::HashSet;
 use std::io::{self, Read};
 
 use deepwork_core::format_time;
-use deepwork_core::model::{redirect_url_host, validate_redirect_url};
+use deepwork_core::model::{redirect_url_host, validate_redirect_url, website_rule_host};
+pub use deepwork_core::protocol::ExtensionBlockMeta as BlockMeta;
 
 const MAX_HELLO: usize = 64 * 1024;
 const MAX_HTTP_HEAD: usize = 16 * 1024;
-
-/// Active block metadata associated with a blocked domain or allowlist rule.
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct BlockMeta {
-    pub block_id: String,
-    pub block_name: String,
-    pub unblock_at: Option<f64>,
-    pub break_available: bool,
-    pub message: Option<String>,
-    pub redirect_url: Option<String>,
-}
-
-impl BlockMeta {
-    /// Merge `other` into `self` using longest-unblock-wins for owner attribution
-    /// and conservative `break_available` (`&&`).
-    pub fn merge(&mut self, other: &BlockMeta) {
-        let replace_owner = match (self.unblock_at, other.unblock_at) {
-            (Some(a), Some(b)) => b > a,
-            (None, Some(_)) => true,
-            _ => false,
-        };
-        if replace_owner {
-            self.block_id = other.block_id.clone();
-            self.block_name = other.block_name.clone();
-            self.unblock_at = other.unblock_at;
-            self.message = other.message.clone();
-            self.redirect_url = other.redirect_url.clone();
-        }
-        self.break_available &= other.break_available;
-    }
-}
 
 /// An active website allowlist rule paired with its block identifier and metadata.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +22,18 @@ pub struct AllowlistRule {
     pub id: String,
     pub domains: HashSet<String>,
     pub meta: BlockMeta,
+}
+
+impl AllowlistRule {
+    /// For the network, which only knows the hosts of the rules.
+    pub fn new(id: &str, rules: &[String], meta: &BlockMeta) -> Self {
+        let hosts = rules.iter().map(|rule| website_rule_host(rule).to_string());
+        Self {
+            id: id.into(),
+            domains: hosts.collect(),
+            meta: meta.clone(),
+        }
+    }
 }
 
 /// A throttled blocked-site refusal recorded by the web filter.

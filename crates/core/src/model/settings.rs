@@ -2,7 +2,11 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::schedule::{WEEK_MINUTES, normalize_schedule, schedule_minutes};
+use super::schedule::{
+    WEEK_MINUTES, Window, four_weeks, normalize_schedule, schedule_minutes, schedule_window,
+};
+use crate::is_default;
+
 use super::validation::{
     ValidationError, invalid, validate_block_message, validate_block_quotes, validate_redirect_url,
 };
@@ -35,12 +39,8 @@ pub const MIN_STREAK_GOAL_MINUTES: u32 = 1;
 /// Maximum configurable daily streak goal in minutes (24 hours).
 pub const MAX_STREAK_GOAL_MINUTES: u32 = 1440;
 
-fn default_streak_goal_minutes() -> u32 {
-    DEFAULT_STREAK_GOAL_MINUTES
-}
-
-fn is_default_streak_goal(v: &u32) -> bool {
-    *v == DEFAULT_STREAK_GOAL_MINUTES
+fn is_default_streak_goal(minutes: &u32) -> bool {
+    *minutes == DEFAULT_STREAK_GOAL_MINUTES
 }
 
 /// Global switches that make website blocking harder to get around, plus
@@ -59,21 +59,21 @@ pub struct Settings {
     /// begins. Empty disables warnings.
     pub warning_minutes: Vec<u32>,
     /// Weekly recurring freeze schedule (`[start_min, end_min]` in `0..WEEK_MINUTES`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub freeze_schedule: Vec<[u32; 2]>,
     /// Whether the recurring weekly freeze schedule is active.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "is_default")]
     pub freeze_schedule_enabled: bool,
     /// Global default custom message shown on HTTP/HTTPS block pages (with the
     /// companion browser extension) and desktop notifications.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub block_message: String,
     /// Global list of motivational quotes rotated across blocks when no custom message is set.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub block_quotes: Vec<String>,
     /// Global default HTTP/HTTPS redirect URL for blocked websites (plain HTTP
     /// requests, and HTTPS tabs when the companion browser extension is installed).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub redirect_url: String,
     /// Minutes of OS inactivity before focus stats and usage metering pause
     /// (`0` disables idle pause; screen-lock still pauses accounting).
@@ -83,10 +83,7 @@ pub struct Settings {
     pub foreground_app_metering: bool,
     /// Daily focus goal (in minutes, 1..=1440) required to count a day toward
     /// the focus streak on the Statistics page.
-    #[serde(
-        default = "default_streak_goal_minutes",
-        skip_serializing_if = "is_default_streak_goal"
-    )]
+    #[serde(skip_serializing_if = "is_default_streak_goal")]
     pub streak_goal_minutes: u32,
 }
 
@@ -131,14 +128,14 @@ impl Default for Settings {
 /// Validate and normalize advance warning lead times (1..=60 minutes, up to 5
 /// distinct values, sorted descending). An empty slice disables warnings.
 pub fn validate_warning_minutes(minutes: &[u32]) -> Result<Vec<u32>, ValidationError> {
-    let mut unique = BTreeSet::new();
-    for &m in minutes {
-        if m == 0 || m > MAX_WARNING_MINUTES {
-            return invalid(format!(
-                "Warning times must be between 1 and {MAX_WARNING_MINUTES} minutes"
-            ));
-        }
-        unique.insert(m);
+    let unique: BTreeSet<u32> = minutes.iter().copied().collect();
+    if unique
+        .iter()
+        .any(|m| !(1..=MAX_WARNING_MINUTES).contains(m))
+    {
+        return invalid(format!(
+            "Warning times must be between 1 and {MAX_WARNING_MINUTES} minutes"
+        ));
     }
     if unique.len() > MAX_WARNING_MINUTES_COUNT {
         return invalid(format!(
@@ -151,26 +148,20 @@ pub fn validate_warning_minutes(minutes: &[u32]) -> Result<Vec<u32>, ValidationE
 /// Parse comma-separated advance warning minutes (e.g. `"5, 1"`). An empty or
 /// whitespace-only string disables warnings.
 pub fn parse_warning_minutes(input: &str) -> Result<Vec<u32>, ValidationError> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
+    if input.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let mut parsed = Vec::new();
-    for part in trimmed.split(',') {
-        let token = part.trim();
-        if token.is_empty() {
-            return invalid(
-                "Enter comma-separated whole numbers between 1 and 60 (for example, 5, 1)",
-            );
-        }
-        let mins = token.parse::<u32>().map_err(|_| {
-            ValidationError(format!(
-                "“{token}” is not a valid number of minutes (enter whole numbers between 1 and {MAX_WARNING_MINUTES})"
+    let parse = |part: &str| {
+        match part.trim() {
+        "" => invalid("Enter comma-separated whole numbers between 1 and 60 (for example, 5, 1)"),
+        number => number.parse().or_else(|_| {
+            invalid(format!(
+                "“{number}” is not a valid number of minutes (enter whole numbers between 1 and {MAX_WARNING_MINUTES})"
             ))
-        })?;
-        parsed.push(mins);
+        }),
     }
-    validate_warning_minutes(&parsed)
+    };
+    validate_warning_minutes(&input.split(',').map(parse).collect::<Result<Vec<_>, _>>()?)
 }
 
 /// Format advance warning lead times as a comma-separated string (e.g. `"5, 1"`).
@@ -190,82 +181,26 @@ pub fn format_warning_minutes(minutes: &[u32]) -> String {
 /// of unlocked time so users cannot lock themselves out permanently.
 pub fn validate_freeze_schedule(ranges: &[[u32; 2]]) -> Result<Vec<[u32; 2]>, ValidationError> {
     let normalized = normalize_schedule(ranges);
-    if normalized.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    if normalized.len() == 1 && normalized[0] == [0, WEEK_MINUTES] {
+    if normalized == [[0, WEEK_MINUTES]] {
         return invalid(
             "Scheduled freeze windows can be at most 12 hours and must leave at least a 30-minute unlocked gap",
         );
     }
-
-    // Build cyclic continuous windows, merging across the Sunday->Monday wrap
-    // when ranges touch both 0 and WEEK_MINUTES.
-    let wraps = normalized.first().is_some_and(|r| r[0] == 0)
-        && normalized.last().is_some_and(|r| r[1] == WEEK_MINUTES);
-    let mut windows: Vec<(u32, u32, u32)> = Vec::with_capacity(normalized.len());
-    if wraps {
-        let first = normalized[0];
-        let last = *normalized.last().unwrap();
-        let dur = (WEEK_MINUTES - last[0]) + first[1];
-        windows.push((last[0], first[1], dur));
-        for r in &normalized[1..normalized.len() - 1] {
-            windows.push((r[0], r[1], r[1] - r[0]));
-        }
-    } else {
-        for r in &normalized {
-            windows.push((r[0], r[1], r[1] - r[0]));
-        }
+    let windows = four_weeks(&normalized);
+    if windows
+        .iter()
+        .any(|w| w[1] - w[0] > MAX_FREEZE_SCHEDULE_WINDOW_MINUTES)
+    {
+        return invalid("Each continuous scheduled freeze window can be at most 12 hours");
     }
-
-    for &(_, _, dur) in &windows {
-        if dur > MAX_FREEZE_SCHEDULE_WINDOW_MINUTES {
-            return invalid("Each continuous scheduled freeze window can be at most 12 hours");
-        }
+    if windows
+        .windows(2)
+        .any(|w| w[1][0] - w[0][1] < MIN_FREEZE_SCHEDULE_GAP_MINUTES)
+    {
+        return invalid(format!(
+            "Scheduled freeze windows must leave at least a {MIN_FREEZE_SCHEDULE_GAP_MINUTES}-minute unlocked gap between them"
+        ));
     }
-
-    // Check unlocked gaps between consecutive windows (including wrap-around).
-    if windows.len() == 1 {
-        let gap = WEEK_MINUTES - windows[0].2;
-        if gap < MIN_FREEZE_SCHEDULE_GAP_MINUTES {
-            return invalid(format!(
-                "Scheduled freeze windows must leave at least a {MIN_FREEZE_SCHEDULE_GAP_MINUTES}-minute unlocked gap between them"
-            ));
-        }
-    } else if wraps {
-        // windows[0] starts at last[0] and ends at first[1] (after 0).
-        // windows[1..n] are strictly inside (first[1], last[0]) in ascending order.
-        let mut prev_end = windows[0].1;
-        for &(start, end, _) in &windows[1..] {
-            if start - prev_end < MIN_FREEZE_SCHEDULE_GAP_MINUTES {
-                return invalid(format!(
-                    "Scheduled freeze windows must leave at least a {MIN_FREEZE_SCHEDULE_GAP_MINUTES}-minute unlocked gap between them"
-                ));
-            }
-            prev_end = end;
-        }
-        if windows[0].0 - prev_end < MIN_FREEZE_SCHEDULE_GAP_MINUTES {
-            return invalid(format!(
-                "Scheduled freeze windows must leave at least a {MIN_FREEZE_SCHEDULE_GAP_MINUTES}-minute unlocked gap between them"
-            ));
-        }
-    } else {
-        for pair in windows.windows(2) {
-            if pair[1].0 - pair[0].1 < MIN_FREEZE_SCHEDULE_GAP_MINUTES {
-                return invalid(format!(
-                    "Scheduled freeze windows must leave at least a {MIN_FREEZE_SCHEDULE_GAP_MINUTES}-minute unlocked gap between them"
-                ));
-            }
-        }
-        let wrap_gap = (WEEK_MINUTES - windows.last().unwrap().1) + windows[0].0;
-        if wrap_gap < MIN_FREEZE_SCHEDULE_GAP_MINUTES {
-            return invalid(format!(
-                "Scheduled freeze windows must leave at least a {MIN_FREEZE_SCHEDULE_GAP_MINUTES}-minute unlocked gap between them"
-            ));
-        }
-    }
-
     Ok(normalized)
 }
 
@@ -304,63 +239,64 @@ pub fn validate_settings(mut settings: Settings) -> Result<Settings, ValidationE
 /// Changes that weaken blocking, slow usage metering, or alter global block
 /// pages (refused while locked, active, usage-metering-protected, or frozen).
 pub fn settings_weakening(old: &Settings, new: &Settings) -> Vec<&'static str> {
-    let mut r = vec![];
-    if old.block_doh && !new.block_doh {
-        r.push("turn off encrypted DNS blocking");
-    }
-    if old.https_filter && !new.https_filter {
-        r.push("turn off HTTPS filtering");
-    }
-    if old.idle_timeout_minutes == 0 && new.idle_timeout_minutes > 0 {
-        r.push("enable the idle timeout");
-    } else if new.idle_timeout_minutes > 0 && new.idle_timeout_minutes < old.idle_timeout_minutes {
-        r.push("shorten the idle timeout");
-    }
-    if !old.foreground_app_metering && new.foreground_app_metering {
-        r.push("turn on foreground-only app metering");
-    }
-    if old.block_message != new.block_message {
-        r.push("change the block message");
-    }
-    if old.block_quotes != new.block_quotes {
-        r.push("change the block quotes");
-    }
-    if old.redirect_url != new.redirect_url {
-        r.push("change the redirect URL");
-    }
-    r
+    let (was_idle, idle) = (old.idle_timeout_minutes, new.idle_timeout_minutes);
+    let changes = [
+        (
+            old.block_doh && !new.block_doh,
+            "turn off encrypted DNS blocking",
+        ),
+        (
+            old.https_filter && !new.https_filter,
+            "turn off HTTPS filtering",
+        ),
+        (was_idle == 0 && idle > 0, "enable the idle timeout"),
+        (idle > 0 && idle < was_idle, "shorten the idle timeout"),
+        (
+            !old.foreground_app_metering && new.foreground_app_metering,
+            "turn on foreground-only app metering",
+        ),
+        (
+            old.block_message != new.block_message,
+            "change the block message",
+        ),
+        (
+            old.block_quotes != new.block_quotes,
+            "change the block quotes",
+        ),
+        (
+            old.redirect_url != new.redirect_url,
+            "change the redirect URL",
+        ),
+    ];
+    changes
+        .into_iter()
+        .filter_map(|(weaker, change)| weaker.then_some(change))
+        .collect()
 }
 
 /// Changes that disable or shrink an enabled freeze schedule (refused while
 /// locked, while a block is active, or while frozen, and gated by a pre-freeze
 /// cooldown when the next scheduled freeze is imminent).
 pub fn freeze_schedule_weakening(old: &Settings, new: &Settings) -> Vec<&'static str> {
-    let mut r = vec![];
-    if old.freeze_schedule_enabled {
-        if !new.freeze_schedule_enabled {
-            r.push("turn off the freeze schedule");
-        } else if !schedule_minutes(&old.freeze_schedule)
-            .is_subset(&schedule_minutes(&new.freeze_schedule))
-        {
-            r.push("remove scheduled freeze time");
-        }
+    let kept = || {
+        schedule_minutes(&old.freeze_schedule).is_subset(&schedule_minutes(&new.freeze_schedule))
+    };
+    match (old.freeze_schedule_enabled, new.freeze_schedule_enabled) {
+        (true, false) => vec!["turn off the freeze schedule"],
+        (true, true) if !kept() => vec!["remove scheduled freeze time"],
+        _ => vec![],
     }
-    r
 }
 
-/// Returns `Some((start, end))` if clearing an active `freeze_skip_until` at
-/// `now` would immediately enter a scheduled freeze window ending at `end`.
-pub fn freeze_restore_window_at(
+/// The scheduled freeze that would start right away if `freeze_skip_until`
+/// were lifted at `now`.
+pub fn freeze_restore_window(
     settings: &Settings,
     freeze_skip_until: f64,
     now: f64,
-    zone: &super::TimeZone,
-) -> Option<(f64, f64)> {
-    if freeze_skip_until <= now
-        || !settings.freeze_schedule_enabled
-        || settings.freeze_schedule.is_empty()
-    {
+) -> Option<Window> {
+    if freeze_skip_until <= now || !settings.freeze_schedule_enabled {
         return None;
     }
-    super::schedule_window_in(&settings.freeze_schedule, now, zone)
+    schedule_window(&settings.freeze_schedule, now)
 }

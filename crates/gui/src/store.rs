@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gtk::glib;
+use gtk::prelude::*;
 
 use deepwork_core::client::{self, Client, ClientError};
-use deepwork_core::model::{BlockConfig, CustomList};
-use deepwork_core::protocol::{BlockStatus, Event, SessionHistoryPage, Stats, Status};
+use deepwork_core::model::CustomList;
+use deepwork_core::protocol::{BlockStatus, Event, Stats, Status};
 
 type WorkerJob = Box<dyn FnOnce(&Client) + Send + 'static>;
 
@@ -63,12 +64,11 @@ impl Store {
 
     pub fn with_client(client: Client) -> Self {
         let (worker, rx) = async_channel::unbounded::<WorkerJob>();
-        let worker_client = client.clone();
-        std::thread::spawn(move || {
+        std::thread::spawn(with!([worker_client = client], move || {
             while let Ok(job) = rx.recv_blocking() {
                 job(&worker_client);
             }
-        });
+        }));
         Self {
             client,
             worker,
@@ -152,6 +152,17 @@ impl Store {
         self.ui_listeners.borrow_mut().push(Box::new(f));
     }
 
+    /// Runs `f` now and after refreshes like [`Self::subscribe_ui`], as long as
+    /// `widget` exists.
+    pub fn keep_updated<W: IsA<gtk::Widget>>(&self, widget: &W, f: impl Fn(&W) + 'static) {
+        f(widget);
+        let (widget, f) = (widget.downgrade(), RefCell::new(Some(f)));
+        self.subscribe_ui(move || match widget.upgrade() {
+            Some(widget) => f.borrow().iter().for_each(|f| f(&widget)),
+            None => drop(f.take()),
+        });
+    }
+
     /// Whether the main window is currently visible.
     pub fn ui_visible(&self) -> bool {
         self.ui_visible.get()
@@ -194,73 +205,44 @@ impl Store {
         }
     }
 
-    /// Ask the service for fresh status on the background worker.
-    pub fn refresh(self: &Rc<Self>) {
-        self.refresh_then(|| {});
+    /// Asks the service for the status.
+    pub fn refresh(self: &Rc<Self>) -> impl Future<Output = client::Result<()>> + 'static {
+        self.run(|_| Ok(()))
     }
 
-    /// Ask the service for fresh status on the background worker and invoke
-    /// `on_done` on the GTK main thread once applied.
-    pub fn refresh_then(self: &Rc<Self>, on_done: impl FnOnce() + 'static) {
-        let known_config_version = self.known_config_version.clone();
-        self.dispatch_status(
-            true,
-            |_| {},
-            move |client, _| fetch_slim_status(client, &known_config_version),
-            move |_| on_done(),
-        );
-    }
-
-    /// Run a daemon RPC on the background worker, fetch fresh status on the
-    /// same worker thread, apply it on the GTK main thread, and invoke
-    /// `on_done` with the RPC result.
-    pub fn run_and_refresh<T: Send + 'static>(
+    /// Runs `op` on the background worker and brings the status up to date.
+    pub fn run<T: Send + 'static>(
         self: &Rc<Self>,
-        op: impl FnOnce(&Client) -> Result<T, ClientError> + Send + 'static,
-        on_done: impl FnOnce(Result<T, ClientError>) + 'static,
-    ) {
-        let known_config_version = self.known_config_version.clone();
-        self.dispatch_status(
-            true,
-            op,
-            move |client, result| match result {
-                Err(e) if e.is_connection_error() => Err(e.clone()),
-                _ => fetch_slim_status(client, &known_config_version),
-            },
-            on_done,
-        );
+        op: impl FnOnce(&Client) -> client::Result<T> + Send + 'static,
+    ) -> impl Future<Output = client::Result<T>> + 'static {
+        self.run_with(true, op)
     }
 
-    /// Dispatch work and a status fetch on the background worker with
-    /// generation gating, applying the resulting status on the GTK main thread
-    /// before invoking `on_done`.
-    fn dispatch_status<T: Send + 'static>(
+    /// What the background poller asked for before or during `op` is outdated.
+    fn run_with<T: Send + 'static>(
         self: &Rc<Self>,
-        allow_refetch: bool,
-        work: impl FnOnce(&Client) -> T + Send + 'static,
-        fetch_status: impl FnOnce(&Client, &T) -> Result<Status, ClientError> + Send + 'static,
-        on_done: impl FnOnce(T) + 'static,
-    ) {
-        // Invalidate any background poll that started before this action.
+        may_refetch: bool,
+        op: impl FnOnce(&Client) -> client::Result<T> + Send + 'static,
+    ) -> impl Future<Output = client::Result<T>> + 'static {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        let generation = self.generation.clone();
-        let (tx, rx) = async_channel::bounded(1);
-        let _ = self.worker.send_blocking(Box::new(move |client| {
-            let result = work(client);
-            // Invalidate any background poll that started while `work` was running.
-            let worker_gen = generation.fetch_add(1, Ordering::SeqCst) + 1;
-            let status = fetch_status(client, &result);
-            let _ = tx.send_blocking((result, worker_gen, status));
-        }));
-        let store = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            if let Ok((result, worker_gen, status)) = rx.recv().await
-                && let Some(store) = store.upgrade()
-            {
-                store.apply_status_with_refetch(worker_gen, status, allow_refetch);
-                on_done(result);
-            }
+        let (generation, known) = (self.generation.clone(), self.known_config_version.clone());
+        let answer = self.call(move |client| {
+            let result = op(client);
+            let generation = generation.fetch_add(1, Ordering::SeqCst) + 1;
+            let status = match &result {
+                Err(e) if e.is_connection_error() => Err(e.clone()),
+                _ => fetch_slim_status(client, &known),
+            };
+            Ok((result, generation, status))
         });
+        let store = Rc::downgrade(self);
+        async move {
+            let (result, generation, status) = answer.await?;
+            if let Some(store) = store.upgrade() {
+                store.apply_status(generation, status, may_refetch);
+            }
+            result
+        }
     }
 
     /// Keep asking the service for news on another thread, so a slow answer
@@ -324,7 +306,7 @@ impl Store {
                 match msg {
                     Polled::Status(generation, r) => {
                         if generation == store.generation.load(Ordering::SeqCst) {
-                            store.apply_status(generation, *r);
+                            store.apply_status(generation, *r, true);
                         }
                     }
                     Polled::Events(events) => on_events(events),
@@ -336,21 +318,16 @@ impl Store {
         });
     }
 
-    fn apply_status(self: &Rc<Self>, generation: u64, r: Result<Status, ClientError>) {
-        self.apply_status_with_refetch(generation, r, true);
-    }
-
-    fn apply_status_with_refetch(
+    fn apply_status(
         self: &Rc<Self>,
         generation: u64,
         r: Result<Status, ClientError>,
-        allow_refetch: bool,
+        may_refetch: bool,
     ) {
-        if generation < self.applied_generation.get() {
-            return;
+        if generation >= self.applied_generation.get() {
+            self.applied_generation.set(generation);
+            self.set_status(r, may_refetch);
         }
-        self.applied_generation.set(generation);
-        self.set_status(r, allow_refetch);
     }
 
     pub(crate) fn set_status(self: &Rc<Self>, r: Result<Status, ClientError>, allow_refetch: bool) {
@@ -361,7 +338,8 @@ impl Store {
                     if !self.merge_cached_configs(&mut s) {
                         self.known_config_version.store(0, Ordering::SeqCst);
                         if allow_refetch {
-                            self.refetch_full_status();
+                            // The service has restarted: get all settings again.
+                            glib::spawn_future_local(self.run_with(false, |_| Ok(())));
                             return;
                         }
                         self.status.replace(None);
@@ -387,55 +365,23 @@ impl Store {
         self.notify_listeners();
     }
 
-    /// Fetch a full `Status` (with `known_config_version: None`) on the
-    /// background worker when a slim status arrives for an unknown config
-    /// version (e.g. after a daemon restart).
-    fn refetch_full_status(self: &Rc<Self>) {
-        self.dispatch_status(false, |_| {}, |client, _| client.status(), |_| {});
-    }
-
-    /// Merge cached `BlockConfig`s from the previous `Rc<Status>` into a slim
-    /// status update. Moves configs out without cloning when no subscriber
-    /// holds an extra `Rc` reference (the steady-state case).
+    /// Fills in the settings that a slim status update leaves out, if they are
+    /// the same as in the one before.
     fn merge_cached_configs(&self, slim: &mut Status) -> bool {
-        if slim.config_version == 0 {
-            return false;
-        }
-        let Some(prev_rc) = self.status.borrow_mut().take() else {
+        let prev = self.status.borrow_mut().take();
+        let same = |prev: &Rc<Status>| prev.config_version == slim.config_version;
+        let Some(prev) = prev.filter(|prev| slim.config_version != 0 && same(prev)) else {
             return false;
         };
-        if prev_rc.config_version != slim.config_version {
-            return false;
+        let known: HashMap<_, _> = prev.blocks.iter().map(|b| (&b.id, &b.config)).collect();
+        for b in &mut slim.blocks {
+            let Some(config) = known.get(&b.id) else {
+                return false;
+            };
+            b.config = Arc::clone(config);
         }
-        match Rc::try_unwrap(prev_rc) {
-            Ok(prev) => {
-                let mut map: HashMap<String, BlockConfig> =
-                    prev.blocks.into_iter().map(|b| (b.id, b.config)).collect();
-                for b in &mut slim.blocks {
-                    let Some(cfg) = map.remove(&b.id) else {
-                        return false;
-                    };
-                    b.config = cfg;
-                }
-                slim.custom_lists = prev.custom_lists;
-                true
-            }
-            Err(prev_rc) => {
-                let map: HashMap<&str, &BlockConfig> = prev_rc
-                    .blocks
-                    .iter()
-                    .map(|b| (b.id.as_str(), &b.config))
-                    .collect();
-                for b in &mut slim.blocks {
-                    let Some(cfg) = map.get(b.id.as_str()) else {
-                        return false;
-                    };
-                    b.config = (*cfg).clone();
-                }
-                slim.custom_lists = prev_rc.custom_lists.clone();
-                true
-            }
-        }
+        slim.custom_lists.clone_from(&prev.custom_lists);
+        true
     }
 
     pub(crate) fn set_stats(&self, stats: Stats) -> bool {
@@ -466,105 +412,30 @@ impl Store {
         }
     }
 
-    pub fn refresh_stats(self: &Rc<Self>) {
-        self.refresh_stats_then(|_| {});
-    }
-
-    pub fn fetch_stats_filtered(
-        self: &Rc<Self>,
-        days: u32,
-        start_date: Option<String>,
-        end_date: Option<String>,
-        block_id: Option<String>,
-        on_done: impl FnOnce(Result<Stats, ClientError>) + 'static,
-    ) {
+    /// Runs `op` on the background worker.
+    pub fn call<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&Client) -> client::Result<T> + Send + 'static,
+    ) -> impl Future<Output = client::Result<T>> + 'static {
         let (tx, rx) = async_channel::bounded(1);
         let _ = self.worker.send_blocking(Box::new(move |client| {
-            let _ = tx.send_blocking(client.stats_filtered(days, start_date, end_date, block_id));
+            let _ = tx.send_blocking(op(client));
         }));
-        glib::spawn_future_local(async move {
-            if let Ok(stats) = rx.recv().await {
-                on_done(stats);
-            }
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn fetch_session_history(
-        self: &Rc<Self>,
-        limit: u32,
-        offset: u32,
-        block_id: Option<String>,
-        start_date: Option<String>,
-        end_date: Option<String>,
-        query: Option<String>,
-        on_done: impl FnOnce(Result<SessionHistoryPage, ClientError>) + 'static,
-    ) {
-        let (tx, rx) = async_channel::bounded(1);
-        let _ = self.worker.send_blocking(Box::new(move |client| {
-            let _ = tx.send_blocking(client.session_history(
-                start_date,
-                end_date,
-                block_id,
-                query,
-                offset as usize,
-                limit as usize,
-            ));
-        }));
-        glib::spawn_future_local(async move {
-            if let Ok(page) = rx.recv().await {
-                on_done(page);
-            }
-        });
-    }
-
-    pub fn update_session_note(
-        self: &Rc<Self>,
-        id: String,
-        note: String,
-        on_done: impl FnOnce(Result<(), ClientError>) + 'static,
-    ) {
-        let (tx, rx) = async_channel::bounded(1);
-        let _ = self.worker.send_blocking(Box::new(move |client| {
-            let _ = tx.send_blocking(client.update_session_note(&id, &note).map(|_| ()));
-        }));
-        glib::spawn_future_local(async move {
-            if let Ok(res) = rx.recv().await {
-                on_done(res);
-            }
-        });
-    }
-
-    pub fn refresh_stats_then(self: &Rc<Self>, on_done: impl FnOnce(client::Result<()>) + 'static) {
-        let (tx, rx) = async_channel::bounded(1);
-        if self
-            .worker
-            .send_blocking(Box::new(move |client| {
-                let stats = client.stats(400);
-                let _ = tx.send_blocking(stats);
-            }))
-            .is_err()
-        {
-            on_done(Err(ClientError::Unavailable(
-                "background worker stopped".into(),
-            )));
-            return;
+        async move {
+            let stopped = |_| Err(ClientError::Unavailable("background worker stopped".into()));
+            rx.recv().await.unwrap_or_else(stopped)
         }
-        let store = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            match rx.recv().await {
-                Ok(Ok(s)) => {
-                    if let Some(store) = store.upgrade() {
-                        store.set_stats(s);
-                    }
-                    on_done(Ok(()));
-                }
-                Ok(Err(e)) => on_done(Err(e)),
-                Err(_) => on_done(Err(ClientError::Unavailable(
-                    "statistics refresh cancelled".into(),
-                ))),
+    }
+
+    pub fn refresh_stats(self: &Rc<Self>) -> impl Future<Output = client::Result<()>> + 'static {
+        let (stats, store) = (self.call(|client| client.stats(400)), Rc::downgrade(self));
+        async move {
+            let stats = stats.await?;
+            if let Some(store) = store.upgrade() {
+                store.set_stats(stats);
             }
-        });
+            Ok(())
+        }
     }
 }
 

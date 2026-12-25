@@ -10,7 +10,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gtk::gio;
-use gtk::glib::{Variant, variant::ObjectPath};
+use gtk::glib::Variant;
+use gtk::glib::variant::ObjectPath;
 use gtk::prelude::*;
 
 use crate::platform::hotkey_model::{HotkeyBackendKind, HotkeyStatus, parse_accelerator};
@@ -111,9 +112,7 @@ impl GlobalHotkeys {
 
         let weak = Rc::downgrade(&this);
         gio::bus_get(gio::BusType::Session, gio::Cancellable::NONE, move |res| {
-            let Some(this) = weak.upgrade() else {
-                return;
-            };
+            let Some(this) = weak.upgrade() else { return };
             match res {
                 Ok(conn) => {
                     *this.conn.borrow_mut() = Some(conn.clone());
@@ -132,8 +131,7 @@ impl GlobalHotkeys {
             }
         });
 
-        let shutdown_ref = this.clone();
-        app.connect_shutdown(move |_| shutdown_ref.close_session());
+        app.connect_shutdown(with!([shutdown_ref = this], move |_| shutdown_ref.close_session()));
 
         this
     }
@@ -202,9 +200,7 @@ impl GlobalHotkeys {
             3_000,
             gio::Cancellable::NONE,
             move |res| {
-                let Some(this) = weak.upgrade() else {
-                    return;
-                };
+                let Some(this) = weak.upgrade() else { return };
                 let version = res
                     .ok()
                     .and_then(|v| v.child_value(0).get::<Variant>())
@@ -266,9 +262,7 @@ impl GlobalHotkeys {
             gio::DBusSignalFlags::NONE,
             move |sig| {
                 let _ = sub_for_cb.borrow_mut().take();
-                let Some(this) = weak.upgrade() else {
-                    return;
-                };
+                let Some(this) = weak.upgrade() else { return };
                 this.session_creating.set(false);
                 let code = sig.parameters.child_value(0).get::<u32>().unwrap_or(2);
                 let results = sig
@@ -448,9 +442,7 @@ impl GlobalHotkeys {
             gio::DBusSignalFlags::NONE,
             move |sig| {
                 let _ = sub_for_cb.borrow_mut().take();
-                let Some(this) = weak.upgrade() else {
-                    return;
-                };
+                let Some(this) = weak.upgrade() else { return };
                 let code = sig.parameters.child_value(0).get::<u32>().unwrap_or(2);
                 if code != 0 {
                     return;
@@ -553,9 +545,7 @@ impl GlobalHotkeys {
             gio::DBusSignalFlags::NONE,
             move |sig| {
                 let _ = sub_for_cb.borrow_mut().take();
-                let Some(this) = weak.upgrade() else {
-                    return;
-                };
+                let Some(this) = weak.upgrade() else { return };
                 let code = sig.parameters.child_value(0).get::<u32>().unwrap_or(2);
                 if code == 0 {
                     let results = sig

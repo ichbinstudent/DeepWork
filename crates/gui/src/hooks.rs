@@ -200,9 +200,7 @@ impl HookRunner {
         let (tx, rx) = async_channel::bounded::<HookJob>(queue_capacity.max(1));
         let (failure_tx, failure_rx) = async_channel::bounded::<HookFailure>(MAX_PENDING_FAILURES);
         for _ in 0..workers.max(1) {
-            let rx = rx.clone();
-            let failure_tx = failure_tx.clone();
-            std::thread::spawn(move || {
+            std::thread::spawn(with!([rx, failure_tx], move || {
                 while let Ok(job) = rx.recv_blocking() {
                     let result = run_hook_command(&job.command, &job.env, job.timeout);
                     if let Some(on_done) = job.on_done {
@@ -217,7 +215,7 @@ impl HookRunner {
                         });
                     }
                 }
-            });
+            }));
         }
         (Self { tx, failure_tx }, failure_rx)
     }

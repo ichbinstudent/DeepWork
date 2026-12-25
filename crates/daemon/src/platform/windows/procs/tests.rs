@@ -1,8 +1,15 @@
+use super::*;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
-
-use super::*;
+use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{
+    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, TokenElevationTypeDefault,
+    TokenElevationTypeFull,
+};
 
 #[test]
 fn people_and_services() {
@@ -28,7 +35,7 @@ fn first_arguments() {
 
 #[test]
 fn encodes_wide_strings() {
-    assert_eq!(encode_wide(""), vec![0]);
+    assert_eq!(encode_wide(""), [0]);
     assert_eq!(encode_wide("ab"), vec![b'a' as u16, b'b' as u16, 0]);
     let desktop = encode_wide(r"winsta0\default");
     assert_eq!(desktop.last(), Some(&0));
@@ -62,12 +69,6 @@ fn formats_helper_command_lines() {
 
 #[test]
 fn session_helper_security_descriptor_restricts_to_system_and_admins() {
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
-    };
-    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
-
     let sd = session_helper_security_descriptor().unwrap();
     let sa = sd.security_attributes(false);
     assert_eq!(sa.nLength, size_of::<SECURITY_ATTRIBUTES>() as u32);
@@ -84,7 +85,7 @@ fn session_helper_security_descriptor_restricts_to_system_and_admins() {
                 SDDL_REVISION_1,
                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                 &mut text,
-                null_mut(),
+                null_mut()
             ),
             0
         );
@@ -100,7 +101,7 @@ fn session_helper_security_descriptor_restricts_to_system_and_admins() {
     assert!(sddl.contains("(A;;GA;;;BA)"), "{sddl}");
     assert!(
         !sddl.contains(";BU)") && !sddl.contains(";WD)") && !sddl.contains(";AU)"),
-        "standard users must not be granted access: {sddl}"
+        "{sddl}"
     );
 }
 
@@ -123,10 +124,7 @@ fn encodes_and_batches_one_shot_window_title_rules() {
         })
         .collect();
     let batches = encode_title_rule_batches(&rules, MAX_ONE_SHOT_TITLE_HEX_LEN);
-    assert!(
-        batches.len() >= 2,
-        "expected 500 rules to split into multiple batches"
-    );
+    assert!(batches.len() >= 2);
     let mut decoded = Vec::new();
     for batch in batches {
         assert!(batch.len() <= MAX_ONE_SHOT_TITLE_HEX_LEN);
@@ -188,21 +186,20 @@ fn verifies_protected_executable_ownership() {
     assert!(!is_verified_protected_exe(&system_ping, None));
     assert!(is_verified_protected_exe(
         &system_ping,
-        Some("Microsoft.Windows.Search_cw5n1h2txyewy"),
+        Some("Microsoft.Windows.Search_cw5n1h2txyewy")
     ));
 
     // Missing or empty paths can never be verified as system-owned.
     assert!(!is_verified_protected_exe(r"C:\no\such\explorer.exe", None));
     assert!(!is_verified_protected_exe(
         "",
-        Some("Microsoft.Windows.Search_cw5n1h2txyewy"),
+        Some("Microsoft.Windows.Search_cw5n1h2txyewy")
     ));
 
     // A temporary copy named explorer.exe is rejected unless owned by
     // Windows/SYSTEM/Administrators (note: elevated test runners create files
     // owned by Administrators).
-    let dir = std::env::temp_dir().join(format!("deepwork-fake-explorer-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let fake_explorer = dir.join("explorer.exe");
     std::fs::write(&fake_explorer, b"x").unwrap();
     let fake_path = fake_explorer.to_string_lossy().into_owned();
@@ -210,7 +207,6 @@ fn verifies_protected_executable_ownership() {
     let fake_verified = is_verified_protected_exe(&fake_path, None);
     let fake_pkg_verified =
         is_verified_protected_exe(&fake_path, Some("Microsoft.Windows.Search_cw5n1h2txyewy"));
-    let _ = std::fs::remove_dir_all(&dir);
 
     assert_eq!(fake_verified, fake_is_system);
     assert_eq!(fake_pkg_verified, fake_is_system);
@@ -223,27 +219,27 @@ fn verifies_protected_executable_ownership() {
     assert!(!is_verified_protected_exe_with(
         r"C:\Users\alice\AppData\Local\Temp\explorer.exe",
         None,
-        |_| false,
+        |_| false
     ));
     assert!(!is_verified_protected_exe_with(
         r"C:\Users\alice\AppData\Local\Temp\app.exe",
         Some("Microsoft.Windows.Search_cw5n1h2txyewy"),
-        |_| false,
+        |_| false
     ));
     assert!(is_verified_protected_exe_with(
         r"C:\Windows\explorer.exe",
         None,
-        |_| true,
+        |_| true
     ));
     assert!(is_verified_protected_exe_with(
         r"C:\Windows\SystemApps\SearchApp.exe",
         Some("Microsoft.Windows.Search_cw5n1h2txyewy"),
-        |_| true,
+        |_| true
     ));
     assert!(!is_verified_protected_exe_with(
         r"C:\Windows\System32\notepad.exe",
         None,
-        |_| true,
+        |_| true
     ));
 }
 
@@ -254,7 +250,7 @@ fn resolves_uwp_window_pids() {
         resolve_window_pid_with(
             200,
             |_| Some(r"C:\Windows\System32\ApplicationFrameHost.exe".to_string()),
-            |_| Some(4242),
+            |_| Some(4242)
         ),
         4242
     );
@@ -263,7 +259,7 @@ fn resolves_uwp_window_pids() {
         resolve_window_pid_with(
             200,
             |_| Some(r"c:\windows\system32\applicationframehost.exe".to_string()),
-            |_| Some(4243),
+            |_| Some(4243)
         ),
         4243
     );
@@ -273,7 +269,7 @@ fn resolves_uwp_window_pids() {
         resolve_window_pid_with(
             200,
             |_| Some(r"C:\Windows\System32\ApplicationFrameHost.exe".to_string()),
-            |_| None,
+            |_| None
         ),
         200
     );
@@ -282,7 +278,7 @@ fn resolves_uwp_window_pids() {
         resolve_window_pid_with(
             200,
             |_| Some(r"C:\Windows\System32\ApplicationFrameHost.exe".to_string()),
-            |_| Some(0),
+            |_| Some(0)
         ),
         200
     );
@@ -291,7 +287,7 @@ fn resolves_uwp_window_pids() {
         resolve_window_pid_with(
             300,
             |_| Some(r"C:\Windows\System32\notepad.exe".to_string()),
-            |_| panic!("should not query child PID for non-host window"),
+            |_| panic!("should not query child PID for non-host window")
         ),
         300
     );
@@ -300,7 +296,7 @@ fn resolves_uwp_window_pids() {
         resolve_window_pid_with(
             301,
             |_| None,
-            |_| panic!("should not query child PID when exe is unknown"),
+            |_| panic!("should not query child PID when exe is unknown")
         ),
         301
     );
@@ -309,7 +305,7 @@ fn resolves_uwp_window_pids() {
         resolve_window_pid_with(
             0,
             |_| panic!("should not query exe for PID 0"),
-            |_| panic!("should not query child PID for PID 0"),
+            |_| panic!("should not query child PID for PID 0")
         ),
         0
     );
@@ -321,37 +317,35 @@ fn verifies_protected_store_packages() {
     assert!(!is_verified_protected_exe_with(
         r"C:\Program Files\WindowsApps\SpotifyAB.SpotifyMusic_1.0.0.0_x64__zpdnekdrzrea0\Spotify.exe",
         Some("SpotifyAB.SpotifyMusic_zpdnekdrzrea0"),
-        |_| true,
+        |_| true
     ));
     // Windows shell Store packages (Settings, Search, etc.) stay protected when system-owned.
     assert!(is_verified_protected_exe_with(
         r"C:\Windows\ImmersiveControlPanel\SystemSettings.exe",
         Some("windows.immersivecontrolpanel_cw5n1h2txyewy"),
-        |_| true,
+        |_| true
     ));
     assert!(!is_verified_protected_exe_with(
         r"C:\Users\alice\AppData\Local\Temp\SystemSettings.exe",
         Some("windows.immersivecontrolpanel_cw5n1h2txyewy"),
-        |_| false,
+        |_| false
     ));
     // Falling back to ApplicationFrameHost.exe when no child PID exists remains protected.
     assert!(is_verified_protected_exe_with(
         r"C:\Windows\System32\ApplicationFrameHost.exe",
         None,
-        |_| true,
+        |_| true
     ));
 }
 
 #[test]
 fn selects_preferred_session_token() {
-    use windows_sys::Win32::Security::{TokenElevationTypeDefault, TokenElevationTypeFull};
-
     // Split-token administrator: limited token upgrades to linked elevated token.
     assert_eq!(
         select_session_token_with(
             "base",
             |_| Some(TokenElevationTypeLimited),
-            |_| Some("linked-elevated"),
+            |_| Some("linked-elevated")
         ),
         "linked-elevated"
     );
@@ -365,7 +359,7 @@ fn selects_preferred_session_token() {
         select_session_token_with(
             "base-full",
             |_| Some(TokenElevationTypeFull),
-            |_| panic!("must not query linked token for TokenElevationTypeFull"),
+            |_| panic!("must not query linked token for TokenElevationTypeFull")
         ),
         "base-full"
     );
@@ -374,7 +368,7 @@ fn selects_preferred_session_token() {
         select_session_token_with(
             "base-default",
             |_| Some(TokenElevationTypeDefault),
-            |_| panic!("must not query linked token for TokenElevationTypeDefault"),
+            |_| panic!("must not query linked token for TokenElevationTypeDefault")
         ),
         "base-default"
     );
@@ -383,7 +377,7 @@ fn selects_preferred_session_token() {
         select_session_token_with(
             "base",
             |_| None,
-            |_| panic!("must not query linked token when elevation type fails"),
+            |_| panic!("must not query linked token when elevation type fails")
         ),
         "base"
     );
@@ -404,10 +398,7 @@ fn closes_processes() {
         .unwrap();
     assert!(p.comm.eq_ignore_ascii_case("ping.exe"), "{p:?}");
     // Not if it's another process by now.
-    let other = Proc {
-        start_time: 1,
-        ..p.clone()
-    };
+    let other = make!(Proc, ..p.clone(), start_time: 1);
     table.terminate(&[other], true);
     assert!(child.try_wait().unwrap().is_none());
     // It just started, so it is closed without asking.

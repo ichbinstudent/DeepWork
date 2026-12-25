@@ -4,70 +4,6 @@ pub mod settings;
 pub mod stats;
 
 use adw::prelude::*;
-use deepwork_core::protocol::{BlockStatus, Status};
-
-use crate::util::signature;
-
-/// Tracks structural changes in a status poll's block list so GTK `ListBox`
-/// widgets are only rebuilt when something relevant actually changed.
-pub(super) struct BlockListTracker<K> {
-    initialized: bool,
-    config_version: u64,
-    blocks: Vec<K>,
-    legacy_config_sig: String,
-}
-
-impl<K> Default for BlockListTracker<K> {
-    fn default() -> Self {
-        Self {
-            initialized: false,
-            config_version: 0,
-            blocks: Vec::new(),
-            legacy_config_sig: String::new(),
-        }
-    }
-}
-
-impl<K> BlockListTracker<K> {
-    /// Returns `true` and updates tracked state when the block list or config
-    /// changed since the last poll; returns `false` without allocating keys
-    /// when nothing changed.
-    pub(super) fn changed(
-        &mut self,
-        status: &Status,
-        mut matches: impl FnMut(&K, &BlockStatus) -> bool,
-        make_key: impl FnMut(&BlockStatus) -> K,
-    ) -> bool {
-        let legacy_sig = (status.config_version == 0).then(|| {
-            signature(
-                &status
-                    .blocks
-                    .iter()
-                    .map(|b| (&b.id, &b.config))
-                    .collect::<Vec<_>>(),
-            )
-        });
-        let unchanged = self.initialized
-            && self.config_version == status.config_version
-            && legacy_sig
-                .as_deref()
-                .is_none_or(|ls| self.legacy_config_sig == ls)
-            && self.blocks.len() == status.blocks.len()
-            && self
-                .blocks
-                .iter()
-                .zip(&status.blocks)
-                .all(|(k, b)| matches(k, b));
-        if unchanged {
-            return false;
-        }
-        self.initialized = true;
-        self.config_version = status.config_version;
-        self.legacy_config_sig = legacy_sig.unwrap_or_default();
-        self.blocks = status.blocks.iter().map(make_key).collect();
-        true
-    }
-}
 
 /// Header bar + scrollable, width-clamped content.
 pub fn page_shell(content: &impl IsA<gtk::Widget>, header: &adw::HeaderBar) -> adw::ToolbarView {
@@ -90,6 +26,3 @@ pub fn page_shell(content: &impl IsA<gtk::Widget>, header: &adw::HeaderBar) -> a
     tv.set_content(Some(&scroller));
     tv
 }
-
-#[cfg(test)]
-mod tests;

@@ -1,22 +1,20 @@
-use std::collections::BTreeSet;
-
 use deepwork_core::model::{
-    Block, BlockConfig, CompiledSchedule, CustomList, ExitCooldownAction, LockKind,
-    MAX_CUSTOM_LISTS, Settings, WEEK_MINUTES, custom_list_update_weakens_block, is_valid_date_key,
-    minute_of_week_in, new_custom_list_id, schedule_minutes, validate_config_with_lists_at,
-    validate_custom_list, validate_settings, weakening_reasons_with,
+    Block, BlockConfig, CustomList, ExitCooldownAction, LockKind, MAX_CUSTOM_LISTS, Settings,
+    is_valid_date_key, validate_config_with_lists_at, validate_custom_list, validate_settings,
 };
 use deepwork_core::protocol::{
     EXPORT_FORMAT_VERSION, ErrorCode, ExportBlock, ExportBundle, ImportMode, ImportReport,
-    MAX_IPC_FRAME, MAX_SESSION_NOTE_CHARS, Response, SessionRecord, Stats,
+    MAX_IPC_FRAME, MAX_SESSION_NOTE_CHARS, SessionRecord, Stats,
 };
 
-use super::blocks::{
-    apply_block_config_transition, check_protection, commitment_weakening_error,
-    locked_weakening_error,
+use super::blocks::{apply_config, check_protection};
+use super::custom_lists::{check_total, ensure_id, total_websites};
+use super::hardcore::check_hardcore_schedules;
+use super::requests::encode;
+use super::sessions::{merge_day_stats, prune_sessions};
+use super::{
+    Daemon, MAX_BLOCKS, MAX_STATS_WEBSITES_PER_DAY, R, encode_ok_wire, refuse, unlocked_active,
 };
-use super::sessions::{merge_day_stats, prune_sessions_vec};
-use super::{Daemon, MAX_BLOCKS, MAX_STATS_WEBSITES_PER_DAY, MAX_TOTAL_WEBSITES, R, RequestError};
 
 const MAX_IMPORT_ID_LEN: usize = 128;
 
@@ -27,97 +25,130 @@ const MAX_IMPORT_ID_LEN: usize = 128;
 /// whitespace, control characters, and formula-prefixed values (such as
 /// leading `=`, `+`, `-`, `@`).
 fn is_valid_import_id(id: &str) -> bool {
-    let bytes = id.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= MAX_IMPORT_ID_LEN
-        && (bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_')
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    id.len() <= MAX_IMPORT_ID_LEN
+        && id.starts_with(is_word)
+        && id.chars().all(|c| is_word(c) || c == '-')
 }
 
-#[derive(Default)]
-struct ImportStaging {
+fn is_valid_amount(n: f64) -> bool {
+    n.is_finite() && n >= 0.0
+}
+
+/// What an import makes of the blocks and custom lists, until all of it proves
+/// to be valid and allowed.
+struct Staging {
     blocks: Vec<Block>,
     custom_lists: Vec<CustomList>,
-    existing_count: usize,
-    weakened_unlocked: Vec<String>,
-    invalidated_challenges: Vec<String>,
-    left_random_locks: Vec<String>,
-    left_cooldown_locks: Vec<String>,
+    /// Blocks without a lock that are on and would block less.
+    weakened: Vec<String>,
     report: ImportReport,
 }
 
-fn find_staged_block_match(
-    staged_blocks: &[Block],
-    entry: &ExportBlock,
-    mode: ImportMode,
+/// Which of the items (given by ID and name) an imported one with this ID, or
+/// else with this name, stands for.
+fn find_same<'a>(
+    mut items: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+    id: &str,
+    name: &str,
 ) -> Option<usize> {
-    if mode != ImportMode::Merge {
-        return None;
-    }
-    entry
-        .id
-        .as_deref()
-        .filter(|id| !id.is_empty())
-        .and_then(|id| staged_blocks.iter().position(|b| b.id == id))
-        .or_else(|| {
-            staged_blocks
-                .iter()
-                .position(|b| b.config.name.eq_ignore_ascii_case(&entry.config.name))
-        })
+    let by_id = items
+        .clone()
+        .position(|item| !id.is_empty() && item.0 == id);
+    by_id.or_else(|| items.position(|item| item.1.eq_ignore_ascii_case(name)))
 }
 
-fn prepare_import_block_config(
+fn imported_config(
     mut cfg: BlockConfig,
-    keep_existing_password: bool,
+    has_password: bool,
     custom_lists: &[CustomList],
     warnings: &mut Vec<String>,
     now: f64,
 ) -> R<BlockConfig> {
-    if cfg.lock == LockKind::Password && !keep_existing_password {
+    if cfg.lock == LockKind::Password && !has_password {
         cfg.lock = LockKind::None;
-        if cfg.protect_until > 0.0 {
-            cfg.protect_until = 0.0;
-        }
-        let display_name = if cfg.name.trim().is_empty() {
-            "Unnamed block"
-        } else {
-            cfg.name.trim()
+        cfg.protect_until = 0.0;
+        let name = match cfg.name.trim() {
+            "" => "Unnamed block",
+            name => name,
         };
         warnings.push(format!(
-            "“{display_name}” used a password lock, which is not included in backups. \
+            "“{name}” used a password lock, which is not included in backups. \
              It was imported without a lock — set a new password in the block editor."
         ));
-    } else if cfg.protect_until > 0.0 && cfg.protect_until <= now {
+    } else if (0.0..=now).contains(&cfg.protect_until) {
         cfg.protect_until = 0.0;
     }
+    let cfg = validate_config_with_lists_at(cfg, custom_lists, now)?;
+    check_protection(&cfg, now)?;
+    Ok(cfg)
+}
 
-    let new_cfg = validate_config_with_lists_at(cfg, custom_lists, now).map_err(|e| e.0)?;
-    check_protection(&new_cfg, now)?;
-    Ok(new_cfg)
+fn check_stats(stats: &Stats) -> R<()> {
+    for (date, day) in stats {
+        if !is_valid_date_key(date) {
+            return Err(format!("Invalid stats date key “{date}” (expected YYYY-MM-DD)").into());
+        }
+        if !is_valid_amount(day.focus_seconds) {
+            return Err(format!("Invalid focus_seconds for stats date “{date}”").into());
+        }
+        for (id, block) in &day.blocks {
+            if !is_valid_import_id(id) {
+                return Err(format!("Invalid block ID “{id}” in stats for “{date}”").into());
+            }
+            if !is_valid_amount(block.focus_seconds) {
+                let message = format!("Invalid block focus_seconds for “{id}” on “{date}”");
+                return Err(message.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn merge_sessions(sessions: &mut Vec<SessionRecord>, imported: Vec<SessionRecord>) -> R<()> {
+    for mut rec in imported {
+        if !is_valid_import_id(&rec.id)
+            || !is_valid_import_id(&rec.block_id)
+            || !is_valid_amount(rec.start_ts)
+            || !is_valid_amount(rec.focus_seconds)
+            || !rec.end_ts.is_none_or(is_valid_amount)
+        {
+            return Err("Backup contains an invalid session history record.".into());
+        }
+        if let Some((end, _)) = rec.note.char_indices().nth(MAX_SESSION_NOTE_CHARS) {
+            rec.note.truncate(end);
+        }
+        let Some(existing) = sessions.iter_mut().find(|s| s.id == rec.id) else {
+            sessions.push(rec);
+            continue;
+        };
+        existing.focus_seconds = existing.focus_seconds.max(rec.focus_seconds);
+        existing.blocked_count = existing.blocked_count.max(rec.blocked_count);
+        existing.end_ts = existing.end_ts.or(rec.end_ts);
+        if existing.note.is_empty() {
+            existing.note = rec.note;
+        }
+    }
+    Ok(())
 }
 
 impl Daemon {
     fn export_bundle(&self, include_stats: bool, now: f64) -> ExportBundle {
+        let blocks = self.p.blocks.iter().map(|b| {
+            let mut config = BlockConfig::clone(&b.config);
+            config.one_off_sessions.retain(|s| s[1] > now);
+            let id = Some(b.id.clone());
+            ExportBlock {
+                id,
+                config,
+                had_password: !b.password_hash.is_empty(),
+            }
+        });
         ExportBundle {
             format_version: EXPORT_FORMAT_VERSION,
             exported_at: Some(now),
             deepwork_version: Some(deepwork_core::VERSION.into()),
-            blocks: self
-                .p
-                .blocks
-                .iter()
-                .map(|b| {
-                    let mut config = (*b.config).clone();
-                    config.one_off_sessions.retain(|s| s[1] > now);
-                    ExportBlock {
-                        id: Some(b.id.clone()),
-                        config,
-                        had_password: !b.password_hash.is_empty(),
-                    }
-                })
-                .collect(),
+            blocks: blocks.collect(),
             custom_lists: self.p.custom_lists.clone(),
             settings: self.p.settings.clone(),
             stats: include_stats.then(|| self.p.stats.clone()),
@@ -125,20 +156,16 @@ impl Daemon {
         }
     }
 
-    pub(super) fn export_config_wire(&self, include_stats: bool, now: f64) -> (bool, Vec<u8>) {
-        let bundle = self.export_bundle(include_stats, now);
-        let wire = serde_json::to_vec(&Response::typed_ok(bundle)).unwrap_or_default();
-        if wire.len() + 1 > MAX_IPC_FRAME {
-            let err = Response::refusal(
-                ErrorCode::InvalidInput,
-                format!(
-                    "Export exceeds the {} MiB transfer limit. Try exporting without statistics.",
-                    MAX_IPC_FRAME >> 20
-                ),
-            );
-            return (false, serde_json::to_vec(&err).unwrap_or_default());
+    pub(super) fn export_config_wire(&self, include_stats: bool, now: f64) -> Vec<u8> {
+        let wire = encode_ok_wire(self.export_bundle(include_stats, now));
+        if wire.len() <= MAX_IPC_FRAME {
+            return wire;
         }
-        (true, wire)
+        let max = MAX_IPC_FRAME >> 20;
+        encode::<()>(Err(format!(
+            "Export exceeds the {max} MiB transfer limit. Try exporting without statistics."
+        )
+        .into()))
     }
 
     pub(super) fn import_config(
@@ -148,586 +175,238 @@ impl Daemon {
         import_stats: bool,
         now: f64,
     ) -> R<ImportReport> {
-        self.validate_import_preconditions(&bundle, mode, now)?;
-        let settings = validate_settings(bundle.settings).map_err(|e| e.0)?;
+        let merge = mode == ImportMode::Merge;
+        self.check_import(&bundle, merge, now)?;
+        let settings = validate_settings(bundle.settings)?;
         self.check_settings_change(&settings, now)?;
 
-        let custom_lists = match mode {
-            ImportMode::Merge => self.p.custom_lists.clone(),
-            ImportMode::Replace => Vec::new(),
+        let mut staging = Staging {
+            blocks: if merge {
+                self.p.blocks.clone()
+            } else {
+                Vec::new()
+            },
+            custom_lists: if merge {
+                self.p.custom_lists.clone()
+            } else {
+                Vec::new()
+            },
+            weakened: Vec::new(),
+            report: ImportReport::default(),
         };
-        let blocks = match mode {
-            ImportMode::Merge => self.p.blocks.clone(),
-            ImportMode::Replace => Vec::new(),
-        };
-        let mut staging = ImportStaging {
-            existing_count: blocks.len(),
-            blocks,
-            custom_lists,
-            ..Default::default()
-        };
-
         for list in bundle.custom_lists {
-            self.stage_import_custom_list(&mut staging, list, mode, now)?;
+            self.stage_custom_list(&mut staging, list, merge, now)?;
         }
         for entry in bundle.blocks {
-            self.stage_import_block(&mut staging, entry, mode, now)?;
+            self.stage_block(&mut staging, entry, merge, now)?;
         }
-        self.validate_staged_blocks(&staging.blocks, &staging.custom_lists, now)?;
-        let staged_stats = if import_stats {
-            self.stage_import_stats(bundle.stats, mode, &mut staging.report)?
-        } else {
-            None
-        };
-        let staged_sessions = if import_stats {
-            self.stage_import_sessions(bundle.sessions, mode, now, &mut staging.report)?
-        } else {
-            None
-        };
-        self.enforce_import_exit_cooldowns(&staging.weakened_unlocked, &mut staging.blocks, now)?;
+        self.check_staged(&staging, now)?;
 
-        let mut report = std::mem::take(&mut staging.report);
-        self.commit_import(staging, settings, staged_stats, staged_sessions, mode, now);
-        report.settings_applied = true;
-        Ok(report)
-    }
-
-    fn stage_import_custom_list(
-        &self,
-        staging: &mut ImportStaging,
-        list: CustomList,
-        mode: ImportMode,
-        now: f64,
-    ) -> R<()> {
-        let mut validated = validate_custom_list(list).map_err(|e| e.0)?;
-        let staged_lists = &mut staging.custom_lists;
-        let match_idx = if mode == ImportMode::Merge {
-            (!validated.id.is_empty())
-                .then(|| staged_lists.iter().position(|l| l.id == validated.id))
-                .flatten()
-                .or_else(|| {
-                    staged_lists
-                        .iter()
-                        .position(|l| l.name.eq_ignore_ascii_case(&validated.name))
-                })
-        } else if !validated.id.is_empty() {
-            staged_lists.iter().position(|l| l.id == validated.id)
-        } else {
-            None
-        };
-
-        if let Some(idx) = match_idx {
-            validated.id = staged_lists[idx].id.clone();
-            if staged_lists[idx] == validated {
-                staging.report.custom_lists_skipped += 1;
-                return Ok(());
-            }
-            self.check_not_frozen(now)?;
-            let zone = self.effective_zone();
-            let mow = minute_of_week_in(now, &zone);
-            let mut candidate = staged_lists.clone();
-            candidate[idx] = validated.clone();
-            for b in &self.p.blocks {
-                if !b.config.lists.iter().any(|l| l == &validated.id) {
-                    continue;
-                }
-                let in_window = self.block_window_at(b, now, mow).is_some();
-                let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
-                let settings_locked =
-                    self.block_settings_locked_at(b, now, mow, &zone, in_window, in_undo_grace);
-                let unlocked_active = b.config.lock == LockKind::None
-                    && (in_window || b.usage_metering_protected_in(now, &zone));
-                if (settings_locked || unlocked_active)
-                    && custom_list_update_weakens_block(&b.config, &self.p.custom_lists, &candidate)
-                {
-                    if settings_locked {
-                        return Err(RequestError::new(
-                            ErrorCode::Locked,
-                            format!(
-                                "“{}” is locked, so you can't remove websites from “{}”.",
-                                b.config.name, staged_lists[idx].name
-                            ),
-                        ));
-                    }
-                    if unlocked_active && !staging.weakened_unlocked.contains(&b.id) {
-                        staging.weakened_unlocked.push(b.id.clone());
-                    }
-                }
-            }
-            staged_lists[idx] = validated;
-            staging.report.custom_lists_updated += 1;
-        } else {
-            if validated.id.is_empty() {
-                loop {
-                    let candidate = new_custom_list_id();
-                    if !staged_lists.iter().any(|l| l.id == candidate) {
-                        validated.id = candidate;
-                        break;
-                    }
-                }
-            }
-            staged_lists.push(validated);
-            staging.report.custom_lists_added += 1;
-        }
-        Ok(())
-    }
-
-    fn validate_import_preconditions(
-        &self,
-        bundle: &ExportBundle,
-        mode: ImportMode,
-        now: f64,
-    ) -> R<()> {
-        if bundle.format_version > EXPORT_FORMAT_VERSION {
-            return Err(RequestError::new(
-                ErrorCode::InvalidInput,
-                format!(
-                    "This backup was created by a newer version of DeepWork (format {}, this \
-                     version reads up to {EXPORT_FORMAT_VERSION}). Update DeepWork before \
-                     importing it.",
-                    bundle.format_version
-                ),
-            ));
-        }
-        if bundle.format_version == 0 {
-            return Err(RequestError::new(
-                ErrorCode::InvalidInput,
-                format!("Unsupported backup format version 0 (expected {EXPORT_FORMAT_VERSION})."),
-            ));
-        }
-        if mode == ImportMode::Replace {
-            let zone = self.effective_zone();
-            let mow = minute_of_week_in(now, &zone);
-            if let Some(b) = self.p.blocks.iter().find(|b| self.block_locked(b, now)) {
-                return Err(RequestError::new(
-                    ErrorCode::Locked,
-                    format!(
-                        "“{}” is locked, so you can't replace all blocks right now.",
-                        b.config.name
-                    ),
-                ));
-            }
-            if let Some(b) = self.p.blocks.iter().find(|b| {
-                b.config.lock == LockKind::None
-                    && (self.block_window_at(b, now, mow).is_some()
-                        || b.usage_metering_protected_in(now, &zone))
-            }) {
-                return Err(RequestError::new(
-                    ErrorCode::Locked,
-                    format!(
-                        "“{}” is currently active, so you can't replace all blocks right now. \
-                         Stop or delete active blocks first.",
-                        b.config.name
-                    ),
-                ));
-            }
-            if self.is_frozen(now) {
-                return Err(RequestError::new(
-                    ErrorCode::Locked,
-                    "Configuration can't be replaced during a freeze.",
-                ));
+        let mut stats = None;
+        if let Some(imported) = bundle.stats.filter(|_| import_stats) {
+            check_stats(&imported)?;
+            staging.report.stats_days_merged = imported.len();
+            let stats = stats.insert(if merge {
+                self.p.stats.clone()
+            } else {
+                Stats::new()
+            });
+            for (date, new) in imported {
+                stats
+                    .entry(date)
+                    .and_modify(|cur| merge_day_stats(cur, &new, MAX_STATS_WEBSITES_PER_DAY))
+                    .or_insert(new);
             }
         }
-        Ok(())
-    }
-
-    fn stage_import_block(
-        &self,
-        staging: &mut ImportStaging,
-        entry: ExportBlock,
-        mode: ImportMode,
-        now: f64,
-    ) -> R<()> {
-        let match_idx = find_staged_block_match(&staging.blocks, &entry, mode);
-        let keep_existing_password = match_idx.is_some_and(|idx| {
-            entry.config.lock == LockKind::Password && !staging.blocks[idx].password_hash.is_empty()
-        });
-        let new_cfg = prepare_import_block_config(
-            entry.config,
-            keep_existing_password,
-            &staging.custom_lists,
-            &mut staging.report.warnings,
-            now,
-        )?;
-
-        if let Some(idx) = match_idx {
-            return self.stage_matched_block_update(staging, idx, new_cfg, now);
+        let mut sessions = None;
+        if let Some(imported) = bundle.sessions.filter(|_| import_stats) {
+            staging.report.sessions_merged = imported.len();
+            let sessions = sessions.insert(if merge {
+                self.sessions.clone()
+            } else {
+                Vec::new()
+            });
+            merge_sessions(sessions, imported)?;
+            prune_sessions(sessions, now);
         }
 
-        self.check_supported(&new_cfg, None)?;
-        let mut b = Block::new(new_cfg);
-        if b.config.protect_until > now {
-            b.rt.protect_boot_id = self.boot_id.clone();
-        }
-        staging.blocks.push(b);
-        staging.report.blocks_added += 1;
-        Ok(())
-    }
-
-    fn stage_matched_block_update(
-        &self,
-        staging: &mut ImportStaging,
-        idx: usize,
-        new_cfg: BlockConfig,
-        now: f64,
-    ) -> R<()> {
+        self.require_exit_cooldowns(&staging.weakened, now)?;
+        for b in staging
+            .blocks
+            .iter_mut()
+            .filter(|b| staging.weakened.contains(&b.id))
         {
-            let existing = &staging.blocks[idx].config;
-            self.check_supported(&new_cfg, Some(existing))?;
-            if **existing == new_cfg {
-                staging.report.blocks_skipped += 1;
-                return Ok(());
-            }
+            b.rt.exit_cooldowns.remove(&ExitCooldownAction::Update);
         }
-
-        self.check_not_frozen(now)?;
-        self.check_staged_block_weakening(staging, idx, &new_cfg, now)?;
-
-        let b = &mut staging.blocks[idx];
-        let id = b.id.clone();
-        let transition = apply_block_config_transition(b, new_cfg, self.boot_id.clone(), now);
-        if transition.challenge_invalidated {
-            staging.invalidated_challenges.push(id.clone());
-        }
-        if transition.left_random_lock {
-            staging.left_random_locks.push(id.clone());
-        }
-        if transition.left_cooldown_lock {
-            staging.left_cooldown_locks.push(id);
-        }
-        staging.report.blocks_updated += 1;
-        Ok(())
-    }
-
-    fn check_staged_block_weakening(
-        &self,
-        staging: &mut ImportStaging,
-        idx: usize,
-        new_cfg: &BlockConfig,
-        now: f64,
-    ) -> R<()> {
-        let zone = self.effective_zone();
-        let mow = minute_of_week_in(now, &zone);
-        let block = &staging.blocks[idx];
-        let in_window = self.block_window_at(block, now, mow).is_some();
-        let in_undo_grace = self.block_in_undo_grace_at(block, now, mow, &zone);
-        let base_locked =
-            block.settings_locked_for_window(now, &self.boot_id, in_window, in_undo_grace);
-        let commitment_start =
-            self.commitment_locked_at(block, now, mow, &zone, in_window, in_undo_grace);
-        let unlocked_active = idx < staging.existing_count
-            && block.config.lock == LockKind::None
-            && (in_window || block.usage_metering_protected_in(now, &zone));
-        if !(base_locked || commitment_start.is_some() || unlocked_active) {
-            return Ok(());
-        }
-        let mut reasons = weakening_reasons_with(
-            &block.config,
-            new_cfg,
-            &self.p.custom_lists,
-            &staging.custom_lists,
-            false,
-        );
-        if base_locked || commitment_start.is_some() {
-            if new_cfg.block_message != block.config.block_message {
-                reasons.push("change the block message");
-            }
-            if new_cfg.redirect_url != block.config.redirect_url {
-                reasons.push("change the redirect URL");
-            }
-        }
-        if reasons.is_empty() {
-            return Ok(());
-        }
-        if base_locked {
-            return Err(locked_weakening_error(&block.config, &reasons));
-        }
-        if let Some(start) = commitment_start {
-            return Err(commitment_weakening_error(
-                &block.config,
-                &reasons,
-                start,
-                now,
-            ));
-        }
-        if unlocked_active {
-            let id = block.id.clone();
-            if !staging.weakened_unlocked.contains(&id) {
-                staging.weakened_unlocked.push(id);
-            }
-        }
-        Ok(())
-    }
-
-    fn enforce_import_exit_cooldowns(
-        &mut self,
-        ids: &[String],
-        staged_blocks: &mut [Block],
-        now: f64,
-    ) -> R<()> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        self.arm_or_check_update_exit_cooldowns(ids, now)?;
-        for id in ids {
-            if let Some(b) = staged_blocks.iter_mut().find(|b| b.id == *id) {
-                b.rt.exit_cooldowns.remove(&ExitCooldownAction::Update);
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_staged_blocks(
-        &self,
-        staged_blocks: &[Block],
-        staged_custom_lists: &[CustomList],
-        now: f64,
-    ) -> R<()> {
-        if staged_custom_lists.len() > MAX_CUSTOM_LISTS {
-            return Err(format!(
-                "There can be at most {MAX_CUSTOM_LISTS} custom lists (import would result in {})",
-                staged_custom_lists.len()
-            )
-            .into());
-        }
-        if staged_blocks.len() > MAX_BLOCKS {
-            return Err(format!(
-                "There can be at most {MAX_BLOCKS} blocks (import would result in {})",
-                staged_blocks.len()
-            )
-            .into());
-        }
-
-        let block_websites: usize = staged_blocks
-            .iter()
-            .map(|b| b.config.websites.len() + b.config.website_exceptions.len())
-            .sum();
-        let list_websites: usize = staged_custom_lists.iter().map(|l| l.websites.len()).sum();
-        let total_websites = block_websites.saturating_add(list_websites);
-        if total_websites > MAX_TOTAL_WEBSITES {
-            return Err(format!(
-                "All blocks and custom lists together can hold at most {MAX_TOTAL_WEBSITES} websites \
-                 (import would bring the total to {total_websites})"
-            )
-            .into());
-        }
-
-        // Combined hardcore schedule check across the entire resulting block set.
-        let mut hardcore_minutes = BTreeSet::new();
-        for b in staged_blocks {
-            if b.config.lock == LockKind::Hardcore && b.config.schedule_enabled {
-                hardcore_minutes.extend(schedule_minutes(&b.config.schedule));
-            }
-        }
-        if hardcore_minutes.len() >= WEEK_MINUTES as usize {
-            return Err(
-                "Hardcore schedules must leave some time free every week, so \
-                 administrator rights come back now and then (e.g. for updates)"
-                    .into(),
-            );
-        }
-
-        // Hardcore duration check for any resulting hardcore block active right now.
-        for b in staged_blocks {
-            if b.config.lock == LockKind::Hardcore
-                && let Some((start, end)) = b.hardcore_until(now).and_then(|_| b.window(now))
-            {
-                let prev_end = self
-                    .p
-                    .blocks
-                    .iter()
-                    .find(|old| old.id == b.id)
-                    .and_then(|old| old.hardcore_until(now))
-                    .unwrap_or(0.0);
-                if end > prev_end {
-                    self.check_hardcore_length(&b.config.name, start, end, now)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn stage_import_stats(
-        &self,
-        imported: Option<Stats>,
-        mode: ImportMode,
-        report: &mut ImportReport,
-    ) -> R<Option<Stats>> {
-        let Some(imported) = imported else {
-            return Ok(None);
-        };
-        for (date, day) in &imported {
-            if !is_valid_date_key(date) {
-                return Err(RequestError::new(
-                    ErrorCode::InvalidInput,
-                    format!("Invalid stats date key “{date}” (expected YYYY-MM-DD)"),
-                ));
-            }
-            if !day.focus_seconds.is_finite() || day.focus_seconds < 0.0 {
-                return Err(RequestError::new(
-                    ErrorCode::InvalidInput,
-                    format!("Invalid focus_seconds for stats date “{date}”"),
-                ));
-            }
-            for (bid, bday) in &day.blocks {
-                if !is_valid_import_id(bid) {
-                    return Err(RequestError::new(
-                        ErrorCode::InvalidInput,
-                        format!("Invalid block ID “{bid}” in stats for “{date}”"),
-                    ));
-                }
-                if !bday.focus_seconds.is_finite() || bday.focus_seconds < 0.0 {
-                    return Err(RequestError::new(
-                        ErrorCode::InvalidInput,
-                        format!("Invalid block focus_seconds for “{bid}” on “{date}”"),
-                    ));
-                }
-            }
-        }
-        let staged = match mode {
-            ImportMode::Replace => {
-                report.stats_days_merged = imported.len();
-                imported
-            }
-            ImportMode::Merge => {
-                let mut merged = self.p.stats.clone();
-                for (date, imp) in imported {
-                    merged
-                        .entry(date)
-                        .and_modify(|cur| merge_day_stats(cur, &imp, MAX_STATS_WEBSITES_PER_DAY))
-                        .or_insert(imp);
-                    report.stats_days_merged += 1;
-                }
-                merged
-            }
-        };
-        Ok(Some(staged))
-    }
-
-    fn stage_import_sessions(
-        &self,
-        imported: Option<Vec<SessionRecord>>,
-        mode: ImportMode,
-        now: f64,
-        report: &mut ImportReport,
-    ) -> R<Option<Vec<SessionRecord>>> {
-        let Some(imported) = imported else {
-            return Ok(None);
-        };
-        let mut sanitized = Vec::with_capacity(imported.len());
-        for mut rec in imported {
-            if !is_valid_import_id(&rec.id)
-                || !is_valid_import_id(&rec.block_id)
-                || !rec.start_ts.is_finite()
-                || rec.start_ts < 0.0
-                || !rec.focus_seconds.is_finite()
-                || rec.focus_seconds < 0.0
-                || rec.end_ts.is_some_and(|e| !e.is_finite() || e < 0.0)
-            {
-                return Err(RequestError::new(
-                    ErrorCode::InvalidInput,
-                    "Backup contains an invalid session history record.",
-                ));
-            }
-            if rec.note.chars().count() > MAX_SESSION_NOTE_CHARS {
-                rec.note = rec.note.chars().take(MAX_SESSION_NOTE_CHARS).collect();
-            }
-            sanitized.push(rec);
-        }
-        let mut staged = match mode {
-            ImportMode::Replace => {
-                report.sessions_merged = sanitized.len();
-                sanitized
-            }
-            ImportMode::Merge => {
-                let mut merged = self.sessions.clone();
-                for rec in sanitized {
-                    if let Some(existing) = merged.iter_mut().find(|s| s.id == rec.id) {
-                        existing.focus_seconds = existing.focus_seconds.max(rec.focus_seconds);
-                        existing.blocked_count = existing.blocked_count.max(rec.blocked_count);
-                        if existing.end_ts.is_none() {
-                            existing.end_ts = rec.end_ts;
-                        }
-                        if existing.note.is_empty() && !rec.note.is_empty() {
-                            existing.note = rec.note;
-                        }
-                    } else {
-                        merged.push(rec);
-                    }
-                    report.sessions_merged += 1;
-                }
-                merged
-            }
-        };
-        prune_sessions_vec(&mut staged, now);
-        Ok(Some(staged))
-    }
-
-    fn commit_import(
-        &mut self,
-        staging: ImportStaging,
-        settings: Settings,
-        staged_stats: Option<Stats>,
-        staged_sessions: Option<Vec<SessionRecord>>,
-        mode: ImportMode,
-        now: f64,
-    ) {
-        // All validations succeeded — commit atomically.
-        self.order_locked_sites(now);
-        self.p.custom_lists = staging.custom_lists;
-        self.p.blocks = staging.blocks;
-        self.p.settings = settings;
-        if let Some(stats) = staged_stats {
-            self.p.stats = stats;
-        }
-        if let Some(sessions) = staged_sessions {
+        staging.report.settings_applied = true;
+        let report = std::mem::take(&mut staging.report);
+        self.commit_import(staging, settings, merge, now);
+        self.p.stats = stats.unwrap_or_else(|| std::mem::take(&mut self.p.stats));
+        if let Some(sessions) = sessions {
             self.sessions = sessions;
             self.sessions_dirty = true;
         }
-        self.block_counts = self
-            .p
+        Ok(report)
+    }
+
+    fn check_import(&self, bundle: &ExportBundle, merge: bool, now: f64) -> R<()> {
+        const MAX: u32 = EXPORT_FORMAT_VERSION;
+        let version = bundle.format_version;
+        if version > MAX {
+            return Err(format!(
+                "This backup was created by a newer version of DeepWork (format {version}, this \
+                 version reads up to {MAX}). Update DeepWork before importing it."
+            )
+            .into());
+        }
+        if version == 0 {
+            let message = format!("Unsupported backup format version 0 (expected {MAX}).");
+            return Err(message.into());
+        }
+        if merge {
+            return Ok(());
+        }
+        let mut blocks = self.p.blocks.iter();
+        let name = |b: &Block| b.config.name.clone();
+        let message = if let Some(b) = blocks.clone().find(|b| self.block_locked(b, now)) {
+            format!(
+                "“{}” is locked, so you can't replace all blocks right now.",
+                name(b)
+            )
+        } else if let Some(b) = blocks.find(|b| unlocked_active(b, now)) {
+            format!(
+                "“{}” is currently active, so you can't replace all blocks right now. \
+                 Stop or delete active blocks first.",
+                name(b)
+            )
+        } else if self.is_frozen(now) {
+            "Configuration can't be replaced during a freeze.".into()
+        } else {
+            return Ok(());
+        };
+        refuse(ErrorCode::Locked, message)
+    }
+
+    fn stage_custom_list(
+        &self,
+        staging: &mut Staging,
+        list: CustomList,
+        merge: bool,
+        now: f64,
+    ) -> R<()> {
+        let mut list = validate_custom_list(list)?;
+        let lists = &mut staging.custom_lists;
+        let names = lists.iter().map(|l| (&l.id[..], &l.name[..]));
+        let Some(idx) =
+            find_same(names, &list.id, &list.name).filter(|&idx| merge || lists[idx].id == list.id)
+        else {
+            ensure_id(&mut list, lists);
+            lists.push(list);
+            staging.report.custom_lists_added += 1;
+            return Ok(());
+        };
+        let id = lists[idx].id.clone();
+        list.id.clone_from(&id);
+        if lists[idx] == list {
+            staging.report.custom_lists_skipped += 1;
+            return Ok(());
+        }
+        self.check_not_frozen(now)?;
+        let old = std::mem::replace(&mut lists[idx], list).name;
+        let refusal = |block: &str| {
+            format!("“{block}” is locked, so you can't remove websites from “{old}”.")
+        };
+        staging
+            .weakened
+            .extend(self.weakened_by_list(&id, lists, refusal, now)?);
+        staging.report.custom_lists_updated += 1;
+        Ok(())
+    }
+
+    fn stage_block(
+        &self,
+        staging: &mut Staging,
+        entry: ExportBlock,
+        merge: bool,
+        now: f64,
+    ) -> R<()> {
+        let names = staging
             .blocks
             .iter()
-            .map(|b| (b.id.clone(), b.config.counts(&self.p.custom_lists)))
-            .collect();
-        self.compiled_schedules = self
-            .p
-            .blocks
-            .iter()
-            .map(|b| (b.id.clone(), CompiledSchedule::new(&b.config.schedule)))
-            .collect();
-        self.compiled_freeze_schedule = CompiledSchedule::new(&self.p.settings.freeze_schedule);
-        self.sent_warnings
-            .retain(|k| k.kind != super::warnings::WarningKind::FreezeStarting);
-        if mode == ImportMode::Replace {
+            .map(|b| (&b.id[..], &b.config.name[..]));
+        let id = entry.id.unwrap_or_default();
+        let same = find_same(names, &id, &entry.config.name).filter(|_| merge);
+        let has_password = same.is_some_and(|idx| !staging.blocks[idx].password_hash.is_empty());
+        let report = &mut staging.report;
+        let (lists, warnings) = (&staging.custom_lists, &mut report.warnings);
+        let new = imported_config(entry.config, has_password, lists, warnings, now)?;
+        let Some(idx) = same else {
+            self.check_supported(&new, None)?;
+            let mut b = Block::new(new);
+            if b.config.protect_until > now {
+                b.rt.protect_boot_id.clone_from(&self.boot_id);
+            }
+            staging.blocks.push(b);
+            report.blocks_added += 1;
+            return Ok(());
+        };
+        let b = &mut staging.blocks[idx];
+        self.check_supported(&new, Some(&b.config))?;
+        if *b.config == new {
+            report.blocks_skipped += 1;
+            return Ok(());
+        }
+        self.check_not_frozen(now)?;
+        // One that this import has just added isn't on yet.
+        if self.check_weakening(b, &new, lists, false, now)? && self.find_block(&b.id).is_ok() {
+            staging.weakened.push(b.id.clone());
+        }
+        apply_config(b, new, &self.boot_id, now);
+        report.blocks_updated += 1;
+        Ok(())
+    }
+
+    fn check_staged(&self, staging: &Staging, now: f64) -> R<()> {
+        let (blocks, lists) = (&staging.blocks, &staging.custom_lists);
+        for (count, max, what) in [
+            (lists.len(), MAX_CUSTOM_LISTS, "custom lists"),
+            (blocks.len(), MAX_BLOCKS, "blocks"),
+        ] {
+            if count > max {
+                let message =
+                    format!("There can be at most {max} {what} (import would result in {count})");
+                return Err(message.into());
+            }
+        }
+        check_total(total_websites(blocks, lists), "import")?;
+        check_hardcore_schedules(blocks.iter().map(|b| &*b.config))?;
+        blocks.iter().try_for_each(|b| {
+            let old = self.p.blocks.iter().find(|old| old.id == b.id);
+            self.check_hardcore_end(b, old, now)
+        })
+    }
+
+    fn commit_import(&mut self, staging: Staging, settings: Settings, merge: bool, now: f64) {
+        self.order_locked_sites(now);
+        for b in &staging.blocks {
+            self.forget_lock_state(&b.id, &b.config);
+        }
+        if !merge {
             self.challenges.clear();
             self.random_backoff.clear();
             self.challenge_requests.clear();
             self.announced_cooldowns.clear();
             self.p.guesses.clear();
             self.verifying.clear();
-        } else {
-            for id in &staging.invalidated_challenges {
-                self.challenges.remove(id);
-            }
-            for id in &staging.left_random_locks {
-                self.random_backoff.remove(id);
-                self.challenge_requests.remove(id);
-            }
-            for id in &staging.left_cooldown_locks {
-                self.announced_cooldowns.remove(id);
-            }
-            self.p.guesses.retain(|id, _| {
-                self.p
-                    .blocks
-                    .iter()
-                    .any(|b| b.id == *id && b.config.lock == LockKind::Password)
-            });
+            self.block_counts.clear();
         }
+        self.p.custom_lists = staging.custom_lists;
+        self.p.blocks = staging.blocks;
+        self.p.settings = settings;
+        self.recount(|_| true);
+        self.forget_freeze_warnings();
         self.order_locked_sites(now);
-        self.bump_config_version();
-        self.plan_dirty = true;
-        self.config_dirty = true;
+        self.config_changed();
         self.runtime_dirty = true;
     }
 }

@@ -2,7 +2,7 @@
 //! tooltip, countdown and menu for a status.
 
 use deepwork_core::client::ClientError;
-use deepwork_core::model::{LockKind, current_zone, freeze_restore_window_at};
+use deepwork_core::model::{LockKind, freeze_restore_window};
 use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::{format_duration, format_time};
 use gtk::{gio, glib};
@@ -215,10 +215,8 @@ fn freeze_submenu(s: &Status, now: f64) -> Item {
                 "Next freeze skipped until {}",
                 format_time(s.freeze_skip_until)
             )));
-            let locks_now =
-                freeze_restore_window_at(&s.settings, s.freeze_skip_until, now, &current_zone())
-                    .is_some();
-            let label = if locks_now {
+            let window = freeze_restore_window(&s.settings, s.freeze_skip_until, now);
+            let label = if window.is_some() {
                 "Restore scheduled freeze…"
             } else {
                 "Restore scheduled freeze"
@@ -548,45 +546,17 @@ pub mod test_util {
     use deepwork_core::model::BlockConfig;
 
     pub fn block(active: bool, locked: bool) -> BlockStatus {
-        BlockStatus {
-            id: "b1".into(),
-            config: BlockConfig {
-                name: "Social".into(),
-                lock: LockKind::Random,
-                ..Default::default()
-            },
-            has_password: false,
-            active,
-            enforcing: active,
-            locked,
-            session_locked: active && locked,
-            settings_locked: locked,
-            on_break: false,
-            paused: false,
-            session_until: 0.0,
-            window_start: active.then_some(0.0),
+        deepwork_core::make!(
+            BlockStatus, id: "b1",
+            config: deepwork_core::make!(BlockConfig, name: "Social", lock: LockKind::Random),
+            active: active, enforcing: active, locked: locked, session_locked: active && locked,
+            settings_locked: locked, window_start: active.then_some(0.0),
             window_end: active.then_some(3900.0),
-            pause_until: 0.0,
-            pomodoro: None,
-            allowance_left: 0.0,
-            lock_reason: None,
-            protected: false,
-            ..Default::default()
-        }
+        )
     }
 
     pub fn status(blocks: Vec<BlockStatus>) -> Status {
-        Status {
-            version: "x".into(),
-            now: 0.0,
-            frozen_until: 0.0,
-            blocks,
-            settings: Default::default(),
-            net: Default::default(),
-            hardcore: Default::default(),
-            capabilities: Default::default(),
-            ..Default::default()
-        }
+        deepwork_core::make!(Status, version: "x", blocks: blocks)
     }
 }
 

@@ -1,5 +1,6 @@
 //! Blocking client for the daemon socket.
 
+use crate::Held;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::sync::Mutex;
 
@@ -51,6 +52,14 @@ pub enum ClientError {
 }
 
 impl ClientError {
+    /// Why the service refused a request, if it said so.
+    pub fn code(&self) -> Option<ErrorCode> {
+        match self {
+            ClientError::Refused { code, .. } => *code,
+            _ => None,
+        }
+    }
+
     /// Whether this error represents a transport/connection failure rather than
     /// a daemon refusal or protocol error.
     pub fn is_connection_error(&self) -> bool {
@@ -248,7 +257,7 @@ impl Client {
             });
         }
 
-        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.conn.lock().held();
         let mut reused = guard.is_some();
         let buf = loop {
             if guard.is_none() {
@@ -373,10 +382,7 @@ impl Client {
         })
     }
     pub fn update_session_note(&self, id: &str, note: &str) -> Result<SessionRecord> {
-        self.call(&Request::UpdateSessionNote {
-            id: id.into(),
-            note: note.into(),
-        })
+        self.call(&Request::note(id, note))
     }
     pub fn create_block(&self, config: BlockConfig, password: Option<String>) -> Result<String> {
         self.call(&Request::CreateBlock { config, password })
@@ -394,10 +400,10 @@ impl Client {
         })
     }
     pub fn delete_block(&self, id: &str) -> Result<()> {
-        self.call_unit(&Request::DeleteBlock { id: id.into() })
+        self.call_unit(&Request::delete(id))
     }
     pub fn create_custom_list(&self, list: CustomList) -> Result<String> {
-        self.call(&Request::CreateCustomList { list })
+        self.call(&Request::create_list(list))
     }
     pub fn update_custom_list(&self, id: &str, list: CustomList, merge_only: bool) -> Result<()> {
         self.call_unit(&Request::UpdateCustomList {
@@ -407,7 +413,7 @@ impl Client {
         })
     }
     pub fn delete_custom_list(&self, id: &str) -> Result<()> {
-        self.call_unit(&Request::DeleteCustomList { id: id.into() })
+        self.call_unit(&Request::delete_list(id))
     }
     pub fn start_block(
         &self,
@@ -428,36 +434,26 @@ impl Client {
         })
     }
     pub fn schedule_session(&self, id: &str, start_ts: f64, end_ts: f64) -> Result<()> {
-        self.call_unit(&Request::ScheduleSession {
-            id: id.into(),
-            start_ts,
-            end_ts,
-        })
+        self.call_unit(&Request::schedule(id, start_ts, end_ts))
     }
     pub fn cancel_scheduled_session(&self, id: &str, start_ts: f64) -> Result<()> {
-        self.call_unit(&Request::CancelScheduledSession {
-            id: id.into(),
-            start_ts,
-        })
+        self.call_unit(&Request::cancel_scheduled(id, start_ts))
     }
     pub fn stop_block(&self, id: &str) -> Result<()> {
-        self.call_unit(&Request::StopBlock { id: id.into() })
+        self.call_unit(&Request::stop(id))
     }
     pub fn cancel_exit(&self, id: &str) -> Result<()> {
-        self.call_unit(&Request::CancelExit { id: id.into() })
+        self.call_unit(&Request::cancel_exit(id))
     }
     pub fn extend_exit(&self, id: &str) -> Result<()> {
-        self.call_unit(&Request::ExtendExit { id: id.into() })
+        self.call_unit(&Request::extend_exit(id))
     }
     pub fn unlock_challenge(
         &self,
         id: &str,
         scope: crate::protocol::UnlockScope,
     ) -> Result<String> {
-        self.call(&Request::UnlockChallenge {
-            id: id.into(),
-            scope,
-        })
+        self.call(&Request::challenge(id, scope))
     }
     pub fn unlock(
         &self,
@@ -465,44 +461,34 @@ impl Client {
         response: &str,
         scope: crate::protocol::UnlockScope,
     ) -> Result<()> {
-        self.call_unit(&Request::Unlock {
-            id: id.into(),
-            response: response.into(),
-            scope,
-        })
+        self.call_unit(&Request::unlock(id, response, scope))
     }
     pub fn request_cooldown_unlock(&self, id: &str) -> Result<f64> {
-        self.call(&Request::RequestCooldownUnlock { id: id.into() })
+        self.call(&Request::cooldown(id))
     }
     pub fn cancel_cooldown_unlock(&self, id: &str) -> Result<()> {
-        self.call_unit(&Request::CancelCooldownUnlock { id: id.into() })
+        self.call_unit(&Request::cancel_cooldown(id))
     }
     pub fn extend_cooldown_unlock(&self, id: &str) -> Result<()> {
-        self.call_unit(&Request::ExtendCooldownUnlock { id: id.into() })
+        self.call_unit(&Request::extend_cooldown(id))
     }
     pub fn take_break(&self, id: &str, minutes: u32) -> Result<()> {
-        self.call_unit(&Request::TakeBreak {
-            id: id.into(),
-            minutes,
-        })
+        self.call_unit(&Request::take_break(id, minutes))
     }
     pub fn end_break(&self, id: &str) -> Result<()> {
-        self.call_unit(&Request::EndBreak { id: id.into() })
+        self.call_unit(&Request::end_break(id))
     }
     pub fn pause_schedule(&self, id: &str, until: f64) -> Result<()> {
-        self.call_unit(&Request::PauseSchedule {
-            id: id.into(),
-            until,
-        })
+        self.call_unit(&Request::pause(id, until))
     }
     pub fn skip_next_schedule(&self, id: &str) -> Result<()> {
-        self.call_unit(&Request::SkipNextSchedule { id: id.into() })
+        self.call_unit(&Request::skip_next(id))
     }
     pub fn resume_schedule(&self, id: &str) -> Result<()> {
-        self.call_unit(&Request::ResumeSchedule { id: id.into() })
+        self.call_unit(&Request::resume(id))
     }
     pub fn set_settings(&self, settings: crate::model::Settings) -> Result<()> {
-        self.call_unit(&Request::SetSettings { settings })
+        self.call_unit(&Request::set_settings(settings))
     }
     pub fn freeze(&self, minutes: u32) -> Result<()> {
         self.call_unit(&Request::Freeze { minutes })
@@ -522,11 +508,7 @@ impl Client {
         mode: ImportMode,
         import_stats: bool,
     ) -> Result<ImportReport> {
-        self.call(&Request::ImportConfig {
-            bundle,
-            mode,
-            import_stats,
-        })
+        self.call(&Request::import(bundle, mode, import_stats))
     }
     pub fn dismiss_state_recovery(&self) -> Result<()> {
         self.call_unit(&Request::DismissStateRecovery)
@@ -534,309 +516,4 @@ impl Client {
 }
 
 #[cfg(test)]
-mod classification_tests {
-    use super::*;
-
-    #[test]
-    fn classifies_io_errors() {
-        let not_found = unreachable(std::io::Error::new(ErrorKind::NotFound, "no such file"));
-        assert_eq!(not_found.offline_kind(), OfflineKind::ServiceStopped);
-        assert_eq!(
-            not_found.to_string(),
-            "DeepWork service unavailable: the service isn't running. Is DeepWork installed?"
-        );
-
-        let refused = unreachable(std::io::Error::new(
-            ErrorKind::ConnectionRefused,
-            "connection refused",
-        ));
-        assert_eq!(refused.offline_kind(), OfflineKind::ServiceStopped);
-
-        let denied = unreachable(std::io::Error::new(
-            ErrorKind::PermissionDenied,
-            "permission denied",
-        ));
-        assert_eq!(denied.offline_kind(), OfflineKind::PermissionDenied);
-        assert_eq!(
-            denied.to_string(),
-            "DeepWork service unavailable: you aren't allowed to connect to it"
-        );
-
-        let other = unreachable(std::io::Error::new(ErrorKind::TimedOut, "timed out"));
-        assert_eq!(other.offline_kind(), OfflineKind::Other);
-    }
-
-    #[test]
-    fn classifies_pipe_spoofing() {
-        let err = ClientError::Unavailable(MSG_PIPE_SPOOFED.into());
-        assert_eq!(err.offline_kind(), OfflineKind::PipeSpoofed);
-        assert_eq!(
-            err.to_string(),
-            format!("DeepWork service unavailable: {MSG_PIPE_SPOOFED}")
-        );
-    }
-
-    #[test]
-    fn classifies_unauthorized_refusals_and_legacy_fallback() {
-        let typed = ClientError::Refused {
-            message: "custom unauthorized message".into(),
-            code: Some(ErrorCode::Unauthorized),
-        };
-        assert_eq!(typed.offline_kind(), OfflineKind::PermissionDenied);
-
-        let legacy = ClientError::Refused {
-            message: "You are not allowed to control DeepWork on this computer".into(),
-            code: None,
-        };
-        assert_eq!(legacy.offline_kind(), OfflineKind::PermissionDenied);
-
-        let other_refused = ClientError::Refused {
-            message: "Already locked".into(),
-            code: Some(ErrorCode::Locked),
-        };
-        assert_eq!(other_refused.offline_kind(), OfflineKind::Other);
-
-        let proto = ClientError::Protocol("bad json".into());
-        assert_eq!(proto.offline_kind(), OfflineKind::Other);
-    }
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use std::os::unix::net::UnixListener;
-    use std::path::PathBuf;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::thread;
-
-    struct TempSocket {
-        path: PathBuf,
-    }
-
-    impl TempSocket {
-        fn new(name: &str) -> Self {
-            static SEQ: AtomicUsize = AtomicUsize::new(0);
-            let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "deepwork-client-test-{}-{}-{n}.sock",
-                std::process::id(),
-                name
-            ));
-            let _ = std::fs::remove_file(&path);
-            Self { path }
-        }
-
-        fn path_str(&self) -> String {
-            self.path.to_string_lossy().into_owned()
-        }
-    }
-
-    impl Drop for TempSocket {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-
-    fn spawn_mock_server(
-        path: &PathBuf,
-        accepts: Arc<AtomicUsize>,
-        max_requests_per_conn: Option<usize>,
-        refuse_every_second: bool,
-    ) -> thread::JoinHandle<()> {
-        let listener = UnixListener::bind(path).expect("bind unix socket");
-        thread::spawn(move || {
-            while let Ok((stream, _)) = listener.accept() {
-                let conn_idx = accepts.fetch_add(1, Ordering::SeqCst);
-                thread::spawn(move || {
-                    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-                    let mut writer = stream;
-                    let mut handled = 0usize;
-                    loop {
-                        let mut line = String::new();
-                        match reader.read_line(&mut line) {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {}
-                        }
-                        let req: Request = serde_json::from_str(&line).expect("valid request");
-                        handled += 1;
-                        let resp = if refuse_every_second && handled.is_multiple_of(2) {
-                            Response::err("refused for test")
-                        } else {
-                            match req {
-                                Request::Ping => Response::ok(serde_json::json!({
-                                    "conn": conn_idx,
-                                    "handled": handled
-                                })),
-                                _ => Response::ok(serde_json::Value::Null),
-                            }
-                        };
-                        let mut out = serde_json::to_vec(&resp).expect("serialize resp");
-                        out.push(b'\n');
-                        if writer.write_all(&out).is_err() {
-                            break;
-                        }
-                        if max_requests_per_conn.is_some_and(|m| handled >= m) {
-                            break;
-                        }
-                    }
-                });
-            }
-        })
-    }
-
-    #[test]
-    fn reuses_persistent_connection_across_requests() {
-        let sock = TempSocket::new("reuse");
-        let accepts = Arc::new(AtomicUsize::new(0));
-        let _server = spawn_mock_server(&sock.path, accepts.clone(), None, false);
-
-        let client = Client::new(sock.path_str());
-        for i in 1..=5 {
-            let v = client.call_raw(&Request::Ping).expect("ping succeeds");
-            assert_eq!(v["conn"], 0);
-            assert_eq!(v["handled"], i);
-        }
-        assert_eq!(accepts.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn reconnects_once_when_server_drops_idle_connection() {
-        let sock = TempSocket::new("reconnect");
-        let accepts = Arc::new(AtomicUsize::new(0));
-        // Server closes each connection right after answering 1 request.
-        let _server = spawn_mock_server(&sock.path, accepts.clone(), Some(1), false);
-
-        let client = Client::new(sock.path_str());
-        let v1 = client.call_raw(&Request::Ping).expect("first ping");
-        assert_eq!(v1["conn"], 0);
-        // Next request sees EOF/BrokenPipe on the cached socket and
-        // transparently reconnects once.
-        let v2 = client.call_raw(&Request::Ping).expect("second ping");
-        assert_eq!(v2["conn"], 1);
-        assert_eq!(v2["handled"], 1);
-        assert_eq!(accepts.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn refused_response_keeps_persistent_connection() {
-        let sock = TempSocket::new("refused");
-        let accepts = Arc::new(AtomicUsize::new(0));
-        let _server = spawn_mock_server(&sock.path, accepts.clone(), None, true);
-
-        let client = Client::new(sock.path_str());
-        assert!(client.call_raw(&Request::Ping).is_ok());
-        assert!(matches!(
-            client.call_raw(&Request::Ping),
-            Err(ClientError::Refused { .. })
-        ));
-        let v3 = client.call_raw(&Request::Ping).expect("third ping");
-        assert_eq!(v3["conn"], 0);
-        assert_eq!(v3["handled"], 3);
-        assert_eq!(accepts.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn cloned_clients_use_independent_connections() {
-        let sock = TempSocket::new("clone");
-        let accepts = Arc::new(AtomicUsize::new(0));
-        let _server = spawn_mock_server(&sock.path, accepts.clone(), None, false);
-
-        let c1 = Client::new(sock.path_str());
-        let c2 = c1.clone();
-        let v1 = c1.call_raw(&Request::Ping).expect("c1 ping");
-        let v2 = c2.call_raw(&Request::Ping).expect("c2 ping");
-        assert_ne!(v1["conn"], v2["conn"]);
-        assert_eq!(accepts.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn missing_socket_returns_service_not_running() {
-        let sock = TempSocket::new("missing");
-        let client = Client::new(sock.path_str());
-        assert_eq!(
-            client.call_raw(&Request::Ping),
-            Err(ClientError::ServiceNotRunning)
-        );
-    }
-
-    #[test]
-    fn invalid_json_response_returns_protocol_error() {
-        let sock = TempSocket::new("bad-json");
-        let listener = UnixListener::bind(&sock.path).expect("bind unix socket");
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-            let mut line = String::new();
-            let _ = reader.read_line(&mut line);
-            let _ = stream.write_all(b"not valid json\n");
-        });
-
-        let client = Client::new(sock.path_str());
-        assert!(matches!(
-            client.call_raw(&Request::Ping),
-            Err(ClientError::Protocol(_))
-        ));
-        server.join().expect("server thread");
-    }
-}
-
-#[cfg(test)]
-mod error_classification_tests {
-    use super::*;
-
-    #[test]
-    fn unreachable_classifies_io_error_kinds() {
-        assert_eq!(
-            unreachable(std::io::Error::from(ErrorKind::NotFound)),
-            ClientError::ServiceNotRunning
-        );
-        assert_eq!(
-            unreachable(std::io::Error::from(ErrorKind::ConnectionRefused)),
-            ClientError::ServiceNotRunning
-        );
-        assert_eq!(
-            unreachable(std::io::Error::from(ErrorKind::PermissionDenied)),
-            ClientError::PermissionDenied
-        );
-        assert_eq!(
-            unreachable(std::io::Error::new(ErrorKind::TimedOut, "timed out")),
-            ClientError::Unavailable("timed out".into())
-        );
-    }
-
-    #[test]
-    fn pipe_ownership_check_classifies_spoofed_service() {
-        assert_eq!(
-            check_pipe_ownership(true, false),
-            Err(ClientError::SpoofedService)
-        );
-        assert_eq!(check_pipe_ownership(true, true), Ok(()));
-        assert_eq!(check_pipe_ownership(false, false), Ok(()));
-    }
-
-    #[test]
-    fn display_preserves_human_readable_messages() {
-        assert_eq!(
-            ClientError::ServiceNotRunning.to_string(),
-            "DeepWork service unavailable: the service isn't running. Is DeepWork installed?"
-        );
-        assert_eq!(
-            ClientError::PermissionDenied.to_string(),
-            "DeepWork service unavailable: you aren't allowed to connect to it"
-        );
-        assert_eq!(
-            ClientError::SpoofedService.to_string(),
-            "DeepWork service unavailable: another program is posing as it. Restart the computer, \
-             and if that doesn't help, ask an administrator to look for it."
-        );
-        assert_eq!(
-            ClientError::Unavailable("connection closed".into()).to_string(),
-            "DeepWork service unavailable: connection closed"
-        );
-        assert_eq!(
-            ClientError::Protocol("expected value".into()).to_string(),
-            "Protocol error: expected value"
-        );
-    }
-}
+mod tests;

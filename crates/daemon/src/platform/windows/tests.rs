@@ -71,13 +71,11 @@ fn volatile_boot_id_persists_until_key_deleted() {
     let _cleanup = Cleanup(parent.clone());
     let volatile_subkey = "Volatile";
 
-    let first = volatile_boot_id_in(HKEY_CURRENT_USER, &parent, volatile_subkey)
-        .expect("creates volatile boot ID under HKCU");
+    let first = volatile_boot_id_in(HKEY_CURRENT_USER, &parent, volatile_subkey).unwrap();
     assert!(first.starts_with("win-volatile-"));
     assert!(first.len() > "win-volatile-".len());
 
-    let second = volatile_boot_id_in(HKEY_CURRENT_USER, &parent, volatile_subkey)
-        .expect("re-reads existing volatile boot ID");
+    let second = volatile_boot_id_in(HKEY_CURRENT_USER, &parent, volatile_subkey).unwrap();
     assert_eq!(first, second);
 
     // Simulate a Windows reboot clearing the REG_OPTION_VOLATILE subkey.
@@ -93,8 +91,7 @@ fn volatile_boot_id_persists_until_key_deleted() {
         );
     }
 
-    let after_reboot = volatile_boot_id_in(HKEY_CURRENT_USER, &parent, volatile_subkey)
-        .expect("generates new volatile boot ID after key deletion");
+    let after_reboot = volatile_boot_id_in(HKEY_CURRENT_USER, &parent, volatile_subkey).unwrap();
     assert!(after_reboot.starts_with("win-volatile-"));
     assert_ne!(first, after_reboot);
 }
@@ -117,7 +114,7 @@ fn active_user_session_filter_skips_session_zero_and_inactive() {
         (3, WTSActive),
         (65536, WTSListen),
     ];
-    assert_eq!(filter_active_user_sessions(&sessions), vec![1, 3]);
+    assert_eq!(filter_active_user_sessions(&sessions), [1, 3]);
 }
 
 #[test]

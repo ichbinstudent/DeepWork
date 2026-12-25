@@ -2,11 +2,7 @@ use super::*;
 
 #[test]
 fn block_summary_omits_lock_for_none() {
-    let cfg = BlockConfig {
-        websites: vec!["example.com".into()],
-        lock: LockKind::None,
-        ..Default::default()
-    };
+    let cfg = make!(BlockConfig, websites: ["example.com"], lock: LockKind::None);
     let summary = block_summary(&cfg);
     assert_eq!(summary, "1 website");
     assert!(!summary.contains("Lock:"));
@@ -15,18 +11,14 @@ fn block_summary_omits_lock_for_none() {
 #[test]
 fn block_summary_includes_lock_label_for_all_locked_kinds() {
     for lock in LockKind::ALL {
-        let cfg = BlockConfig {
-            websites: vec!["example.com".into()],
-            lock,
-            ..Default::default()
-        };
+        let cfg = make!(BlockConfig, websites: ["example.com"], lock: lock);
         let summary = block_summary(&cfg);
         if lock == LockKind::None {
             assert!(!summary.contains("Lock:"));
         } else {
             assert!(
                 summary.ends_with(&format!(" · Lock: {}", lock.label())),
-                "unexpected summary for {lock:?}: {summary}"
+                "{lock:?} {summary}"
             );
         }
     }
@@ -34,10 +26,7 @@ fn block_summary_includes_lock_label_for_all_locked_kinds() {
 
 #[test]
 fn block_summary_empty_locked_block_keeps_empty_and_lock() {
-    let cfg = BlockConfig {
-        lock: LockKind::Strict,
-        ..Default::default()
-    };
+    let cfg = make!(BlockConfig, lock: LockKind::Strict);
     assert_eq!(block_summary(&cfg), "Empty · Lock: Strict");
 }
 
@@ -108,7 +97,7 @@ fn local_io_and_dialog_error_helpers_omit_raw_technical_details() {
 
 #[test]
 fn list_summary_for_counts_only_os_relevant_apps() {
-    let social = deepwork_core::lists::get("social").expect("social list");
+    let social = deepwork_core::lists::get("social").unwrap();
     assert_eq!(
         list_summary_for(social, TargetOs::Linux),
         "22 websites · 2 apps"
@@ -119,7 +108,7 @@ fn list_summary_for_counts_only_os_relevant_apps() {
         "22 websites · 5 apps"
     );
 
-    let ai = deepwork_core::lists::get("ai").expect("ai list");
+    let ai = deepwork_core::lists::get("ai").unwrap();
     assert_eq!(list_summary_for(ai, TargetOs::Linux), "12 websites");
     assert_eq!(
         list_summary_for(ai, TargetOs::MacOs),
@@ -143,16 +132,16 @@ fn glib_escape_escapes_pango_markup_characters() {
 fn schedule_paused_pill_and_idle_summary() {
     let now = 1_794_214_500.0;
     let mut b = BlockStatus::default();
-    b.config.name = "Work".into();
-    b.config.websites = vec!["reddit.com".into()];
-    b.config.schedule = vec![[540, 1020]];
-    b.config.schedule_enabled = true;
+    b.config_mut().name = "Work".into();
+    b.config_mut().websites = vec!["reddit.com".into()];
+    b.config_mut().schedule = vec![[540, 1020]];
+    b.config_mut().schedule_enabled = true;
 
     assert_eq!(schedule_paused_pill_text(&b, now), None);
 
     b.schedule_paused_until = now + 7200.0;
     b.next_weekly_start = Some(now + 10_800.0);
-    let pill_text = schedule_paused_pill_text(&b, now).expect("paused pill");
+    let pill_text = schedule_paused_pill_text(&b, now).unwrap();
     assert!(pill_text.starts_with("Paused until "), "got: {pill_text}");
 
     let summary = idle_block_summary(&b, now);
@@ -161,24 +150,16 @@ fn schedule_paused_pill_and_idle_summary() {
 
 #[test]
 fn usage_limit_summary_quota_label_and_badge() {
-    let cfg = BlockConfig {
-        name: "Social".into(),
-        websites: vec!["reddit.com".into()],
-        lock: LockKind::None,
-        usage_limit_enabled: true,
-        usage_limit_minutes: 30,
-        ..Default::default()
-    };
+    let cfg = make!(
+        BlockConfig, name: "Social", websites: ["reddit.com"], lock: LockKind::None,
+        usage_limit_enabled: true, usage_limit_minutes: 30,
+    );
     assert_eq!(block_summary(&cfg), "1 website · 30m/day limit");
 
-    let mut st = BlockStatus {
-        id: "b1".into(),
-        config: cfg,
-        usage_left: 1200.0,
-        usage_metering: false,
+    let mut st = make!(
+        BlockStatus, id: "b1", config: cfg, usage_left: 1200.0, usage_metering: false,
         usage_exhausted: false,
-        ..Default::default()
-    };
+    );
     assert_eq!(usage_quota_label(&st).as_deref(), Some("20m left today"));
     assert_eq!(badge(&st).0, "Off");
 
@@ -203,104 +184,62 @@ fn live_line_formats_pomodoro_cycles_long_breaks_and_legacy_fallback() {
     let now = 1_800_000_000.0;
 
     // Focus with long breaks configured shows Cycle X/Y and break countdown.
-    let focus_block = BlockStatus {
-        active: true,
-        enforcing: true,
-        window_end: Some(now + 3600.0),
+    let focus_block = make!(
+        BlockStatus, active: true, enforcing: true, window_end: Some(now + 3600.0),
         pomodoro: Some((false, 900.0)),
-        pomodoro_detail: Some(PomodoroDetail {
-            phase: PomodoroPhase::Focus,
-            seconds_until_switch: 900.0,
-            break_total_seconds: 0.0,
-            cycle: 2,
-            cycles_per_long_break: 4,
-        }),
-        ..Default::default()
-    };
+        pomodoro_detail: Some(PomodoroDetail {phase: PomodoroPhase::Focus, seconds_until_switch: 900.0, break_total_seconds: 0.0, cycle: 2, cycles_per_long_break: 4, }),
+    );
     let focus_line = live_line(&focus_block, now);
     assert!(
         focus_line.contains("Cycle 2/4 · break in 15:00"),
-        "unexpected focus line: {focus_line}"
+        "{focus_line}"
     );
 
     // Short break shows Pomodoro break and Cycle X/Y.
-    let short_break = BlockStatus {
-        active: true,
-        on_break: true,
-        pomodoro: Some((true, 240.0)),
-        pomodoro_detail: Some(PomodoroDetail {
-            phase: PomodoroPhase::ShortBreak,
-            seconds_until_switch: 240.0,
-            break_total_seconds: 300.0,
-            cycle: 2,
-            cycles_per_long_break: 4,
-        }),
-        ..Default::default()
-    };
+    let short_break = make!(
+        BlockStatus, active: true, on_break: true, pomodoro: Some((true, 240.0)),
+        pomodoro_detail: Some(PomodoroDetail {phase: PomodoroPhase::ShortBreak, seconds_until_switch: 240.0, break_total_seconds: 300.0, cycle: 2, cycles_per_long_break: 4, }),
+    );
     assert_eq!(
         live_line(&short_break, now),
         "Pomodoro break · Cycle 2/4 · back in 04:00"
     );
 
     // Long break shows Long break label and Cycle 4/4.
-    let long_break = BlockStatus {
-        active: true,
-        on_break: true,
-        pomodoro: Some((true, 840.0)),
-        pomodoro_detail: Some(PomodoroDetail {
-            phase: PomodoroPhase::LongBreak,
-            seconds_until_switch: 840.0,
-            break_total_seconds: 900.0,
-            cycle: 4,
-            cycles_per_long_break: 4,
-        }),
-        ..Default::default()
-    };
+    let long_break = make!(
+        BlockStatus, active: true, on_break: true, pomodoro: Some((true, 840.0)),
+        pomodoro_detail: Some(PomodoroDetail {phase: PomodoroPhase::LongBreak, seconds_until_switch: 840.0, break_total_seconds: 900.0, cycle: 4, cycles_per_long_break: 4, }),
+    );
     assert_eq!(
         live_line(&long_break, now),
         "Long break · Cycle 4/4 · back in 14:00"
     );
 
     // Two-parameter Pomodoro (no long breaks) shows Cycle X without denominator.
-    let no_long = BlockStatus {
-        active: true,
-        on_break: true,
-        pomodoro: Some((true, 180.0)),
-        pomodoro_detail: Some(PomodoroDetail {
-            phase: PomodoroPhase::ShortBreak,
-            seconds_until_switch: 180.0,
-            break_total_seconds: 300.0,
-            cycle: 3,
-            cycles_per_long_break: 0,
-        }),
-        ..Default::default()
-    };
+    let no_long = make!(
+        BlockStatus, active: true, on_break: true, pomodoro: Some((true, 180.0)),
+        pomodoro_detail: Some(PomodoroDetail {phase: PomodoroPhase::ShortBreak, seconds_until_switch: 180.0, break_total_seconds: 300.0, cycle: 3, cycles_per_long_break: 0, }),
+    );
     assert_eq!(
         live_line(&no_long, now),
         "Pomodoro break · Cycle 3 · back in 03:00"
     );
 
     // Legacy daemon without pomodoro_detail falls back cleanly.
-    let legacy = BlockStatus {
-        active: true,
-        on_break: true,
-        pomodoro: Some((true, 120.0)),
+    let legacy = make!(
+        BlockStatus, active: true, on_break: true, pomodoro: Some((true, 120.0)),
         pomodoro_detail: None,
-        ..Default::default()
-    };
+    );
     assert_eq!(live_line(&legacy, now), "Pomodoro break · back in 02:00");
 }
 
 #[test]
 fn live_line_transitions_cooldown_to_claimable_at_zero_before_poll() {
     let now = 1_700_000_000.0;
-    let mut b = BlockStatus {
-        active: true,
-        window_end: Some(now + 1800.0),
-        cooldown_unlock_at: now + 60.0,
+    let mut b = make!(
+        BlockStatus, active: true, window_end: Some(now + 1800.0), cooldown_unlock_at: now + 60.0,
         cooldown_claim_until: 0.0,
-        ..Default::default()
-    };
+    );
 
     assert!(live_line(&b, now).contains("· cooldown 01:00"));
     assert!(live_line(&b, now + 60.0).contains("· confirm unlock within 05:00"));
@@ -325,16 +264,10 @@ fn idle_block_summary_and_live_line_summarize_queued_sessions() {
     let s3 = now + 18_000.0;
     let e3 = s3 + 3600.0; // 1h
 
-    let mut b = BlockStatus {
-        config: BlockConfig {
-            name: "Deep Work".into(),
-            websites: vec!["reddit.com".into()],
-            ..Default::default()
-        },
-        active: false,
-        window_end: Some(now + 1800.0),
-        ..Default::default()
-    };
+    let mut b = make!(
+        BlockStatus, config: make!(BlockConfig, name: "Deep Work", websites: ["reddit.com"]),
+        active: false, window_end: Some(now + 1800.0),
+    );
 
     // 0 queued sessions: neither idle_block_summary nor live_line mentions Scheduled.
     assert!(!idle_block_summary(&b, now).contains("Scheduled:"));
@@ -347,13 +280,13 @@ fn idle_block_summary_and_live_line_summarize_queued_sessions() {
     b.active = false;
     assert!(
         idle_block_summary(&b, now).contains(&expected_single),
-        "idle summary: {}",
+        "{}",
         idle_block_summary(&b, now)
     );
     b.active = true;
     assert!(
         live_line(&b, now).contains(&expected_single),
-        "active live_line: {}",
+        "{}",
         live_line(&b, now)
     );
 
@@ -363,13 +296,13 @@ fn idle_block_summary_and_live_line_summarize_queued_sessions() {
     b.active = false;
     assert!(
         idle_block_summary(&b, now).contains(&expected_multi),
-        "idle summary: {}",
+        "{}",
         idle_block_summary(&b, now)
     );
     b.active = true;
     assert!(
         live_line(&b, now).contains(&expected_multi),
-        "active live_line: {}",
+        "{}",
         live_line(&b, now)
     );
 
@@ -378,10 +311,7 @@ fn idle_block_summary_and_live_line_summarize_queued_sessions() {
     b.pause_until = now + 300.0;
     let break_line = live_line(&b, now);
     assert!(break_line.starts_with("On a break · back in 05:00"));
-    assert!(
-        break_line.contains(&expected_multi),
-        "break live_line: {break_line}"
-    );
+    assert!(break_line.contains(&expected_multi), "{break_line}");
 }
 
 #[test]

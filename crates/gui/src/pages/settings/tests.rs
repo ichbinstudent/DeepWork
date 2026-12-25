@@ -1,11 +1,3 @@
-use deepwork_core::client::ClientError;
-use deepwork_core::diagnostics::format_diagnostics;
-use deepwork_core::model::{MAX_BLOCK_QUOTES, Settings};
-use deepwork_core::protocol::{
-    BlockStatus, BrowserEnforcementState, BrowserPolicyStatus, Capabilities, ExtensionStatus,
-    NetStatus, Status,
-};
-
 use super::block_page::{
     format_remove_quote_a11y_label, should_sync_text_field, validate_quote_addition,
 };
@@ -13,6 +5,22 @@ use super::display::{
     activity_settings_display, browser_protection_display, extension_status_display,
     firewall_status_display, should_clear_settings_error, website_blocking_visible,
 };
+use super::notifications::build_dnd_status_view;
+use crate::platform::dnd_model::{DndBackendKind, DndStatus, UNSUPPORTED_DND_DETAIL};
+use crate::prefs::DndPrefs;
+use crate::util::tests::{Find, pump_events, run_on_gtk_thread};
+use crate::util::vbox;
+use adw::prelude::*;
+use deepwork_core::client::ClientError;
+use deepwork_core::diagnostics::format_diagnostics;
+use deepwork_core::model::{BlockConfig, MAX_BLOCK_QUOTES, Settings};
+use deepwork_core::protocol::{
+    BlockStatus, BrowserEnforcementState, BrowserEntry, BrowserPolicyStatus, Capabilities,
+    ExtensionStatus, NetStatus, Status,
+};
+use gtk::Orientation;
+use std::cell::Cell;
+use std::rc::Rc;
 
 fn net_available() -> NetStatus {
     NetStatus {
@@ -22,27 +30,16 @@ fn net_available() -> NetStatus {
 }
 
 fn status_with(settings: Settings, locked: bool, enforcing: bool, frozen: bool) -> Status {
-    let block = BlockStatus {
-        locked,
-        enforcing,
-        ..Default::default()
-    };
-    Status {
-        now: 100.0,
-        frozen_until: if frozen { 200.0 } else { 0.0 },
-        settings,
-        blocks: vec![block],
-        ..Default::default()
-    }
+    let block = make!(BlockStatus, locked: locked, enforcing: enforcing);
+    make!(
+        Status, now: 100.0, frozen_until: if frozen {200.0 } else {0.0 }, settings: settings,
+        blocks: [block],
+    )
 }
 
 #[test]
 fn firewall_status_shows_off_when_both_switches_disabled() {
-    let settings = Settings {
-        block_doh: false,
-        https_filter: false,
-        ..Default::default()
-    };
+    let settings = make!(Settings, block_doh: false, https_filter: false);
     let fw = firewall_status_display(&net_available(), &settings, "Linux");
     assert_eq!(fw.text, "Off");
     assert_eq!(fw.state_key, "off");
@@ -53,21 +50,9 @@ fn firewall_status_shows_off_when_both_switches_disabled() {
 #[test]
 fn firewall_status_shows_waiting_when_any_switch_enabled() {
     for settings in [
-        Settings {
-            block_doh: true,
-            https_filter: false,
-            ..Default::default()
-        },
-        Settings {
-            block_doh: false,
-            https_filter: true,
-            ..Default::default()
-        },
-        Settings {
-            block_doh: true,
-            https_filter: true,
-            ..Default::default()
-        },
+        make!(Settings, block_doh: true, https_filter: false),
+        make!(Settings, block_doh: false, https_filter: true),
+        make!(Settings, block_doh: true, https_filter: true),
     ] {
         let fw = firewall_status_display(&net_available(), &settings, "Linux");
         assert_eq!(fw.text, "Waiting for the next website block");
@@ -78,11 +63,7 @@ fn firewall_status_shows_waiting_when_any_switch_enabled() {
 
 #[test]
 fn firewall_status_hides_nft_and_raw_net_error_jargon() {
-    let settings = Settings {
-        block_doh: true,
-        https_filter: false,
-        ..Default::default()
-    };
+    let settings = make!(Settings, block_doh: true, https_filter: false);
     let unavailable = NetStatus {
         firewall_available: false,
         ..Default::default()
@@ -105,60 +86,48 @@ fn firewall_status_hides_nft_and_raw_net_error_jargon() {
 
 #[test]
 fn settings_error_clears_on_unlock_freeze_end_or_settings_change() {
-    let s_on = Settings {
-        block_doh: true,
-        https_filter: false,
-        ..Default::default()
-    };
-    let s_off = Settings {
-        block_doh: false,
-        https_filter: false,
-        ..Default::default()
-    };
+    let s_on = make!(Settings, block_doh: true, https_filter: false);
+    let s_off = make!(Settings, block_doh: false, https_filter: false);
 
     // Remains visible while a locked block is still active and settings haven't changed.
     assert!(!should_clear_settings_error(
         &status_with(s_on.clone(), true, true, false),
         Some(s_on.clone()),
-        true,
+        true
     ));
 
     // Clears once the locked block unlocks (even if still enforcing).
     assert!(should_clear_settings_error(
         &status_with(s_on.clone(), false, true, false),
         Some(s_on.clone()),
-        true,
+        true
     ));
 
     // Remains visible while a freeze is active.
     assert!(!should_clear_settings_error(
         &status_with(s_on.clone(), false, false, true),
         Some(s_on.clone()),
-        false,
+        false
     ));
 
     // Clears once the freeze ends and no block is locked/enforcing.
     assert!(should_clear_settings_error(
         &status_with(s_on.clone(), false, false, false),
         Some(s_on.clone()),
-        false,
+        false
     ));
 
     // Clears immediately when daemon settings change externally.
     assert!(should_clear_settings_error(
         &status_with(s_off, true, true, false),
         Some(s_on),
-        true,
+        true
     ));
 }
 
 #[test]
 fn firewall_status_ignores_a_filter_that_does_not_exist_here() {
-    let settings = Settings {
-        block_doh: false,
-        https_filter: true,
-        ..Default::default()
-    };
+    let settings = make!(Settings, block_doh: false, https_filter: true);
     let fw = firewall_status_display(&net_available(), &settings, "Windows");
     assert_eq!(fw.text, "Off");
 }
@@ -166,15 +135,10 @@ fn firewall_status_ignores_a_filter_that_does_not_exist_here() {
 #[test]
 fn website_blocking_section_hidden_on_non_linux_without_firewall_capabilities() {
     for os in ["Windows", "macOS"] {
-        let caps = Capabilities {
-            os: os.into(),
-            websites: true,
-            browser_policies: true,
-            encrypted_dns: false,
-            https_filter: false,
-            hardcore: false,
-            ..Default::default()
-        };
+        let caps = make!(
+            Capabilities, os: os, websites: true, browser_policies: true,
+            encrypted_dns: false, https_filter: false, hardcore: false,
+        );
         assert!(!website_blocking_visible(&caps));
 
         let mut with_doh = caps.clone();
@@ -186,35 +150,21 @@ fn website_blocking_section_hidden_on_non_linux_without_firewall_capabilities() 
         assert!(website_blocking_visible(&with_https));
     }
 
-    let linux_without_fw = Capabilities {
-        os: "Linux".into(),
-        encrypted_dns: false,
-        https_filter: false,
-        ..Default::default()
-    };
+    let linux_without_fw = make!(
+        Capabilities, os: "Linux", encrypted_dns: false, https_filter: false,
+    );
     assert!(website_blocking_visible(&linux_without_fw));
 }
 
 #[test]
 fn browser_protection_display_formats_states_and_hides_raw_error_jargon() {
-    use deepwork_core::protocol::BrowserEntry;
-
     let caps = Capabilities::all("Linux");
 
     // Enforcing browsers without warnings.
-    let enforcing = BrowserPolicyStatus {
-        browsers: vec![
-            BrowserEntry {
-                name: "Chrome".into(),
-                state: BrowserEnforcementState::Enforcing,
-            },
-            BrowserEntry {
-                name: "Brave".into(),
-                state: BrowserEnforcementState::Enforcing,
-            },
-        ],
-        ..Default::default()
-    };
+    let enforcing = make!(
+        BrowserPolicyStatus,
+        browsers: vec![BrowserEntry { name: "Chrome".into(), state: BrowserEnforcementState::Enforcing, }, BrowserEntry { name: "Brave".into(), state: BrowserEnforcementState::Enforcing, }],
+    );
     let d = browser_protection_display(&enforcing, &caps);
     assert_eq!(d.summary, "Protecting 2 browsers");
     assert_eq!(d.rows.len(), 2);
@@ -222,22 +172,12 @@ fn browser_protection_display_formats_states_and_hides_raw_error_jargon() {
     assert!(!d.alert);
 
     // Firefox restart reminder + truncation counts.
-    let warn = BrowserPolicyStatus {
-        browsers: vec![
-            BrowserEntry {
-                name: "Chrome".into(),
-                state: BrowserEnforcementState::Enforcing,
-            },
-            BrowserEntry {
-                name: "Firefox".into(),
-                state: BrowserEnforcementState::RestartRequired,
-            },
-        ],
-        firefox_restart_required: true,
-        chromium_blocked_truncated: 15,
+    let warn = make!(
+        BrowserPolicyStatus,
+        browsers: vec![BrowserEntry { name: "Chrome".into(), state: BrowserEnforcementState::Enforcing, }, BrowserEntry { name: "Firefox".into(), state: BrowserEnforcementState::RestartRequired, }],
+        firefox_restart_required: true, chromium_blocked_truncated: 15,
         firefox_blocked_truncated: 15,
-        ..Default::default()
-    };
+    );
     let d = browser_protection_display(&warn, &caps);
     assert!(d.summary.contains("Restart Firefox"));
     assert!(d.alert);
@@ -256,42 +196,33 @@ fn browser_protection_display_formats_states_and_hides_raw_error_jargon() {
 
     // Truncation-only (e.g. large filter list): shown as warning without
     // firing an urgent startup alert on unrelated pages.
-    let truncated_only = BrowserPolicyStatus {
-        browsers: vec![BrowserEntry {
-            name: "Chrome".into(),
-            state: BrowserEnforcementState::Enforcing,
-        }],
+    let truncated_only = make!(
+        BrowserPolicyStatus,
+        browsers: vec![BrowserEntry { name: "Chrome".into(), state: BrowserEnforcementState::Enforcing, }],
         chromium_blocked_truncated: 250,
-        ..Default::default()
-    };
+    );
     let d = browser_protection_display(&truncated_only, &caps);
     assert!(d.summary.contains("1,000-entry"));
     assert!(!d.alert);
     assert_eq!(d.warnings.len(), 1);
 
     // Skipped non-admin Firefox directory.
-    let skipped = BrowserPolicyStatus {
-        browsers: vec![BrowserEntry {
-            name: "Firefox".into(),
-            state: BrowserEnforcementState::SkippedNonAdmin,
-        }],
+    let skipped = make!(
+        BrowserPolicyStatus,
+        browsers: vec![BrowserEntry { name: "Firefox".into(), state: BrowserEnforcementState::SkippedNonAdmin, }],
         firefox_skipped_non_admin: true,
-        ..Default::default()
-    };
+    );
     let d = browser_protection_display(&skipped, &caps);
     assert!(d.summary.contains("Firefox was skipped"));
     assert!(d.alert);
     assert!(d.warnings.iter().any(|(t, _)| t == "Firefox skipped"));
 
     // Firefox suppressed conflicting exception notice.
-    let suppressed = BrowserPolicyStatus {
-        browsers: vec![BrowserEntry {
-            name: "Firefox".into(),
-            state: BrowserEnforcementState::Enforcing,
-        }],
+    let suppressed = make!(
+        BrowserPolicyStatus,
+        browsers: vec![BrowserEntry { name: "Firefox".into(), state: BrowserEnforcementState::Enforcing, }],
         firefox_exceptions_suppressed: 1,
-        ..Default::default()
-    };
+    );
     let d = browser_protection_display(&suppressed, &caps);
     assert!(d.summary.contains("stricter blocks"));
     assert!(!d.alert);
@@ -302,16 +233,11 @@ fn browser_protection_display_formats_states_and_hides_raw_error_jargon() {
     }));
 
     // Write error hides raw OS paths and errno jargon in primary status.
-    let errored = BrowserPolicyStatus {
-        browsers: vec![BrowserEntry {
-            name: "Chrome".into(),
-            state: BrowserEnforcementState::Error,
-        }],
-        error: Some(
-            "/etc/opt/chrome/policies/managed/deepwork.json: EACCES Permission denied".into(),
-        ),
-        ..Default::default()
-    };
+    let errored = make!(
+        BrowserPolicyStatus,
+        browsers: vec![BrowserEntry { name: "Chrome".into(), state: BrowserEnforcementState::Error, }],
+        error: Some( "/etc/opt/chrome/policies/managed/deepwork.json: EACCES Permission denied".into(), ),
+    );
     let d = browser_protection_display(&errored, &caps);
     assert!(!d.summary.contains("EACCES"));
     assert!(!d.summary.contains("/etc/opt/chrome"));
@@ -322,59 +248,17 @@ fn browser_protection_display_formats_states_and_hides_raw_error_jargon() {
 
 #[test]
 fn diagnostics_report_includes_system_and_browser_status_and_excludes_private_data() {
-    use deepwork_core::model::BlockConfig;
-    use deepwork_core::protocol::BrowserEntry;
-
-    let caps = Capabilities {
-        os: "Windows".into(),
-        websites: true,
-        browser_policies: true,
-        chromium_policies: true,
-        firefox_policies: true,
-        ..Default::default()
-    };
-    let status = Status {
-        version: "0.3.1".into(),
-        blocks: vec![BlockStatus {
-            id: "blk-secret".into(),
-            config: BlockConfig {
-                name: "My Private Therapy Block".into(),
-                websites: vec!["secret-diary.example".into()],
-                ..Default::default()
-            },
-            has_password: true,
-            active: true,
-            enforcing: true,
-            ..Default::default()
-        }],
-        net: NetStatus {
-            firewall_available: false,
-            ..Default::default()
-        },
-        browser_policies: BrowserPolicyStatus {
-            browsers: vec![
-                BrowserEntry {
-                    name: "Chrome".into(),
-                    state: BrowserEnforcementState::Enforcing,
-                },
-                BrowserEntry {
-                    name: "Firefox".into(),
-                    state: BrowserEnforcementState::RestartRequired,
-                },
-            ],
-            firefox_skipped_non_admin: false,
-            firefox_restart_required: true,
-            firefox_restart_to_unblock: false,
-            chromium_blocked_truncated: 42,
-            chromium_allowed_truncated: 0,
-            firefox_blocked_truncated: 42,
-            firefox_allowed_truncated: 0,
-            firefox_exceptions_suppressed: 1,
-            error: Some("registry write failed".into()),
-        },
+    let caps = make!(
+        Capabilities, os: "Windows", websites: true, browser_policies: true,
+        chromium_policies: true, firefox_policies: true,
+    );
+    let status = make!(
+        Status, version: "0.3.1",
+        blocks: [make!( BlockStatus, id: "blk-secret", config: make!( BlockConfig, name: "My Private Therapy Block", websites: ["secret-diary.example"], ), has_password: true, active: true, enforcing: true, )],
+        net: NetStatus {firewall_available: false, ..Default::default() },
+        browser_policies: BrowserPolicyStatus { browsers: vec![ BrowserEntry { name: "Chrome".into(), state: BrowserEnforcementState::Enforcing, }, BrowserEntry { name: "Firefox".into(), state: BrowserEnforcementState::RestartRequired, }, ], firefox_skipped_non_admin: false, firefox_restart_required: true, firefox_restart_to_unblock: false, chromium_blocked_truncated: 42, chromium_allowed_truncated: 0, firefox_blocked_truncated: 42, firefox_allowed_truncated: 0, firefox_exceptions_suppressed: 1, error: Some("registry write failed".into()), },
         capabilities: caps.clone(),
-        ..Default::default()
-    };
+    );
 
     let report = format_diagnostics(Some(&status), &caps, None, "0.3.1");
     assert!(report.contains("OS: Windows"));
@@ -416,12 +300,9 @@ fn activity_settings_display_reflects_capabilities_and_wayland_fallback() {
     assert!(d_full.foreground_subtitle.contains("active"));
 
     // Wayland: idle detection works via logind, foreground metering falls back.
-    let wayland = Capabilities {
-        os: "Linux".into(),
-        idle_detection: true,
-        foreground_metering: false,
-        ..Default::default()
-    };
+    let wayland = make!(
+        Capabilities, os: "Linux", idle_detection: true, foreground_metering: false,
+    );
     let d_wl = activity_settings_display(&wayland);
     assert!(d_wl.idle_sensitive);
     assert!(!d_wl.foreground_sensitive);
@@ -432,12 +313,9 @@ fn activity_settings_display_reflects_capabilities_and_wayland_fallback() {
     assert!(!d_wl.foreground_subtitle.contains("X11"));
 
     // Unsupported OS: both disabled.
-    let unsupported = Capabilities {
-        os: "macOS".into(),
-        idle_detection: false,
-        foreground_metering: false,
-        ..Default::default()
-    };
+    let unsupported = make!(
+        Capabilities, os: "macOS", idle_detection: false, foreground_metering: false,
+    );
     let d_unsup = activity_settings_display(&unsupported);
     assert!(!d_unsup.idle_sensitive);
     assert!(!d_unsup.foreground_sensitive);
@@ -541,11 +419,6 @@ fn format_remove_quote_a11y_label_includes_snippet_and_truncates_long_quotes() {
 
 #[test]
 fn dnd_status_view_handles_unsupported_available_and_error_states() {
-    use crate::platform::dnd_model::{DndBackendKind, DndStatus, UNSUPPORTED_DND_DETAIL};
-    use crate::prefs::DndPrefs;
-
-    use super::notifications::build_dnd_status_view;
-
     let prefs_off = DndPrefs::default();
     let prefs_on = DndPrefs {
         enabled: true,
@@ -557,7 +430,7 @@ fn dnd_status_view_handles_unsupported_available_and_error_states() {
     let view = build_dnd_status_view(&unsupported, &prefs_on);
     assert!(!view.enable_sensitive);
     assert!(!view.pause_breaks_sensitive);
-    let row = view.status_row.expect("status row shown when unsupported");
+    let row = view.status_row.unwrap();
     assert_eq!(row.title, "Do Not Disturb unavailable");
     assert!(row.subtitle.contains("Automation hooks"));
     assert!(!row.is_error);
@@ -592,96 +465,59 @@ fn dnd_status_view_handles_unsupported_available_and_error_states() {
     let view_err = build_dnd_status_view(&errored, &prefs_on);
     assert!(view_err.enable_sensitive);
     assert!(view_err.pause_breaks_sensitive);
-    let err_row = view_err.status_row.expect("error row shown");
+    let err_row = view_err.status_row.unwrap();
     assert_eq!(err_row.title, "Do Not Disturb error");
     assert!(err_row.is_error);
 }
 
 #[test]
 fn quotes_controller_render_preserves_focus_and_falls_back_to_add_row() {
-    use std::cell::Cell;
-    use std::rc::Rc;
-
-    use adw::prelude::*;
-
-    if !crate::util::tests::has_display() {
-        return;
-    }
-    crate::util::tests::run_on_gtk_thread(|| {
-        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+    run_on_gtk_thread(|| {
+        let ctx = crate::window::tests::test_ctx([]);
         let group = adw::PreferencesGroup::new();
         let in_flight = Rc::new(Cell::new(false));
         let (add_row, quotes) = super::block_page::QuotesController::new(&ctx, &group, &in_flight);
         ctx.window.set_content(Some(&group));
         ctx.window.present();
-        crate::util::tests::pump_events();
-
-        fn find_remove_button(root: &gtk::Widget) -> Option<gtk::Button> {
-            if let Some(btn) = root.downcast_ref::<gtk::Button>()
-                && btn.widget_name().as_str() == "dw-ctrl:remove"
-            {
-                return Some(btn.clone());
-            }
-            let mut child = root.first_child();
-            while let Some(c) = child {
-                if let Some(found) = find_remove_button(&c) {
-                    return Some(found);
-                }
-                child = c.next_sibling();
-            }
-            None
-        }
+        pump_events();
 
         quotes.render(&["Stay focused".into(), "Keep building".into()]);
-        crate::util::tests::pump_events();
-        let first_row = quotes.list.row_at_index(0).expect("first quote row");
-        let first_rm = find_remove_button(first_row.upcast_ref()).expect("first remove button");
+        pump_events();
+        let first_row = quotes.list.row_at_index(0).unwrap();
+        let first_rm = first_row.control::<gtk::Button>("remove");
         assert!(first_rm.grab_focus());
-        crate::util::tests::pump_events();
+        pump_events();
         assert!(crate::util::has_focus_within(&first_rm));
 
         // Removing the focused first quote moves focus to the next surviving quote's remove button.
         quotes.render(&["Keep building".into()]);
-        crate::util::tests::pump_events();
-        let remaining_row = quotes.list.row_at_index(0).expect("remaining quote row");
-        let remaining_rm =
-            find_remove_button(remaining_row.upcast_ref()).expect("remaining remove button");
-        assert!(
-            crate::util::has_focus_within(&remaining_rm),
-            "removing a quote should keep focus on the adjacent quote row's remove button"
-        );
+        pump_events();
+        let remaining_row = quotes.list.row_at_index(0).unwrap();
+        let remaining_rm = remaining_row.control::<gtk::Button>("remove");
+        assert!(crate::util::has_focus_within(&remaining_rm));
 
         // Removing the last quote moves focus to add_quote_row.
         quotes.render(&[]);
-        crate::util::tests::pump_events();
+        pump_events();
         assert!(!quotes.list.is_visible());
-        assert!(
-            crate::util::has_focus_within(&add_row),
-            "removing the final quote should move focus to add_quote_row"
-        );
+        assert!(crate::util::has_focus_within(&add_row));
 
         ctx.window.close();
-        crate::util::tests::pump_events();
+        pump_events();
     });
 }
 
 #[test]
 fn diagnostic_report_export_restores_focus_without_stealing() {
-    use adw::prelude::*;
-
-    if !crate::util::tests::has_display() {
-        return;
-    }
-    crate::util::tests::run_on_gtk_thread(|| {
-        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
-        let box_ = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    run_on_gtk_thread(|| {
+        let ctx = crate::window::tests::test_ctx([]);
+        let box_ = vbox(8).build();
         let trigger = gtk::Button::with_label("Save report…");
         let other = gtk::Button::with_label("Other control");
-        box_.append(&trigger);
-        box_.append(&other);
+        append!(box_; trigger, other);
         ctx.window.set_content(Some(&box_));
         ctx.window.present();
-        crate::util::tests::pump_events();
+        pump_events();
 
         let tmp = std::env::temp_dir().join(format!(
             "deepwork-diag-focus-test-{}.txt",
@@ -691,7 +527,7 @@ fn diagnostic_report_export_restores_focus_without_stealing() {
 
         // 1. Focus returns to trigger when user does not move focus elsewhere.
         assert!(trigger.grab_focus());
-        crate::util::tests::pump_events();
+        pump_events();
         let guard = crate::util::AsyncFocusGuard::capture(&trigger);
         super::sections::run_diagnostic_report_export(&ctx, &trigger, file.clone(), guard, || {
             "sample logs".to_string()
@@ -699,15 +535,12 @@ fn diagnostic_report_export_restores_focus_without_stealing() {
         assert!(!trigger.is_sensitive());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while !trigger.is_sensitive() && std::time::Instant::now() < deadline {
-            crate::util::tests::pump_events();
+            pump_events();
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        crate::util::tests::pump_events();
+        pump_events();
         assert!(trigger.is_sensitive());
-        assert!(
-            crate::util::has_focus_within(&trigger),
-            "diagnostic report export should restore focus to trigger after completion"
-        );
+        assert!(crate::util::has_focus_within(&trigger));
 
         // 2. Focus is NOT stolen if the user moved focus to another control while in flight.
         let guard2 = crate::util::AsyncFocusGuard::capture(&trigger);
@@ -717,34 +550,26 @@ fn diagnostic_report_export_restores_focus_without_stealing() {
         });
         assert!(!trigger.is_sensitive());
         assert!(other.grab_focus());
-        crate::util::tests::pump_events();
+        pump_events();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while !trigger.is_sensitive() && std::time::Instant::now() < deadline {
-            crate::util::tests::pump_events();
+            pump_events();
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        crate::util::tests::pump_events();
+        pump_events();
         assert!(trigger.is_sensitive());
-        assert!(
-            crate::util::has_focus_within(&other),
-            "diagnostic report export must not steal focus if user moved elsewhere"
-        );
+        assert!(crate::util::has_focus_within(&other));
 
         let _ = std::fs::remove_file(&tmp);
         ctx.window.close();
-        crate::util::tests::pump_events();
+        pump_events();
     });
 }
 
 #[test]
 fn hooks_section_has_short_description_and_collapsible_env_var_help() {
-    use adw::prelude::*;
-
-    if !crate::util::tests::has_display() {
-        return;
-    }
-    crate::util::tests::run_on_gtk_thread(|| {
-        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+    run_on_gtk_thread(|| {
+        let ctx = crate::window::tests::test_ctx([]);
         let section = super::hooks::HooksSection::new(&ctx);
         let group = section.widget();
 
@@ -817,71 +642,30 @@ fn hooks_section_has_short_description_and_collapsible_env_var_help() {
 
 #[test]
 fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_reference() {
-    use adw::prelude::*;
-
-    if !crate::util::tests::has_display() {
-        return;
-    }
-    crate::util::tests::run_on_gtk_thread(|| {
-        fn walk(root: &gtk::Widget, f: &mut impl FnMut(&gtk::Widget)) {
-            f(root);
-            let mut child = root.first_child();
-            while let Some(c) = child {
-                walk(&c, f);
-                child = c.next_sibling();
-            }
-        }
-
+    run_on_gtk_thread(|| {
         fn group_titles(root: &gtk::Widget) -> Vec<String> {
-            let mut titles = Vec::new();
-            walk(root, &mut |w| {
-                if let Some(g) = w.downcast_ref::<adw::PreferencesGroup>() {
-                    let t = g.title();
-                    if !t.is_empty() {
-                        titles.push(t.to_string());
-                    }
-                }
-            });
-            titles
+            let groups = root.all::<adw::PreferencesGroup>();
+            let titles = groups.iter().map(|g| g.title().to_string());
+            titles.filter(|t| !t.is_empty()).collect()
         }
 
-        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+        let ctx = crate::window::tests::test_ctx([]);
         let settings_root = super::build(&ctx);
         ctx.window.set_content(Some(&settings_root));
         ctx.window.present();
-        crate::util::tests::pump_events();
+        pump_events();
 
-        let mut stack: Option<adw::ViewStack> = None;
-        let mut switcher: Option<adw::ViewSwitcher> = None;
-        let mut switcher_bar: Option<adw::ViewSwitcherBar> = None;
-        walk(&settings_root, &mut |w| {
-            if stack.is_none()
-                && let Some(s) = w.downcast_ref::<adw::ViewStack>()
-            {
-                stack = Some(s.clone());
-            }
-            if switcher.is_none()
-                && let Some(sw) = w.downcast_ref::<adw::ViewSwitcher>()
-            {
-                switcher = Some(sw.clone());
-            }
-            if switcher_bar.is_none()
-                && let Some(bar) = w.downcast_ref::<adw::ViewSwitcherBar>()
-            {
-                switcher_bar = Some(bar.clone());
-            }
-        });
-        let stack = stack.expect("Settings should contain an adw::ViewStack");
-        let switcher = switcher.expect("Settings should contain an adw::ViewSwitcher");
-        let switcher_bar = switcher_bar.expect("Settings should contain an adw::ViewSwitcherBar");
+        let stack = settings_root.get(|_: &adw::ViewStack| true);
+        let switcher = settings_root.get(|_: &adw::ViewSwitcher| true);
+        let switcher_bar = settings_root.get(|_: &adw::ViewSwitcherBar| true);
         assert_eq!(switcher.stack().as_ref(), Some(&stack));
         assert_eq!(switcher_bar.stack().as_ref(), Some(&stack));
 
         // Verify the four tabs and their section assignments.
-        let general = stack.child_by_name("general").expect("general tab");
-        let protection = stack.child_by_name("protection").expect("protection tab");
-        let backup_help = stack.child_by_name("backup_help").expect("backup_help tab");
-        let advanced = stack.child_by_name("advanced").expect("advanced tab");
+        let general = stack.child_by_name("general").unwrap();
+        let protection = stack.child_by_name("protection").unwrap();
+        let backup_help = stack.child_by_name("backup_help").unwrap();
+        let advanced = stack.child_by_name("advanced").unwrap();
         assert_eq!(stack.visible_child_name().as_deref(), Some("general"));
         assert_eq!(stack.page(&general).title().as_deref(), Some("General"));
         assert_eq!(
@@ -896,27 +680,24 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
 
         assert_eq!(
             group_titles(&general),
-            vec![
+            [
                 "Notifications",
                 "Sound and ambience",
                 "Activity and focus tracking",
-                "Keyboard shortcuts",
+                "Keyboard shortcuts"
             ]
         );
         assert_eq!(
             group_titles(&protection),
-            vec![
+            [
                 "Hardcore mode",
                 "Website blocking",
                 "Browser protection",
-                "Block page",
+                "Block page"
             ]
         );
-        assert_eq!(
-            group_titles(&backup_help),
-            vec!["Backup and transfer", "Help"]
-        );
-        assert_eq!(group_titles(&advanced), vec!["Automation hooks"]);
+        assert_eq!(group_titles(&backup_help), ["Backup and transfer", "Help"]);
+        assert_eq!(group_titles(&advanced), ["Automation hooks"]);
 
         // Top-level Settings descriptions and row labels/subtitles must not expose developer jargon.
         let forbidden = [
@@ -927,57 +708,28 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
             "usage metering",
             "X11",
         ];
-        walk(&settings_root, &mut |w| {
-            if let Some(g) = w.downcast_ref::<adw::PreferencesGroup>() {
-                for text in [
-                    g.title().to_string(),
-                    g.description().map(|d| d.to_string()).unwrap_or_default(),
-                ] {
-                    for term in forbidden {
-                        assert!(
-                            !text.contains(term),
-                            "top-level PreferencesGroup text should not contain {term:?}: {text:?}"
-                        );
-                    }
-                }
+        let mut texts = Vec::new();
+        for g in settings_root.all::<adw::PreferencesGroup>() {
+            texts.extend([g.title(), g.description().unwrap_or_default()]);
+        }
+        for row in settings_root.all::<adw::ExpanderRow>() {
+            texts.extend([row.title(), row.subtitle()]);
+        }
+        for text in texts {
+            for term in forbidden {
+                assert!(!text.contains(term), "{term:?} at the top level: {text:?}");
             }
-            if let Some(row) = w.downcast_ref::<adw::ExpanderRow>() {
-                for text in [row.title().to_string(), row.subtitle().to_string()] {
-                    for term in forbidden {
-                        assert!(
-                            !text.contains(term),
-                            "ExpanderRow header should not contain {term:?}: {text:?}"
-                        );
-                    }
-                }
-            }
-        });
+        }
 
         // Verify Developer reference ExpanderRow starts collapsed and holds technical details inside.
-        let mut dev_expander: Option<adw::ExpanderRow> = None;
-        walk(&advanced, &mut |w| {
-            if let Some(exp) = w.downcast_ref::<adw::ExpanderRow>()
-                && exp.title() == "Developer reference"
-            {
-                dev_expander = Some(exp.clone());
-            }
-        });
-        let dev_expander = dev_expander.expect("Developer reference ExpanderRow in Advanced");
-        assert!(
-            !dev_expander.is_expanded(),
-            "Developer reference should be collapsed by default"
-        );
-        let mut nested_text = String::new();
-        walk(dev_expander.upcast_ref(), &mut |w| {
-            if let Some(row) = w.downcast_ref::<adw::ActionRow>() {
-                nested_text.push_str(&row.title());
-                nested_text.push(' ');
-                if let Some(sub) = row.subtitle() {
-                    nested_text.push_str(&sub);
-                    nested_text.push(' ');
-                }
-            }
-        });
+        let dev_expander: adw::ExpanderRow = advanced.titled("Developer reference");
+        assert!(!dev_expander.is_expanded());
+        let nested = dev_expander.all::<adw::ActionRow>();
+        let nested_text: Vec<_> = nested
+            .iter()
+            .flat_map(|r| [r.title(), r.subtitle().unwrap_or_default()])
+            .collect();
+        let nested_text = nested_text.join(" ");
         assert!(nested_text.contains("DEEPWORK_EVENT"));
         assert!(nested_text.contains("--background"));
         assert!(nested_text.contains("deepworkctl events --json --follow"));
@@ -987,38 +739,24 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
         assert_eq!(stack.visible_child_name().as_deref(), Some("protection"));
 
         // Verify activating the Blocking limits row opens the Blocking limits dialog.
-        let mut limits_row: Option<adw::ActionRow> = None;
-        walk(&backup_help, &mut |w| {
-            if let Some(row) = w.downcast_ref::<adw::ActionRow>()
-                && row.title() == "Blocking limits"
-            {
-                limits_row = Some(row.clone());
-            }
-        });
-        let limits_row = limits_row.expect("Blocking limits ActionRow in Backup & Help");
+        let limits_row: adw::ActionRow = backup_help.titled("Blocking limits");
         assert!(limits_row.is_activatable());
         adw::prelude::ActionRowExt::activate(&limits_row);
-        crate::util::tests::pump_events();
-        let dialog = ctx
-            .window
-            .visible_dialog()
-            .expect("Blocking limits dialog should open");
+        pump_events();
+        let dialog = ctx.dialog();
         assert_eq!(dialog.title(), "Blocking limits");
         dialog.force_close();
-        crate::util::tests::pump_events();
+        pump_events();
 
         // Every category tab must fit within the 320px minimum window width.
         for tab in ["general", "protection", "backup_help", "advanced"] {
             ctx.go_settings_tab(tab);
-            crate::util::tests::pump_events();
-            let (min_w, _, _, _) = ctx.window.measure(gtk::Orientation::Horizontal, -1);
-            assert!(
-                min_w <= 320,
-                "Settings tab {tab} minimum width {min_w}px exceeds 320px"
-            );
+            pump_events();
+            let (min_w, _, _, _) = ctx.window.measure(Orientation::Horizontal, -1);
+            assert!(min_w <= 320, "{tab} {min_w}");
         }
 
         ctx.window.close();
-        crate::util::tests::pump_events();
+        pump_events();
     });
 }

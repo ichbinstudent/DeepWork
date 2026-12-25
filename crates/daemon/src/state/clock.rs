@@ -2,9 +2,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    Block, BlockConfig, BlockRuntime, COOLDOWN_CLAIM_WINDOW, CompiledSchedule, EXIT_COOLDOWN_GRACE,
-    TimeZone, current_zone, minute_of_week, minute_of_week_in, pin_zone, system_zone, today_key,
-    today_key_in, zones_differ,
+    Block, BlockConfig, BlockRuntime, COOLDOWN_CLAIM_WINDOW, EXIT_COOLDOWN_GRACE, TimeZone, Window,
+    pin_zone, today_key, zones_differ,
 };
 
 use super::warnings::WarningKind;
@@ -22,17 +21,12 @@ const MAX_STEP_DRIFT_TOLERANCE: f64 = 1.5;
 fn accumulate_skew(skew_acc: f64, wall_dt: f64, mono_dt: f64) -> f64 {
     let mono_dt = mono_dt.max(0.0);
     let step_skew = wall_dt - mono_dt;
-    let tol = (mono_dt * NTP_SLEW_RATE).min(MAX_STEP_DRIFT_TOLERANCE);
-    if step_skew.abs() <= tol {
-        let bleed = tol.max(0.001);
-        if skew_acc.abs() <= bleed {
-            0.0
-        } else {
-            skew_acc - skew_acc.signum() * bleed
-        }
-    } else {
-        skew_acc + step_skew
+    let tolerance = (mono_dt * NTP_SLEW_RATE).min(MAX_STEP_DRIFT_TOLERANCE);
+    if step_skew.abs() > tolerance {
+        return skew_acc + step_skew;
     }
+    let bleed = tolerance.max(0.001);
+    skew_acc.signum() * (skew_acc.abs() - bleed).max(0.0)
 }
 
 impl Daemon {
@@ -42,8 +36,8 @@ impl Daemon {
     pub fn needs_clock_sync(&self, wall: f64, mono: f64) -> bool {
         match (self.last_wall, self.last_mono) {
             (Some(prev_wall), Some(prev_mono)) if mono >= prev_mono => {
-                let next_skew = accumulate_skew(self.skew_acc, wall - prev_wall, mono - prev_mono);
-                next_skew.abs() >= CLOCK_SKEW_THRESHOLD
+                let skew = accumulate_skew(self.skew_acc, wall - prev_wall, mono - prev_mono);
+                skew.abs() >= CLOCK_SKEW_THRESHOLD
             }
             _ => true,
         }
@@ -52,131 +46,98 @@ impl Daemon {
     /// Synchronize wall/monotonic clock baselines and system time zone.
     /// Shared by startup reconciliation, the tick loop, and IPC requests.
     pub fn sync_clock_and_zone(&mut self, wall: f64, mono: f64, zone: TimeZone) {
-        let prev_zone = self.zone.clone().unwrap_or_else(|| zone.clone());
+        pin_zone(self.zone.clone().unwrap_or_else(|| zone.clone()));
         let jumped = match (self.last_wall, self.last_mono) {
             (Some(prev_wall), Some(prev_mono)) if mono >= prev_mono => {
-                pin_zone(prev_zone);
                 self.adjust_for_clock_jump(wall, wall - prev_wall, mono - prev_mono)
             }
-            (Some(prev_wall), _) => {
-                // Cross-restart without a usable monotonic delta (different boot,
-                // counter reset, or platform without a boot-time counter). A
-                // backward wall-clock jump is still unambiguously clock tampering.
-                if wall < prev_wall - CLOCK_SKEW_THRESHOLD {
-                    pin_zone(prev_zone);
-                    self.skew_acc = 0.0;
-                    self.adjust_for_clock_jump(wall, wall - prev_wall, 0.0)
-                } else {
-                    false
-                }
+            // Cross-restart without a usable monotonic delta (different boot,
+            // counter reset, or platform without a boot-time counter). A
+            // backward wall-clock jump is still unambiguously clock tampering.
+            (Some(prev_wall), _) if wall < prev_wall - CLOCK_SKEW_THRESHOLD => {
+                self.skew_acc = 0.0;
+                self.adjust_for_clock_jump(wall, wall - prev_wall, 0.0)
             }
-            (None, _) => false,
+            _ => false,
         };
-        if jumped {
-            self.clock_jumped_since_tick = true;
-        }
+        self.clock_jumped_since_tick |= jumped;
         let next_mono = crate::STEADY_IS_BOOT_TIME.then_some(mono);
         let next_boot_id = (!self.boot_id.is_empty()).then(|| self.boot_id.clone());
-        let baseline_init =
-            self.p.last_wall.is_none() || self.p.last_mono.is_some() != next_mono.is_some();
-        let boot_changed = self.p.last_boot_id != next_boot_id;
-        let periodic_drift = self.last_baseline_mark_mono.is_none_or(|prev| {
-            mono < prev || (mono - prev) >= crate::persist::STATS_SAVE_INTERVAL.as_secs_f64()
-        });
-        if jumped || baseline_init || boot_changed || periodic_drift {
+        let is_new = self.p.last_wall.is_none()
+            || self.p.last_mono.is_some() != next_mono.is_some()
+            || self.p.last_boot_id != next_boot_id;
+        let interval = crate::persist::STATS_SAVE_INTERVAL.as_secs_f64();
+        let marked = self.last_baseline_mark_mono;
+        if jumped || is_new || marked.is_none_or(|at| mono < at || mono - at >= interval) {
             self.runtime_dirty = true;
             self.last_baseline_mark_mono = Some(mono);
         }
-        self.last_wall = Some(wall);
-        self.last_mono = Some(mono);
-        self.p.last_wall = Some(wall);
-        self.p.last_mono = next_mono;
+        (self.last_wall, self.last_mono) = (Some(wall), Some(mono));
+        (self.p.last_wall, self.p.last_mono) = (Some(wall), next_mono);
         self.p.last_boot_id = next_boot_id;
-        self.follow_zone_with(zone, wall);
+        self.follow_zone(zone, wall);
     }
 
+    /// Clock tamper protection: accumulates how far the clock and the time that
+    /// really went by differ, and moves every active timer along once it's more
+    /// than a little, so that what is left of them stays the same.
     pub(super) fn adjust_for_clock_jump(&mut self, now: f64, wall_dt: f64, mono_dt: f64) -> bool {
-        // Clock tamper protection: accumulate wall-vs-monotonic skew across
-        // ticks and shift every active timer once cumulative skew crosses the
-        // threshold so remaining durations stay intact.
         self.skew_acc = accumulate_skew(self.skew_acc, wall_dt, mono_dt);
         if self.skew_acc.abs() < CLOCK_SKEW_THRESHOLD {
             return false;
         }
-        let skew = self.skew_acc;
-        self.skew_acc = 0.0;
+        let skew = std::mem::take(&mut self.skew_acc);
         let real_now = now - skew;
-        let jump = ClockJump {
-            now,
-            real_now,
-            ended: real_now.min(now),
-            skew,
-            real_now_mow: minute_of_week(real_now),
-            old_key: today_key(real_now),
-            new_key: today_key(now),
-        };
-        let compiled_schedules = &self.compiled_schedules;
+        // Timers up to here had ended and stay so: on the old clock and, if it
+        // went back, on the new one as well.
+        let ended = real_now.min(now);
+        // Schedules follow the wall clock, so a jump in either direction could
+        // move wall time out of an active scheduled window. Keep it running for
+        // the time it had left by turning it into a session.
+        let moved = |(start, end): Window| (start + skew, end + skew);
+        let freeze = self.scheduled_freeze(real_now).map(moved);
+        let old_day = today_key(real_now);
         let mut config_changed = false;
         for b in &mut self.p.blocks {
-            if shift_block_for_clock_jump(b, compiled_schedules.get(&b.id), &jump) {
-                config_changed = true;
-            }
+            let window = b.sched_window(real_now).map(moved);
+            let period = b.usage_period_key(real_now);
+            shift_block_runtime_timers(&mut b.rt, ended, skew);
+            config_changed |= shift_block_config_timers(&mut b.config, ended, skew);
+            preserve_scheduled_window(b, window, now, false);
+            carry_over_usage(b, &old_day, &period, now);
         }
-        let active_scheduled_freeze_rem =
-            self.scheduled_freeze_remaining(real_now, jump.real_now_mow);
-        self.shift_daemon_timers_for_clock_jump(jump.ended, skew);
-        self.preserve_scheduled_freeze(now, active_scheduled_freeze_rem);
-        self.runtime_dirty = true;
+        self.shift_daemon_timers(ended, skew);
+        self.p.frozen_until = self.p.frozen_until.max(freeze.map_or(0.0, |w| w.1));
+        self.runtime_changed();
         if config_changed {
-            self.config_dirty = true;
-            self.bump_config_version();
+            self.config_changed();
         }
-        self.plan_dirty = true;
-        self.push_event(
-            now,
-            "clock",
-            "Clock change detected".into(),
-            "Timers were adjusted so the clock change doesn't end any blocks early.".into(),
-        );
+        let body = "Timers were adjusted so the clock change doesn't end any blocks early.";
+        self.push_event(now, "clock", "Clock change detected", body);
         true
     }
 
-    fn scheduled_freeze_remaining(&self, now: f64, mow: f64) -> Option<f64> {
-        self.scheduled_freeze_window_at(now, mow)
-            .map(|(_, end)| end - now)
-            .filter(|&rem| rem > 0.0)
-    }
-
-    fn preserve_scheduled_freeze(&mut self, target_now: f64, remaining: Option<f64>) -> bool {
-        let Some(remaining) = remaining.filter(|&rem| rem > 0.0) else {
-            return false;
-        };
-        self.p.frozen_until = self.p.frozen_until.max(target_now + remaining);
-        true
-    }
-
-    fn shift_daemon_timers_for_clock_jump(&mut self, ended: f64, skew: f64) {
-        for (_, next) in self.p.guesses.values_mut() {
-            shift_if_after(next, ended, skew);
-        }
-        for (_, next) in self.random_backoff.values_mut() {
+    fn shift_daemon_timers(&mut self, ended: f64, skew: f64) {
+        let guesses = self.p.guesses.values_mut();
+        for (_, next) in guesses.chain(self.random_backoff.values_mut()) {
             shift_if_after(next, ended, skew);
         }
         for c in self.challenges.values_mut() {
             c.issued_at += skew;
             c.expires_at += skew;
         }
-        for recent in self.challenge_requests.values_mut() {
-            for ts in recent.iter_mut() {
-                *ts += skew;
-            }
-        }
+        self.challenge_requests
+            .values_mut()
+            .flatten()
+            .for_each(|ts| *ts += skew);
         shift_if_after(&mut self.p.frozen_until, ended, skew);
         shift_if_after(&mut self.p.freeze_skip_until, ended, skew);
-        if self.p.freeze_exit_cooldown_until > 0.0
-            && self.p.freeze_exit_cooldown_until + EXIT_COOLDOWN_GRACE > ended
-        {
-            self.p.freeze_exit_cooldown_until += skew;
+        if self.p.freeze_exit_cooldown_until > 0.0 {
+            shift_if_after(
+                &mut self.p.freeze_exit_cooldown_until,
+                ended - EXIT_COOLDOWN_GRACE,
+                skew,
+            );
         }
         // Sessions in the history that are still running keep their length.
         for rec in self.sessions.iter_mut().filter(|s| s.end_ts.is_none()) {
@@ -189,160 +150,93 @@ impl Daemon {
                 *t += skew;
             }
         }
-        self.shift_warning_keys(skew);
-    }
-
-    fn shift_warning_keys(&mut self, skew: f64) {
-        // Break timers shifted by `skew`, so shift deduplication keys for
-        // break-end warnings by the same amount to avoid duplicate alerts.
-        let skew_sec = skew.round() as i64;
-        let shifted = self
-            .sent_warnings
-            .drain()
-            .map(|mut k| {
-                if k.kind == WarningKind::BreakEnd {
-                    k.target_sec = k.target_sec.saturating_add(skew_sec);
+        // Breaks end later or earlier, so what was already said about that is
+        // remembered for the new time.
+        let secs = skew.round() as i64;
+        let warnings = std::mem::take(&mut self.sent_warnings);
+        self.sent_warnings = warnings
+            .into_iter()
+            .map(|mut key| {
+                if key.kind == WarningKind::BreakEnd {
+                    key.target_sec = key.target_sec.saturating_add(secs);
                 }
-                k
+                key
             })
             .collect();
-        self.sent_warnings = shifted;
-        for unlock_sec in self.announced_cooldowns.values_mut() {
-            *unlock_sec = unlock_sec.saturating_add(skew_sec);
+        for at in self.announced_cooldowns.values_mut() {
+            *at = at.saturating_add(secs);
         }
     }
 
-    /// Whether `follow_zone_with` would mutate state for `zone` at `now`.
+    /// Whether [`Self::follow_zone`] would mutate state for `zone` at `now`.
     pub fn needs_zone_update(&self, zone: &TimeZone, now: f64) -> bool {
-        match &self.zone {
-            None => true,
-            Some(old) => zones_differ(old, zone, now),
-        }
+        self.zone
+            .as_ref()
+            .is_none_or(|old| zones_differ(old, zone, now))
     }
 
-    fn pin_and_persist_zone(&mut self, zone: &TimeZone, now: f64) {
-        pin_zone(zone.clone());
-        let persisted = PersistedZone::from_zone(zone, now);
-        if self.p.last_zone.as_ref() != Some(&persisted) {
-            self.p.last_zone = Some(persisted);
+    fn adopt_zone(&mut self, zone: TimeZone, now: f64) {
+        let persisted = Some(PersistedZone::from_zone(&zone, now));
+        if self.p.last_zone != persisted {
+            self.p.last_zone = persisted;
             self.runtime_dirty = true;
         }
-    }
-
-    fn has_imminent_guard_in(&self, zone: &TimeZone, now: f64) -> bool {
-        let mow = minute_of_week_in(now, zone);
-        if self.freeze_imminent_in(now, zone, mow) {
-            return true;
-        }
-        self.p.blocks.iter().any(|b| {
-            let in_window = self.block_window_at(b, now, mow).is_some();
-            let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, zone);
-            self.commitment_locked_at(b, now, mow, zone, in_window, in_undo_grace)
-                .is_some()
-        })
-    }
-
-    /// Notice a change of the system's time zone. Requests do this too, before
-    /// they look at any schedule: a lock check in the new zone must not come
-    /// before the running windows of the old one are kept.
-    /// Everything after it goes by the zone seen here, even if the system's
-    /// changes in between.
-    pub(super) fn follow_zone(&mut self, now: f64) {
-        self.follow_zone_with(system_zone(), now);
-    }
-
-    pub fn follow_zone_with(&mut self, zone: TimeZone, now: f64) {
-        if let Some(old) = self.zone.clone()
-            && zones_differ(&old, &zone, now)
-        {
-            pin_zone(zone.clone());
-            self.zone = Some(zone.clone());
-            if self.zone_changed(&old, now) {
-                self.pin_and_persist_zone(&zone, now);
-            }
-            return;
-        }
-        self.pin_and_persist_zone(&zone, now);
         self.zone = Some(zone);
+        self.pin();
     }
 
-    /// The system's time zone changed, which Windows lets every user do.
-    /// Scheduled windows that were running in the old zone keep running, as
-    /// sessions, for the time they had left, so the change can't end a block
-    /// early. Break allowance already used today carries over if the local
-    /// date changes. Imminent commitment locks and scheduled freeze guards
-    /// keep the old zone pinned until they start or resolve. Later windows
-    /// follow the new zone.
+    /// Goes by the time zone of the system. Requests do this too, before they
+    /// look at any schedule: a lock check in the new zone must not come before
+    /// the running windows of the old one are kept. Everything after it goes by
+    /// the zone seen here, even if the system's changes in between.
     ///
-    /// Returns `true` if the timezone change was adopted, or `false` if it was
-    /// deferred because an imminent guard is active in `old`.
-    pub(super) fn zone_changed(&mut self, old: &TimeZone, now: f64) -> bool {
-        let new_zone = current_zone();
+    /// Windows lets every user change the zone, so a change can't end a block
+    /// early: scheduled windows that were running in the old zone keep running,
+    /// as sessions, for the time they had left, and break allowance already used
+    /// today carries over if the local date changes. While a block is committed
+    /// or a scheduled freeze starts soon, the old zone stays until they start or
+    /// resolve. Later windows follow the new zone.
+    pub fn follow_zone(&mut self, zone: TimeZone, now: f64) {
+        let Some(old) = self
+            .zone
+            .clone()
+            .filter(|old| zones_differ(old, &zone, now))
+        else {
+            return self.adopt_zone(zone, now);
+        };
         pin_zone(old.clone());
-        if self.has_imminent_guard_in(old, now) {
-            self.pin_and_persist_zone(old, now);
-            self.zone = Some(old.clone());
-            return false;
+        let committed = |b| self.commitment(b, now).is_some();
+        if self.freeze_imminent(now) || self.p.blocks.iter().any(committed) {
+            return self.adopt_zone(old, now);
         }
-        pin_zone(new_zone.clone());
-        let mut kept = false;
-        let mut carried = false;
-        let old_key = today_key_in(now, old);
-        let new_key = today_key(now);
-        let old_mow = minute_of_week_in(now, old);
-        let compiled_schedules = &self.compiled_schedules;
-        for b in &mut self.p.blocks {
-            let old_window = match compiled_schedules.get(&b.id) {
-                Some(compiled) => b.sched_window_at(now, compiled, old_mow),
-                None => b.sched_window_in(now, old),
-            };
-            if preserve_scheduled_window(b, old_window, now, true) {
-                kept = true;
-            }
-            let old_usage_key = b.usage_period_key_in(now, old);
-            let new_usage_key = b.usage_period_key_in(now, &new_zone);
-            if carry_over_block_usage(
-                &mut b.rt,
-                &old_key,
-                &new_key,
-                &old_usage_key,
-                &new_usage_key,
-            ) {
-                carried = true;
-            }
-        }
-        let active_scheduled_freeze_rem = self.scheduled_freeze_remaining(now, old_mow);
-        if self.preserve_scheduled_freeze(now, active_scheduled_freeze_rem) {
-            kept = true;
-        }
-        if kept || carried {
-            self.runtime_dirty = true;
+        let old_day = today_key(now);
+        let freeze = self.scheduled_freeze(now);
+        let blocks = self.p.blocks.iter();
+        let before: Vec<_> = blocks
+            .map(|b| (b.sched_window(now), b.usage_period_key(now)))
+            .collect();
+        self.adopt_zone(zone, now);
+        let mut kept = freeze.is_some();
+        for (b, (window, period)) in self.p.blocks.iter_mut().zip(before) {
+            kept |= preserve_scheduled_window(b, window, now, true);
+            self.runtime_dirty |= carry_over_usage(b, &old_day, &period, now);
         }
         self.sent_warnings
-            .retain(|k| !matches!(k.kind, WarningKind::Schedule | WarningKind::FreezeStarting));
+            .retain(|k| k.kind == WarningKind::BreakEnd);
         self.plan_dirty = true;
         if kept {
-            self.push_event(
-                now,
-                "clock",
-                "Time zone change detected".into(),
-                "Scheduled blocks that were on keep running for the time they had left.".into(),
-            );
+            self.p.frozen_until = self.p.frozen_until.max(freeze.map_or(0.0, |w| w.1));
+            self.runtime_dirty = true;
+            let body = "Scheduled blocks that were on keep running for the time they had left.";
+            self.push_event(now, "clock", "Time zone change detected", body);
         }
-        true
     }
-}
 
-struct ClockJump {
-    now: f64,
-    real_now: f64,
-    /// Timers up to here had ended and stay so: on the old clock and, if it
-    /// went back, on the new one as well.
-    ended: f64,
-    skew: f64,
-    real_now_mow: f64,
-    old_key: String,
-    new_key: String,
+    /// [`Self::follow_zone`] with the zone that the system has now.
+    #[cfg(test)]
+    pub(super) fn follow_system_zone(&mut self, now: f64) {
+        self.follow_zone(deepwork_core::model::system_zone(), now);
+    }
 }
 
 /// Moves a timer along with the clock. After a jump back, timers that ended
@@ -353,53 +247,34 @@ fn shift_if_after(ts: &mut f64, cutoff: f64, skew: f64) {
     }
 }
 
-pub(super) fn carry_over_daily_counter(
-    map: &mut BTreeMap<String, f64>,
-    old_key: &str,
-    new_key: &str,
-) -> bool {
-    if old_key == new_key {
-        return false;
+/// Counts what was used on one day or in one period for the next one, unless
+/// that has more already. Tells whether that changed anything.
+pub(super) fn carry_over(used: &mut BTreeMap<String, f64>, from: &str, to: &str) -> bool {
+    let get = |key| used.get(key).copied().unwrap_or(0.0);
+    let old = get(from);
+    let is_more = old > get(to);
+    if is_more {
+        used.insert(to.into(), old);
     }
-    let Some(&old_used) = map.get(old_key) else {
-        return false;
-    };
-    if old_used <= 0.0 {
-        return false;
-    }
-    let entry = map.entry(new_key.to_owned()).or_default();
-    if old_used > *entry {
-        *entry = old_used;
-        true
-    } else {
-        false
-    }
+    is_more
 }
 
-fn carry_over_block_usage(
-    rt: &mut BlockRuntime,
-    old_day_key: &str,
-    new_day_key: &str,
-    old_usage_key: &str,
-    new_usage_key: &str,
-) -> bool {
-    let allowance = carry_over_daily_counter(&mut rt.allowance_used, old_day_key, new_day_key);
-    let usage = carry_over_daily_counter(&mut rt.usage_used, old_usage_key, new_usage_key);
-    allowance || usage
+fn carry_over_usage(b: &mut Block, old_day: &str, old_period: &str, now: f64) -> bool {
+    let period = b.usage_period_key(now);
+    let allowance = carry_over(&mut b.rt.allowance_used, old_day, &today_key(now));
+    carry_over(&mut b.rt.usage_used, old_period, &period) || allowance
 }
 
+/// Turns a scheduled window that was on into a session.
 pub(super) fn preserve_scheduled_window(
     b: &mut Block,
-    window: Option<(f64, f64)>,
+    window: Option<Window>,
     now: f64,
     pull_start_earlier: bool,
 ) -> bool {
-    let Some((start, end)) = window else {
+    let Some((start, end)) = window.filter(|w| w.1 > now) else {
         return false;
     };
-    if end <= now {
-        return false;
-    }
     if !b.session_active(now) || (pull_start_earlier && start < b.rt.session_start) {
         b.rt.session_start = start;
     }
@@ -408,66 +283,33 @@ pub(super) fn preserve_scheduled_window(
 }
 
 fn shift_block_runtime_timers(rt: &mut BlockRuntime, ended: f64, skew: f64) {
-    let BlockRuntime {
-        session_start,
-        session_until,
-        skip_until,
-        schedule_paused_until,
-        session_unlocked_until,
-        settings_unlocked_until,
-        pause_until,
-        break_cooldown_until,
-        cycle_start,
-        undo_grace_until,
-        cooldown_unlock_at,
-        cooldown_unlock_first_ready_at,
-        exit_cooldowns,
-        // Non-timestamp fields or date-keyed maps handled separately:
-        pause_grant: _,
-        pause_key: _,
-        pomodoro_override: _,
-        lock_boot_id: _,
-        protect_boot_id: _,
-        cooldown_unlock_extensions: _,
-        allowance_used: _,
-        usage_used: _,
-    } = rt;
-
     // A running block keeps the time it has been on, and with it the rhythm of
     // focus and breaks.
-    for ts in [session_start, cycle_start] {
+    for ts in [&mut rt.session_start, &mut rt.cycle_start] {
         if *ts > 0.0 {
             *ts += skew;
         }
     }
-
     for ts in [
-        session_until,
-        skip_until,
-        schedule_paused_until,
-        pause_until,
-        break_cooldown_until,
-        session_unlocked_until,
-        settings_unlocked_until,
-        undo_grace_until,
+        &mut rt.session_until,
+        &mut rt.skip_until,
+        &mut rt.schedule_paused_until,
+        &mut rt.pause_until,
+        &mut rt.break_cooldown_until,
+        &mut rt.session_unlocked_until,
+        &mut rt.settings_unlocked_until,
+        &mut rt.undo_grace_until,
     ] {
         shift_if_after(ts, ended, skew);
     }
-
-    if *cooldown_unlock_at > 0.0 && *cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW > ended {
-        if *cooldown_unlock_first_ready_at <= 0.0 {
-            *cooldown_unlock_first_ready_at = *cooldown_unlock_at;
-        }
-        *cooldown_unlock_at += skew;
-        *cooldown_unlock_first_ready_at += skew;
+    if rt.cooldown_unlock_at > 0.0 && rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW > ended {
+        rt.cooldown_unlock_first_ready_at = rt.cooldown_effective_first_ready_at() + skew;
+        rt.cooldown_unlock_at += skew;
     }
-
-    for cd in exit_cooldowns.values_mut() {
+    for cd in rt.exit_cooldowns.values_mut() {
         if cd.until > 0.0 && cd.until + EXIT_COOLDOWN_GRACE > ended {
             cd.until += skew;
-            if cd.first_ready_at > 0.0 {
-                cd.first_ready_at += skew;
-            }
+            cd.first_ready_at += skew;
         }
     }
 }
@@ -477,51 +319,14 @@ pub(super) fn shift_block_config_timers(
     ended: f64,
     skew: f64,
 ) -> bool {
-    let mut config_changed = false;
-    if config.protect_until > ended {
-        Arc::make_mut(config).protect_until += skew;
-        config_changed = true;
+    let is_after = |s: &[f64; 2]| s[1] > ended;
+    if config.protect_until <= ended && !config.one_off_sessions.iter().any(is_after) {
+        return false;
     }
-    if config.one_off_sessions.iter().any(|s| s[1] > ended) {
-        for s in &mut Arc::make_mut(config).one_off_sessions {
-            if s[1] > ended {
-                s[0] += skew;
-                s[1] += skew;
-            }
-        }
-        config_changed = true;
+    let config = Arc::make_mut(config);
+    shift_if_after(&mut config.protect_until, ended, skew);
+    for session in config.one_off_sessions.iter_mut().filter(|s| is_after(s)) {
+        *session = session.map(|ts| ts + skew);
     }
-    config_changed
-}
-
-fn shift_block_for_clock_jump(
-    b: &mut Block,
-    compiled: Option<&CompiledSchedule>,
-    jump: &ClockJump,
-) -> bool {
-    // Schedules follow the wall clock, so a jump in either direction could
-    // move wall time out of an active scheduled window. Keep it running for
-    // the time it had left by turning it into a session.
-    let window = match compiled {
-        Some(compiled) => b.sched_window_at(jump.real_now, compiled, jump.real_now_mow),
-        None => b.sched_window(jump.real_now),
-    };
-    shift_block_runtime_timers(&mut b.rt, jump.ended, jump.skew);
-    let config_changed = shift_block_config_timers(&mut b.config, jump.ended, jump.skew);
-    let preserved = window.and_then(|(start, end)| {
-        let remaining = end - jump.real_now;
-        (remaining > 0.0).then_some((jump.now - (jump.real_now - start), jump.now + remaining))
-    });
-    preserve_scheduled_window(b, preserved, jump.now, false);
-    let zone = current_zone();
-    let old_usage_key = b.usage_period_key_in(jump.real_now, &zone);
-    let new_usage_key = b.usage_period_key_in(jump.now, &zone);
-    carry_over_block_usage(
-        &mut b.rt,
-        &jump.old_key,
-        &jump.new_key,
-        &old_usage_key,
-        &new_usage_key,
-    );
-    config_changed
+    true
 }

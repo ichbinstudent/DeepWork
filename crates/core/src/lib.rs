@@ -1,5 +1,10 @@
 //! Shared model, rules and protocol for DeepWork.
 
+use std::sync::{LockResult, PoisonError};
+
+#[macro_use]
+pub mod make;
+
 pub mod client;
 pub mod diagnostics;
 pub mod doh;
@@ -8,29 +13,25 @@ pub mod lists;
 pub mod model;
 pub mod procinfo;
 pub mod protocol;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod until;
 #[cfg(windows)]
 pub mod windows;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Parse a `MAJOR.MINOR.PATCH` semantic version string into numeric components.
+/// The numbers of a `MAJOR.MINOR.PATCH` version.
 pub fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = version.trim().split('.');
-    let parse_part = |part: Option<&str>| -> Option<u64> {
-        let part = part?;
-        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        part.parse().ok()
-    };
-    let major = parse_part(parts.next())?;
-    let minor = parse_part(parts.next())?;
-    let patch = parse_part(parts.next())?;
-    if parts.next().is_some() {
-        return None;
+    let digits = |part: &&str| part.bytes().all(|b| b.is_ascii_digit());
+    let parts = version
+        .trim()
+        .split('.')
+        .map(|part| Some(part).filter(digits)?.parse().ok());
+    match parts.collect::<Option<Vec<u64>>>()?[..] {
+        [major, minor, patch] => Some((major, minor, patch)),
+        _ => None,
     }
-    Some((major, minor, patch))
 }
 
 /// Compare two `MAJOR.MINOR.PATCH` semantic version strings numerically.
@@ -39,12 +40,41 @@ pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     Some(parse_semver(a)?.cmp(&parse_semver(b)?))
 }
 
+/// Takes a lock even after another thread panicked while it had it.
+pub trait Held<T> {
+    fn held(self) -> T;
+}
+
+impl<T> Held<T> for LockResult<T> {
+    fn held(self) -> T {
+        self.unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// Current wall-clock time in unix seconds.
 pub fn now() -> f64 {
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(ts) = testing::stopped_clock() {
+        return ts;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+/// For fields that are only written if they say something.
+pub fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+/// "a, b, and c"
+pub fn english_list(items: &[String]) -> String {
+    match items {
+        [a, b] => format!("{a} and {b}"),
+        [rest @ .., last] if !rest.is_empty() => format!("{}, and {last}", rest.join(", ")),
+        _ => items.concat(),
+    }
 }
 
 /// "2 d 3 h", "1 h 5 min", "1 h", "12 min", "45 s"
@@ -77,11 +107,10 @@ pub fn format_time(ts: f64) -> String {
     let Some(t) = model::local_time(ts) else {
         return String::new();
     };
-    let today = jiff::ZonedDateTime::now();
-    let days_apart = (t.timestamp().as_second() - today.timestamp().as_second()).abs() / 86_400;
-    if t.date() == today.date() {
+    let days_apart = (ts - now()).abs() / 86_400.0;
+    if model::local_time(now()).is_some_and(|today| t.date() == today.date()) {
         t.strftime("%H:%M").to_string()
-    } else if days_apart < 6 {
+    } else if days_apart < 6.0 {
         t.strftime("%a %H:%M").to_string()
     } else {
         t.strftime("%-d %b %H:%M").to_string()
@@ -90,8 +119,9 @@ pub fn format_time(ts: f64) -> String {
 
 pub const DAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
-fn hm(m: u32) -> String {
-    format!("{:02}:{:02}", m / 60, m % 60)
+/// A minute of the day as "09:05"; the end of the day is "24:00".
+pub fn format_hm(minutes: u32) -> String {
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
 /// Human summary of a weekly schedule, e.g. "Weekdays 09:00–17:00" or
@@ -194,7 +224,7 @@ fn day_times(times: &[[u32; 2]]) -> String {
         .iter()
         .map(|[start, end]| {
             let end = if *end > 1440 { end - 1440 } else { *end };
-            format!("{}–{}", hm(*start), hm(end))
+            format!("{}–{}", format_hm(*start), format_hm(end))
         })
         .collect::<Vec<_>>()
         .join(", ")

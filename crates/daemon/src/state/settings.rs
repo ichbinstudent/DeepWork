@@ -1,197 +1,141 @@
 use deepwork_core::model::{
-    CompiledSchedule, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_SECONDS, MAX_WARNING_MINUTES, Settings,
-    TimeZone, freeze_schedule_weakening, minute_of_week_in, settings_weakening, validate_settings,
+    EXIT_COOLDOWN_SECONDS, ExitCooldown, Settings, freeze_schedule_weakening, settings_weakening,
+    validate_settings,
 };
 use deepwork_core::protocol::{
     ErrorCode, FreezeBlockGuard, FreezeBlockGuardReason, FreezeGuardStatus,
 };
 
 use super::blocks::commitment_weakening_error;
-use super::warnings::WarningKind;
-use super::{Daemon, MAX_FREEZE_MINUTES, R, RequestError, join_human, seconds_text};
+use super::sessions::exit_cooldown_needed;
+use super::{Daemon, MAX_FREEZE_MINUTES, R, join_human, refuse, seconds_text};
 
 /// Minimum lead time (minutes) before a scheduled freeze starts during which
 /// weakening or skipping the freeze schedule requires an exit cooldown.
 const MIN_FREEZE_GUARD_MINUTES: u32 = 15;
 
 impl Daemon {
-    fn freeze_guard_window_seconds(&self) -> f64 {
-        let max_warning = self
-            .p
-            .settings
-            .warning_minutes
-            .iter()
-            .copied()
-            .filter(|&m| m > 0 && m <= MAX_WARNING_MINUTES)
-            .max()
-            .unwrap_or(0);
-        max_warning.max(MIN_FREEZE_GUARD_MINUTES) as f64 * 60.0
+    /// Whether a scheduled freeze starts soon: within the longest time to warn.
+    pub(super) fn freeze_imminent(&self, now: f64) -> bool {
+        let minutes = self
+            .warning_leads()
+            .into_iter()
+            .fold(MIN_FREEZE_GUARD_MINUTES, u32::max);
+        let next = self.next_scheduled_freeze(now);
+        next.is_some_and(|(start, _)| start - now <= minutes as f64 * 60.0)
     }
 
-    pub(super) fn freeze_imminent_in(&self, now: f64, zone: &TimeZone, mow: f64) -> bool {
-        let Some((start, _)) = self.next_scheduled_freeze_window(now, zone, mow) else {
-            return false;
+    /// The block that keeps the freeze schedule from being changed: a locked
+    /// one, or else one that is on.
+    fn freeze_blocker(&self, include_session_lock: bool, now: f64) -> Option<FreezeBlockGuard> {
+        let blocks = &self.p.blocks;
+        let locked = blocks.iter().find(|b| {
+            self.settings_locked(b, now)
+                || include_session_lock && b.session_locked(now, &self.boot_id)
+        });
+        let active = || {
+            let mut blocks = blocks.iter();
+            blocks.find(|b| b.in_window(now) || b.usage_metering_protected(now))
         };
-        let remaining = start - now;
-        remaining > 0.0 && remaining <= self.freeze_guard_window_seconds()
+        let (b, reason) = match locked {
+            Some(b) => (b, FreezeBlockGuardReason::Locked),
+            None => (active()?, FreezeBlockGuardReason::Active),
+        };
+        let block_name = b.config.name.clone();
+        Some(FreezeBlockGuard { block_name, reason })
     }
 
-    fn freeze_imminent(&self, now: f64) -> bool {
-        let zone = self.effective_zone();
-        let mow = minute_of_week_in(now, &zone);
-        self.freeze_imminent_in(now, &zone, mow)
-    }
-
-    fn blocking_block_for_freeze(
-        &self,
-        include_session_lock: bool,
-        now: f64,
-        zone: &TimeZone,
-        mow: f64,
-    ) -> Option<FreezeBlockGuard> {
-        if let Some(b) = self.p.blocks.iter().find(|b| {
-            let in_window = self.block_window_at(b, now, mow).is_some();
-            let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, zone);
-            self.block_settings_locked_at(b, now, mow, zone, in_window, in_undo_grace)
-                || (include_session_lock
-                    && b.session_locked_for_window(now, &self.boot_id, in_window, in_undo_grace))
-        }) {
-            return Some(FreezeBlockGuard {
-                block_name: b.config.name.clone(),
-                reason: FreezeBlockGuardReason::Locked,
-            });
-        }
-        if let Some(b) = self.p.blocks.iter().find(|b| {
-            self.block_window_at(b, now, mow).is_some() || b.usage_metering_protected_in(now, zone)
-        }) {
-            return Some(FreezeBlockGuard {
-                block_name: b.config.name.clone(),
-                reason: FreezeBlockGuardReason::Active,
-            });
-        }
-        None
-    }
-
-    pub(super) fn freeze_guard_status_at(
-        &self,
-        now: f64,
-        zone: &TimeZone,
-        mow: f64,
-    ) -> FreezeGuardStatus {
+    pub(super) fn freeze_guard_status(&self, now: f64) -> FreezeGuardStatus {
         if !self.caps.freeze || !self.p.settings.freeze_schedule_enabled {
             return FreezeGuardStatus::default();
         }
         FreezeGuardStatus {
-            weaken_blocked_by: self.blocking_block_for_freeze(false, now, zone, mow),
-            skip_blocked_by: self.blocking_block_for_freeze(true, now, zone, mow),
-            imminent_cooldown_required: self.freeze_imminent_in(now, zone, mow),
+            weaken_blocked_by: self.freeze_blocker(false, now),
+            skip_blocked_by: self.freeze_blocker(true, now),
+            imminent_cooldown_required: self.freeze_imminent(now),
         }
     }
 
-    fn require_freeze_exit_cooldown(&mut self, action_desc: &str, now: f64) -> R<()> {
+    fn check_no_blocker(&self, action: &str, include_session_lock: bool, now: f64) -> R<()> {
+        let Some(guard) = self.freeze_blocker(include_session_lock, now) else {
+            return Ok(());
+        };
+        let is = match guard.reason {
+            FreezeBlockGuardReason::Active => "currently active",
+            _ => "locked",
+        };
+        let name = guard.block_name;
+        refuse(
+            ErrorCode::Locked,
+            format!("“{name}” is {is}, so you can't {action} right now."),
+        )
+    }
+
+    fn check_freeze_supported(&self) -> R<()> {
+        if self.caps.freeze {
+            return Ok(());
+        }
+        let os = &self.caps.os;
+        refuse(
+            ErrorCode::Unsupported,
+            format!("Freeze isn't available on {os} yet"),
+        )
+    }
+
+    /// Makes someone wait before they weaken a freeze schedule that is about to
+    /// start: refused until a wait is over, which starts with the first try.
+    fn require_freeze_exit_cooldown(&mut self, action: &str, now: f64) -> R<()> {
         if !self.freeze_imminent(now) {
             return Ok(());
         }
-        let until = self.p.freeze_exit_cooldown_until;
-        if until > 0.0 && now >= until && now <= until + EXIT_COOLDOWN_GRACE {
+        let wait = ExitCooldown::new(self.p.freeze_exit_cooldown_until);
+        if wait.is_valid(now) && !wait.is_ready(now) {
+            let left = seconds_text(wait.until - now);
+            let message = format!("Freeze schedule cooldown active. Try again in {left}.");
+            return refuse(ErrorCode::Cooldown, message);
+        }
+        self.runtime_dirty = true;
+        if wait.is_ready(now) {
             self.p.freeze_exit_cooldown_until = 0.0;
-            self.runtime_dirty = true;
             return Ok(());
         }
-        if until == 0.0 || now > until + EXIT_COOLDOWN_GRACE {
-            self.p.freeze_exit_cooldown_until = now + EXIT_COOLDOWN_SECONDS;
-            self.runtime_dirty = true;
-            return Err(RequestError::new(
-                ErrorCode::Cooldown,
-                format!(
-                    "{action_desc} requires a {}-second cooldown. Try again in {}.",
-                    EXIT_COOLDOWN_SECONDS as u64,
-                    seconds_text(EXIT_COOLDOWN_SECONDS)
-                ),
-            ));
-        }
-        let remaining = until - now;
-        Err(RequestError::new(
-            ErrorCode::Cooldown,
-            format!(
-                "Freeze schedule cooldown active. Try again in {}.",
-                seconds_text(remaining)
-            ),
-        ))
+        self.p.freeze_exit_cooldown_until = now + EXIT_COOLDOWN_SECONDS;
+        exit_cooldown_needed(action)
     }
 
-    fn check_no_blocking_blocks(
-        &self,
-        action: &str,
-        include_session_lock: bool,
-        now: f64,
-        zone: &TimeZone,
-        mow: f64,
-    ) -> R<()> {
-        if let Some(guard) = self.blocking_block_for_freeze(include_session_lock, now, zone, mow) {
-            let msg = match guard.reason {
-                FreezeBlockGuardReason::Locked | FreezeBlockGuardReason::Unknown => format!(
-                    "“{}” is locked, so you can't {action} right now.",
-                    guard.block_name
-                ),
-                FreezeBlockGuardReason::Active => format!(
-                    "“{}” is currently active, so you can't {action} right now.",
-                    guard.block_name
-                ),
-            };
-            return Err(RequestError::new(ErrorCode::Locked, msg));
+    pub(super) fn check_settings_change(&mut self, new: &Settings, now: f64) -> R<()> {
+        let old = &self.p.settings;
+        if new.freeze_schedule_enabled || new.freeze_schedule != old.freeze_schedule {
+            self.check_freeze_supported()?;
         }
-        Ok(())
-    }
-
-    pub(super) fn check_settings_change(&mut self, settings: &Settings, now: f64) -> R<()> {
-        if !self.caps.freeze
-            && (settings.freeze_schedule_enabled
-                || settings.freeze_schedule != self.p.settings.freeze_schedule)
-        {
-            return Err(RequestError::new(
-                ErrorCode::Unsupported,
-                format!("Freeze isn't available on {} yet", self.caps.os),
-            ));
-        }
-        let zone = self.effective_zone();
-        let mow = minute_of_week_in(now, &zone);
         let frozen = self.is_frozen(now);
-        let reasons = settings_weakening(&self.p.settings, settings);
+        let reasons = settings_weakening(old, new);
         if !reasons.is_empty() {
-            let action = join_human(&reasons);
-            self.check_no_blocking_blocks(&action, false, now, &zone, mow)?;
+            self.check_no_blocker(&join_human(&reasons), false, now)?;
             if frozen {
-                return Err(RequestError::new(
+                return refuse(
                     ErrorCode::Locked,
                     "Settings can't be relaxed during a freeze",
-                ));
+                );
             }
         }
-        if settings.commitment_horizon_minutes() < self.p.settings.commitment_horizon_minutes()
-            && let Some((b, start)) = self.p.blocks.iter().find_map(|b| {
-                let in_window = self.block_window_at(b, now, mow).is_some();
-                let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
-                self.commitment_locked_at(b, now, mow, &zone, in_window, in_undo_grace)
-                    .map(|start| (b, start))
-            })
-        {
-            return Err(commitment_weakening_error(
-                &b.config,
-                &["shorten the advance warning horizon"],
-                start,
-                now,
-            ));
+        if new.commitment_horizon_minutes() < old.commitment_horizon_minutes() {
+            for b in &self.p.blocks {
+                if let Some(start) = self.commitment(b, now) {
+                    let reasons = ["shorten the advance warning horizon"];
+                    return Err(commitment_weakening_error(&b.config, &reasons, start, now));
+                }
+            }
         }
-        let freeze_reasons = freeze_schedule_weakening(&self.p.settings, settings);
-        if !freeze_reasons.is_empty() {
-            let action = join_human(&freeze_reasons);
-            self.check_no_blocking_blocks(&action, false, now, &zone, mow)?;
+        let reasons = freeze_schedule_weakening(old, new);
+        if !reasons.is_empty() {
+            let action = join_human(&reasons);
+            self.check_no_blocker(&action, false, now)?;
             if frozen {
-                return Err(RequestError::new(
+                return refuse(
                     ErrorCode::Locked,
                     format!("You can't {action} during a freeze."),
-                ));
+                );
             }
             self.require_freeze_exit_cooldown("Weakening the freeze schedule", now)?;
         }
@@ -199,104 +143,66 @@ impl Daemon {
     }
 
     pub(super) fn set_settings(&mut self, settings: Settings, now: f64) -> R<()> {
-        let settings = validate_settings(settings).map_err(|e| e.0)?;
+        let settings = validate_settings(settings)?;
         self.check_settings_change(&settings, now)?;
-        let schedule_changed = settings.freeze_schedule != self.p.settings.freeze_schedule
-            || settings.freeze_schedule_enabled != self.p.settings.freeze_schedule_enabled;
-        self.p.settings = settings;
-        if schedule_changed {
-            self.compiled_freeze_schedule = CompiledSchedule::new(&self.p.settings.freeze_schedule);
-            self.sent_warnings
-                .retain(|k| k.kind != WarningKind::FreezeStarting);
+        let old = std::mem::replace(&mut self.p.settings, settings);
+        let new = &self.p.settings;
+        if new.freeze_schedule != old.freeze_schedule
+            || new.freeze_schedule_enabled != old.freeze_schedule_enabled
+        {
+            self.forget_freeze_warnings();
         }
-        self.bump_config_version();
-        self.config_dirty = true;
-        self.plan_dirty = true;
+        self.config_changed();
         Ok(())
     }
 
     pub(super) fn freeze(&mut self, minutes: u32, now: f64) -> R<()> {
-        if !self.caps.freeze {
-            return Err(RequestError::new(
-                ErrorCode::Unsupported,
-                format!("Freeze isn't available on {} yet", self.caps.os),
-            ));
-        }
+        self.check_freeze_supported()?;
         if minutes == 0 || minutes > MAX_FREEZE_MINUTES {
             return Err("Freeze for between 1 minute and 12 hours".into());
         }
         self.p.frozen_until = self.p.frozen_until.max(now + minutes as f64 * 60.0);
         for b in &mut self.p.blocks {
             b.rt.exit_cooldowns.clear();
-            b.clear_cooldown_unlock();
+            b.rt.clear_cooldown_unlock();
         }
         self.announced_cooldowns.clear();
-        self.runtime_dirty = true;
-        self.plan_dirty = true;
-        self.push_event(
-            now,
-            "frozen",
-            "Frozen".into(),
-            "Your computer will stay locked until the timer ends.".into(),
-        );
+        self.runtime_changed();
+        let body = "Your computer will stay locked until the timer ends.";
+        self.push_event(now, "frozen", "Frozen", body);
         Ok(())
     }
 
     pub(super) fn skip_next_freeze(&mut self, now: f64) -> R<f64> {
-        if !self.caps.freeze {
-            return Err(RequestError::new(
-                ErrorCode::Unsupported,
-                format!("Freeze isn't available on {} yet", self.caps.os),
-            ));
-        }
+        self.check_freeze_supported()?;
         if self.is_frozen(now) {
-            return Err(RequestError::new(
+            return refuse(
                 ErrorCode::Locked,
                 "Can't skip a freeze that is already active",
-            ));
+            );
         }
-        if !self.p.settings.freeze_schedule_enabled || self.compiled_freeze_schedule.is_empty() {
-            return Err(RequestError::new(
-                ErrorCode::InvalidInput,
-                "No scheduled freeze is enabled",
-            ));
+        if self.freeze_schedule().is_none() {
+            return Err("No scheduled freeze is enabled".into());
         }
         if self.p.freeze_skip_until > now {
-            return Err(RequestError::new(
-                ErrorCode::InvalidInput,
-                "The next scheduled freeze is already skipped",
-            ));
+            return Err("The next scheduled freeze is already skipped".into());
         }
-        let zone = self.effective_zone();
-        let mow = minute_of_week_in(now, &zone);
-        self.check_no_blocking_blocks("skip the next freeze", true, now, &zone, mow)?;
-        let Some((_, end)) = self.next_scheduled_freeze_window(now, &zone, mow) else {
-            return Err(RequestError::new(
-                ErrorCode::InvalidInput,
-                "No upcoming scheduled freeze found",
-            ));
+        self.check_no_blocker("skip the next freeze", true, now)?;
+        let Some((_, end)) = self.next_scheduled_freeze(now) else {
+            return Err("No upcoming scheduled freeze found".into());
         };
         self.require_freeze_exit_cooldown("Skipping the next freeze", now)?;
         self.p.freeze_skip_until = end;
-        self.sent_warnings
-            .retain(|k| k.kind != WarningKind::FreezeStarting);
-        self.runtime_dirty = true;
-        self.plan_dirty = true;
+        self.forget_freeze_warnings();
+        self.runtime_changed();
         Ok(end)
     }
 
     pub(super) fn resume_freeze_schedule(&mut self) -> R<()> {
-        if !self.caps.freeze {
-            return Err(RequestError::new(
-                ErrorCode::Unsupported,
-                format!("Freeze isn't available on {} yet", self.caps.os),
-            ));
-        }
+        self.check_freeze_supported()?;
         self.p.freeze_skip_until = 0.0;
-        self.sent_warnings
-            .retain(|k| k.kind != WarningKind::FreezeStarting);
-        self.runtime_dirty = true;
-        self.plan_dirty = true;
+        self.forget_freeze_warnings();
+        self.runtime_changed();
         Ok(())
     }
 }

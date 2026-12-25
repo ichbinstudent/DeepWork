@@ -3,6 +3,7 @@
 //! starts it with Windows and restarts it when it crashes. Stopping the
 //! service ends the process and leaves the blocks in place (as on Linux).
 
+use deepwork_core::Held;
 use std::io;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -97,9 +98,9 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core
     // Wait for the stop request, ask the daemon loop to flush state and exit,
     // then report stopped.
     let (lock, cond) = &STOP;
-    let mut stop = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stop = lock.lock().held();
     while !*stop {
-        stop = cond.wait(stop).unwrap_or_else(|e| e.into_inner());
+        stop = cond.wait(stop).held();
     }
     eprintln!("deepwork: service stopping");
     crate::request_shutdown();
@@ -119,7 +120,7 @@ unsafe extern "system" fn control(
             // Answer right away; the service's main thread does the rest.
             report(SERVICE_STOP_PENDING, NO_ERROR);
             let (lock, cond) = &STOP;
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            *lock.lock().held() = true;
             cond.notify_all();
             NO_ERROR
         }

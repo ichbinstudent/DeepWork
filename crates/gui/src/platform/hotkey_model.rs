@@ -1,5 +1,6 @@
 //! Cross-platform global hotkey model, accelerator parsing/validation, and target resolution.
 
+use gdk::{Key, ModifierType};
 use std::fmt;
 
 use deepwork_core::protocol::Status;
@@ -121,7 +122,7 @@ impl HotkeyKey {
         }
     }
 
-    pub fn from_gdk(key: gdk::Key) -> Option<Self> {
+    pub fn from_gdk(key: Key) -> Option<Self> {
         if let Some(ch) = key.to_unicode() {
             if ch.is_ascii_alphabetic() {
                 return Some(Self::Letter(ch.to_ascii_uppercase()));
@@ -134,32 +135,32 @@ impl HotkeyKey {
             }
         }
         match key {
-            gdk::Key::F1 => Some(Self::Function(1)),
-            gdk::Key::F2 => Some(Self::Function(2)),
-            gdk::Key::F3 => Some(Self::Function(3)),
-            gdk::Key::F4 => Some(Self::Function(4)),
-            gdk::Key::F5 => Some(Self::Function(5)),
-            gdk::Key::F6 => Some(Self::Function(6)),
-            gdk::Key::F7 => Some(Self::Function(7)),
-            gdk::Key::F8 => Some(Self::Function(8)),
-            gdk::Key::F9 => Some(Self::Function(9)),
-            gdk::Key::F10 => Some(Self::Function(10)),
-            gdk::Key::F11 => Some(Self::Function(11)),
-            gdk::Key::F12 => Some(Self::Function(12)),
-            gdk::Key::space => Some(Self::Space),
-            gdk::Key::Return | gdk::Key::KP_Enter => Some(Self::Return),
-            gdk::Key::Tab | gdk::Key::ISO_Left_Tab => Some(Self::Tab),
-            gdk::Key::BackSpace => Some(Self::Backspace),
-            gdk::Key::Home => Some(Self::Home),
-            gdk::Key::End => Some(Self::End),
-            gdk::Key::Page_Up => Some(Self::PageUp),
-            gdk::Key::Page_Down => Some(Self::PageDown),
-            gdk::Key::Up => Some(Self::Up),
-            gdk::Key::Down => Some(Self::Down),
-            gdk::Key::Left => Some(Self::Left),
-            gdk::Key::Right => Some(Self::Right),
-            gdk::Key::Insert => Some(Self::Insert),
-            gdk::Key::Delete => Some(Self::Delete),
+            Key::F1 => Some(Self::Function(1)),
+            Key::F2 => Some(Self::Function(2)),
+            Key::F3 => Some(Self::Function(3)),
+            Key::F4 => Some(Self::Function(4)),
+            Key::F5 => Some(Self::Function(5)),
+            Key::F6 => Some(Self::Function(6)),
+            Key::F7 => Some(Self::Function(7)),
+            Key::F8 => Some(Self::Function(8)),
+            Key::F9 => Some(Self::Function(9)),
+            Key::F10 => Some(Self::Function(10)),
+            Key::F11 => Some(Self::Function(11)),
+            Key::F12 => Some(Self::Function(12)),
+            Key::space => Some(Self::Space),
+            Key::Return | Key::KP_Enter => Some(Self::Return),
+            Key::Tab | Key::ISO_Left_Tab => Some(Self::Tab),
+            Key::BackSpace => Some(Self::Backspace),
+            Key::Home => Some(Self::Home),
+            Key::End => Some(Self::End),
+            Key::Page_Up => Some(Self::PageUp),
+            Key::Page_Down => Some(Self::PageDown),
+            Key::Up => Some(Self::Up),
+            Key::Down => Some(Self::Down),
+            Key::Left => Some(Self::Left),
+            Key::Right => Some(Self::Right),
+            Key::Insert => Some(Self::Insert),
+            Key::Delete => Some(Self::Delete),
             _ => None,
         }
     }
@@ -423,19 +424,16 @@ pub fn parse_trigger_description(input: &str) -> Result<ParsedHotkey, HotkeyPars
 }
 
 /// Validate a live GDK key press for the in-app shortcut recorder.
-pub fn hotkey_from_gdk(
-    key: gdk::Key,
-    mods: gdk::ModifierType,
-) -> Result<ParsedHotkey, HotkeyParseError> {
+pub fn hotkey_from_gdk(key: Key, mods: ModifierType) -> Result<ParsedHotkey, HotkeyParseError> {
     if is_modifier_key(key) {
         return Err(HotkeyParseError::MissingKey);
     }
     let modifiers = HotkeyModifiers {
-        ctrl: mods.contains(gdk::ModifierType::CONTROL_MASK),
-        alt: mods.contains(gdk::ModifierType::ALT_MASK),
-        shift: mods.contains(gdk::ModifierType::SHIFT_MASK),
-        super_key: mods.contains(gdk::ModifierType::SUPER_MASK)
-            || mods.contains(gdk::ModifierType::META_MASK),
+        ctrl: mods.contains(ModifierType::CONTROL_MASK),
+        alt: mods.contains(ModifierType::ALT_MASK),
+        shift: mods.contains(ModifierType::SHIFT_MASK),
+        super_key: mods.contains(ModifierType::SUPER_MASK)
+            || mods.contains(ModifierType::META_MASK),
     };
     if !modifiers.has_primary_modifier() {
         return Err(HotkeyParseError::MissingModifier);
@@ -453,22 +451,22 @@ pub fn hotkey_from_gdk(
     })
 }
 
-fn is_modifier_key(key: gdk::Key) -> bool {
+fn is_modifier_key(key: Key) -> bool {
     matches!(
         key,
-        gdk::Key::Control_L
-            | gdk::Key::Control_R
-            | gdk::Key::Alt_L
-            | gdk::Key::Alt_R
-            | gdk::Key::Shift_L
-            | gdk::Key::Shift_R
-            | gdk::Key::Super_L
-            | gdk::Key::Super_R
-            | gdk::Key::Meta_L
-            | gdk::Key::Meta_R
-            | gdk::Key::ISO_Level3_Shift
-            | gdk::Key::Caps_Lock
-            | gdk::Key::Num_Lock
+        Key::Control_L
+            | Key::Control_R
+            | Key::Alt_L
+            | Key::Alt_R
+            | Key::Shift_L
+            | Key::Shift_R
+            | Key::Super_L
+            | Key::Super_R
+            | Key::Meta_L
+            | Key::Meta_R
+            | Key::ISO_Level3_Shift
+            | Key::Caps_Lock
+            | Key::Num_Lock
     )
 }
 

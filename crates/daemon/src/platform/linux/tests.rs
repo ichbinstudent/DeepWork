@@ -1,4 +1,57 @@
 use super::*;
+use crate::enforcer::Enforcer;
+use crate::platform::{NetWant, Options, Platform, ProcessTable};
+use crate::procs::Proc;
+use crate::state::Plan;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+/// Runs a test as a normal user: with user id 1000 if it was started as root.
+/// Programs of other users can't be looked into without more rights than root
+/// has in containers.
+pub(super) fn as_user<F: FnOnce()>(test: F) {
+    use std::os::unix::process::CommandExt;
+    if uid() != 0 {
+        return test();
+    }
+    let name = std::any::type_name::<F>().trim_end_matches("::{{closure}}");
+    let (_, name) = name.split_once("::").unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .uid(1000)
+        .gid(1000)
+        .args(["--exact", name, "--nocapture"]);
+    let output = command.output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{name}: {output:?}"
+    );
+}
+
+pub(super) fn uid() -> u32 {
+    // SAFETY: plain system call.
+    unsafe { libc::getuid() }
+}
+
+#[track_caller]
+pub(super) fn wait_for(mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(5), "still waiting");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A pipe in the file system that nobody writes to.
+pub(super) fn make_fifo(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a valid path.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
+}
 
 #[test]
 fn cuts_only_peoples_web_connections() {
@@ -26,7 +79,7 @@ garbage
             ("10.0.0.5:52360", "203.0.113.7:443"),
             ("10.0.0.5:52361", "203.0.113.7:443"),
             ("[2001:db8::5]:40000", "[2001:db8::7]:80"),
-            ("[::ffff:10.0.0.5]:40001", "[::ffff:203.0.113.7]:443"),
+            ("[::ffff:10.0.0.5]:40001", "[::ffff:203.0.113.7]:443")
         ]
     );
 }
@@ -75,8 +128,6 @@ fn parses_loginctl_session_listing_and_properties() {
 
 #[test]
 fn input_monitor_device_filtering_and_trust_checks() {
-    use std::path::Path;
-
     // Event device naming.
     assert!(input::is_event_device_name("event0"));
     assert!(input::is_event_device_name("event42"));
@@ -97,19 +148,19 @@ fn input_monitor_device_filtering_and_trust_checks() {
     assert!(input::is_virtual_uinput_device(input::BUS_VIRTUAL, None));
     assert!(input::is_virtual_uinput_device(
         0x03, // spoofed BUS_USB on uinput
-        Some(Path::new("/sys/devices/virtual/input/input9")),
+        Some(Path::new("/sys/devices/virtual/input/input9"))
     ));
     assert!(!input::is_virtual_uinput_device(
         0x03,
         Some(Path::new(
             "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-2/input/input3"
-        )),
+        ))
     ));
     assert!(!input::is_virtual_uinput_device(
         0x05, // BUS_BLUETOOTH via uhid
         Some(Path::new(
             "/sys/devices/virtual/misc/uhid/0005:046D:B35B.0001/input/input7"
-        )),
+        ))
     ));
 
     let set_bit = |mask: &mut [u8], bit: usize| {
@@ -141,7 +192,7 @@ fn input_monitor_device_filtering_and_trust_checks() {
         &rel_ev,
         &[0u8; input::KEY_BITS_LEN],
         &rel_axes,
-        &abs,
+        &abs
     ));
 
     // Multi-touch touchpad accepted.
@@ -154,7 +205,7 @@ fn input_monitor_device_filtering_and_trust_checks() {
         &abs_ev,
         &[0u8; input::KEY_BITS_LEN],
         &rel,
-        &abs_axes,
+        &abs_axes
     ));
 
     // Real user event types vs non-user feedback events.
@@ -167,7 +218,6 @@ fn input_monitor_device_filtering_and_trust_checks() {
 }
 
 fn make_test_pipe() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
-    use std::os::fd::FromRawFd;
     let mut fds = [0 as libc::c_int; 2];
     // SAFETY: pipe2 writes two valid fds into `fds`.
     assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
@@ -181,7 +231,6 @@ fn make_test_pipe() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
 }
 
 fn write_input_event(write_fd: &std::os::fd::OwnedFd, type_: u16, code: u16, value: i32) {
-    use std::os::fd::AsRawFd;
     let ev = input::InputEvent {
         time: libc::timeval {
             tv_sec: 0,
@@ -216,8 +265,6 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
 
 #[test]
 fn input_monitor_tracks_real_events_ignores_non_input_handles_unplug_hotplug_and_shutdown() {
-    use std::sync::atomic::Ordering;
-
     let (read1, write1) = make_test_pipe();
     let monitor = input::InputMonitor::with_test_fds(vec![read1]);
     let live = monitor.live_workers();
@@ -233,88 +280,61 @@ fn input_monitor_tracks_real_events_ignores_non_input_handles_unplug_hotplug_and
     let monitor_ref = sys.input_monitor.as_ref().unwrap();
     monitor_ref.set_last_input_mono_usec_for_test(0);
 
-    let idle_300s = monitor_ref
-        .activity_at(300_000_000)
-        .expect("device is monitored");
-    assert!(
-        !idle_300s.locked,
-        "Linux input monitor must never set locked=true"
-    );
+    let idle_300s = monitor_ref.activity_at(300_000_000).unwrap();
+    assert!(!idle_300s.locked);
     assert_eq!(idle_300s.idle_for, Some(Duration::from_secs(300)));
 
-    let idle = sys.user_activity().expect("device is monitored");
-    assert!(
-        !idle.locked,
-        "Linux input monitor must never set locked=true"
-    );
+    let idle = sys.user_activity().unwrap();
+    assert!(!idle.locked);
     assert!(
         idle.idle_for.unwrap() >= Duration::from_micros(baseline_mono),
-        "live idle_for should reflect elapsed CLOCK_MONOTONIC since last input: {idle:?}"
+        "{idle:?}"
     );
 
     // Non-user events (EV_SYN, EV_LED) must NOT reset the idle timer.
     write_input_event(&write1, 0x00, 0, 0);
     write_input_event(&write1, 0x11, 0, 1);
     std::thread::sleep(Duration::from_millis(40));
-    assert_eq!(
-        monitor_ref.last_input_mono_usec_for_test(),
-        0,
-        "EV_SYN/EV_LED must not update last_input_mono_usec"
-    );
+    assert_eq!(monitor_ref.last_input_mono_usec_for_test(), 0);
     let still_idle = sys.user_activity().unwrap();
     assert!(
         still_idle.idle_for.unwrap() >= Duration::from_micros(baseline_mono),
-        "EV_SYN/EV_LED must not reset idle duration: {still_idle:?}"
+        "{still_idle:?}"
     );
 
     // Real keyboard event (EV_KEY) resets idle_for near zero.
     write_input_event(&write1, input::EV_KEY, 30, 1);
-    assert!(
-        wait_until(Duration::from_secs(2), || {
-            monitor_ref.last_input_mono_usec_for_test() >= baseline_mono
-                && sys
-                    .user_activity()
-                    .and_then(|a| a.idle_for)
-                    .is_some_and(|d| d < Duration::from_secs(5))
-        }),
-        "EV_KEY should reset idle_for"
-    );
+    assert!(wait_until(Duration::from_secs(2), || {
+        monitor_ref.last_input_mono_usec_for_test() >= baseline_mono
+            && sys
+                .user_activity()
+                .and_then(|a| a.idle_for)
+                .is_some_and(|d| d < Duration::from_secs(5))
+    }));
 
     // Real pointer movement (EV_REL) also resets idle_for.
     monitor_ref.set_last_input_mono_usec_for_test(0);
     write_input_event(&write1, input::EV_REL, 0, 4);
-    assert!(
-        wait_until(Duration::from_secs(2), || {
-            monitor_ref.last_input_mono_usec_for_test() >= baseline_mono
-                && sys
-                    .user_activity()
-                    .and_then(|a| a.idle_for)
-                    .is_some_and(|d| d < Duration::from_secs(5))
-        }),
-        "EV_REL should reset idle_for"
-    );
+    assert!(wait_until(Duration::from_secs(2), || {
+        monitor_ref.last_input_mono_usec_for_test() >= baseline_mono
+            && sys
+                .user_activity()
+                .and_then(|a| a.idle_for)
+                .is_some_and(|d| d < Duration::from_secs(5))
+    }));
 
     // Unplugging the last device (EOF/EPOLLHUP) drops watched count to 0 and
     // returns None (fails closed as active instead of freezing at a stale timestamp).
     drop(write1);
-    assert!(
-        wait_until(Duration::from_secs(2), || !sys.supports_idle_detection()),
-        "unplugging last device must clear has_devices"
-    );
+    assert!(wait_until(Duration::from_secs(2), || !sys.supports_idle_detection()));
     assert_eq!(sys.user_activity(), None);
 
     // Hot-plugging a new device restores monitoring and resets idle_for to 0.
     monitor_ref.set_last_input_mono_usec_for_test(0);
     let (read2, write2) = make_test_pipe();
     monitor_ref.inject_fd_for_test(read2);
-    assert!(
-        wait_until(Duration::from_secs(2), || sys.supports_idle_detection()),
-        "hot-plugged device must restore idle detection"
-    );
-    assert!(
-        monitor_ref.last_input_mono_usec_for_test() >= baseline_mono,
-        "hot-plugging first device must refresh last_input_mono_usec"
-    );
+    assert!(wait_until(Duration::from_secs(2), || sys.supports_idle_detection()));
+    assert!(monitor_ref.last_input_mono_usec_for_test() >= baseline_mono);
     let resumed = sys.user_activity().unwrap();
     assert!(!resumed.locked);
     assert!(resumed.idle_for.unwrap() < Duration::from_secs(5));
@@ -322,16 +342,13 @@ fn input_monitor_tracks_real_events_ignores_non_input_handles_unplug_hotplug_and
     // EV_ABS on the hot-plugged device also refreshes activity.
     monitor_ref.set_last_input_mono_usec_for_test(0);
     write_input_event(&write2, input::EV_ABS, 0, 128);
-    assert!(
-        wait_until(Duration::from_secs(2), || {
-            monitor_ref.last_input_mono_usec_for_test() >= baseline_mono
-                && sys
-                    .user_activity()
-                    .and_then(|a| a.idle_for)
-                    .is_some_and(|d| d < Duration::from_secs(5))
-        }),
-        "EV_ABS on hot-plugged device should reset idle_for"
-    );
+    assert!(wait_until(Duration::from_secs(2), || {
+        monitor_ref.last_input_mono_usec_for_test() >= baseline_mono
+            && sys
+                .user_activity()
+                .and_then(|a| a.idle_for)
+                .is_some_and(|d| d < Duration::from_secs(5))
+    }));
 
     // Dropping LinuxSystem stops the background monitor cleanly.
     drop(sys);
@@ -341,23 +358,16 @@ fn input_monitor_tracks_real_events_ignores_non_input_handles_unplug_hotplug_and
 
 #[test]
 fn linux_system_fails_closed_when_input_devices_unavailable_ignoring_logind() {
-    let dir = std::env::temp_dir().join(format!(
-        "dw-empty-input-{}-{}",
-        std::process::id(),
-        std::time::Instant::now().elapsed().as_nanos()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
 
     // Even when loginctl_ok is true, without trusted /dev/input/event* devices
     // LinuxSystem::user_activity must return None (fail closed as active).
-    let monitor = input::InputMonitor::with_dirs(dir.clone(), dir.join("sysfs"));
+    let monitor = input::InputMonitor::with_dirs(dir.to_path_buf(), dir.join("sysfs"));
     let sys = LinuxSystem::with_input_monitor(PathBuf::from("/nonexistent/etc/hosts"), monitor);
     assert!(!sys.supports_idle_detection());
     assert_eq!(sys.user_activity(), None);
 
     drop(sys);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -395,32 +405,17 @@ fn verifies_active_graphical_sessions_locked() {
         ),
     ];
     let err = verify_sessions_locked(&mixed).unwrap_err();
-    assert!(
-        err.contains("3"),
-        "error should mention unlocked session: {err}"
-    );
-    assert!(
-        !err.contains("1"),
-        "error should not mention locked session: {err}"
-    );
-    assert!(
-        !err.contains("4"),
-        "error should not mention tty session: {err}"
-    );
+    assert!(err.contains("3"), "{err}");
+    assert!(!err.contains("1"), "{err}");
+    assert!(!err.contains("4"), "{err}");
 }
 
 #[test]
 fn sandbox_linux_system_reports_can_lock_and_succeeds() {
     let sys = LinuxSystem::new(PathBuf::from("/nonexistent/etc/hosts"), false, 1000);
     assert!(sys.cut_worker.is_none(), "sandbox must not spawn CutWorker");
-    assert!(
-        sys.lock_worker.is_none(),
-        "sandbox must not spawn LockWorker"
-    );
-    assert!(
-        sys.input_monitor.is_none(),
-        "sandbox must not spawn InputMonitor"
-    );
+    assert!(sys.lock_worker.is_none());
+    assert!(sys.input_monitor.is_none());
     assert!(!sys.supports_idle_detection());
     assert_eq!(sys.user_activity(), None);
     assert!(sys.can_lock_screen());
@@ -457,7 +452,6 @@ impl BlockingSocketCutter {
 
 impl SocketCutter for BlockingSocketCutter {
     fn list_established(&self) -> Result<String, String> {
-        use std::sync::atomic::Ordering;
         let cur = self.active_scans.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_concurrent.fetch_max(cur, Ordering::SeqCst);
         self.total_scans.fetch_add(1, Ordering::SeqCst);
@@ -522,9 +516,6 @@ fn http3_is_refused_with_each_cut_until_a_site_is_unblocked() {
 
 #[test]
 fn cut_connections_is_non_blocking_coalesces_scans_and_stops_cleanly() {
-    use std::sync::atomic::Ordering;
-    use std::time::Instant;
-
     let listing = "\
 0 0 10.0.0.5:52360 203.0.113.7:443 uid:1000 ino:1 sk:1 <->
 0 0 10.0.0.5:52361 203.0.113.8:443 uid:1000 ino:2 sk:2 <->
@@ -545,10 +536,7 @@ fn cut_connections_is_non_blocking_coalesces_scans_and_stops_cleanly() {
 
     let start = Instant::now();
     sys.cut_connections(&[ip1]);
-    assert!(
-        start.elapsed() < Duration::from_millis(50),
-        "cut_connections must return immediately"
-    );
+    assert!(start.elapsed() < Duration::from_millis(50));
 
     // Wait until worker is inside list_established.
     {
@@ -573,16 +561,8 @@ fn cut_connections_is_non_blocking_coalesces_scans_and_stops_cleanly() {
     }
     sys.cut_worker.as_ref().unwrap().wait_idle();
 
-    assert_eq!(
-        max_concurrent.load(Ordering::SeqCst),
-        1,
-        "at most one ss -tnHe scan may run at a time"
-    );
-    assert_eq!(
-        total_scans.load(Ordering::SeqCst),
-        2,
-        "5 overlapping calls should coalesce into a single follow-up scan"
-    );
+    assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+    assert_eq!(total_scans.load(Ordering::SeqCst), 2);
     let filters = killed_filters.lock().unwrap();
     assert_eq!(filters.len(), 2);
     assert!(filters[0].contains("203.0.113.7:443"));
@@ -594,14 +574,6 @@ fn cut_connections_is_non_blocking_coalesces_scans_and_stops_cleanly() {
 
 #[test]
 fn enforcer_tick_does_not_block_when_all_linux_subprocesses_stall() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Instant;
-
-    use crate::enforcer::Enforcer;
-    use crate::platform::{NetWant, Options, Platform, ProcessTable};
-    use crate::procs::Proc;
-    use crate::state::Plan;
-
     struct SlowFirewall(Duration);
     impl net::Firewall for SlowFirewall {
         fn matches(&self, _cfg: &netfilter::Config, _want: NetWant) -> bool {
@@ -689,12 +661,7 @@ fn enforcer_tick_does_not_block_when_all_linux_subprocesses_stall() {
         fn terminate(&self, _processes: &[Proc], _force: bool) {}
     }
 
-    let dir = std::env::temp_dir().join(format!(
-        "dw-linux-enforcer-timing-{}-{}",
-        std::process::id(),
-        Instant::now().elapsed().as_nanos()
-    ));
-    let _ = fs::remove_dir_all(&dir);
+    let dir = deepwork_core::testing::temp_dir();
     fs::create_dir_all(dir.join("etc/sudoers.d")).unwrap();
     fs::create_dir_all(dir.join("state")).unwrap();
     fs::write(dir.join("etc/hosts"), "127.0.0.1 localhost\n").unwrap();
@@ -702,14 +669,7 @@ fn enforcer_tick_does_not_block_when_all_linux_subprocesses_stall() {
     fs::write(dir.join("etc/shadow"), "root:!locked:19000::::::\n").unwrap();
 
     let stall = Duration::from_millis(400);
-    let opts = Options {
-        root: dir.clone(),
-        state_dir: dir.join("state"),
-        sandbox: true,
-        force_net: false,
-        filter_uid_min: 1000,
-        filter_ports: (0, 0),
-    };
+    let opts = Options::test(&dir);
     let locks = Arc::new(AtomicUsize::new(0));
     let lists = Arc::new(AtomicUsize::new(0));
 
@@ -728,17 +688,15 @@ fn enforcer_tick_does_not_block_when_all_linux_subprocesses_stall() {
 
     let platform = Platform {
         os: "Linux",
-        system: Box::new(CountingSystem {
-            inner: sys,
-            locks: Arc::clone(&locks),
-        }),
-        browsers: None,
         processes: Some(Box::new(CountingProcs {
             lists: Arc::clone(&lists),
         })),
-        windows: None,
         net: Some(Box::new(net)),
         admin: Some(Box::new(admin)),
+        ..Platform::test(CountingSystem {
+            inner: sys,
+            locks: Arc::clone(&locks),
+        })
     };
 
     let mut enforcer = Enforcer::new(platform, &opts);
@@ -768,17 +726,13 @@ fn enforcer_tick_does_not_block_when_all_linux_subprocesses_stall() {
         let elapsed = start.elapsed();
         assert!(
             elapsed < max_tick,
-            "tick {tick} took {elapsed:?} (expected < {max_tick:?} despite {stall:?} subprocess stalls)"
+            "{tick} {elapsed:?} {max_tick:?} {stall:?}"
         );
     }
 
     // Screen lock and process enforcement must have executed on schedule.
     assert!(locks.load(Ordering::SeqCst) >= 1, "lock_screen must run");
-    assert_eq!(
-        lists.load(Ordering::SeqCst),
-        3,
-        "killer.enforce must run every tick"
-    );
+    assert_eq!(lists.load(Ordering::SeqCst), 3);
 
     // Cleanup and drop must complete cleanly without hanging. They wait for six
     // tools one after the other; the rest is room for a busy CI machine.
@@ -786,12 +740,7 @@ fn enforcer_tick_does_not_block_when_all_linux_subprocesses_stall() {
     let cleanup_start = Instant::now();
     enforcer.cleanup().unwrap();
     drop(enforcer);
-    assert!(
-        cleanup_start.elapsed() < bound,
-        "cleanup and drop should complete within {bound:?}"
-    );
-
-    let _ = fs::remove_dir_all(&dir);
+    assert!(cleanup_start.elapsed() < bound, "{bound:?}");
 }
 
 #[test]
@@ -858,10 +807,7 @@ LockedHint=no
     );
     let err = verify_sessions_locked(&mixed_unlocked).unwrap_err();
     assert!(err.contains("3"), "expected session 3 in error: {err}");
-    assert!(
-        !err.contains("1"),
-        "locked session 1 should not be in: {err}"
-    );
+    assert!(!err.contains("1"), "{err}");
     assert!(!err.contains("4"), "tty session 4 should not be in: {err}");
 
     // Session 2 exited between list-sessions and show-session: Id= preserves alignment.
@@ -891,10 +837,7 @@ LockedHint=no
     assert_eq!(missing_id_single.len(), 1);
     assert_eq!(missing_id_single[0].0, "7");
     let err = verify_sessions_locked(&missing_id_single).unwrap_err();
-    assert!(
-        err.contains("7"),
-        "expected fallback session 7 in error: {err}"
-    );
+    assert!(err.contains("7"), "{err}");
 
     // Missing Id= when a session also exited still keeps the unlocked block for verification.
     let missing_id_partial = parse_batched_sessions(
@@ -912,10 +855,7 @@ LockedHint=no
     );
     assert_eq!(missing_id_partial.len(), 2);
     assert_eq!(missing_id_partial[0].0, "2");
-    assert!(
-        verify_sessions_locked(&missing_id_partial).is_err(),
-        "unlocked graphical session without Id= must still fail verification"
-    );
+    assert!(verify_sessions_locked(&missing_id_partial).is_err());
 }
 
 struct BlockingSessionLocker {
@@ -940,7 +880,6 @@ impl BlockingSessionLocker {
 
 impl SessionLocker for BlockingSessionLocker {
     fn run_loginctl(&self, args: &[&str]) -> Result<String, String> {
-        use std::sync::atomic::Ordering;
         match args.first().copied() {
             Some("lock-sessions") => {
                 let cur = self.active_cycles.fetch_add(1, Ordering::SeqCst) + 1;
@@ -967,9 +906,6 @@ impl SessionLocker for BlockingSessionLocker {
 
 #[test]
 fn lock_screen_is_non_blocking_coalesces_ticks_and_stops_cleanly() {
-    use std::sync::atomic::Ordering;
-    use std::time::Instant;
-
     let locker = BlockingSessionLocker::new();
     let gate = Arc::clone(&locker.gate);
     let entered = Arc::clone(&locker.entered);
@@ -982,10 +918,7 @@ fn lock_screen_is_non_blocking_coalesces_ticks_and_stops_cleanly() {
 
     let start = Instant::now();
     assert!(sys.lock_screen().is_ok());
-    assert!(
-        start.elapsed() < Duration::from_millis(50),
-        "lock_screen must return immediately"
-    );
+    assert!(start.elapsed() < Duration::from_millis(50));
 
     // Wait until worker is inside lock-sessions.
     {
@@ -1010,16 +943,8 @@ fn lock_screen_is_non_blocking_coalesces_ticks_and_stops_cleanly() {
     }
     sys.lock_worker.as_ref().unwrap().wait_idle();
 
-    assert_eq!(
-        max_concurrent.load(Ordering::SeqCst),
-        1,
-        "at most one lock cycle may run at a time"
-    );
-    assert_eq!(
-        total_cycles.load(Ordering::SeqCst),
-        2,
-        "5 overlapping calls should coalesce into a single follow-up cycle"
-    );
+    assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+    assert_eq!(total_cycles.load(Ordering::SeqCst), 2);
 
     drop(sys);
     assert_eq!(live.load(Ordering::SeqCst), 0);
@@ -1027,9 +952,6 @@ fn lock_screen_is_non_blocking_coalesces_ticks_and_stops_cleanly() {
 
 #[test]
 fn lock_worker_surfaces_error_transitions_and_recovery_through_enforcer() {
-    use crate::enforcer::Enforcer;
-    use crate::platform::{Options, Platform};
-
     enum Mode {
         Unlocked,
         Timeout,
@@ -1067,23 +989,11 @@ fn lock_worker_surfaces_error_transitions_and_recovery_through_enforcer() {
     );
 
     let dir = std::env::temp_dir().join(format!("dw-linux-lock-errors-{}", std::process::id()));
-    let opts = Options {
-        root: dir.clone(),
-        state_dir: dir.join("state"),
-        sandbox: true,
-        force_net: false,
-        filter_uid_min: 1000,
-        filter_ports: (0, 0),
-    };
+    let opts = Options::test(&dir);
     let mut enforcer = Enforcer::new(
         Platform {
             os: "Linux",
-            system: Box::new(LinuxSystem::new(dir.join("etc/hosts"), false, 1000)),
-            browsers: None,
-            processes: None,
-            windows: None,
-            net: None,
-            admin: None,
+            ..Platform::test(LinuxSystem::new(dir.join("etc/hosts"), false, 1000))
         },
         &opts,
     );
@@ -1095,7 +1005,7 @@ fn lock_worker_surfaces_error_transitions_and_recovery_through_enforcer() {
     // Tick 1: surfaces unlocked session error once.
     let err1 = enforcer
         .record_lock_result(sys.lock_screen())
-        .expect("first failure should surface")
+        .unwrap()
         .to_string();
     assert!(err1.contains("3"), "expected session 3 in error: {err1}");
     sys.lock_worker.as_ref().unwrap().wait_idle();
@@ -1125,10 +1035,7 @@ fn lock_worker_surfaces_error_transitions_and_recovery_through_enforcer() {
     *mode.lock().unwrap() = Mode::Unlocked;
     let _ = sys.lock_screen();
     sys.lock_worker.as_ref().unwrap().wait_idle();
-    assert!(
-        enforcer.record_lock_result(sys.lock_screen()).is_some(),
-        "failure after recovery must surface again"
-    );
+    assert!(enforcer.record_lock_result(sys.lock_screen()).is_some());
 }
 
 #[test]
@@ -1192,13 +1099,13 @@ fn lock_screen_batches_show_session_into_at_most_one_call() {
         assert_eq!(
             recorded.len(),
             expected_per_cycle * 2,
-            "for N={n} sessions, each cycle must spawn exactly {expected_per_cycle} subprocesses"
+            "{n} {expected_per_cycle}"
         );
         let first_cycle = &recorded[..expected_per_cycle];
-        assert_eq!(first_cycle[0], vec!["lock-sessions"]);
+        assert_eq!(first_cycle[0], ["lock-sessions"]);
         assert_eq!(
             first_cycle[1],
-            vec!["list-sessions", "--no-legend", "--no-pager"]
+            ["list-sessions", "--no-legend", "--no-pager"]
         );
 
         let show_calls: Vec<&Vec<String>> = first_cycle
@@ -1208,17 +1115,10 @@ fn lock_screen_batches_show_session_into_at_most_one_call() {
         if n == 0 {
             assert_eq!(show_calls.len(), 0, "0 sessions must not call show-session");
         } else {
-            assert_eq!(
-                show_calls.len(),
-                1,
-                "N={n} sessions must batch into a single show-session call"
-            );
+            assert_eq!(show_calls.len(), 1, "{n}");
             for i in 1..=n {
                 let id = format!("s{i}");
-                assert!(
-                    show_calls[0].contains(&id),
-                    "batched show-session call missing session {id}"
-                );
+                assert!(show_calls[0].contains(&id), "{id}");
             }
             assert!(show_calls[0].ends_with(&[
                 "-p".to_string(),
@@ -1229,7 +1129,7 @@ fn lock_screen_batches_show_session_into_at_most_one_call() {
                 "State".to_string(),
                 "-p".to_string(),
                 "LockedHint".to_string(),
-                "--no-pager".to_string(),
+                "--no-pager".to_string()
             ]));
         }
     }

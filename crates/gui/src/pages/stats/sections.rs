@@ -1,421 +1,189 @@
-//! Summary tiles, focus chart/table, and top-blocked sections for the Statistics page.
+//! The sections of the Statistics page: each one's widget, and what updates it.
 
+use gtk::pango::WrapMode;
+use gtk::{AccessibleRole, Align, Orientation};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use deepwork_core::model::DEFAULT_STREAK_GOAL_MINUTES;
-use deepwork_core::protocol::{DayStats, Stats};
 
-use crate::a11y;
+use super::{View, top};
+use crate::a11y::{self, StatTile};
 use crate::apps;
-use crate::util::{focus_total, plural, rebuild_listbox, set_row_key};
+use crate::util::{
+    boxed_list, decorative_gicon, focus_total, hbox, plural, rebuild_listbox, set_row_key, vbox,
+    wrap_label,
+};
 use crate::widgets::chart::BarChart;
 use crate::window::Ctx;
 
-use super::{
-    ResolvedDateRange, build_focus_bars_for_dates, build_focus_table_rows_for_dates,
-    compute_streak, day_key, format_table_row_value, project_day_for_block,
-    top_blocked_apps_for_dates, top_blocked_websites_for_dates, website_block_tile_display,
-};
-
-struct Tile {
-    value: gtk::Label,
-}
-
-fn tile(label: &str) -> (gtk::Box, Tile) {
-    let (b, value) = a11y::stat_tile(label);
-    (b, Tile { value })
-}
-
-fn set_tile_title(container: &gtk::Box, text: &str) {
-    if let Some(label) = container.first_child().and_downcast::<gtk::Label>() {
-        label.set_label(text);
+/// How many websites were blocked, and an explanation. Only the filter for all
+/// web traffic counts them. `None` where there's no such filter.
+pub(super) fn blocked_websites(
+    countable: bool,
+    counted: bool,
+    count: u32,
+) -> Option<(String, Option<&'static str>)> {
+    if counted {
+        Some((count.to_string(), None))
+    } else if count > 0 {
+        Some((
+            count.to_string(),
+            Some("Live counting is off · past filtered sessions only"),
+        ))
+    } else {
+        countable.then(|| {
+            (
+                "Off".into(),
+                Some("Counting requires Filter all web traffic"),
+            )
+        })
     }
 }
 
-pub(super) struct SummaryTilesUpdate<'a> {
-    pub stats: &'a Stats,
-    pub resolved: &'a ResolvedDateRange,
-    pub now: f64,
-    pub block_id: Option<&'a str>,
-    pub streak_goal: u32,
-    pub https_filter_supported: bool,
-    pub filtering_active: bool,
-    pub can_open_settings: bool,
-}
+pub(super) fn tiles(ctx: &Rc<Ctx>) -> (gtk::Box, impl Fn(&View) + use<>) {
+    let [today, focus, streak, apps, websites] =
+        ["FOCUSED TODAY", "", "DAY STREAK", "", ""].map(StatTile::new);
+    let settings = gtk::Button::builder()
+        .label("Open Settings")
+        .halign(Align::Start)
+        .margin_top(6)
+        .build();
+    settings.connect_clicked(with!([ctx], move |_| ctx.go_settings_tab("protection")));
+    websites.widget.append(&settings);
 
-pub(super) struct SummaryTilesSection {
-    container: gtk::Box,
-    today: Tile,
-    range_tile: gtk::Box,
-    range_focus: Tile,
-    streak_tile: gtk::Box,
-    streak_value: gtk::Label,
-    streak_subtitle: gtk::Label,
-    blocked_apps_tile: gtk::Box,
-    blocked_apps: Tile,
-    blocked_websites_tile: gtk::Box,
-    blocked_websites_value: gtk::Label,
-    blocked_websites_subtitle: gtk::Label,
-    open_settings_btn: gtk::Button,
-}
-
-impl SummaryTilesSection {
-    pub(super) fn new(ctx: &Rc<Ctx>) -> Self {
-        let container = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        let focus_tiles = gtk::Box::builder().spacing(12).homogeneous(true).build();
-        let (t1, today) = tile("FOCUSED TODAY");
-        let (range_tile, range_focus) = tile("LAST 14 DAYS");
-        let (streak_tile, streak_value, streak_subtitle) =
-            a11y::stat_tile_with_dynamic_subtitle("DAY STREAK");
-        a11y::set_stat_tile_subtitle(
-            &streak_tile,
-            &streak_value,
-            &streak_subtitle,
-            Some(&format!("{DEFAULT_STREAK_GOAL_MINUTES}m+ daily focus")),
-        );
-        for t in [t1, range_tile.clone(), streak_tile.clone()] {
-            focus_tiles.append(&t);
-        }
-
-        let blocked_tiles = gtk::Box::builder().spacing(12).homogeneous(true).build();
-        let (blocked_apps_tile, blocked_apps) = tile("APPS STOPPED (14D)");
-        let (blocked_websites_tile, blocked_websites_value, blocked_websites_subtitle) =
-            a11y::stat_tile_with_dynamic_subtitle("WEBSITES BLOCKED (14D)");
-        let open_settings_btn = gtk::Button::builder()
-            .label("Open Settings")
-            .halign(gtk::Align::Start)
-            .margin_top(6)
-            .visible(false)
-            .build();
-        {
-            let ctx = ctx.clone();
-            open_settings_btn.connect_clicked(move |_| ctx.go_settings_tab("protection"));
-        }
-        blocked_websites_tile.append(&open_settings_btn);
-        blocked_tiles.append(&blocked_apps_tile);
-        blocked_tiles.append(&blocked_websites_tile);
-        container.append(&focus_tiles);
-        container.append(&blocked_tiles);
-
-        for row in [&focus_tiles, &blocked_tiles] {
-            ctx.narrow.add_setter(
-                row,
-                "orientation",
-                Some(&gtk::Orientation::Vertical.to_value()),
-            );
-            ctx.compact.add_setter(
-                row,
-                "orientation",
-                Some(&gtk::Orientation::Vertical.to_value()),
-            );
-        }
-
-        Self {
-            container,
-            today,
-            range_tile,
-            range_focus,
-            streak_tile,
-            streak_value,
-            streak_subtitle,
-            blocked_apps_tile,
-            blocked_apps,
-            blocked_websites_tile,
-            blocked_websites_value,
-            blocked_websites_subtitle,
-            open_settings_btn,
-        }
+    let container = vbox(12).build();
+    for tiles in [&[&today, &focus, &streak][..], &[&apps, &websites]] {
+        let row = hbox(12).homogeneous(true).build();
+        tiles.iter().for_each(|tile| row.append(&tile.widget));
+        ctx.when_narrow(&row, "orientation", Orientation::Vertical);
+        container.append(&row);
     }
-
-    pub(super) fn widget(&self) -> &gtk::Box {
-        &self.container
-    }
-
-    pub(super) fn update(&self, input: &SummaryTilesUpdate<'_>) {
-        let get = |k: &str| {
-            input
-                .stats
-                .get(k)
-                .map(|d| project_day_for_block(d, input.block_id))
-                .unwrap_or_default()
-        };
-
-        self.today
+    let update = move |view: &View| {
+        let days = || view.days.iter().map(|day| &day.stats);
+        let short = &view.range.short;
+        today.value.set_label(&focus_total(view.today));
+        focus.title.set_label(&view.range.tile_title);
+        focus
             .value
-            .set_label(&focus_total(get(&day_key(0, input.now)).focus_seconds));
-
-        set_tile_title(&self.range_tile, &input.resolved.tile_title);
-        let range_days: Vec<DayStats> = input.resolved.dates.iter().map(|k| get(k)).collect();
-        self.range_focus.value.set_label(&focus_total(
-            range_days.iter().map(|d| d.focus_seconds).sum(),
-        ));
-
-        let streak_days = compute_streak(input.stats, input.now, input.block_id, input.streak_goal);
-        self.streak_value.set_label(&streak_days.to_string());
-        a11y::set_stat_tile_subtitle(
-            &self.streak_tile,
-            &self.streak_value,
-            &self.streak_subtitle,
-            Some(&format!("{}m+ daily focus", input.streak_goal)),
-        );
-
-        set_tile_title(
-            &self.blocked_apps_tile,
-            &format!("APPS STOPPED ({})", input.resolved.short_label),
-        );
-        self.blocked_apps.value.set_label(
-            &range_days
-                .iter()
-                .map(|d| d.blocked_apps)
-                .sum::<u32>()
-                .to_string(),
-        );
-
-        set_tile_title(
-            &self.blocked_websites_tile,
-            &format!("WEBSITES BLOCKED ({})", input.resolved.short_label),
-        );
-        let websites_total: u32 = range_days.iter().map(|d| d.blocked_websites).sum();
-        let tile_display = website_block_tile_display(
-            input.https_filter_supported,
-            input.filtering_active,
-            websites_total,
-            input.can_open_settings,
-        );
-        self.blocked_websites_tile.set_visible(tile_display.visible);
-        if tile_display.visible {
-            self.blocked_websites_value.set_label(&tile_display.value);
-            a11y::set_stat_tile_subtitle(
-                &self.blocked_websites_tile,
-                &self.blocked_websites_value,
-                &self.blocked_websites_subtitle,
-                tile_display.subtitle,
-            );
-            self.open_settings_btn
-                .set_visible(tile_display.show_open_settings);
+            .set_label(&focus_total(days().map(|d| d.focus_seconds).sum()));
+        streak.value.set_label(&view.streak.to_string());
+        streak.set_subtitle(Some(&format!("{}m+ daily focus", view.streak_goal)));
+        apps.title.set_label(&format!("APPS STOPPED ({short})"));
+        apps.value
+            .set_label(&days().map(|d| d.blocked_apps).sum::<u32>().to_string());
+        websites
+            .title
+            .set_label(&format!("WEBSITES BLOCKED ({short})"));
+        let blocked = days().map(|d| d.blocked_websites).sum();
+        let blocked = blocked_websites(view.countable, view.counted, blocked);
+        websites.widget.set_visible(blocked.is_some());
+        if let Some((value, subtitle)) = blocked {
+            settings.set_visible(value == "Off");
+            websites.value.set_label(&value);
+            websites.set_subtitle(subtitle);
         }
-    }
+    };
+    (container, update)
 }
 
-pub(super) struct FocusChartSection {
-    card: gtk::Box,
-    heading: gtk::Label,
-    chart: BarChart,
-    table_list: gtk::ListBox,
-    table_expander_label: gtk::Label,
-    table_expander: gtk::Expander,
-}
+/// The focus time of each day, as a chart and a table.
+pub(super) fn focus_chart(fallback: &gtk::Button) -> (gtk::Box, impl Fn(&View) + use<>) {
+    let card = vbox(12).css_classes(["chart-card"]).build();
+    let heading = a11y::heading_label("", 2, "heading");
+    heading.set_xalign(0.0);
+    heading.set_wrap(true);
+    heading.set_wrap_mode(WrapMode::WordChar);
+    a11y::label_container(&card, AccessibleRole::Group, &heading);
+    let chart = BarChart::new();
+    a11y::set_labelled_by(&chart.area, &[heading.upcast_ref()]);
 
-impl FocusChartSection {
-    pub(super) fn new() -> Self {
-        let chart = BarChart::new();
-        let card = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(12)
-            .build();
-        card.add_css_class("chart-card");
-        let heading = a11y::heading_label("Focus time, last 14 days", 2, "heading");
-        heading.set_xalign(0.0);
-        heading.set_wrap(true);
-        heading.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        a11y::label_container(&card, gtk::AccessibleRole::Group, &heading);
-        a11y::set_labelled_by(&chart.area, &[heading.upcast_ref()]);
-        card.append(&heading);
-        card.append(&chart.area);
+    let list = boxed_list("Daily focus time");
+    list.set_margin_top(8);
+    let label = wrap_label("").build();
+    let table = gtk::Expander::builder()
+        .label_widget(&label)
+        .child(&list)
+        .build();
+    a11y::set_details(&chart.area, &[table.upcast_ref()]);
+    append!(card; heading, chart.area, table);
 
-        let table_list = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .margin_top(8)
-            .build();
-        table_list.add_css_class("boxed-list");
-        a11y::set_label(&table_list, "Daily focus time");
-        let table_expander_label = gtk::Label::builder()
-            .label("Daily focus data (14 days)")
-            .xalign(0.0)
-            .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
-            .build();
-        let table_expander = gtk::Expander::builder()
-            .label_widget(&table_expander_label)
-            .expanded(false)
-            .child(&table_list)
-            .build();
-        a11y::set_details(&chart.area, &[table_expander.upcast_ref()]);
-        card.append(&table_expander);
-
-        Self {
-            card,
-            heading,
-            chart,
-            table_list,
-            table_expander_label,
-            table_expander,
-        }
-    }
-
-    pub(super) fn widget(&self) -> &gtk::Box {
-        &self.card
-    }
-
-    pub(super) fn update(
-        &self,
-        stats: &Stats,
-        resolved: &ResolvedDateRange,
-        now: f64,
-        block_id: Option<&str>,
-        filtering_active: bool,
-        fallback_focus: &gtk::Widget,
-    ) {
-        self.heading
-            .set_label(&format!("Focus time, {}", resolved.range_label));
-        self.table_expander_label.set_label(&format!(
+    let update = with!([fallback], move |view: &View| {
+        heading.set_label(&format!("Focus time, {}", view.range.label));
+        label.set_label(&format!(
             "Daily focus data ({})",
-            plural(resolved.dates.len(), "day", "days")
+            plural(view.days.len(), "day", "days")
         ));
+        chart.set(view.days.iter().map(|day| day.bar()).collect());
+        rebuild_listbox(&list, &widgets![table, fallback], |list| {
+            for day in &view.days {
+                let row = adw::ActionRow::builder()
+                    .title(day.name())
+                    .subtitle(&day.date)
+                    .build();
+                set_row_key(&row, &day.date);
+                let value = gtk::Label::builder()
+                    .label(day.summary(view.counted))
+                    .valign(Align::Center)
+                    .css_classes(["numeric", "muted-text"]);
+                row.add_suffix(&value.build());
+                list.append(&row);
+            }
+        });
+    });
+    (card, update)
+}
 
-        self.chart.set(build_focus_bars_for_dates(
-            stats,
-            &resolved.dates,
-            now,
-            block_id,
-        ));
-
-        rebuild_listbox(
-            &self.table_list,
-            &[self.table_expander.upcast_ref(), fallback_focus],
-            |list| {
-                for row_data in
-                    build_focus_table_rows_for_dates(stats, &resolved.dates, now, block_id)
-                {
-                    let row = adw::ActionRow::builder()
-                        .title(gtk::glib::markup_escape_text(&row_data.day_label).as_str())
-                        .subtitle(gtk::glib::markup_escape_text(&row_data.date_key).as_str())
-                        .build();
-                    set_row_key(&row, &row_data.date_key);
-                    let value = gtk::Label::builder()
-                        .label(format_table_row_value(&row_data, filtering_active))
-                        .valign(gtk::Align::Center)
-                        .css_classes(["numeric", "muted-text"])
-                        .build();
-                    row.add_suffix(&value);
-                    list.append(&row);
-                }
-            },
+/// The most blocked apps or websites.
+pub(super) fn top_blocked(
+    apps: bool,
+    fallback: &gtk::Button,
+) -> (adw::PreferencesGroup, impl Fn(&View) + use<>) {
+    let (title, description) = if apps {
+        ("Most blocked apps", "Times an app was closed")
+    } else {
+        (
+            "Most blocked websites",
+            "Times a blocked website was stopped",
+        )
+    };
+    let group = adw::PreferencesGroup::builder().title(title).build();
+    let list = boxed_list(title);
+    group.add(&list);
+    let update = with!([group, fallback], move |view: &View| {
+        group.set_description(Some(&format!("{description} ({})", view.range.label)));
+        let items = top(
+            &view.days,
+            |day| if apps { &day.apps } else { &day.websites },
         );
-    }
-}
-
-pub(super) struct TopBlockedSection {
-    websites_group: adw::PreferencesGroup,
-    websites_list: gtk::ListBox,
-    apps_group: adw::PreferencesGroup,
-    apps_list: gtk::ListBox,
-}
-
-impl TopBlockedSection {
-    pub(super) fn new() -> Self {
-        let websites_group = adw::PreferencesGroup::builder()
-            .title("Most blocked websites")
-            .description("Times a blocked website was stopped in the selected range")
-            .build();
-        let websites_list = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .build();
-        websites_list.add_css_class("boxed-list");
-        a11y::set_label(&websites_list, "Most blocked websites");
-        websites_group.add(&websites_list);
-
-        let apps_group = adw::PreferencesGroup::builder()
-            .title("Most blocked apps")
-            .description("Times an app was closed in the selected range")
-            .build();
-        let apps_list = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .build();
-        apps_list.add_css_class("boxed-list");
-        a11y::set_label(&apps_list, "Most blocked apps");
-        apps_group.add(&apps_list);
-
-        Self {
-            websites_group,
-            websites_list,
-            apps_group,
-            apps_list,
-        }
-    }
-
-    pub(super) fn websites_widget(&self) -> &adw::PreferencesGroup {
-        &self.websites_group
-    }
-
-    pub(super) fn apps_widget(&self) -> &adw::PreferencesGroup {
-        &self.apps_group
-    }
-
-    pub(super) fn apps_list_weak(&self) -> gtk::glib::WeakRef<gtk::ListBox> {
-        self.apps_list.downgrade()
-    }
-
-    pub(super) fn update(
-        &self,
-        stats: &Stats,
-        resolved: &ResolvedDateRange,
-        block_id: Option<&str>,
-        installed: &[apps::AppEntry],
-        fallback_focus: &gtk::Widget,
-    ) {
-        self.websites_group.set_description(Some(&format!(
-            "Times a blocked website was stopped ({})",
-            resolved.range_label
-        )));
-        let websites = top_blocked_websites_for_dates(stats, &resolved.dates, block_id, 8);
-        rebuild_listbox(&self.websites_list, &[fallback_focus], |list| {
-            for (domain, n) in &websites {
+        rebuild_listbox(&list, &widgets![fallback], |list| {
+            for (item, count) in &items {
                 let row = adw::ActionRow::builder()
-                    .title(gtk::glib::markup_escape_text(domain).as_str())
+                    .use_markup(false)
+                    .title(item)
                     .build();
-                set_row_key(&row, domain);
-                row.add_suffix(&a11y::labeled_pill(
-                    &n.to_string(),
-                    "",
-                    &format!("Blocked {}", plural(*n as usize, "time", "times")),
-                ));
-                list.append(&row);
-            }
-            self.websites_group.set_visible(!websites.is_empty());
-        });
-
-        self.apps_group.set_description(Some(&format!(
-            "Times an app was closed ({})",
-            resolved.range_label
-        )));
-        let top_apps = top_blocked_apps_for_dates(stats, &resolved.dates, block_id, 8);
-        rebuild_listbox(&self.apps_list, &[fallback_focus], |list| {
-            for (app, n) in &top_apps {
-                let (name, icon) = apps::describe_rule(app, installed);
-                let row = adw::ActionRow::builder()
-                    .title(gtk::glib::markup_escape_text(&name).as_str())
-                    .build();
-                set_row_key(&row, app);
-                if name != *app {
-                    row.set_subtitle(&gtk::glib::markup_escape_text(app));
+                set_row_key(&row, item);
+                if apps {
+                    let (name, icon) = apps::describe_rule(item, view.installed);
+                    if name != *item {
+                        row.set_title(&name);
+                        row.set_subtitle(item);
+                    }
+                    row.add_prefix(&decorative_gicon(
+                        icon.as_ref(),
+                        "application-x-executable-symbolic",
+                        24,
+                    ));
                 }
-                let img = match icon {
-                    Some(i) => gtk::Image::from_gicon(&i),
-                    None => gtk::Image::from_icon_name("application-x-executable-symbolic"),
-                };
-                img.set_pixel_size(24);
-                img.set_accessible_role(gtk::AccessibleRole::Presentation);
-                row.add_prefix(&img);
+                let times = plural(*count as usize, "time", "times");
                 row.add_suffix(&a11y::labeled_pill(
-                    &n.to_string(),
+                    &count.to_string(),
                     "",
-                    &format!("Blocked {}", plural(*n as usize, "time", "times")),
+                    &format!("Blocked {times}"),
                 ));
                 list.append(&row);
             }
-            self.apps_group.set_visible(!top_apps.is_empty());
+            group.set_visible(!items.is_empty());
         });
-    }
+    });
+    (group, update)
 }

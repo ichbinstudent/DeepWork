@@ -9,15 +9,15 @@
 //! websites are blocked any more; existing blocklist entries are kept, and
 //! keys DeepWork created are only removed when nothing else was put in them.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
-use std::fs;
-use std::io;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{fs, io};
 
+use deepwork_core::Held;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FILETIME, NTSTATUS};
@@ -30,14 +30,7 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::core::{GUID, s, w};
 
-use crate::browser::{
-    CHROMIUM_ALLOW_MODE_CAPS, CHROMIUM_MAX_ENTRIES, PolicyStore, chromium_policy,
-};
-
-/// Minimum time after a write or stamp refresh before trusting a matching
-/// `KeyStamp`, so sub-millisecond edits cannot share a coarse Windows
-/// `FILETIME` tick and bypass tamper detection.
-const STAMP_SETTLE_WINDOW: Duration = Duration::from_millis(50);
+use crate::browser::{CHROMIUM_MAX_ENTRIES, PolicyStore, Rules, chromium_policy};
 
 /// A Chromium-based browser that reads policies from the registry.
 pub struct Browser {
@@ -132,101 +125,7 @@ impl Hive {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum WrittenValue {
-    Sz(String),
-    Dword(u32),
-    List(Vec<String>),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CachedInputs {
-    domains: Vec<String>,
-    allowed: Option<Vec<String>>,
-    exceptions: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct KeyStamp {
-    last_write_time: u64,
-    subkeys: u32,
-    values: u32,
-    max_value_len: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct BrowserKeyStamps {
-    key: KeyStamp,
-    /// Active list subkeys (`URLBlocklist`, `URLAllowlist`) → their `KeyStamp`.
-    list_subkeys: BTreeMap<String, KeyStamp>,
-    /// When these stamps were captured after a write or verification.
-    settled_at: Instant,
-}
-
-#[derive(Debug, Default)]
-struct RegistryCache {
-    backup: Option<Backup>,
-    /// Capped inputs that produced `desired`.
-    inputs: Option<CachedInputs>,
-    /// Key path → policy name → computed desired value for `inputs`.
-    desired: BTreeMap<String, BTreeMap<String, WrittenValue>>,
-    /// Key path → policy name → last value written by DeepWork.
-    written: BTreeMap<String, BTreeMap<String, WrittenValue>>,
-    /// Key path → cached registry key stamps for the fast path.
-    stamps: BTreeMap<String, BrowserKeyStamps>,
-}
-
-#[cfg(test)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct WriteStats {
-    policy_rebuilds: usize,
-    merge_calls: usize,
-    read_list_calls: usize,
-    query_info_calls: usize,
-    query_value_calls: usize,
-}
-
-#[cfg(test)]
-thread_local! {
-    static WRITE_STATS: std::cell::Cell<WriteStats> = const {
-        std::cell::Cell::new(WriteStats {
-            policy_rebuilds: 0,
-            merge_calls: 0,
-            read_list_calls: 0,
-            query_info_calls: 0,
-            query_value_calls: 0,
-        })
-    };
-}
-
-#[cfg(test)]
-fn reset_write_stats() {
-    WRITE_STATS.with(|s| s.set(WriteStats::default()));
-}
-
-#[cfg(test)]
-fn take_write_stats() -> WriteStats {
-    WRITE_STATS.with(|s| s.replace(WriteStats::default()))
-}
-
-#[cfg(test)]
-fn bump_stat(f: impl FnOnce(&mut WriteStats)) {
-    WRITE_STATS.with(|s| {
-        let mut v = s.get();
-        f(&mut v);
-        s.set(v);
-    });
-}
-
-pub struct RegistryPolicies {
-    pub hive: Hive,
-    pub keys: Vec<String>,
-    /// Where the values from before DeepWork are kept.
-    pub backup: PathBuf,
-    cache: Mutex<RegistryCache>,
-}
-
-/// A registry value as it was before DeepWork changed it.
+/// A policy in the registry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 enum Saved {
     Missing,
@@ -235,23 +134,50 @@ enum Saved {
     List(Vec<String>),
 }
 
+/// Policy name → value.
+type Values = BTreeMap<String, Saved>;
+
+/// The policies we write. The last two are lists, which are subkeys.
+const NAMES: [&str; 4] = [
+    "DnsOverHttpsMode",
+    "BuiltInDnsClientEnabled",
+    "URLBlocklist",
+    "URLAllowlist",
+];
+
+/// The browsers' policies as they were before DeepWork.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Backup {
     /// Keys that didn't exist before, parents first.
     created: Vec<String>,
-    /// Key path → policy name → old value.
-    values: BTreeMap<String, BTreeMap<String, Saved>>,
+    /// Key path → policies.
+    values: BTreeMap<String, Values>,
+}
+
+/// Changes when somebody writes to a key: when that was, and how many subkeys
+/// and values it has.
+type KeyStamp = Option<(Duration, u32, u32)>;
+
+#[derive(Default)]
+struct Cache {
+    backup: Option<Backup>,
+    /// What the policies are made from, and how they should be.
+    wanted: Option<(u64, BTreeMap<String, Values>)>,
+    /// Key path → stamps of the key and its lists when all was in order.
+    in_order: BTreeMap<String, [KeyStamp; 3]>,
+}
+
+pub struct RegistryPolicies {
+    pub hive: Hive,
+    pub keys: Vec<String>,
+    /// Where the values from before DeepWork are kept.
+    pub backup: PathBuf,
+    cache: Mutex<Cache>,
 }
 
 impl PolicyStore for RegistryPolicies {
-    fn apply(
-        &self,
-        domains: &[String],
-        allowed: Option<&[String]>,
-        exceptions: &[String],
-    ) -> io::Result<()> {
-        let changed = self.write(domains, allowed, exceptions)?;
-        if changed && matches!(self.hive, Hive::Machine) {
+    fn apply(&self, rules: Rules) -> io::Result<()> {
+        if self.write(rules)? && matches!(self.hive, Hive::Machine) {
             announce_policy_change();
         }
         Ok(())
@@ -350,171 +276,35 @@ fn publish_policy_change() -> bool {
     status >= 0
 }
 
-/// Combine existing blocklist entries with newly blocked domains in O(M) time,
-/// preserving existing entries and insertion order up to `max_entries`.
-fn merge_blocklist<'a>(
-    existing: &'a [String],
-    additions: impl IntoIterator<Item = &'a str>,
-    max_entries: usize,
-) -> Vec<String> {
-    let mut list: Vec<&'a str> = Vec::with_capacity(existing.len().min(max_entries));
-    let mut seen: HashSet<&'a str> = HashSet::with_capacity(existing.len().min(max_entries));
-    for s in existing {
-        if list.len() >= max_entries {
-            break;
-        }
-        seen.insert(s.as_str());
-        list.push(s.as_str());
-    }
-    for s in additions {
-        if list.len() >= max_entries {
-            break;
-        }
-        if seen.insert(s) {
-            list.push(s);
-        }
-    }
-    list.into_iter().map(str::to_string).collect()
-}
-
-fn capped_inputs<'a>(
-    domains: &'a [String],
-    allowed: Option<&'a [String]>,
-    exceptions: &'a [String],
-) -> (&'a [String], Option<&'a [String]>, &'a [String]) {
-    let (allow_mode_domains, allowed_cap) = CHROMIUM_ALLOW_MODE_CAPS;
-    let domain_cap = if allowed.is_some() {
-        allow_mode_domains
-    } else {
-        CHROMIUM_MAX_ENTRIES
-    };
-    let top_domains = &domains[..domains.len().min(domain_cap)];
-    let top_allowed = allowed.map(|a| &a[..a.len().min(allowed_cap)]);
-    let top_exceptions = if allowed.is_some() {
-        &[]
-    } else {
-        &exceptions[..exceptions.len().min(CHROMIUM_MAX_ENTRIES)]
-    };
-    (top_domains, top_allowed, top_exceptions)
-}
-
-fn active_list_subkeys<'a>(
-    desired: &'a BTreeMap<String, WrittenValue>,
-    backup_values: Option<&'a BTreeMap<String, Saved>>,
-) -> BTreeSet<&'a str> {
-    let mut names = BTreeSet::new();
-    for (name, val) in desired {
-        if matches!(val, WrittenValue::List(_)) {
-            names.insert(name.as_str());
-        }
-    }
-    if let Some(saved_map) = backup_values {
-        for (name, saved) in saved_map {
-            if !desired.contains_key(name) && matches!(saved, Saved::List(_)) {
-                names.insert(name.as_str());
-            }
-        }
-    }
-    names
-}
-
-fn capture_stamps(
-    key: &Key,
-    desired: &BTreeMap<String, WrittenValue>,
-    backup_values: Option<&BTreeMap<String, Saved>>,
-) -> Option<(KeyStamp, BTreeMap<String, KeyStamp>)> {
-    let key_stamp = key.stamp()?;
-    let mut list_subkeys = BTreeMap::new();
-    for name in active_list_subkeys(desired, backup_values) {
-        let sub = Key::open(key.0, name, false)?;
-        list_subkeys.insert(name.to_string(), sub.stamp()?);
-    }
-    Some((key_stamp, list_subkeys))
-}
-
-fn refresh_stamps(
-    key: &Key,
-    path: &str,
-    desired: &BTreeMap<String, WrittenValue>,
-    backup_values: Option<&BTreeMap<String, Saved>>,
-    stamps: &mut BTreeMap<String, BrowserKeyStamps>,
-    key_changed: bool,
-) {
-    let Some((key_stamp, list_subkeys)) = capture_stamps(key, desired, backup_values) else {
-        stamps.remove(path);
-        return;
-    };
-    let settled_at = if !key_changed
-        && let Some(prev) = stamps.get(path)
-        && prev.key == key_stamp
-        && prev.list_subkeys == list_subkeys
-    {
-        prev.settled_at
-    } else {
-        Instant::now()
-    };
-    stamps.insert(
-        path.to_string(),
-        BrowserKeyStamps {
-            key: key_stamp,
-            list_subkeys,
-            settled_at,
-        },
-    );
-}
-
-/// Convert the JSON Chromium policy object into typed registry targets for one
-/// browser key, merging list policies with any pre-DeepWork saved entries.
-fn desired_values_for_path(
-    policy: &serde_json::Map<String, Value>,
-    backup_values: Option<&BTreeMap<String, Saved>>,
-) -> BTreeMap<String, WrittenValue> {
-    let mut desired = BTreeMap::new();
-    for (name, value) in policy {
-        let target = match value {
-            Value::String(s) => WrittenValue::Sz(s.clone()),
-            Value::Bool(b) => WrittenValue::Dword(u32::from(*b)),
-            Value::Array(items) => {
-                let existing = match backup_values.and_then(|m| m.get(name)) {
-                    Some(Saved::List(l)) => l.as_slice(),
-                    _ => &[],
+/// A browser's policies: `policy`, the lists after the entries that `before`,
+/// the browser's policies without DeepWork, had already. What `policy` leaves
+/// out is as before.
+fn wanted(policy: &Value, before: Option<&Values>) -> Values {
+    let values = NAMES.map(|name| {
+        let before = before.and_then(|before| before.get(name));
+        let value = match &policy[name] {
+            Value::String(s) => Saved::Sz(s.clone()),
+            Value::Bool(b) => Saved::Dword((*b).into()),
+            Value::Array(sites) => {
+                let mut list = match before {
+                    Some(Saved::List(list)) => list.clone(),
+                    _ => Vec::new(),
                 };
-                #[cfg(test)]
-                bump_stat(|s| s.merge_calls += 1);
-                let list = merge_blocklist(
-                    existing,
-                    items.iter().filter_map(Value::as_str),
-                    CHROMIUM_MAX_ENTRIES,
+                let known: HashSet<String> = list.iter().cloned().collect();
+                let sites = sites.iter().filter_map(Value::as_str);
+                list.extend(
+                    sites
+                        .filter(|site| !known.contains(*site))
+                        .map(str::to_string),
                 );
-                WrittenValue::List(list)
+                list.truncate(CHROMIUM_MAX_ENTRIES);
+                Saved::List(list)
             }
-            _ => continue,
+            _ => before.cloned().unwrap_or(Saved::Missing),
         };
-        desired.insert(name.clone(), target);
-    }
-    desired
-}
-
-/// Policy names previously written by DeepWork or tracked in the backup that
-/// are absent from the new desired policy set and must be restored.
-fn removed_policy_names(
-    prev: &BTreeMap<String, WrittenValue>,
-    backup_values: Option<&BTreeMap<String, Saved>>,
-    desired: &BTreeMap<String, WrittenValue>,
-) -> BTreeSet<String> {
-    let mut removed: BTreeSet<String> = prev
-        .keys()
-        .filter(|name| !desired.contains_key(*name))
-        .cloned()
-        .collect();
-    if let Some(saved_map) = backup_values {
-        for name in saved_map.keys() {
-            if !desired.contains_key(name) {
-                removed.insert(name.clone());
-            }
-        }
-    }
-    removed
+        (name.to_string(), value)
+    });
+    values.into()
 }
 
 impl RegistryPolicies {
@@ -523,261 +313,141 @@ impl RegistryPolicies {
             hive,
             keys,
             backup,
-            cache: Mutex::new(RegistryCache::default()),
+            cache: Mutex::default(),
         }
     }
 
-    fn stamps_match(&self, path: &str, cached: &BrowserKeyStamps) -> bool {
-        let Some(key) = Key::open(self.hive.hkey(), path, false) else {
-            return false;
-        };
-        if key.stamp() != Some(cached.key) {
-            return false;
-        }
-        for (sub_name, expected) in &cached.list_subkeys {
-            let Some(sub) = Key::open(key.0, sub_name, false) else {
-                return false;
-            };
-            if sub.stamp() != Some(*expected) {
-                return false;
-            }
-        }
-        true
+    fn open(&self, path: &str, write: bool) -> Option<Key> {
+        Key::open(self.hive.hkey(), path, write)
     }
 
-    fn write(
-        &self,
-        domains: &[String],
-        allowed: Option<&[String]>,
-        exceptions: &[String],
-    ) -> io::Result<bool> {
-        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+    /// Returns whether something had to be changed.
+    fn write(&self, rules: Rules) -> io::Result<bool> {
+        let mut guard = self.cache.lock().held();
         let cache = &mut *guard;
-        if domains.is_empty() && allowed.is_none() {
-            return self.restore_locked(cache);
+        if cache.backup.is_none() {
+            let backup = fs::read_to_string(&self.backup).ok();
+            cache.backup = backup.and_then(|text| serde_json::from_str(&text).ok());
         }
-        let (top_domains, top_allowed, top_exceptions) =
-            capped_inputs(domains, allowed, exceptions);
-        let same_inputs = cache.backup.is_some()
-            && cache.inputs.as_ref().is_some_and(|c| {
-                c.domains.as_slice() == top_domains
-                    && c.allowed.as_deref() == top_allowed
-                    && c.exceptions.as_slice() == top_exceptions
-            });
-
-        if !same_inputs {
-            #[cfg(test)]
-            bump_stat(|s| s.policy_rebuilds += 1);
-            let policy = chromium_policy(top_domains, top_allowed, top_exceptions);
-            let Some(policy) = policy.as_object() else {
-                return Ok(false);
-            };
-            self.ensure_backup_locked(&mut cache.backup, policy)?;
-            cache.desired.clear();
-            cache.stamps.clear();
-            for path in &self.keys {
-                let backup_values = cache.backup.as_ref().and_then(|b| b.values.get(path));
-                cache
-                    .desired
-                    .insert(path.clone(), desired_values_for_path(policy, backup_values));
-            }
-            cache.inputs = Some(CachedInputs {
-                domains: top_domains.to_vec(),
-                allowed: top_allowed.map(<[String]>::to_vec),
-                exceptions: top_exceptions.to_vec(),
-            });
+        if rules.is_empty() {
+            let backup = std::mem::take(cache).backup;
+            return backup.map_or(Ok(false), |backup| self.restore(&backup).map(|()| true));
         }
-
-        let mut any_changed = false;
-        for path in &self.keys {
-            let Some(desired) = cache.desired.get(path) else {
-                continue;
-            };
-            let backup_values = cache.backup.as_ref().and_then(|b| b.values.get(path));
-            if same_inputs
-                && cache.written.get(path) == Some(desired)
-                && let Some(cached_stamps) = cache.stamps.get(path)
-                && cached_stamps.settled_at.elapsed() >= STAMP_SETTLE_WINDOW
-                && self.stamps_match(path, cached_stamps)
-            {
-                continue;
-            }
-            if let Some(key) =
-                self.open_key_if_in_sync(path, desired, cache.written.get(path), backup_values)
-            {
-                refresh_stamps(&key, path, desired, backup_values, &mut cache.stamps, false);
-                continue;
-            }
-            cache.stamps.remove(path);
-            let prev = cache.written.entry(path.clone()).or_default();
-            let (key, key_changed) = self.sync_browser_key(path, desired, prev, backup_values)?;
-            if key_changed {
-                any_changed = true;
-            }
-            refresh_stamps(
-                &key,
-                path,
-                desired,
-                backup_values,
-                &mut cache.stamps,
-                key_changed,
-            );
-        }
-        Ok(any_changed)
-    }
-
-    fn ensure_backup_locked(
-        &self,
-        backup: &mut Option<Backup>,
-        policy: &serde_json::Map<String, Value>,
-    ) -> io::Result<()> {
-        if backup.is_some() {
-            return Ok(());
-        }
-        let b = match self.read_backup() {
-            Some(b) => b,
-            None => {
-                let b = self.snapshot(policy);
-                crate::write_atomic(&self.backup, &serde_json::to_vec_pretty(&b)?, 0o600)?;
-                b
+        let backup = match &mut cache.backup {
+            Some(backup) => backup,
+            none => {
+                let backup = self.snapshot();
+                crate::write_atomic(&self.backup, &serde_json::to_vec_pretty(&backup)?, 0o600)?;
+                none.insert(backup)
             }
         };
-        *backup = Some(b);
-        Ok(())
-    }
+        let fingerprint = rules.fingerprint();
+        let (_, wanted) = match &mut cache.wanted {
+            Some(wanted) if wanted.0 == fingerprint => wanted,
+            old => {
+                cache.in_order.clear();
+                let policy = chromium_policy(rules);
+                let values = |path: &String| wanted(&policy, backup.values.get(path));
+                let all = self.keys.iter().map(|path| (path.clone(), values(path)));
+                old.insert((fingerprint, all.collect()))
+            }
+        };
 
-    fn open_key_if_in_sync(
-        &self,
-        path: &str,
-        desired: &BTreeMap<String, WrittenValue>,
-        cached: Option<&BTreeMap<String, WrittenValue>>,
-        backup_values: Option<&BTreeMap<String, Saved>>,
-    ) -> Option<Key> {
-        if cached != Some(desired) {
-            return None;
-        }
-        let key = Key::open(self.hive.hkey(), path, false)?;
-        let matches = desired
-            .iter()
-            .all(|(name, target)| key.matches_written(name, target))
-            && backup_values.is_none_or(|saved_map| {
-                saved_map
-                    .iter()
-                    .filter(|(name, _)| !desired.contains_key(*name))
-                    .all(|(name, saved)| key.matches_saved(name, saved))
-            });
-        matches.then_some(key)
-    }
-
-    fn sync_browser_key(
-        &self,
-        path: &str,
-        desired: &BTreeMap<String, WrittenValue>,
-        prev: &mut BTreeMap<String, WrittenValue>,
-        backup_values: Option<&BTreeMap<String, Saved>>,
-    ) -> io::Result<(Key, bool)> {
-        let key = Key::create(self.hive.hkey(), path)?;
         let mut changed = false;
-        for name in removed_policy_names(prev, backup_values, desired) {
-            let old = backup_values
-                .and_then(|m| m.get(&name))
-                .unwrap_or(&Saved::Missing);
-            if !key.matches_saved(&name, old) {
-                key.restore_saved(&name, old)?;
-                changed = true;
+        for (path, wanted) in wanted {
+            // Reading long lists takes a while, so that's only done after
+            // somebody wrote to the key.
+            let stamps = self.stamps(path);
+            if cache.in_order.get(path) == Some(&stamps) {
+                continue;
             }
-            prev.remove(&name);
-        }
-        for (name, target) in desired {
-            if !key.matches_written(name, target) {
-                key.write_value(name, target)?;
+            cache.in_order.remove(path);
+            let wrong = |key: &Key| {
+                let mut values = wanted.iter();
+                values.any(|(name, value)| !key.holds(name, value))
+            };
+            if self.open(path, false).is_none_or(|key| wrong(&key)) {
+                let key = Key::create(self.hive.hkey(), path)?;
+                for (name, value) in wanted {
+                    if !key.holds(name, value) {
+                        key.set(name, value)?;
+                    }
+                }
                 changed = true;
+            } else if settled(&stamps) {
+                cache.in_order.insert(path.clone(), stamps);
             }
-            prev.insert(name.clone(), target.clone());
         }
-        Ok((key, changed))
+        Ok(changed)
     }
 
-    fn read_backup(&self) -> Option<Backup> {
-        serde_json::from_str(&fs::read_to_string(&self.backup).ok()?).ok()
+    fn stamps(&self, path: &str) -> [KeyStamp; 3] {
+        let lists = [
+            path.to_string(),
+            format!(r"{path}\{}", NAMES[2]),
+            format!(r"{path}\{}", NAMES[3]),
+        ];
+        lists.map(|path| self.open(&path, false)?.stamp())
     }
 
-    /// Record the current values of everything [`apply`](PolicyStore::apply)
-    /// is about to change.
-    fn snapshot(&self, policy: &serde_json::Map<String, Value>) -> Backup {
-        let mut b = Backup::default();
+    /// The current values of everything [`write`](Self::write) changes.
+    fn snapshot(&self) -> Backup {
+        let mut backup = Backup::default();
         for path in &self.keys {
-            let parts: Vec<&str> = path.split('\\').collect();
-            for n in 1..=parts.len() {
-                let p = parts[..n].join("\\");
-                if Key::open(self.hive.hkey(), &p, false).is_none() && !b.created.contains(&p) {
-                    b.created.push(p);
+            let ends = path.match_indices('\\').map(|(i, _)| i).chain([path.len()]);
+            for key in ends.map(|end| path[..end].to_string()) {
+                if self.open(&key, false).is_none() && !backup.created.contains(&key) {
+                    backup.created.push(key);
                 }
             }
-            let key = Key::open(self.hive.hkey(), path, false);
-            let mut saved: BTreeMap<String, Saved> = policy
-                .iter()
-                .map(|(name, value)| {
-                    let old = match (&key, value) {
-                        (None, _) => None,
-                        (Some(k), Value::Array(_)) => k.read_list(name).map(Saved::List),
-                        (Some(k), _) => k.get(name),
-                    };
-                    (name.clone(), old.unwrap_or(Saved::Missing))
-                })
-                .collect();
-            saved.entry("URLAllowlist".to_string()).or_insert_with(|| {
-                key.as_ref()
-                    .and_then(|k| k.read_list("URLAllowlist"))
-                    .map(Saved::List)
-                    .unwrap_or(Saved::Missing)
+            let key = self.open(path, false);
+            let values = NAMES.map(|name| {
+                let value = key.as_ref().and_then(|key| match name.starts_with("URL") {
+                    true => key.read_list(name).map(Saved::List),
+                    false => key.get(name),
+                });
+                (name.to_string(), value.unwrap_or(Saved::Missing))
             });
-            b.values.insert(path.clone(), saved);
+            backup.values.insert(path.clone(), values.into());
         }
-        b
+        backup
     }
 
     /// Put back what was there before DeepWork.
-    fn restore_locked(&self, cache: &mut RegistryCache) -> io::Result<bool> {
-        cache.inputs = None;
-        cache.desired.clear();
-        cache.stamps.clear();
-        let backup = match cache.backup.as_ref() {
-            Some(b) => b,
-            None => match self.read_backup() {
-                Some(b) => cache.backup.insert(b),
-                None => {
-                    cache.written.clear();
-                    return Ok(false);
-                }
-            },
-        };
+    fn restore(&self, backup: &Backup) -> io::Result<()> {
         for (path, saved) in &backup.values {
-            let Some(key) = Key::open(self.hive.hkey(), path, true) else {
-                continue;
-            };
-            for (name, old) in saved {
-                key.restore_saved(name, old)?;
+            if let Some(key) = self.open(path, true) {
+                for (name, old) in saved {
+                    key.set(name, old)?;
+                }
             }
         }
         // Children first. A key that something else (an administrator, other
         // software) has put values or keys into since stays, with them.
-        for p in backup.created.iter().rev() {
-            let empty = Key::open(self.hive.hkey(), p, false).is_some_and(|k| k.is_empty());
-            if empty {
+        for path in backup.created.iter().rev() {
+            let stamp = self.open(path, false).and_then(|key| key.stamp());
+            if let Some((_, 0, 0)) = stamp {
                 // SAFETY: valid NUL-terminated path.
-                unsafe { RegDeleteKeyExW(self.hive.hkey(), wide(p).as_ptr(), KEY_WOW64_64KEY, 0) };
+                unsafe {
+                    RegDeleteKeyExW(self.hive.hkey(), wide(path).as_ptr(), KEY_WOW64_64KEY, 0)
+                };
             }
         }
         match fs::remove_file(&self.backup) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
         }
-        cache.backup = None;
-        cache.written.clear();
-        Ok(true)
     }
+}
+
+/// Whether the last change was long enough ago for the next one to get
+/// another time stamp.
+fn settled(stamps: &[KeyStamp]) -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let last = stamps.iter().flatten().map(|stamp| stamp.0).max();
+    last.is_some_and(|last| now > last + Duration::from_millis(50))
 }
 
 pub(super) fn wide(s: &str) -> Vec<u16> {
@@ -830,70 +500,40 @@ impl Key {
         Ok(Key(h))
     }
 
-    /// Metadata stamp for fast-path change detection via `RegQueryInfoKeyW`.
-    fn stamp(&self) -> Option<KeyStamp> {
-        #[cfg(test)]
-        bump_stat(|s| s.query_info_calls += 1);
-        let (mut subkeys, mut values, mut max_value_len) = (0u32, 0u32, 0u32);
-        let mut last_write = FILETIME {
+    fn stamp(&self) -> KeyStamp {
+        let (mut subkeys, mut values) = (0u32, 0u32);
+        let mut time = FILETIME {
             dwLowDateTime: 0,
             dwHighDateTime: 0,
         };
+        let none = null_mut();
         // SAFETY: valid key and out pointers; everything else is optional.
         let code = unsafe {
             RegQueryInfoKeyW(
                 self.0,
                 null_mut(),
-                null_mut(),
+                none,
                 null(),
                 &mut subkeys,
-                null_mut(),
-                null_mut(),
+                none,
+                none,
                 &mut values,
-                null_mut(),
-                &mut max_value_len,
-                null_mut(),
-                &mut last_write,
+                none,
+                none,
+                none,
+                &mut time,
             )
         };
-        (code == ERROR_SUCCESS).then_some(KeyStamp {
-            last_write_time: (u64::from(last_write.dwHighDateTime) << 32)
-                | u64::from(last_write.dwLowDateTime),
-            subkeys,
-            values,
-            max_value_len,
-        })
-    }
-
-    /// Whether the key has no values and no subkeys.
-    fn is_empty(&self) -> bool {
-        let (mut subkeys, mut values) = (0u32, 0u32);
-        // SAFETY: valid key and out pointers; everything else is optional.
-        let code = unsafe {
-            RegQueryInfoKeyW(
-                self.0,
-                null_mut(),
-                null_mut(),
-                null(),
-                &mut subkeys,
-                null_mut(),
-                null_mut(),
-                &mut values,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-            )
-        };
-        code == ERROR_SUCCESS && subkeys == 0 && values == 0
+        // In steps of 100 ns, from 1601.
+        let ticks = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+        let time = Duration::from_nanos(ticks.saturating_sub(116_444_736_000_000_000) * 100);
+        (code == ERROR_SUCCESS).then_some((time, subkeys, values))
     }
 
     /// A string or DWORD value.
     fn get(&self, name: &str) -> Option<Saved> {
         let name = wide(name);
         let (mut ty, mut len) = (0u32, 0u32);
-        #[cfg(test)]
-        bump_stat(|s| s.query_value_calls += 1);
         // SAFETY: size query with valid out pointers.
         let code = unsafe {
             RegQueryValueExW(self.0, name.as_ptr(), null(), &mut ty, null_mut(), &mut len)
@@ -902,8 +542,6 @@ impl Key {
             return None;
         }
         let mut buf = vec![0u8; len as usize];
-        #[cfg(test)]
-        bump_stat(|s| s.query_value_calls += 1);
         // SAFETY: `buf` holds `len` bytes.
         let code = unsafe {
             RegQueryValueExW(
@@ -978,66 +616,38 @@ impl Key {
 
     /// Chromium list policies are subkeys with values named 1, 2, 3…
     fn read_list(&self, name: &str) -> Option<Vec<String>> {
-        #[cfg(test)]
-        bump_stat(|s| s.read_list_calls += 1);
-        let sub = Key::open(self.0, name, false)?;
-        let mut out = vec![];
-        for i in 1.. {
-            match sub.get(&i.to_string()) {
-                Some(Saved::Sz(s)) => out.push(s),
-                _ => break,
-            }
-        }
-        Some(out)
+        let list = Key::open(self.0, name, false)?;
+        let values = (1..).map_while(|i: u32| match list.get(&i.to_string()) {
+            Some(Saved::Sz(value)) => Some(value),
+            _ => None,
+        });
+        Some(values.collect())
     }
 
-    fn matches_written(&self, name: &str, target: &WrittenValue) -> bool {
-        match target {
-            WrittenValue::Sz(s) => matches!(self.get(name), Some(Saved::Sz(ref cur)) if cur == s),
-            WrittenValue::Dword(d) => {
-                matches!(self.get(name), Some(Saved::Dword(cur)) if cur == *d)
-            }
-            WrittenValue::List(l) => self.read_list(name).as_deref() == Some(l.as_slice()),
-        }
-    }
-
-    fn matches_saved(&self, name: &str, saved: &Saved) -> bool {
-        match saved {
+    /// Whether the policy `name` is `value`.
+    fn holds(&self, name: &str, value: &Saved) -> bool {
+        match value {
             Saved::Missing => self.get(name).is_none() && Key::open(self.0, name, false).is_none(),
-            Saved::Sz(s) => matches!(self.get(name), Some(Saved::Sz(ref cur)) if cur == s),
-            Saved::Dword(d) => {
-                matches!(self.get(name), Some(Saved::Dword(cur)) if cur == *d)
-            }
-            Saved::List(l) => self.read_list(name).as_deref() == Some(l.as_slice()),
+            Saved::List(list) => self.read_list(name).as_ref() == Some(list),
+            _ => self.get(name).as_ref() == Some(value),
         }
     }
 
-    fn restore_saved(&self, name: &str, saved: &Saved) -> io::Result<()> {
-        match saved {
+    fn set(&self, name: &str, value: &Saved) -> io::Result<()> {
+        match value {
             Saved::Missing => {
                 self.delete_value(name);
                 self.delete_tree(name);
-                Ok(())
             }
-            Saved::Sz(v) => self.set_sz(name, v),
-            Saved::Dword(v) => self.set_dword(name, *v),
-            Saved::List(l) => self.write_list(name, l),
-        }
-    }
-
-    fn write_value(&self, name: &str, target: &WrittenValue) -> io::Result<()> {
-        match target {
-            WrittenValue::Sz(s) => self.set_sz(name, s),
-            WrittenValue::Dword(d) => self.set_dword(name, *d),
-            WrittenValue::List(l) => self.write_list(name, l),
-        }
-    }
-
-    fn write_list(&self, name: &str, items: &[String]) -> io::Result<()> {
-        self.delete_tree(name);
-        let sub = Key::create(self.0, name)?;
-        for (i, s) in items.iter().enumerate() {
-            sub.set_sz(&(i + 1).to_string(), s)?;
+            Saved::Sz(value) => self.set_sz(name, value)?,
+            Saved::Dword(value) => self.set_dword(name, *value)?,
+            Saved::List(list) => {
+                self.delete_tree(name);
+                let key = Key::create(self.0, name)?;
+                for (i, value) in list.iter().enumerate() {
+                    key.set_sz(&(i + 1).to_string(), value)?;
+                }
+            }
         }
         Ok(())
     }

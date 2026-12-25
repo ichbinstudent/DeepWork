@@ -139,11 +139,7 @@ fn apply_detects_flushed_or_altered_chains_and_reapplies_ruleset() {
     net.last_check = Instant::now() - Duration::from_secs(11);
     net.apply(want);
     net.wait_idle();
-    assert_eq!(
-        state.applies.load(Ordering::SeqCst),
-        2,
-        "flushed guard chain must trigger atomic reapply"
-    );
+    assert_eq!(state.applies.load(Ordering::SeqCst), 2);
 
     // Alter redirect port inside `web_redirect` while keeping `table inet deepwork`.
     {
@@ -157,11 +153,7 @@ fn apply_detects_flushed_or_altered_chains_and_reapplies_ruleset() {
     net.last_check = Instant::now() - Duration::from_secs(11);
     net.apply(want);
     net.wait_idle();
-    assert_eq!(
-        state.applies.load(Ordering::SeqCst),
-        3,
-        "altered web_redirect port must trigger atomic reapply"
-    );
+    assert_eq!(state.applies.load(Ordering::SeqCst), 3);
 }
 
 struct BlockingFirewallState {
@@ -241,10 +233,7 @@ fn apply_is_non_blocking_coalesces_transitions_and_publishes_status() {
     };
     let start = Instant::now();
     net.apply(first);
-    assert!(
-        start.elapsed() < Duration::from_millis(50),
-        "LinuxNet::apply must return immediately"
-    );
+    assert!(start.elapsed() < Duration::from_millis(50));
 
     // Wait until worker is blocked inside firewall.apply(first).
     {
@@ -279,10 +268,7 @@ fn apply_is_non_blocking_coalesces_transitions_and_publishes_status() {
         tunnels: true,
     });
     net.apply(final_want);
-    assert!(
-        rapid_start.elapsed() < Duration::from_millis(50),
-        "rapid coalesced applies must not block"
-    );
+    assert!(rapid_start.elapsed() < Duration::from_millis(50));
 
     // Release gate and wait for worker to finish.
     {
@@ -293,11 +279,7 @@ fn apply_is_non_blocking_coalesces_transitions_and_publishes_status() {
     net.wait_idle();
 
     let history = state.applied.lock().unwrap().clone();
-    assert_eq!(
-        history,
-        vec![first, final_want],
-        "intermediate transitions should coalesce to latest NetWant"
-    );
+    assert_eq!(history, vec![first, final_want]);
     let status = net.status();
     assert!(!status.doh_blocked);
     assert!(status.tunnels_blocked);
@@ -313,7 +295,7 @@ fn apply_is_non_blocking_coalesces_transitions_and_publishes_status() {
             .error
             .as_deref()
             .is_some_and(|e| e.contains("nft timed out")),
-        "expected timeout error in status, got {:?}",
+        "{:?}",
         err_status.error
     );
 

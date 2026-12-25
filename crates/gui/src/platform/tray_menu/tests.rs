@@ -86,23 +86,23 @@ fn locked_block_shows_timer_and_unlock() {
 fn tray_menu_labels_include_lock_text_and_stay_ascii_safe() {
     let mut unlocked_active = block(true, false);
     unlocked_active.id = "u_act".into();
-    unlocked_active.config.name = "Work".into();
-    unlocked_active.config.lock = LockKind::None;
+    unlocked_active.config_mut().name = "Work".into();
+    unlocked_active.config_mut().lock = LockKind::None;
 
     let mut locked_active = block(true, true);
     locked_active.id = "l_act".into();
-    locked_active.config.name = "Social".into();
-    locked_active.config.lock = LockKind::Strict;
+    locked_active.config_mut().name = "Social".into();
+    locked_active.config_mut().lock = LockKind::Strict;
 
     let mut unlocked_idle = block(false, false);
     unlocked_idle.id = "u_idle".into();
-    unlocked_idle.config.name = "News".into();
-    unlocked_idle.config.lock = LockKind::None;
+    unlocked_idle.config_mut().name = "News".into();
+    unlocked_idle.config_mut().lock = LockKind::None;
 
     let mut locked_idle = block(false, false);
     locked_idle.id = "l_idle".into();
-    locked_idle.config.name = "Gaming".into();
-    locked_idle.config.lock = LockKind::Hardcore;
+    locked_idle.config_mut().name = "Gaming".into();
+    locked_idle.config_mut().lock = LockKind::Hardcore;
 
     let (_, items) = compute(
         Some(&status(vec![
@@ -253,17 +253,14 @@ fn accessible_desc_covers_all_six_icon_states() {
     for l in &looks {
         assert!(
             l.accessible_desc.encode_utf16().count() < 127,
-            "accessible_desc too long: {}",
+            "{}",
             l.accessible_desc
         );
         let mut win_tip = format!("{} \u{2013} {}", l.title, l.tooltip);
         if !l.label.is_empty() {
             win_tip.push_str(&format!(" ({} left)", l.label));
         }
-        assert!(
-            win_tip.encode_utf16().count() < 127,
-            "windows tip too long: {win_tip}"
-        );
+        assert!(win_tip.encode_utf16().count() < 127, "{win_tip}");
     }
 }
 
@@ -271,25 +268,25 @@ fn accessible_desc_covers_all_six_icon_states() {
 fn tray_menu_handles_cooldown_states_and_undo_grace() {
     let mut cd_idle_req = block(true, true);
     cd_idle_req.id = "cd1".into();
-    cd_idle_req.config.name = "Focus".into();
-    cd_idle_req.config.lock = LockKind::Cooldown;
+    cd_idle_req.config_mut().name = "Focus".into();
+    cd_idle_req.config_mut().lock = LockKind::Cooldown;
 
     let mut cd_pending = block(true, true);
     cd_pending.id = "cd2".into();
-    cd_pending.config.name = "Pending".into();
-    cd_pending.config.lock = LockKind::Cooldown;
+    cd_pending.config_mut().name = "Pending".into();
+    cd_pending.config_mut().lock = LockKind::Cooldown;
     cd_pending.cooldown_unlock_at = 600.0;
 
     let mut cd_claim = block(true, true);
     cd_claim.id = "cd3".into();
-    cd_claim.config.name = "Ready".into();
-    cd_claim.config.lock = LockKind::Cooldown;
+    cd_claim.config_mut().name = "Ready".into();
+    cd_claim.config_mut().lock = LockKind::Cooldown;
     cd_claim.cooldown_claim_until = 200.0;
 
     let mut grace = block(true, false);
     grace.id = "g1".into();
-    grace.config.name = "StrictGrace".into();
-    grace.config.lock = LockKind::Strict;
+    grace.config_mut().name = "StrictGrace".into();
+    grace.config_mut().lock = LockKind::Strict;
     grace.undo_grace_until = 50.0;
 
     let (_, items) = compute(
@@ -392,14 +389,11 @@ fn tray_menu_tracks_session_lock_independently_of_settings_protection() {
 #[test]
 fn tray_menu_shows_break_cooldown_instead_of_take_break_action() {
     let mut b = block(true, true);
-    b.config.allowance_minutes = 10;
+    b.config_mut().allowance_minutes = 10;
     b.allowance_left = 300.0;
     b.break_cooldown_until = 180.0;
     let (_, items) = compute(Some(&status(vec![b])), None, 0.0, Some(true), false);
-    let sub = items
-        .iter()
-        .find(|item| !item.children.is_empty())
-        .expect("active block submenu");
+    let sub = items.iter().find(|item| !item.children.is_empty()).unwrap();
     assert!(sub.children.iter().any(|item| !item.enabled
         && item.action.is_none()
         && item.label.contains("Break cooldown")));
@@ -459,10 +453,7 @@ fn freeze_item_included_when_supported_or_legacy_daemon() {
     let mut linux = status(vec![block(false, false)]);
     linux.capabilities = deepwork_core::protocol::Capabilities::all("Linux");
     let (_, items) = compute(Some(&linux), None, 0.0, Some(true), false);
-    let sub = items
-        .iter()
-        .find(|i| i.label == "Freeze computer")
-        .expect("freeze submenu on Linux");
+    let sub = items.iter().find(|i| i.label == "Freeze computer").unwrap();
     assert_eq!(sub.action, None);
     let actual: Vec<(&str, Option<Action>)> = sub
         .children
@@ -483,25 +474,18 @@ fn freeze_item_included_when_supported_or_legacy_daemon() {
     assert!(legacy.capabilities.os.is_empty());
     assert!(!legacy.capabilities.freeze);
     let (_, items) = compute(Some(&legacy), None, 0.0, Some(true), false);
-    let sub = items
-        .iter()
-        .find(|i| i.label == "Freeze computer")
-        .expect("freeze submenu on legacy daemon");
+    let sub = items.iter().find(|i| i.label == "Freeze computer").unwrap();
     assert_eq!(sub.children.len(), expected_children.len());
 }
 
 #[test]
 fn no_consecutive_separators_when_all_blocks_active_and_freeze_unsupported() {
     let mut s = status(vec![block(true, false)]);
-    s.capabilities = deepwork_core::protocol::Capabilities {
-        os: "Windows".into(),
-        freeze: false,
-        ..Default::default()
-    };
+    s.capabilities = make!(deepwork_core::protocol::Capabilities, os: "Windows", freeze: false);
     let (_, items) = compute(Some(&s), None, 0.0, None, false);
     assert!(
         !items.windows(2).any(|w| w[0].separator && w[1].separator),
-        "found consecutive separators in {items:?}"
+        "{items:?}"
     );
 }
 
@@ -525,19 +509,12 @@ fn offline_states_emit_distinct_tooltip_menu_and_accessible_desc() {
         assert!(look.accessible_desc.starts_with("DeepWork — Offline"));
         assert!(
             look.accessible_desc.encode_utf16().count() < 127,
-            "accessible_desc too long for {err:?}: {}",
+            "{err:?} {}",
             look.accessible_desc
         );
         let win_tip = format!("{} \u{2013} {}", look.title, look.tooltip);
-        assert!(
-            win_tip.encode_utf16().count() < 127,
-            "windows tip too long for {err:?}: {win_tip}"
-        );
-        let header = items
-            .first()
-            .expect("offline header info item")
-            .label
-            .clone();
+        assert!(win_tip.encode_utf16().count() < 127, "{err:?} {win_tip}");
+        let header = items.first().unwrap().label.clone();
         assert!(!items[0].enabled);
         assert!(tooltips.insert(look.tooltip));
         assert!(headers.insert(header));
@@ -555,22 +532,22 @@ fn locked_blocks_use_ellipsis_for_duration_and_add_time_labels() {
     for (idx, lock) in LockKind::ALL.into_iter().enumerate() {
         let mut idle = block(false, false);
         idle.id = format!("idle_{idx}");
-        idle.config.name = format!("Idle {idx}");
-        idle.config.lock = lock;
+        idle.config_mut().name = format!("Idle {idx}");
+        idle.config_mut().lock = lock;
         blocks.push(idle);
 
         let mut active = block(true, lock != LockKind::None);
         active.id = format!("active_{idx}");
-        active.config.name = format!("Active {idx}");
-        active.config.lock = lock;
+        active.config_mut().name = format!("Active {idx}");
+        active.config_mut().lock = lock;
         blocks.push(active);
     }
 
     // Active block with LockKind::None but locked == true must still require confirmation.
     let mut active_locked_none = block(true, true);
     active_locked_none.id = "active_locked_none".into();
-    active_locked_none.config.name = "LockedNone".into();
-    active_locked_none.config.lock = LockKind::None;
+    active_locked_none.config_mut().name = "LockedNone".into();
+    active_locked_none.config_mut().lock = LockKind::None;
     blocks.push(active_locked_none);
 
     let (_, items) = compute(Some(&status(blocks)), None, 0.0, Some(true), false);
@@ -614,10 +591,10 @@ fn locked_blocks_use_ellipsis_for_duration_and_add_time_labels() {
         assert_eq!(
             [
                 active_sub.children[0].label.as_str(),
-                active_sub.children[1].label.as_str(),
+                active_sub.children[1].label.as_str()
             ],
             expected_add,
-            "active lock {lock:?}"
+            "{lock:?}"
         );
     }
 
@@ -628,7 +605,7 @@ fn locked_blocks_use_ellipsis_for_duration_and_add_time_labels() {
     assert_eq!(
         [
             locked_none_sub.children[0].label.as_str(),
-            locked_none_sub.children[1].label.as_str(),
+            locked_none_sub.children[1].label.as_str()
         ],
         ["Add 15 minutes…", "Add 1 hour…"]
     );
@@ -648,17 +625,11 @@ fn locked_blocks_use_ellipsis_for_duration_and_add_time_labels() {
 }
 
 fn assert_clean_separators(items: &[Item]) {
-    assert!(
-        !items.first().is_some_and(|i| i.separator),
-        "leading separator in {items:?}"
-    );
-    assert!(
-        !items.last().is_some_and(|i| i.separator),
-        "trailing separator in {items:?}"
-    );
+    assert!(!items.first().is_some_and(|i| i.separator), "{items:?}");
+    assert!(!items.last().is_some_and(|i| i.separator), "{items:?}");
     assert!(
         !items.windows(2).any(|w| w[0].separator && w[1].separator),
-        "consecutive separators in {items:?}"
+        "{items:?}"
     );
     for item in items {
         if !item.children.is_empty() {
@@ -675,7 +646,7 @@ fn assert_ascii_safe_labels(items: &[Item]) {
                     .label
                     .chars()
                     .all(|c| (c as u32) < 0x2000 || "—…".contains(c)),
-            "non-ASCII-safe label: {}",
+            "{}",
             item.label
         );
         assert_ascii_safe_labels(&item.children);
@@ -695,10 +666,7 @@ fn freeze_submenu_shows_skip_action_or_skipped_info_and_hides_when_frozen() {
     let (_, items) = compute(Some(&s), None, now, Some(true), false);
     assert_clean_separators(&items);
     assert_ascii_safe_labels(&items);
-    let sub = items
-        .iter()
-        .find(|i| i.label == "Freeze computer")
-        .expect("freeze submenu");
+    let sub = items.iter().find(|i| i.label == "Freeze computer").unwrap();
     assert!(sub.children[6].separator);
     assert_eq!(sub.children[7].label, "Skip next scheduled freeze…");
     assert_eq!(sub.children[7].action, Some(Action::SkipNextFreeze));
@@ -708,10 +676,7 @@ fn freeze_submenu_shows_skip_action_or_skipped_info_and_hides_when_frozen() {
     let (_, items) = compute(Some(&s), None, now, Some(true), false);
     assert_clean_separators(&items);
     assert_ascii_safe_labels(&items);
-    let sub = items
-        .iter()
-        .find(|i| i.label == "Freeze computer")
-        .expect("freeze submenu");
+    let sub = items.iter().find(|i| i.label == "Freeze computer").unwrap();
     assert!(sub.children[6].separator);
     assert!(!sub.children[7].enabled);
     assert_eq!(sub.children[7].action, None);
@@ -729,15 +694,11 @@ fn freeze_submenu_shows_skip_action_or_skipped_info_and_hides_when_frozen() {
     );
 
     // Skipped while inside the active window: Restore label includes ellipsis to indicate dialog.
-    let m = deepwork_core::model::minute_of_week_in(now, &deepwork_core::model::current_zone())
-        .floor() as u32;
+    let m = deepwork_core::model::minute_of_week(now) as u32;
     if m + 60 <= deepwork_core::model::WEEK_MINUTES {
         s.settings.freeze_schedule = vec![[m.saturating_sub(10), m + 50]];
         let (_, items) = compute(Some(&s), None, now, Some(true), false);
-        let sub = items
-            .iter()
-            .find(|i| i.label == "Freeze computer")
-            .expect("freeze submenu");
+        let sub = items.iter().find(|i| i.label == "Freeze computer").unwrap();
         assert_eq!(sub.children[8].label, "Restore scheduled freeze…");
         assert_eq!(sub.children[8].action, Some(Action::ResumeFreezeSchedule));
     }
@@ -746,10 +707,7 @@ fn freeze_submenu_shows_skip_action_or_skipped_info_and_hides_when_frozen() {
     s.settings.freeze_schedule_enabled = false;
     s.freeze_skip_until = 0.0;
     let (_, items) = compute(Some(&s), None, now, Some(true), false);
-    let sub = items
-        .iter()
-        .find(|i| i.label == "Freeze computer")
-        .expect("freeze submenu");
+    let sub = items.iter().find(|i| i.label == "Freeze computer").unwrap();
     assert_eq!(sub.children.len(), 6);
 
     // Already frozen: Freeze computer submenu is hidden altogether.
@@ -767,14 +725,14 @@ fn block_schedule_controls_cover_idle_active_paused_and_locked_states() {
     let make_scheduled = |id: &str, name: &str, active: bool, locked: bool| {
         let mut b = block(active, locked);
         b.id = id.into();
-        b.config.name = name.into();
-        b.config.lock = if locked {
+        b.config_mut().name = name.into();
+        b.config_mut().lock = if locked {
             LockKind::Random
         } else {
             LockKind::None
         };
-        b.config.schedule_enabled = true;
-        b.config.schedule = vec![[540, 1020]];
+        b.config_mut().schedule_enabled = true;
+        b.config_mut().schedule = vec![[540, 1020]];
         b
     };
 
@@ -789,7 +747,7 @@ fn block_schedule_controls_cover_idle_active_paused_and_locked_states() {
     active_paused.schedule_paused_until = now + 7200.0;
 
     let mut idle_disabled = make_scheduled("id", "IdleDisabled", false, false);
-    idle_disabled.config.schedule_enabled = false;
+    idle_disabled.config_mut().schedule_enabled = false;
 
     let (_, items) = compute(
         Some(&status(vec![
@@ -912,7 +870,7 @@ fn mini_timer_toggle_reflects_open_state_on_linux_windows_and_offline() {
     let mini = items
         .iter()
         .find(|i| i.action == Some(Action::ToggleMiniTimer))
-        .expect("Show mini-timer item present on Linux");
+        .unwrap();
     assert_eq!(mini.label, "Show mini-timer");
     assert_eq!(mini.toggle, Some(false));
 
@@ -921,7 +879,7 @@ fn mini_timer_toggle_reflects_open_state_on_linux_windows_and_offline() {
     let mini = items
         .iter()
         .find(|i| i.action == Some(Action::ToggleMiniTimer))
-        .expect("Show mini-timer item present when open");
+        .unwrap();
     assert_eq!(mini.toggle, Some(true));
 
     // Windows (show_timer = None), mini-timer open
@@ -930,7 +888,7 @@ fn mini_timer_toggle_reflects_open_state_on_linux_windows_and_offline() {
     let mini = items
         .iter()
         .find(|i| i.action == Some(Action::ToggleMiniTimer))
-        .expect("Show mini-timer item present on Windows");
+        .unwrap();
     assert_eq!(mini.toggle, Some(true));
 
     // Offline tray also exposes the mini-timer toggle
@@ -938,7 +896,7 @@ fn mini_timer_toggle_reflects_open_state_on_linux_windows_and_offline() {
     let mini = items
         .iter()
         .find(|i| i.action == Some(Action::ToggleMiniTimer))
-        .expect("Show mini-timer item present when offline");
+        .unwrap();
     assert_eq!(mini.toggle, Some(true));
 }
 
@@ -950,7 +908,7 @@ fn audio_mute_toggle_reflects_muted_state_online_and_offline() {
     let mute = items
         .iter()
         .find(|i| i.action == Some(Action::ToggleAudioMute))
-        .expect("Mute audio item present when online");
+        .unwrap();
     assert_eq!(mute.label, "Mute audio");
     assert_eq!(mute.toggle, Some(false));
 
@@ -958,13 +916,25 @@ fn audio_mute_toggle_reflects_muted_state_online_and_offline() {
     let mute = items
         .iter()
         .find(|i| i.action == Some(Action::ToggleAudioMute))
-        .expect("Mute audio item present on Windows");
+        .unwrap();
     assert_eq!(mute.toggle, Some(true));
 
     let (_, items) = compute_with_audio(None, None, 0.0, None, false, true);
     let mute = items
         .iter()
         .find(|i| i.action == Some(Action::ToggleAudioMute))
-        .expect("Mute audio item present when offline");
+        .unwrap();
     assert_eq!(mute.toggle, Some(true));
+}
+
+#[test]
+fn locks_send_the_user_to_a_dialog() {
+    for lock in LockKind::ALL {
+        for (active, locked) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut block = block(active, locked);
+            block.config_mut().lock = lock;
+            assert_eq!(needs_confirmation(&block), locked || lock != LockKind::None);
+            assert_eq!(schedule_skip_needs_dialog(&block), active || locked);
+        }
+    }
 }
