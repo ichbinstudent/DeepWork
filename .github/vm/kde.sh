@@ -1,7 +1,7 @@
 . ./lib.sh
 ./g 'cat > h.sh; bash h.sh' <<'X'
 r() { sudo -n true 2>/dev/null && echo "sudo: yes" || echo "sudo: no"; }
-date +%T; r; deepworkctl add Hard --lock hardcore example.org; deepworkctl start Hard 2 --yes; sleep 65; date +%T; deepworkctl status; r; sudo -n true; pkexec --disable-internal-agent true; echo "pkexec $?"; su -c true </dev/null; deepworkctl stop Hard
+date +%T; r; echo '{"format_version":1,"blocks":[{"config":{"name":"Hard","websites":["example.org"],"lock":"hardcore"}}]}' | deepworkctl import -; deepworkctl start Hard 2 --yes; sleep 65; date +%T; deepworkctl status; r; sudo -n true; pkexec --disable-internal-agent true; echo "pkexec $?"; su -c true </dev/null; deepworkctl stop Hard
 sleep 65; date +%T; deepworkctl status; r; systemctl list-timers --all --no-pager | grep -i deepw
 echo "== again, with the service stopped before the end"
 sudo systemd-run -q --on-active=80 sh -c 'systemctl stop deepwork; systemctl is-active deepwork >/run/dw-stopped; systemctl kill -s KILL deepwork; true'
