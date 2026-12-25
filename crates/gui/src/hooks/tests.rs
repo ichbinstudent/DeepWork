@@ -155,8 +155,7 @@ fn run_hook_command_enforces_timeout_cleanly_without_blocking_pool() {
 
 #[test]
 fn run_hook_command_keeps_quoted_paths_intact() {
-    let dir = std::env::temp_dir().join(format!("deepwork hook {}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let file = dir.join("out put.txt");
     #[cfg(unix)]
     let command = format!("echo \"$DEEPWORK_EVENT\" > \"{}\"", file.display());
@@ -165,7 +164,6 @@ fn run_hook_command_keeps_quoted_paths_intact() {
     let env = HookEnv::from_event(&sample_event("block_started", None, None));
     let res = run_hook_command(&command, &env, Duration::from_secs(5));
     let written = std::fs::read_to_string(&file);
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(res.is_success(), "{res:?}");
     assert_eq!(written.unwrap().trim(), "block_started");
 }

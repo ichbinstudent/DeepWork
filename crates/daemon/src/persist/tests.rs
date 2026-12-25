@@ -357,10 +357,7 @@ fn restart_on_different_boot_backward_clock_jump_preserves_scheduled_block_and_f
         plan_after.domains.contains("reddit.com"),
         "scheduled block must remain enforcing after cross-restart backward jump"
     );
-    assert!(
-        !d2.handle(Request::stop(&id), t_restart).ok,
-        "scheduled block must remain locked after cross-restart backward jump"
-    );
+    d2.refuse(Request::stop(&id), t_restart, ());
     assert!(
         ((d2.p.blocks[0].rt.session_until - t_restart) - expected_rem).abs() < 2.0,
         "scheduled block session_until should preserve remaining time, got {}",

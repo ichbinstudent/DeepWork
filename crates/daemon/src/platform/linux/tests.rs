@@ -341,23 +341,16 @@ fn input_monitor_tracks_real_events_ignores_non_input_handles_unplug_hotplug_and
 
 #[test]
 fn linux_system_fails_closed_when_input_devices_unavailable_ignoring_logind() {
-    let dir = std::env::temp_dir().join(format!(
-        "dw-empty-input-{}-{}",
-        std::process::id(),
-        std::time::Instant::now().elapsed().as_nanos()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
 
     // Even when loginctl_ok is true, without trusted /dev/input/event* devices
     // LinuxSystem::user_activity must return None (fail closed as active).
-    let monitor = input::InputMonitor::with_dirs(dir.clone(), dir.join("sysfs"));
+    let monitor = input::InputMonitor::with_dirs(dir.to_path_buf(), dir.join("sysfs"));
     let sys = LinuxSystem::with_input_monitor(PathBuf::from("/nonexistent/etc/hosts"), monitor);
     assert!(!sys.supports_idle_detection());
     assert_eq!(sys.user_activity(), None);
 
     drop(sys);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -689,12 +682,7 @@ fn enforcer_tick_does_not_block_when_all_linux_subprocesses_stall() {
         fn terminate(&self, _processes: &[Proc], _force: bool) {}
     }
 
-    let dir = std::env::temp_dir().join(format!(
-        "dw-linux-enforcer-timing-{}-{}",
-        std::process::id(),
-        Instant::now().elapsed().as_nanos()
-    ));
-    let _ = fs::remove_dir_all(&dir);
+    let dir = deepwork_core::testing::temp_dir();
     fs::create_dir_all(dir.join("etc/sudoers.d")).unwrap();
     fs::create_dir_all(dir.join("state")).unwrap();
     fs::write(dir.join("etc/hosts"), "127.0.0.1 localhost\n").unwrap();
@@ -702,14 +690,7 @@ fn enforcer_tick_does_not_block_when_all_linux_subprocesses_stall() {
     fs::write(dir.join("etc/shadow"), "root:!locked:19000::::::\n").unwrap();
 
     let stall = Duration::from_millis(400);
-    let opts = Options {
-        root: dir.clone(),
-        state_dir: dir.join("state"),
-        sandbox: true,
-        force_net: false,
-        filter_uid_min: 1000,
-        filter_ports: (0, 0),
-    };
+    let opts = Options::test(&dir);
     let locks = Arc::new(AtomicUsize::new(0));
     let lists = Arc::new(AtomicUsize::new(0));
 
@@ -728,17 +709,15 @@ fn enforcer_tick_does_not_block_when_all_linux_subprocesses_stall() {
 
     let platform = Platform {
         os: "Linux",
-        system: Box::new(CountingSystem {
-            inner: sys,
-            locks: Arc::clone(&locks),
-        }),
-        browsers: None,
         processes: Some(Box::new(CountingProcs {
             lists: Arc::clone(&lists),
         })),
-        windows: None,
         net: Some(Box::new(net)),
         admin: Some(Box::new(admin)),
+        ..Platform::test(CountingSystem {
+            inner: sys,
+            locks: Arc::clone(&locks),
+        })
     };
 
     let mut enforcer = Enforcer::new(platform, &opts);
@@ -790,8 +769,6 @@ fn enforcer_tick_does_not_block_when_all_linux_subprocesses_stall() {
         cleanup_start.elapsed() < bound,
         "cleanup and drop should complete within {bound:?}"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1067,23 +1044,11 @@ fn lock_worker_surfaces_error_transitions_and_recovery_through_enforcer() {
     );
 
     let dir = std::env::temp_dir().join(format!("dw-linux-lock-errors-{}", std::process::id()));
-    let opts = Options {
-        root: dir.clone(),
-        state_dir: dir.join("state"),
-        sandbox: true,
-        force_net: false,
-        filter_uid_min: 1000,
-        filter_ports: (0, 0),
-    };
+    let opts = Options::test(&dir);
     let mut enforcer = Enforcer::new(
         Platform {
             os: "Linux",
-            system: Box::new(LinuxSystem::new(dir.join("etc/hosts"), false, 1000)),
-            browsers: None,
-            processes: None,
-            windows: None,
-            net: None,
-            admin: None,
+            ..Platform::test(LinuxSystem::new(dir.join("etc/hosts"), false, 1000))
         },
         &opts,
     );

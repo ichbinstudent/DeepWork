@@ -636,13 +636,12 @@ fn scheduled_freeze_blocks_merge_edits_but_allows_add_and_skip() {
                 format_version: EXPORT_FORMAT_VERSION,
                 exported_at: None,
                 deepwork_version: None,
-                blocks: vec![ExportBlock {
-                    id: Some(block_id.clone()),
-                    config: make!(
+                blocks: vec![exported(
+                    &block_id,
+                    make!(
                         BlockConfig, name: "Existing", websites: ["reddit.com", "x.com"],
                     ),
-                    had_password: false,
-                }],
+                )],
                 custom_lists: vec![],
                 settings: settings.clone(),
                 stats: None,
@@ -664,11 +663,10 @@ fn scheduled_freeze_blocks_merge_edits_but_allows_add_and_skip() {
                 exported_at: None,
                 deepwork_version: None,
                 blocks: vec![
-                    ExportBlock {
-                        id: Some(block_id),
-                        config: make!(BlockConfig, name: "Existing", websites: ["reddit.com"]),
-                        had_password: false,
-                    },
+                    exported(
+                        block_id,
+                        make!(BlockConfig, name: "Existing", websites: ["reddit.com"]),
+                    ),
                     ExportBlock {
                         id: None,
                         config: make!(BlockConfig, name: "Added", websites: ["youtube.com"]),

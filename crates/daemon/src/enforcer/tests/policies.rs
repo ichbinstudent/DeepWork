@@ -17,19 +17,11 @@ const ENFORCER_TEST_CHROMIUM: &[crate::browser::ChromiumFlavor] =
 
 #[test]
 fn toggling_doh_with_unchanged_priority_skips_browser_policies() {
-    let root = std::env::temp_dir().join(format!("dw-enforcer-doh-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = deepwork_core::testing::temp_dir();
     fs::create_dir_all(root.join("etc")).unwrap();
     fs::create_dir_all(root.join("state")).unwrap();
 
-    let opts = Options {
-        root: root.clone(),
-        state_dir: root.join("state"),
-        sandbox: true,
-        force_net: false,
-        filter_uid_min: 1000,
-        filter_ports: (0, 0),
-    };
+    let opts = Options::test(&root);
     let store = CountingStore::default();
     let calls = Arc::clone(&store.0);
     let mut plat = crate::platform::unsupported(&opts);
@@ -67,29 +59,15 @@ fn toggling_doh_with_unchanged_priority_skips_browser_policies() {
     plan.priority.push("second.invalid".to_string());
     enforcer.apply(&plan);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn browser_policies_retry_after_error_and_recover_external_edits() {
-    let root = std::env::temp_dir().join(format!(
-        "dw-enforcer-policies-{}-{}",
-        std::process::id(),
-        Instant::now().elapsed().as_nanos()
-    ));
-    let _ = fs::remove_dir_all(&root);
+    let root = deepwork_core::testing::temp_dir();
     fs::create_dir_all(root.join("etc")).unwrap();
     fs::create_dir_all(root.join("state")).unwrap();
 
-    let opts = Options {
-        root: root.clone(),
-        state_dir: root.join("state"),
-        sandbox: true,
-        force_net: false,
-        filter_uid_min: 1000,
-        filter_ports: (0, 0),
-    };
+    let opts = Options::test(&root);
     let store = FlakyStore {
         fail_remaining: Arc::new(AtomicUsize::new(1)),
         ..Default::default()
@@ -175,29 +153,15 @@ fn browser_policies_retry_after_error_and_recover_external_edits() {
             .unwrap()
             .contains("example.com")
     );
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn apply_shared_preserves_retries_periodic_checks_and_change_detection() {
-    let root = std::env::temp_dir().join(format!(
-        "dw-enforcer-apply-shared-{}-{}",
-        std::process::id(),
-        Instant::now().elapsed().as_nanos()
-    ));
-    let _ = fs::remove_dir_all(&root);
+    let root = deepwork_core::testing::temp_dir();
     fs::create_dir_all(root.join("etc")).unwrap();
     fs::create_dir_all(root.join("state")).unwrap();
 
-    let opts = Options {
-        root: root.clone(),
-        state_dir: root.join("state"),
-        sandbox: true,
-        force_net: false,
-        filter_uid_min: 1000,
-        filter_ports: (0, 0),
-    };
+    let opts = Options::test(&root);
     let store = FlakyStore {
         fail_remaining: Arc::new(AtomicUsize::new(1)),
         ..Default::default()
@@ -308,8 +272,6 @@ fn apply_shared_preserves_retries_periodic_checks_and_change_detection() {
             .unwrap()
             .contains("second.invalid")
     );
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -333,23 +295,11 @@ fn reconcile_browser_policies_clears_firefox_restart_after_process_exit() {
         fn terminate(&self, _processes: &[Proc], _force: bool) {}
     }
 
-    let root = std::env::temp_dir().join(format!(
-        "dw-enforcer-ff-restart-{}-{}",
-        std::process::id(),
-        Instant::now().elapsed().as_nanos()
-    ));
-    let _ = fs::remove_dir_all(&root);
+    let root = deepwork_core::testing::temp_dir();
     fs::create_dir_all(root.join("etc")).unwrap();
     fs::create_dir_all(root.join("state")).unwrap();
 
-    let opts = Options {
-        root: root.clone(),
-        state_dir: root.join("state"),
-        sandbox: true,
-        force_net: false,
-        filter_uid_min: 1000,
-        filter_ports: (0, 0),
-    };
+    let opts = Options::test(&root);
     let procs_state = Arc::new(Mutex::new(vec![make!(
         Proc, pid: 4242, start_time: 777, comm: "firefox", exe: "/usr/lib/firefox/firefox",
     )]));
@@ -391,6 +341,4 @@ fn reconcile_browser_policies_clears_firefox_restart_after_process_exit() {
     enforcer.policies.last_policies_check = Instant::now() - Duration::from_secs(6);
     enforcer.apply(&plan);
     assert_eq!(list_calls.load(Ordering::SeqCst), 2);
-
-    let _ = fs::remove_dir_all(&root);
 }

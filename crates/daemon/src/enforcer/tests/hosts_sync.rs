@@ -11,7 +11,7 @@ use super::{TestHarness, plan_for};
 
 #[test]
 fn steady_state_skips_unchanged_hosts_reads() {
-    let mut h = TestHarness::immediate("steady-state");
+    let mut h = TestHarness::immediate();
     fs::write(&h.hosts, "127.0.0.1 localhost\n").unwrap();
 
     let plan = plan_for(&["example.com"], true);
@@ -45,7 +45,7 @@ fn steady_state_skips_unchanged_hosts_reads() {
 
 #[test]
 fn external_edit_and_deletion_are_recovered() {
-    let mut h = TestHarness::immediate("external-edit");
+    let mut h = TestHarness::immediate();
     fs::write(&h.hosts, "127.0.0.1 localhost\n").unwrap();
 
     let plan = plan_for(&["example.com"], false);
@@ -71,7 +71,7 @@ fn external_edit_and_deletion_are_recovered() {
 
 #[test]
 fn plan_change_rebuilds_cache_and_updates_hosts() {
-    let mut h = TestHarness::immediate("plan-change");
+    let mut h = TestHarness::immediate();
     fs::write(&h.hosts, "127.0.0.1 localhost\n").unwrap();
 
     h.enforcer.apply(&plan_for(&["a.com"], false));
@@ -90,7 +90,7 @@ fn plan_change_rebuilds_cache_and_updates_hosts() {
 
 #[test]
 fn cleanup_clears_cache_and_strips_section() {
-    let mut h = TestHarness::immediate("cleanup");
+    let mut h = TestHarness::immediate();
     let base = "127.0.0.1 localhost\n";
     fs::write(&h.hosts, base).unwrap();
 
@@ -112,7 +112,7 @@ fn cleanup_clears_cache_and_strips_section() {
 
 #[test]
 fn idle_plan_preserves_non_utf8_hosts_and_caches_stat() {
-    let mut h = TestHarness::immediate("idle");
+    let mut h = TestHarness::immediate();
     let original = b"127.0.0.1 localhost\n10.0.0.2 caf\xe9 # Latin-1\n";
     fs::write(&h.hosts, original).unwrap();
 
@@ -125,7 +125,7 @@ fn idle_plan_preserves_non_utf8_hosts_and_caches_stat() {
 
 #[test]
 fn non_utf8_hosts_preserved_across_block_doh_toggle_and_unblock() {
-    let mut h = TestHarness::immediate("non-utf8-roundtrip");
+    let mut h = TestHarness::immediate();
     let original = b"127.0.0.1 localhost\n10.0.0.2 caf\xe9 # Latin-1 \xff\n";
     fs::write(&h.hosts, original).unwrap();
 
@@ -155,7 +155,7 @@ fn non_utf8_hosts_preserved_across_block_doh_toggle_and_unblock() {
 
 #[test]
 fn names_in_the_hosts_file_are_hidden_from_other_lookups() {
-    let mut h = TestHarness::immediate("hidden-names");
+    let mut h = TestHarness::immediate();
     fs::write(&h.hosts, "127.0.0.1 localhost\n").unwrap();
     let net = RecordingNet::default();
     let hidden = Arc::clone(&net.hidden);

@@ -249,13 +249,7 @@ fn persist_config_backward_compat_and_round_trip() {
     assert!(old_cfg.custom_lists.is_empty());
 
     // Round-trip save & load preserves custom_lists.
-    let dir = std::env::temp_dir().join(format!(
-        "deepwork-custom-list-persist-{}-{}",
-        std::process::id(),
-        T.to_bits()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let state_path = dir.join("state.json");
 
     let mut d = make_daemon();
@@ -273,8 +267,6 @@ fn persist_config_backward_compat_and_round_trip() {
 
     let loaded = load(&state_path).unwrap();
     assert_eq!(loaded.persisted.custom_lists, vec![list]);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

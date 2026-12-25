@@ -129,6 +129,14 @@ fn daemon_with(cfg: BlockConfig, password: Option<&str>) -> (Daemon, String) {
     (d, id)
 }
 
+fn exported(id: impl Into<String>, config: BlockConfig) -> ExportBlock {
+    ExportBlock {
+        id: Some(id.into()),
+        config,
+        had_password: false,
+    }
+}
+
 /// A password and a wrong guess, generated so that no password is
 /// written into the code.
 fn test_password() -> (String, String) {

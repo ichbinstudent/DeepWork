@@ -1034,7 +1034,7 @@ fn block_blocks_nothing_handles_empty_allowlists_exceptions_and_cache_fallback()
     d.ok(Request::start(&web_allow_id, 10), start - 250.0);
     d.ok(Request::start(&app_allow_id, 10), start - 250.0);
     d.ok(Request::start(&hardcore_id, 10), start - 250.0);
-    assert!(!d.handle(Request::start(&excepted_id, 10), start - 250.0).ok);
+    d.refuse(Request::start(&excepted_id, 10), start - 250.0, ());
 
     // Fallback when block_counts lacks an entry still returns exact results.
     d.block_counts.clear();

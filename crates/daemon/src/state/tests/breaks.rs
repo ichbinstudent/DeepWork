@@ -1,10 +1,24 @@
 use super::*;
 
+fn pomodoro_override(
+    break_every: u32,
+    break_length: u32,
+    long_break_length: u32,
+    long_break_every: u32,
+) -> deepwork_core::model::PomodoroOverride {
+    deepwork_core::model::PomodoroOverride {
+        break_every,
+        break_length,
+        long_break_length,
+        long_break_every,
+    }
+}
+
 #[test]
 fn allowance_breaks() {
     let (mut d, id) =
         daemon(make!(BlockConfig, ..sites(), allowance_minutes: 10, lock: LockKind::Strict));
-    assert!(!d.handle(Request::take_break(&id, 5), T).ok, "not running");
+    d.refuse(Request::take_break(&id, 5), T, ());
     d.handle(Request::start(&id, 120), T);
     d.ok(Request::take_break(&id, 15), T + 1.0);
     assert!(d.step(T + 2.0).domains.is_empty(), "paused");
@@ -12,7 +26,7 @@ fn allowance_breaks() {
         !d.step(T + 1.0 + 601.0).domains.is_empty(),
         "allowance used up"
     );
-    assert!(!d.handle(Request::take_break(&id, 1), T + 700.0).ok);
+    d.refuse(Request::take_break(&id, 1), T + 700.0, ());
 }
 
 #[test]
@@ -103,7 +117,7 @@ fn early_break_end_charges_minimum_minute_and_requires_full_minute_to_start() {
         .allowance_used
         .insert(today_key(T + 120.0), 541.0);
     assert!((d.p.blocks[0].allowance_left(T + 120.0) - 59.0).abs() < 1e-6);
-    assert!(!d.handle(Request::take_break(&id, 1), T + 120.0).ok);
+    d.refuse(Request::take_break(&id, 1), T + 120.0, ());
 }
 
 #[test]
@@ -131,7 +145,7 @@ fn break_cooldown_enforced_for_strict_and_hardcore_blocks() {
         // Break ends at T + 372.0; tick arrives 20 seconds late at T + 392.0.
         d.step(T + 392.0);
         assert!((d.p.blocks[0].rt.break_cooldown_until - (T + 672.0)).abs() < 1e-6);
-        assert!(!d.handle(Request::take_break(&id, 1), T + 671.0).ok);
+        d.refuse(Request::take_break(&id, 1), T + 671.0, ());
         d.ok(Request::take_break(&id, 1), T + 672.0);
     }
 
@@ -378,12 +392,7 @@ fn pomodoro_long_break_enforcement_and_status_detail() {
 fn start_block_pomodoro_override_is_temporary_and_cleaned_up() {
     let (mut d, id) =
         daemon(make!(BlockConfig, name: "NoPomo", lock: LockKind::None, websites: ["reddit.com"]));
-    let ov = deepwork_core::model::PomodoroOverride {
-        break_every: 25,
-        break_length: 5,
-        long_break_length: 15,
-        long_break_every: 4,
-    };
+    let ov = pomodoro_override(25, 5, 15, 4);
     d.ok(
         Request::StartBlock {
             id: id.clone(),
@@ -424,12 +433,7 @@ fn start_block_rejects_weakening_pomodoro_override_on_active_locked_block() {
         Request::StartBlock {
             id: id.clone(),
             minutes: 90,
-            pomodoro: Some(deepwork_core::model::PomodoroOverride {
-                break_every: 25,
-                break_length: 5,
-                long_break_length: 15,
-                long_break_every: 4,
-            }),
+            pomodoro: Some(pomodoro_override(25, 5, 15, 4)),
         },
         T + 120.0,
         ErrorCode::Locked,
@@ -446,12 +450,7 @@ fn start_block_override_overlapping_schedule_falls_back_to_block_config() {
         BlockConfig, name: "Scheduled", lock: LockKind::None, websites: ["reddit.com"],
         schedule: [[local_mow + 30, local_mow + 180]], schedule_enabled: true,
     ));
-    let ov = deepwork_core::model::PomodoroOverride {
-        break_every: 25,
-        break_length: 5,
-        long_break_length: 0,
-        long_break_every: 0,
-    };
+    let ov = pomodoro_override(25, 5, 0, 0);
     d.ok(
         Request::StartBlock {
             id: id.clone(),
@@ -502,12 +501,7 @@ fn updating_long_break_fields_resets_cycle_start_on_running_block() {
 
 #[test]
 fn prestarted_extreme_pomodoro_override_cannot_suspend_scheduled_one_off_or_usage_windows() {
-    let extreme_ov = deepwork_core::model::PomodoroOverride {
-        break_every: 1,
-        break_length: 1440,
-        long_break_length: 0,
-        long_break_every: 0,
-    };
+    let extreme_ov = pomodoro_override(1, 1440, 0, 0);
     let local_mow = deepwork_core::model::minute_of_week(T) as u32;
 
     // 1. Overlapping weekly schedule on a Strict block (beyond commitment horizon at T).
@@ -577,12 +571,7 @@ fn prestarted_extreme_pomodoro_override_cannot_suspend_scheduled_one_off_or_usag
 #[test]
 fn start_block_rejects_weakening_pomodoro_override_on_idle_protected_metered_and_committed_blocks()
 {
-    let weakening = deepwork_core::model::PomodoroOverride {
-        break_every: 25,
-        break_length: 5,
-        long_break_length: 0,
-        long_break_every: 0,
-    };
+    let weakening = pomodoro_override(25, 5, 0, 0);
 
     // 1. Idle block protected by protect_until.
     let (mut d1, id1) = daemon(make!(
@@ -660,12 +649,7 @@ fn start_block_rejects_weakening_pomodoro_override_on_idle_protected_metered_and
 
 #[test]
 fn start_block_enforces_exit_cooldown_for_weakening_override_on_active_unlocked_block() {
-    let weakening = deepwork_core::model::PomodoroOverride {
-        break_every: 25,
-        break_length: 5,
-        long_break_length: 0,
-        long_break_every: 0,
-    };
+    let weakening = pomodoro_override(25, 5, 0, 0);
     let (mut d, id) = daemon(
         make!(BlockConfig, name: "UnlockedWork", lock: LockKind::None, websites: ["reddit.com"]),
     );
@@ -719,12 +703,7 @@ fn chained_start_block_cannot_drift_away_from_saved_pomodoro_config() {
     let (mut d, id) = daemon(make!(
         BlockConfig, name: "StrictChain", lock: LockKind::Strict, websites: ["reddit.com"],
     ));
-    let ov = deepwork_core::model::PomodoroOverride {
-        break_every: 25,
-        break_length: 5,
-        long_break_length: 0,
-        long_break_every: 0,
-    };
+    let ov = pomodoro_override(25, 5, 0, 0);
     // Initial idle start with override succeeds.
     d.ok(
         Request::StartBlock {

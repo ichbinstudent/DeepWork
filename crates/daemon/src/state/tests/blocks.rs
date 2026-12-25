@@ -17,8 +17,8 @@ fn protection_date_follows_the_lock_type() {
     let (mut d, id) = daemon(protect(LockKind::Random));
     assert!(d.block(T).locked && d.block(T).protected);
     let upd = |c: BlockConfig| Request::update(&id, c);
-    assert!(!d.handle(upd(off(&d)), T).ok);
-    assert!(!d.handle(Request::delete(&id), T).ok);
+    d.refuse(upd(off(&d)), T, ());
+    d.refuse(Request::delete(&id), T, ());
     let text = d.id(Request::challenge(&id, UnlockScope::Settings), T);
     d.ok(Request::unlock(&id, text, UnlockScope::Settings), T + 10.0);
     d.step(T + 11.0); // the unlock survives a tick outside any window
@@ -35,10 +35,7 @@ fn protection_date_follows_the_lock_type() {
     // Password.
     let (password, wrong) = test_password();
     let (mut d, id) = daemon_with(protect(LockKind::Password), Some(&password));
-    assert!(
-        !d.handle(Request::unlock(&id, wrong, UnlockScope::Settings), T)
-            .ok
-    );
+    d.refuse(Request::unlock(&id, wrong, UnlockScope::Settings), T, ());
     d.ok(Request::unlock(&id, password, UnlockScope::Settings), T);
     assert!(!d.block(T + 1.0).locked);
 
@@ -118,12 +115,12 @@ fn locked_schedule_can_only_change_when_off() {
     off.schedule_enabled = false;
     let upd = |off: &BlockConfig| Request::update(&id, off.clone());
     // during the window: no turning off, stopping or deleting
-    assert!(!d.handle(upd(&off), T).ok);
-    assert!(!d.handle(Request::stop(&id), T).ok);
-    assert!(!d.handle(Request::delete(&id), T).ok);
+    d.refuse(upd(&off), T, ());
+    d.refuse(Request::stop(&id), T, ());
+    d.refuse(Request::delete(&id), T, ());
     let mut shorter = (*d.p.blocks[0].config).clone();
     shorter.schedule[0][1] -= 30;
-    assert!(!d.handle(upd(&shorter), T).ok);
+    d.refuse(upd(&shorter), T, ());
     // after the window: anything goes
     let after = T + 3601.0;
     d.tick(after, 3601.0, 3601.0);
@@ -134,7 +131,7 @@ fn locked_schedule_can_only_change_when_off() {
 #[test]
 fn empty_block_cannot_start() {
     let (mut d, id) = daemon(BlockConfig::default());
-    assert!(!d.handle(Request::start(id, 30), T).ok);
+    d.refuse(Request::start(id, 30), T, ());
 }
 
 #[test]
@@ -165,15 +162,15 @@ fn unsupported_features_are_refused() {
         )
         .ok
     );
-    assert!(!d.handle(Request::Freeze { minutes: 5 }, T).ok);
+    d.refuse(Request::Freeze { minutes: 5 }, T, ());
     assert_eq!(d.status(T).capabilities.os, "Plan 9");
 }
 
 #[test]
 fn freeze_limits() {
     let mut d = Daemon::booted("b", Default::default());
-    assert!(!d.handle(Request::Freeze { minutes: 0 }, T).ok);
-    assert!(!d.handle(Request::Freeze { minutes: 13 * 60 }, T).ok);
+    d.refuse(Request::Freeze { minutes: 0 }, T, ());
+    d.refuse(Request::Freeze { minutes: 13 * 60 }, T, ());
     d.ok(Request::Freeze { minutes: 5 }, T);
     assert!(d.step(T + 1.0).frozen);
     assert!(!d.step(T + 301.0).frozen);
@@ -1901,45 +1898,34 @@ fn one_off_session_validation_merging_enforcement_and_pruning() {
     let now = 1_800_000_000.0;
 
     // Rejects past start, <1 minute duration, and >30 days duration.
-    assert!(
-        !d.handle(Request::schedule(&id, now - 60.0, now + 3600.0), now)
-            .ok
-    );
-    assert!(
-        !d.handle(Request::schedule(&id, now + 600.0, now + 630.0), now)
-            .ok
-    );
-    assert!(
-        !d.handle(
-            Request::schedule(
-                &id,
-                now + 600.0,
-                now + 600.0 + (MAX_SESSION_MINUTES as f64 + 1.0) * 60.0
-            ),
-            now
-        )
-        .ok
+    d.refuse(Request::schedule(&id, now - 60.0, now + 3600.0), now, ());
+    d.refuse(Request::schedule(&id, now + 600.0, now + 630.0), now, ());
+    d.refuse(
+        Request::schedule(
+            &id,
+            now + 600.0,
+            now + 600.0 + (MAX_SESSION_MINUTES as f64 + 1.0) * 60.0,
+        ),
+        now,
+        (),
     );
 
     // Rejects empty block.
     let (mut d_empty, empty_id) = daemon(make!(BlockConfig, name: "Empty"));
-    assert!(
-        !d_empty
-            .handle(Request::schedule(empty_id, now + 600.0, now + 4200.0), now)
-            .ok
+    d_empty.refuse(
+        Request::schedule(empty_id, now + 600.0, now + 4200.0),
+        now,
+        (),
     );
 
     // Rejects hardcore one-off session longer than 7 days.
     let (mut d_hc, hc_id) = daemon(
         make!(BlockConfig, name: "Hardcore", websites: ["reddit.com"], lock: LockKind::Hardcore),
     );
-    assert!(
-        !d_hc
-            .handle(
-                Request::schedule(hc_id, now + 3600.0, now + 3600.0 + 8.0 * DAY),
-                now
-            )
-            .ok
+    d_hc.refuse(
+        Request::schedule(hc_id, now + 3600.0, now + 3600.0 + 8.0 * DAY),
+        now,
+        (),
     );
 
     // Schedule two overlapping sessions -> merged into a single [now+600, now+5400] window.

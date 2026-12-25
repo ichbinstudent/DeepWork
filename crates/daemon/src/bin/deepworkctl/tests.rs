@@ -2484,11 +2484,8 @@ fn diagnostics_usage_and_offline_output() {
     assert!(USAGE.contains("diagnostics"));
     assert!(USAGE.contains("doctor"));
 
-    let missing_path = std::env::temp_dir().join(format!(
-        "deepworkctl-diag-missing-{}.sock",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&missing_path);
+    let dir = deepwork_core::testing::temp_dir();
+    let missing_path = dir.join("file");
     let client = Client::new(missing_path.to_string_lossy().into_owned());
 
     let mut out = Vec::new();

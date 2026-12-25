@@ -201,8 +201,7 @@ fn verifies_protected_executable_ownership() {
     // A temporary copy named explorer.exe is rejected unless owned by
     // Windows/SYSTEM/Administrators (note: elevated test runners create files
     // owned by Administrators).
-    let dir = std::env::temp_dir().join(format!("deepwork-fake-explorer-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let fake_explorer = dir.join("explorer.exe");
     std::fs::write(&fake_explorer, b"x").unwrap();
     let fake_path = fake_explorer.to_string_lossy().into_owned();
@@ -210,7 +209,6 @@ fn verifies_protected_executable_ownership() {
     let fake_verified = is_verified_protected_exe(&fake_path, None);
     let fake_pkg_verified =
         is_verified_protected_exe(&fake_path, Some("Microsoft.Windows.Search_cw5n1h2txyewy"));
-    let _ = std::fs::remove_dir_all(&dir);
 
     assert_eq!(fake_verified, fake_is_system);
     assert_eq!(fake_pkg_verified, fake_is_system);

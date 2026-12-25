@@ -43,36 +43,18 @@ impl NetGuard for RecordingNet {
 
 #[test]
 fn enforcer_forwards_allowlist_rules_and_updates_on_metadata_changes() {
-    let dir = std::env::temp_dir().join(format!(
-        "dw-enforcer-webrules-{}-{}",
-        std::process::id(),
-        Instant::now().elapsed().as_nanos()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
 
     let net = RecordingNet::default();
     let calls = Arc::clone(&net.calls);
     let platform = Platform {
-        os: "test",
-        system: Box::new(FakeSystem {
+        net: Some(Box::new(net)),
+        ..Platform::test(FakeSystem {
             hosts: dir.join("hosts"),
             ..Default::default()
-        }),
-        browsers: None,
-        processes: None,
-        windows: None,
-        net: Some(Box::new(net)),
-        admin: None,
+        })
     };
-    let opts = Options {
-        root: dir.clone(),
-        state_dir: dir.join("state"),
-        sandbox: true,
-        force_net: false,
-        filter_uid_min: 1000,
-        filter_ports: (0, 0),
-    };
+    let opts = Options::test(&dir);
     let resolver = Resolver::new(Arc::new(|_| Vec::new()), 1, Duration::from_millis(50));
     let mut enforcer =
         Enforcer::with_resolver(platform, &opts, resolver, Duration::from_millis(50));
@@ -129,6 +111,4 @@ fn enforcer_forwards_allowlist_rules_and_updates_on_metadata_changes() {
     // 4. Draining blocked website counts returns empty BlockedWebsiteCounts by default.
     assert!(enforcer.drain_blocked_websites().is_empty());
     assert!(enforcer.drain_blocked_websites_attributed().is_empty());
-
-    let _ = fs::remove_dir_all(&dir);
 }

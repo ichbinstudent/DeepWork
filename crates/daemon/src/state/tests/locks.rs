@@ -9,11 +9,11 @@ fn random_lock_flow() {
     d.handle(Request::start(&id, 60), T);
     d.step(T);
     d.refuse(Request::stop(&id), T + 5.0, ());
-    assert!(!d.handle(Request::delete(&id), T + 5.0).ok);
+    d.refuse(Request::delete(&id), T + 5.0, ());
     // weakening edit refused, strengthening accepted
     let mut cfg = (*d.p.blocks[0].config).clone();
     cfg.websites.clear();
-    assert!(!d.handle(Request::update(&id, cfg), T + 5.0).ok);
+    d.refuse(Request::update(&id, cfg), T + 5.0, ());
     let mut cfg = (*d.p.blocks[0].config).clone();
     cfg.websites.push("youtube.com".into());
     d.ok(Request::update(&id, cfg), T + 5.0);
@@ -21,12 +21,10 @@ fn random_lock_flow() {
     let text = d.id(Request::challenge(&id, UnlockScope::Session), T + 6.0);
     assert_eq!(text.len(), deepwork_core::model::MIN_RANDOM_LENGTH as usize);
     // Wrong answer is rejected and rotates the challenge.
-    assert!(
-        !d.handle(
-            Request::unlock(&id, text[1..].to_string(), UnlockScope::Session),
-            T + 12.0
-        )
-        .ok
+    d.refuse(
+        Request::unlock(&id, text[1..].to_string(), UnlockScope::Session),
+        T + 12.0,
+        (),
     );
     let rotated = d.id(Request::challenge(&id, UnlockScope::Session), T + 12.5);
     assert_ne!(rotated, text);
@@ -46,9 +44,10 @@ fn password_lock_flow() {
         Some(&password),
     );
     d.handle(Request::start(&id, 60), T);
-    assert!(
-        !d.handle(Request::unlock(&id, wrong, UnlockScope::Session), T + 1.0)
-            .ok
+    d.refuse(
+        Request::unlock(&id, wrong, UnlockScope::Session),
+        T + 1.0,
+        (),
     );
     d.ok(
         Request::unlock(&id, password, UnlockScope::Session),
@@ -73,13 +72,15 @@ fn strict_cannot_be_unlocked() {
     let (mut d, id) = daemon(make!(BlockConfig, ..sites(), lock: LockKind::Strict));
     d.handle(Request::start(&id, 60), T);
     let after_grace = T + STRICT_UNDO_GRACE + 1.0;
-    assert!(
-        !d.handle(Request::challenge(&id, UnlockScope::Session), after_grace)
-            .ok
+    d.refuse(
+        Request::challenge(&id, UnlockScope::Session),
+        after_grace,
+        (),
     );
-    assert!(
-        !d.handle(Request::unlock(&id, "", UnlockScope::Session), after_grace)
-            .ok
+    d.refuse(
+        Request::unlock(&id, "", UnlockScope::Session),
+        after_grace,
+        (),
     );
     d.ok(Request::stop(id), T + 3601.0);
 }
@@ -88,7 +89,7 @@ fn strict_cannot_be_unlocked() {
 fn restart_lock_survives_until_new_boot() {
     let (mut d, id) = daemon(make!(BlockConfig, ..sites(), lock: LockKind::Restart));
     d.handle(Request::start(&id, 60), T);
-    assert!(!d.handle(Request::stop(&id), T + 1.0).ok);
+    d.refuse(Request::stop(&id), T + 1.0, ());
     // simulate reboot: reload persisted state with a new boot id
     let json = serde_json::to_string(&d.p).unwrap();
     let mut d2 = Daemon::booted("boot-2", serde_json::from_str(&json).unwrap());
@@ -117,7 +118,7 @@ fn restart_lock_persists_across_same_boot_restart_and_unlocks_on_new_boot() {
         caps.clone(),
     );
     same_boot.step(T + 30.0);
-    assert!(!same_boot.handle(Request::stop(&id), T + 31.0).ok);
+    same_boot.refuse(Request::stop(&id), T + 31.0, ());
 
     // Simulate full Windows reboot (new BootId): lock must lift automatically.
     let json2 = serde_json::to_string(&same_boot.p).unwrap();
@@ -137,7 +138,7 @@ fn restart_lock_manual_start_during_rebooted_schedule_relocks() {
         schedule_enabled: true,
     ));
     d.step(T);
-    assert!(!d.handle(Request::stop(&id), T + 1.0).ok);
+    d.refuse(Request::stop(&id), T + 1.0, ());
 
     // Simulate reboot while the scheduled window is still active.
     let json = serde_json::to_string(&d.p).unwrap();
@@ -147,7 +148,7 @@ fn restart_lock_manual_start_during_rebooted_schedule_relocks() {
 
     // Starting a manual session on the new boot must rebind the restart lock.
     d2.ok(Request::start(&id, 60), T + 101.0);
-    assert!(!d2.handle(Request::stop(&id), T + 102.0).ok);
+    d2.refuse(Request::stop(&id), T + 102.0, ());
 
     // Another reboot unlocks it again.
     let json = serde_json::to_string(&d2.p).unwrap();
@@ -160,7 +161,7 @@ fn restart_lock_manual_start_during_rebooted_schedule_relocks() {
 fn restart_lock_manual_start_relocks_reboot_unlocked_session() {
     let (mut d, id) = daemon(make!(BlockConfig, ..sites(), lock: LockKind::Restart));
     d.ok(Request::start(&id, 60), T);
-    assert!(!d.handle(Request::stop(&id), T + 1.0).ok);
+    d.refuse(Request::stop(&id), T + 1.0, ());
 
     // Simulate reboot: the manual session is still active, but unlocked on the new boot.
     let json = serde_json::to_string(&d.p).unwrap();
@@ -170,7 +171,7 @@ fn restart_lock_manual_start_relocks_reboot_unlocked_session() {
 
     // Calling StartBlock on the reboot-unlocked manual session re-locks it to boot-2.
     d2.ok(Request::start(&id, 60), T + 101.0);
-    assert!(!d2.handle(Request::stop(&id), T + 102.0).ok);
+    d2.refuse(Request::stop(&id), T + 102.0, ());
 
     // Another reboot unlocks it again.
     let json = serde_json::to_string(&d2.p).unwrap();
@@ -406,9 +407,10 @@ fn legacy_short_random_length_persisted_state_loads_and_unlocks() {
     let text = d.id(Request::challenge(&id, UnlockScope::Session), T + 1.0);
     assert_eq!(text.len(), 8);
     // Floor still blocks instant submission on legacy short challenges.
-    assert!(
-        !d.handle(Request::unlock(&id, text, UnlockScope::Session), T + 1.1)
-            .ok
+    d.refuse(
+        Request::unlock(&id, text, UnlockScope::Session),
+        T + 1.1,
+        (),
     );
     let rotated = d.id(Request::challenge(&id, UnlockScope::Session), T + 1.5);
     d.ok(
@@ -555,18 +557,17 @@ fn challenge_scope_isolation_and_cross_scope_password_backoff() {
         daemon(make!(BlockConfig, ..sites(), lock: LockKind::Random, random_length: 24));
     d.ok(Request::start(&id, 60), T);
     let s_text = d.id(Request::challenge(&id, UnlockScope::Session), T + 1.0);
-    assert!(
-        !d.handle(
-            Request::unlock(&id, &s_text, UnlockScope::Settings),
-            T + 10.0
-        )
-        .ok
+    d.refuse(
+        Request::unlock(&id, &s_text, UnlockScope::Settings),
+        T + 10.0,
+        (),
     );
     // Requesting a Settings challenge invalidates the prior Session challenge.
     let _cfg_text = d.id(Request::challenge(&id, UnlockScope::Settings), T + 11.0);
-    assert!(
-        !d.handle(Request::unlock(id, s_text, UnlockScope::Session), T + 20.0)
-            .ok
+    d.refuse(
+        Request::unlock(id, s_text, UnlockScope::Session),
+        T + 20.0,
+        (),
     );
     // Password guess backoff triggered on Session also blocks Settings.
     let (password, wrong) = test_password();
@@ -576,9 +577,10 @@ fn challenge_scope_isolation_and_cross_scope_password_backoff() {
     );
     d2.ok(Request::start(&id2, 60), T);
     for _ in 0..FREE_GUESSES {
-        assert!(
-            !d2.handle(Request::unlock(&id2, &wrong, UnlockScope::Session), T + 1.0)
-                .ok
+        d2.refuse(
+            Request::unlock(&id2, &wrong, UnlockScope::Session),
+            T + 1.0,
+            (),
         );
     }
     d2.refuse(
@@ -646,18 +648,20 @@ fn cooldown_unlock_persists_across_restart_and_requires_claim_window() {
     assert!(d.block(T + 300.0).locked);
     assert_eq!(d.block(T + 300.0).cooldown_unlock_at, unlock_at);
     assert_eq!(d.block(T + 300.0).cooldown_claim_until, 0.0);
-    assert!(
-        !d.handle(Request::unlock(&id, "", UnlockScope::Session), T + 300.0)
-            .ok
+    d.refuse(
+        Request::unlock(&id, "", UnlockScope::Session),
+        T + 300.0,
+        (),
     );
 
     // Simulated daemon restart preserves the persisted cooldown timestamp.
     let saved = serde_json::to_string(&d.p).unwrap();
     let mut d = Daemon::booted("boot-1", serde_json::from_str(&saved).unwrap());
     assert!(d.step(T + 500.0).domains.contains("reddit.com"));
-    assert!(
-        !d.handle(Request::unlock(&id, "", UnlockScope::Session), T + 500.0)
-            .ok
+    d.refuse(
+        Request::unlock(&id, "", UnlockScope::Session),
+        T + 500.0,
+        (),
     );
 
     // Once countdown finishes, blocking STILL stays active until user confirms within claim window.
@@ -690,9 +694,10 @@ fn cooldown_claim_window_expiration_cancellation_and_clock_jump() {
     d.ok(Request::cooldown(&id), T + 1.0);
     d.ok(Request::cancel_cooldown(&id), T + 10.0);
     assert_eq!(d.block(T + 10.0).cooldown_unlock_at, 0.0);
-    assert!(
-        !d.handle(Request::unlock(&id, "", UnlockScope::Session), T + 400.0)
-            .ok
+    d.refuse(
+        Request::unlock(&id, "", UnlockScope::Session),
+        T + 400.0,
+        (),
     );
 
     // Request again, then let claim window expire -> stays locked, unlock rejected.
@@ -701,10 +706,7 @@ fn cooldown_claim_window_expiration_cancellation_and_clock_jump() {
     let expired = unlock_at + COOLDOWN_CLAIM_WINDOW + 1.0;
     assert!(d.step(expired).domains.contains("reddit.com"));
     assert!(d.block(expired).locked);
-    assert!(
-        !d.handle(Request::unlock(&id, "", UnlockScope::Session), expired)
-            .ok
-    );
+    d.refuse(Request::unlock(&id, "", UnlockScope::Session), expired, ());
 
     // Clock jump forward does not bypass a pending cooldown.
     let req = d.handle(Request::cooldown(&id), expired + 10.0);
@@ -716,9 +718,10 @@ fn cooldown_claim_window_expiration_cancellation_and_clock_jump() {
         d.p.blocks[0].rt.cooldown_unlock_at > before_jump + 3500.0,
         "cooldown timer should shift with wall clock jump"
     );
-    assert!(
-        !d.handle(Request::unlock(&id, "", UnlockScope::Session), jumped + 1.0)
-            .ok
+    d.refuse(
+        Request::unlock(&id, "", UnlockScope::Session),
+        jumped + 1.0,
+        (),
     );
 }
 
@@ -806,10 +809,7 @@ fn password_guesses_cleared_on_password_change_lock_change_and_delete() {
     let cfg = make!(BlockConfig, ..sites(), lock: LockKind::Password);
     let (mut d, id) = daemon_with(cfg.clone(), Some(&password));
     d.ok(Request::start(&id, 10), T);
-    assert!(
-        !d.handle(Request::unlock(&id, &wrong, UnlockScope::Session), T)
-            .ok
-    );
+    d.refuse(Request::unlock(&id, &wrong, UnlockScope::Session), T, ());
     assert!(d.p.guesses.contains_key(&id));
 
     // After session ends, changing the password clears backoff state.
@@ -826,9 +826,10 @@ fn password_guesses_cleared_on_password_change_lock_change_and_delete() {
 
     // Record another failed guess, then switch lock away from Password -> clears backoff.
     d.ok(Request::start(&id, 10), after);
-    assert!(
-        !d.handle(Request::unlock(&id, &wrong, UnlockScope::Session), after)
-            .ok
+    d.refuse(
+        Request::unlock(&id, &wrong, UnlockScope::Session),
+        after,
+        (),
     );
     assert!(d.p.guesses.contains_key(&id));
     let after2 = after + 700.0;

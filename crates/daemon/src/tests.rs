@@ -41,9 +41,7 @@ fn allow_user_keeps_other_settings() {
 #[test]
 fn writes_never_follow_foreign_links() {
     use std::os::unix::fs::symlink;
-    let dir = std::env::temp_dir().join(format!("dw-links-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     // The test's folder isn't root's, so links in it are not followed.
     assert!(!admin_only(&dir));
     let target = dir.join("target");
@@ -80,7 +78,6 @@ fn writes_never_follow_foreign_links() {
     assert!(admin_only(Path::new("/")));
     assert!(admin_only(Path::new("/nonexistent-deepwork/x")));
     assert!(!admin_only(Path::new("/tmp")));
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// A replaced file's labels go to the new one (tested with a user
@@ -89,9 +86,7 @@ fn writes_never_follow_foreign_links() {
 #[test]
 fn replacements_keep_labels() {
     use std::os::unix::ffi::OsStrExt;
-    let dir = std::env::temp_dir().join(format!("dw-labels-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let old = dir.join("hosts");
     fs::write(&old, "old").unwrap();
     let path = std::ffi::CString::new(old.as_os_str().as_bytes()).unwrap();
@@ -100,7 +95,6 @@ fn replacements_keep_labels() {
     let set = unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), b"lbl".as_ptr().cast(), 3, 0) };
     if set != 0 {
         eprintln!("skipped: no extended attributes here");
-        let _ = fs::remove_dir_all(&dir);
         return;
     }
     let new = fs::File::create(dir.join("new")).unwrap();
@@ -110,7 +104,6 @@ fn replacements_keep_labels() {
     // SAFETY: as above.
     let n = unsafe { libc::getxattr(new.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), 16) };
     assert_eq!(&buf[..usize::try_from(n).unwrap()], b"lbl");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -134,19 +127,11 @@ fn startup_enforcement_runs_immediately_without_waiting() {
         }
     }
 
-    let root = std::env::temp_dir().join(format!("dw-startup-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = deepwork_core::testing::temp_dir();
     fs::create_dir_all(root.join("etc")).unwrap();
     fs::create_dir_all(root.join("state")).unwrap();
 
-    let opts = Options {
-        root: root.clone(),
-        state_dir: root.join("state"),
-        sandbox: true,
-        force_net: false,
-        filter_uid_min: 1000,
-        filter_ports: (0, 0),
-    };
+    let opts = Options::test(&root);
     let applied = Arc::new(AtomicBool::new(false));
     let mut plat = platform::unsupported(&opts);
     plat.browsers = Some(browser::Layout {
@@ -187,8 +172,6 @@ fn startup_enforcement_runs_immediately_without_waiting() {
         elapsed < Duration::from_millis(500),
         "first enforcement tick waited too long: {elapsed:?}"
     );
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 /// The service starts before anyone signs in, so what a session supports has to
@@ -209,17 +192,9 @@ fn capabilities_follow_the_session() {
         }
     }
 
-    let root = std::env::temp_dir().join(format!("dw-session-caps-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = deepwork_core::testing::temp_dir();
     fs::create_dir_all(root.join("state")).unwrap();
-    let opts = Options {
-        root: root.clone(),
-        state_dir: root.join("state"),
-        sandbox: true,
-        force_net: false,
-        filter_uid_min: 1000,
-        filter_ports: (0, 0),
-    };
+    let opts = Options::test(&root);
     let signed_in = Arc::new(AtomicBool::new(false));
     let mut plat = platform::unsupported(&opts);
     plat.windows = Some(Box::new(Session(Arc::clone(&signed_in))));
@@ -246,17 +221,13 @@ fn capabilities_follow_the_session() {
     tick(false);
     signed_in.store(true, Ordering::SeqCst);
     tick(true);
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn cleanup_enforces_locks_and_recovery_policy() {
     use deepwork_core::model::{Block, BlockConfig, LockKind, system_zone};
 
-    let dir = std::env::temp_dir().join(format!("dw-cleanup-policy-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let state_file = dir.join("state.json");
     let now = 1_000.0;
     let mono = 100.0;
@@ -343,8 +314,6 @@ fn cleanup_enforces_locks_and_recovery_policy() {
             .is_err()
     );
     assert!(check_cleanup_allowed(&state_file, now, mono, zone, "boot-1", true, false).is_err());
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -354,9 +323,7 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
         pin_zone, system_zone,
     };
 
-    let dir = std::env::temp_dir().join(format!("dw-cleanup-clock-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let state_file = dir.join("state.json");
 
     // Wednesday 12:00:00 UTC in 2026.
@@ -552,7 +519,6 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
     }
 
     pin_zone(system_zone());
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -857,19 +823,11 @@ fn enforcement_loop_skips_user_activity_when_idle_and_resumes_when_rule_activate
         }
     }
 
-    let root = std::env::temp_dir().join(format!("dw-activity-gate-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = deepwork_core::testing::temp_dir();
     fs::create_dir_all(root.join("etc")).unwrap();
     fs::create_dir_all(root.join("state")).unwrap();
 
-    let opts = Options {
-        root: root.clone(),
-        state_dir: root.join("state"),
-        sandbox: true,
-        force_net: false,
-        filter_uid_min: 1000,
-        filter_ports: (0, 0),
-    };
+    let opts = Options::test(&root);
     let activity_calls = Arc::new(AtomicUsize::new(0));
     let mut plat = platform::unsupported(&opts);
     plat.system = Box::new(CountingActivitySystem {
@@ -983,6 +941,4 @@ fn enforcement_loop_skips_user_activity_when_idle_and_resumes_when_rule_activate
         4,
         "clearing all rules must stop calling user_activity()"
     );
-
-    let _ = fs::remove_dir_all(&root);
 }

@@ -21,7 +21,6 @@ fn apply_does_not_block_on_slow_dns() {
     });
 
     let mut h = TestHarness::new(
-        "nonblocking",
         lookup,
         RESOLVER_WORKERS,
         Duration::from_secs(2),
@@ -70,7 +69,6 @@ fn large_blocklist_tick_latency_caps_domains_and_bounds_concurrency() {
     });
 
     let mut h = TestHarness::new(
-        "benchmark-200",
         lookup,
         RESOLVER_WORKERS,
         Duration::from_secs(5),
@@ -162,13 +160,7 @@ fn incremental_partial_draining_and_ip_filtering() {
         _ => vec![],
     });
 
-    let mut h = TestHarness::new(
-        "incremental",
-        lookup,
-        4,
-        Duration::from_secs(5),
-        Duration::from_secs(5),
-    );
+    let mut h = TestHarness::new(lookup, 4, Duration::from_secs(5), Duration::from_secs(5));
     let plan = plan_with_domains(&["fast.example".into(), "slow.example".into()]);
 
     h.enforcer.apply(&plan);
@@ -214,13 +206,7 @@ fn unblock_and_cleanup_cancel_in_flight_resolution() {
         vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))]
     });
 
-    let mut h = TestHarness::new(
-        "cancel-unblock",
-        lookup,
-        2,
-        Duration::from_secs(5),
-        Duration::from_secs(5),
-    );
+    let mut h = TestHarness::new(lookup, 2, Duration::from_secs(5), Duration::from_secs(5));
     let blocked = plan_with_domains(&["blocked.example".into()]);
     let empty = Plan::default();
 
@@ -245,13 +231,7 @@ fn unblock_and_cleanup_cancel_in_flight_resolution() {
         gate2_clone.wait();
         vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88))]
     });
-    let mut h2 = TestHarness::new(
-        "cancel-cleanup",
-        lookup2,
-        2,
-        Duration::from_secs(5),
-        Duration::from_secs(5),
-    );
+    let mut h2 = TestHarness::new(lookup2, 2, Duration::from_secs(5), Duration::from_secs(5));
     h2.enforcer.apply(&blocked);
     h2.enforcer.cleanup().unwrap();
     gate2.release();
@@ -270,7 +250,6 @@ fn hosts_deferral_deadline_flushes_stalled_domains() {
     });
 
     let mut h = TestHarness::new(
-        "defer-deadline",
         lookup,
         2,
         Duration::from_millis(80),
@@ -306,7 +285,6 @@ fn repeated_submissions_supersede_without_spawning_extra_threads() {
     });
 
     let mut h = TestHarness::new(
-        "supersede",
         lookup,
         RESOLVER_WORKERS,
         Duration::from_secs(5),
@@ -362,13 +340,7 @@ fn unblock_during_active_deferral_cancels_and_updates_hosts_immediately() {
         vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))]
     });
 
-    let mut h = TestHarness::new(
-        "unblock-during-deferral",
-        lookup,
-        2,
-        Duration::from_secs(5),
-        Duration::from_secs(5),
-    );
+    let mut h = TestHarness::new(lookup, 2, Duration::from_secs(5), Duration::from_secs(5));
     let original = b"127.0.0.1 localhost\n10.0.0.2 caf\xe9\n";
     fs::write(&h.hosts, original).unwrap();
 
@@ -424,7 +396,6 @@ fn block_start_with_doh_coalesces_to_single_write() {
     });
 
     let mut h = TestHarness::new(
-        "coalesce-doh",
         lookup,
         RESOLVER_WORKERS,
         Duration::from_secs(5),

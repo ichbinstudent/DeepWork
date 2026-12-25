@@ -140,11 +140,10 @@ fn import_merge_and_stats_keep_higher_daily_totals() {
         exported_at: Some(T),
         deepwork_version: Some(deepwork_core::VERSION.into()),
         blocks: vec![
-            ExportBlock {
-                id: Some(existing_id.clone()),
-                config: make!(BlockConfig, name: "Social", websites: ["reddit.com", "x.com"]),
-                had_password: false,
-            },
+            exported(
+                &existing_id,
+                make!(BlockConfig, name: "Social", websites: ["reddit.com", "x.com"]),
+            ),
             ExportBlock {
                 id: None,
                 config: make!(
@@ -291,14 +290,13 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
         format_version: EXPORT_FORMAT_VERSION,
         exported_at: None,
         deepwork_version: None,
-        blocks: vec![ExportBlock {
-            id: Some(id.clone()),
-            config: make!(
+        blocks: vec![exported(
+            &id,
+            make!(
                 BlockConfig, name: "Locked", websites: ["reddit.com", "x.com", "tiktok.com"],
                 lock: LockKind::Strict,
             ),
-            had_password: false,
-        }],
+        )],
         custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
@@ -529,11 +527,10 @@ fn import_merge_refuses_block_edits_during_manual_freeze_but_allows_add_skip_and
         format_version: EXPORT_FORMAT_VERSION,
         exported_at: None,
         deepwork_version: None,
-        blocks: vec![ExportBlock {
-            id: Some(id.clone()),
-            config: make!(BlockConfig, name: "Social", websites: ["reddit.com", "x.com"]),
-            had_password: false,
-        }],
+        blocks: vec![exported(
+            &id,
+            make!(BlockConfig, name: "Social", websites: ["reddit.com", "x.com"]),
+        )],
         custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
@@ -553,11 +550,10 @@ fn import_merge_refuses_block_edits_during_manual_freeze_but_allows_add_skip_and
         exported_at: None,
         deepwork_version: None,
         blocks: vec![
-            ExportBlock {
-                id: Some(id),
-                config: make!(BlockConfig, name: "Social", websites: ["reddit.com"]),
-                had_password: false,
-            },
+            exported(
+                id,
+                make!(BlockConfig, name: "Social", websites: ["reddit.com"]),
+            ),
             ExportBlock {
                 id: None,
                 config: make!(BlockConfig, name: "News", websites: ["news.ycombinator.com"]),
@@ -621,14 +617,13 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
         format_version: EXPORT_FORMAT_VERSION,
         exported_at: None,
         deepwork_version: None,
-        blocks: vec![ExportBlock {
-            id: Some(id.clone()),
-            config: make!(
+        blocks: vec![exported(
+            &id,
+            make!(
                 BlockConfig, name: "Social", websites: ["reddit.com", "x.com", "tiktok.com"],
                 lock: LockKind::None,
             ),
-            had_password: false,
-        }],
+        )],
         custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
@@ -646,13 +641,12 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
         format_version: EXPORT_FORMAT_VERSION,
         exported_at: None,
         deepwork_version: None,
-        blocks: vec![ExportBlock {
-            id: Some(id.clone()),
-            config: make!(
+        blocks: vec![exported(
+            &id,
+            make!(
                 BlockConfig, name: "Social", websites: ["reddit.com"], lock: LockKind::None,
             ),
-            had_password: false,
-        }],
+        )],
         custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: Some(BTreeMap::from([(
@@ -674,14 +668,13 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
         format_version: EXPORT_FORMAT_VERSION,
         exported_at: None,
         deepwork_version: None,
-        blocks: vec![ExportBlock {
-            id: Some(id.clone()),
-            config: make!(
+        blocks: vec![exported(
+            &id,
+            make!(
                 BlockConfig, name: "Social", websites: ["reddit.com", "x.com"],
                 lock: LockKind::None,
             ),
-            had_password: false,
-        }],
+        )],
         custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
@@ -730,13 +723,12 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
         format_version: EXPORT_FORMAT_VERSION,
         exported_at: None,
         deepwork_version: None,
-        blocks: vec![ExportBlock {
-            id: Some(id),
-            config: make!(
+        blocks: vec![exported(
+            id,
+            make!(
                 BlockConfig, name: "Social", websites: ["reddit.com"], lock: LockKind::None,
             ),
-            had_password: false,
-        }],
+        )],
         custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
@@ -774,13 +766,12 @@ fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
                 format_version: EXPORT_FORMAT_VERSION,
                 exported_at: None,
                 deepwork_version: None,
-                blocks: vec![ExportBlock {
-                    id: Some(id1.clone()),
-                    config: make!(
+                blocks: vec![exported(
+                    &id1,
+                    make!(
                         BlockConfig, name: "First", websites: ["a.com"], lock: LockKind::None,
                     ),
-                    had_password: false,
-                }],
+                )],
                 custom_lists: vec![],
                 settings: d.p.settings.clone(),
                 stats: None,
@@ -801,20 +792,18 @@ fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
         exported_at: None,
         deepwork_version: None,
         blocks: vec![
-            ExportBlock {
-                id: Some(id1.clone()),
-                config: make!(
+            exported(
+                &id1,
+                make!(
                     BlockConfig, name: "First", websites: ["a.com"], lock: LockKind::None,
                 ),
-                had_password: false,
-            },
-            ExportBlock {
-                id: Some(id2.clone()),
-                config: make!(
+            ),
+            exported(
+                &id2,
+                make!(
                     BlockConfig, name: "Second", websites: ["c.com"], lock: LockKind::None,
                 ),
-                had_password: false,
-            },
+            ),
         ],
         custom_lists: vec![],
         settings: d.p.settings.clone(),
@@ -881,14 +870,13 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
         format_version: EXPORT_FORMAT_VERSION,
         exported_at: None,
         deepwork_version: None,
-        blocks: vec![ExportBlock {
-            id: Some(rand_id.clone()),
-            config: make!(
+        blocks: vec![exported(
+            &rand_id,
+            make!(
                 BlockConfig, name: "RandomBlock", websites: ["reddit.com"],
                 lock: LockKind::Random, random_length: 40,
             ),
-            had_password: false,
-        }],
+        )],
         custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
@@ -957,28 +945,25 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
         exported_at: None,
         deepwork_version: None,
         blocks: vec![
-            ExportBlock {
-                id: Some(rand_id2.clone()),
-                config: make!(
+            exported(
+                &rand_id2,
+                make!(
                     BlockConfig, name: "Rand", websites: ["reddit.com"], lock: LockKind::Strict,
                 ),
-                had_password: false,
-            },
-            ExportBlock {
-                id: Some(cool_id.clone()),
-                config: make!(
+            ),
+            exported(
+                &cool_id,
+                make!(
                     BlockConfig, name: "Cool", websites: ["x.com"], lock: LockKind::Strict,
                 ),
-                had_password: false,
-            },
-            ExportBlock {
-                id: Some(none_id.clone()),
-                config: make!(
+            ),
+            exported(
+                &none_id,
+                make!(
                     BlockConfig, name: "NoneBlock", websites: ["youtube.com"],
                     lock: LockKind::Strict,
                 ),
-                had_password: false,
-            },
+            ),
         ],
         custom_lists: vec![],
         settings: d2.p.settings.clone(),
@@ -1078,7 +1063,7 @@ fn import_password_preserve_on_merge_and_downgrade_on_replace_and_expired_protec
     d.p.guesses.insert(id.clone(), (3, T + 60.0));
     let merge_leave_pw = make!(
         ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-        blocks: [ExportBlock { id: Some(id.clone()), config: make!( BlockConfig, name: "Vault", websites: ["reddit.com", "x.com"], lock: LockKind::Strict, protect_until: T - 10.0, ), had_password: false, }],
+        blocks: [exported(&id, make!( BlockConfig, name: "Vault", websites: ["reddit.com", "x.com"], lock: LockKind::Strict, protect_until: T - 10.0, ))],
         settings: d.p.settings.clone(),
     );
     d.ok(
@@ -1124,7 +1109,7 @@ fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
 
     let same_protect = make!(
         ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-        blocks: [ExportBlock { id: Some(prot_id.clone()), config: make!( BlockConfig, name: "Protected", websites: ["reddit.com", "x.com"], lock: LockKind::Restart, protect_until: T + DAY, ), had_password: false, }],
+        blocks: [exported(&prot_id, make!( BlockConfig, name: "Protected", websites: ["reddit.com", "x.com"], lock: LockKind::Restart, protect_until: T + DAY, ))],
         settings: d.p.settings.clone(),
     );
     d.ok(
@@ -1135,7 +1120,7 @@ fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
 
     let extended_protect = make!(
         ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-        blocks: [ExportBlock { id: Some(prot_id), config: make!( BlockConfig, name: "Protected", websites: ["reddit.com", "x.com"], lock: LockKind::Restart, protect_until: T + 2.0 * DAY, ), had_password: false, }],
+        blocks: [exported(prot_id, make!( BlockConfig, name: "Protected", websites: ["reddit.com", "x.com"], lock: LockKind::Restart, protect_until: T + 2.0 * DAY, ))],
         settings: d.p.settings.clone(),
     );
     d.ok(
@@ -1155,7 +1140,7 @@ fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
 
     let same_pomo = make!(
         ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-        blocks: [ExportBlock { id: Some(pomo_id.clone()), config: make!( BlockConfig, name: "Focus", websites: ["reddit.com", "x.com"], lock: LockKind::None, break_every: 25, break_length: 5, ), had_password: false, }],
+        blocks: [exported(&pomo_id, make!( BlockConfig, name: "Focus", websites: ["reddit.com", "x.com"], lock: LockKind::None, break_every: 25, break_length: 5, ))],
         settings: dp.p.settings.clone(),
     );
     dp.ok(
@@ -1166,7 +1151,7 @@ fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
 
     let changed_pomo = make!(
         ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-        blocks: [ExportBlock { id: Some(pomo_id), config: make!( BlockConfig, name: "Focus", websites: ["reddit.com", "x.com"], lock: LockKind::None, break_every: 30, break_length: 5, ), had_password: false, }],
+        blocks: [exported(pomo_id, make!( BlockConfig, name: "Focus", websites: ["reddit.com", "x.com"], lock: LockKind::None, break_every: 30, break_length: 5, ))],
         settings: dp.p.settings.clone(),
     );
     dp.ok(
@@ -1220,7 +1205,7 @@ fn import_merge_skips_unlocked_weakening_for_same_bundle_duplicates_and_refuses_
     ));
     let weak_committed = make!(
         ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-        blocks: [ExportBlock { id: Some(cid), config: make!( BlockConfig, name: "Committed", websites: ["reddit.com"], lock: LockKind::Strict, schedule_enabled: true, schedule: committed_schedule, ), had_password: false, }],
+        blocks: [exported(cid, make!( BlockConfig, name: "Committed", websites: ["reddit.com"], lock: LockKind::Strict, schedule_enabled: true, schedule: committed_schedule, ))],
         settings: dc.p.settings.clone(),
     );
     dc.refuse(
@@ -1292,7 +1277,7 @@ fn import_replace_and_merge_protect_usage_metering_unlocked_blocks() {
     // 3. Merge mode weakening the block's own websites must also require an exit cooldown.
     let weak_block_bundle = make!(
         ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-        blocks: [ExportBlock { id: Some(b_id), config: make!( BlockConfig, name: "Metered", websites: vec![], lists: [list_id], lock: LockKind::None, usage_limit_enabled: true, usage_limit_minutes: 30, ), had_password: false, }],
+        blocks: [exported(b_id, make!( BlockConfig, name: "Metered", websites: vec![], lists: [list_id], lock: LockKind::None, usage_limit_enabled: true, usage_limit_minutes: 30, ))],
         settings: d.p.settings.clone(),
     );
     let t_blk = T + 100.0;
@@ -1339,7 +1324,7 @@ fn import_replace_and_merge_honor_pinned_timezone() {
     // Merge mode weakening the block must require an exit cooldown in the pinned zone.
     let weak_bundle = make!(
         ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-        blocks: [ExportBlock { id: Some(id), config: make!( BlockConfig, name: "PinnedSched", websites: ["reddit.com"], schedule: [[m - 60, m + 60]], schedule_enabled: true, lock: LockKind::None, ), had_password: false, }],
+        blocks: [exported(id, make!( BlockConfig, name: "PinnedSched", websites: ["reddit.com"], schedule: [[m - 60, m + 60]], schedule_enabled: true, lock: LockKind::None, ))],
         settings: d.p.settings.clone(),
     );
     d.refuse(
@@ -1550,7 +1535,7 @@ fn import_merge_guards_metering_and_block_page_settings_and_locked_block_pages()
         Request::import(
             make!(
                 ExportBundle, format_version: EXPORT_FORMAT_VERSION,
-                blocks: [ExportBlock { id: Some(lid.clone()), config: make!(BlockConfig, ..locked_cfg.clone(), block_message: "Tampered"), had_password: false, }],
+                blocks: [exported(&lid, make!(BlockConfig, ..locked_cfg.clone(), block_message: "Tampered"))],
                 settings: dl.p.settings.clone(),
             ),
             ImportMode::Merge,

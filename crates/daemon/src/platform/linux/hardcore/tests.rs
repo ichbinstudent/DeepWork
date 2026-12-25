@@ -6,13 +6,8 @@ fn paths_sudoers_d(dir: &Path) -> PathBuf {
     dir.join("etc/sudoers.d")
 }
 
-fn sandbox() -> (PathBuf, Paths) {
-    let dir = std::env::temp_dir().join(format!(
-        "deepwork-hardcore-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
+fn sandbox() -> (deepwork_core::testing::TempDir, Paths) {
+    let dir = deepwork_core::testing::temp_dir();
     fs::create_dir_all(dir.join("etc/sudoers.d")).unwrap();
     fs::create_dir_all(dir.join("etc/polkit-1/rules.d")).unwrap();
     fs::create_dir_all(dir.join("state")).unwrap();

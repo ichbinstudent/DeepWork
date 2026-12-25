@@ -28,15 +28,14 @@ fn firefox_merge_preserves_existing() {
 /// Firefox's file is the user's again as soon as nothing is blocked.
 #[test]
 fn firefox_policies_are_restored_when_idle() {
-    let root = std::env::temp_dir().join(format!("dw-firefox-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = deepwork_core::testing::temp_dir();
     let p = Policies::new(
         Layout {
             chromium: &[],
             chromium_store: None,
             firefox: Some(("/etc/firefox/policies/policies.json", &[])),
         },
-        root.clone(),
+        root.to_path_buf(),
         root.join("state"),
         true,
     );
@@ -95,7 +94,6 @@ fn firefox_policies_are_restored_when_idle() {
     fs::write(&file, mine).unwrap();
     p.apply(&[], None, &[]).unwrap();
     assert_eq!(read(), json!({"policies": {"DisableTelemetry": true}}));
-    let _ = fs::remove_dir_all(&root);
 }
 
 /// Without a file before, the file of policies added during a block stays.
@@ -173,8 +171,7 @@ fn stamp(path: &Path) -> FileStamp {
 
 #[test]
 fn noop_apply_skips_rewrites_and_detects_firefox_external_edits() {
-    let root = std::env::temp_dir().join(format!("dw-browser-cache-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = deepwork_core::testing::temp_dir();
     let state_dir = root.join("state");
     fs::create_dir_all(&state_dir).unwrap();
 
@@ -184,7 +181,7 @@ fn noop_apply_skips_rewrites_and_detects_firefox_external_edits() {
             chromium_store: None,
             firefox: Some(("/etc/firefox/policies/policies.json", &[])),
         },
-        root.clone(),
+        root.to_path_buf(),
         state_dir.clone(),
         true,
     );
@@ -226,7 +223,7 @@ fn noop_apply_skips_rewrites_and_detects_firefox_external_edits() {
             chromium_store: None,
             firefox: Some(("/etc/firefox/policies/policies.json", &[])),
         },
-        root.clone(),
+        root.to_path_buf(),
         state_dir.clone(),
         true,
     );
@@ -258,8 +255,6 @@ fn noop_apply_skips_rewrites_and_detects_firefox_external_edits() {
     assert_eq!(restored, json!({"policies": {"BlockAboutConfig": true}}));
     assert!(!chrome_file.exists());
     assert!(!chromium_file.exists());
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -306,8 +301,7 @@ fn apply_isolates_errors_across_targets_and_retries_only_failed_target() {
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
 
-    let root = std::env::temp_dir().join(format!("dw-browser-isolate-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = deepwork_core::testing::temp_dir();
     let state_dir = root.join("state");
     fs::create_dir_all(&state_dir).unwrap();
 
@@ -327,7 +321,7 @@ fn apply_isolates_errors_across_targets_and_retries_only_failed_target() {
             })),
             firefox: Some(("/etc/firefox/policies/policies.json", &[])),
         },
-        root.clone(),
+        root.to_path_buf(),
         state_dir.clone(),
         true,
     );
@@ -403,8 +397,6 @@ fn apply_isolates_errors_across_targets_and_retries_only_failed_target() {
         "firefox policy should be restored/removed"
     );
     assert_eq!(store_calls.lock().unwrap().last(), Some(&Vec::new()));
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -518,8 +510,7 @@ fn firefox_allowlist_writes_denied_domains_and_omits_conflicting_wildcards() {
 
 #[test]
 fn cold_cache_chromium_replaces_external_edit_and_untrusted_symlink() {
-    let root = std::env::temp_dir().join(format!("dw-browser-cold-replace-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = deepwork_core::testing::temp_dir();
     let state_dir = root.join("state");
     fs::create_dir_all(&state_dir).unwrap();
 
@@ -554,7 +545,7 @@ fn cold_cache_chromium_replaces_external_edit_and_untrusted_symlink() {
             chromium_store: None,
             firefox: None,
         },
-        root.clone(),
+        root.to_path_buf(),
         state_dir,
         true,
     );
@@ -576,8 +567,6 @@ fn cold_cache_chromium_replaces_external_edit_and_untrusted_symlink() {
         assert!(meta.file_type().is_file());
         assert_eq!(fs::read_to_string(&decoy).unwrap(), expected);
     }
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -622,8 +611,7 @@ fn url_path_wildcard_and_path_exception_policies_for_chromium_and_firefox() {
 
 #[test]
 fn status_reports_truncation_counts_and_firefox_restart_lifecycle() {
-    let root = std::env::temp_dir().join(format!("dw-browser-status-trunc-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = deepwork_core::testing::temp_dir();
     let state_dir = root.join("state");
     fs::create_dir_all(&state_dir).unwrap();
 
@@ -633,7 +621,7 @@ fn status_reports_truncation_counts_and_firefox_restart_lifecycle() {
             chromium_store: None,
             firefox: Some(("/etc/firefox/policies/policies.json", &[])),
         },
-        root.clone(),
+        root.to_path_buf(),
         state_dir,
         true,
     );
@@ -722,8 +710,6 @@ fn status_reports_truncation_counts_and_firefox_restart_lifecycle() {
             .iter()
             .all(|b| b.state == BrowserEnforcementState::Idle)
     );
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
@@ -731,8 +717,7 @@ fn status_reports_truncation_counts_and_firefox_restart_lifecycle() {
 fn status_reports_skipped_non_admin_firefox_directory() {
     use std::os::unix::fs::PermissionsExt;
 
-    let root = std::env::temp_dir().join(format!("dw-browser-nonadmin-ff-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = deepwork_core::testing::temp_dir();
     let ff_dir = root.join("firefox-dist");
     let state_dir = root.join("state");
     fs::create_dir_all(&ff_dir).unwrap();
@@ -778,8 +763,6 @@ fn status_reports_skipped_non_admin_firefox_directory() {
         }]
     );
     assert!(!Path::new(policy_path).exists());
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -1046,8 +1029,7 @@ fn chromium_retains_broader_exceptions_alongside_narrower_path_blocks() {
 
 #[test]
 fn status_reports_firefox_exceptions_suppressed_lifecycle() {
-    let root = std::env::temp_dir().join(format!("dw-browser-ff-sup-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = deepwork_core::testing::temp_dir();
     let state_dir = root.join("state");
     fs::create_dir_all(&state_dir).unwrap();
 
@@ -1057,7 +1039,7 @@ fn status_reports_firefox_exceptions_suppressed_lifecycle() {
             chromium_store: None,
             firefox: Some(("/etc/firefox/policies/policies.json", &[])),
         },
-        root.clone(),
+        root.to_path_buf(),
         state_dir,
         true,
     );
@@ -1085,14 +1067,11 @@ fn status_reports_firefox_exceptions_suppressed_lifecycle() {
     p.apply(&[], None, &[]).unwrap();
     let idle = p.status();
     assert_eq!(idle.firefox_exceptions_suppressed, 0);
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn firefox_cache_reloads_backup_when_backup_stamp_changes_on_disk() {
-    let root = std::env::temp_dir().join(format!("dw-browser-ff-backup-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = deepwork_core::testing::temp_dir();
     let state_dir = root.join("state");
     fs::create_dir_all(&state_dir).unwrap();
 
@@ -1102,7 +1081,7 @@ fn firefox_cache_reloads_backup_when_backup_stamp_changes_on_disk() {
             chromium_store: None,
             firefox: Some(("/etc/firefox/policies/policies.json", &[])),
         },
-        root.clone(),
+        root.to_path_buf(),
         state_dir.clone(),
         true,
     );
@@ -1141,8 +1120,6 @@ fn firefox_cache_reloads_backup_when_backup_stamp_changes_on_disk() {
     p.apply(&[], None, &[]).unwrap();
     assert_eq!(fs::read_to_string(&ff_file).unwrap(), restored_backup);
     assert!(!backup_file.exists());
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -1184,8 +1161,7 @@ fn firefox_defers_url_filter_while_keeping_doh_off() {
 
 #[test]
 fn policies_apply_with_options_toggles_deferral_and_restores_fallback() {
-    let root = std::env::temp_dir().join(format!("dw-defer-toggle-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = deepwork_core::testing::temp_dir();
     static FLAVORS: &[ChromiumFlavor] = &[ChromiumFlavor {
         name: "Chrome",
         dir: "/etc/opt/chrome/policies/managed",
@@ -1197,7 +1173,7 @@ fn policies_apply_with_options_toggles_deferral_and_restores_fallback() {
             chromium_store: None,
             firefox: Some(("/etc/firefox/policies/policies.json", &[])),
         },
-        root.clone(),
+        root.to_path_buf(),
         root.join("state"),
         true,
     );
@@ -1233,8 +1209,6 @@ fn policies_apply_with_options_toggles_deferral_and_restores_fallback() {
     let ff_val2: Value = serde_json::from_str(&fs::read_to_string(&ff_file).unwrap()).unwrap();
     assert!(ff_val2.pointer("/policies/WebsiteFilter/Block").is_some());
     assert!(p.status().firefox_restart_required);
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 fn linear_build_firefox_policy(
@@ -1727,12 +1701,7 @@ fn is_firefox_process_matches_all_distributions_and_rejects_unrelated() {
 
 #[test]
 fn firefox_restart_required_tracks_process_lifetime_and_clears_on_restart() {
-    let root = std::env::temp_dir().join(format!(
-        "dw-browser-ff-procs-{}-{}",
-        std::process::id(),
-        std::time::Instant::now().elapsed().as_nanos()
-    ));
-    let _ = fs::remove_dir_all(&root);
+    let root = deepwork_core::testing::temp_dir();
     let state_dir = root.join("state");
     fs::create_dir_all(&state_dir).unwrap();
 
@@ -1742,7 +1711,7 @@ fn firefox_restart_required_tracks_process_lifetime_and_clears_on_restart() {
             chromium_store: None,
             firefox: Some(("/etc/firefox/policies/policies.json", &[])),
         },
-        root.clone(),
+        root.to_path_buf(),
         state_dir,
         true,
     );
@@ -1868,14 +1837,11 @@ fn firefox_restart_required_tracks_process_lifetime_and_clears_on_restart() {
             .map(|b| b.state),
         Some(BrowserEnforcementState::Enforcing)
     );
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn firefox_started_during_a_block_keeps_it_until_restarted() {
-    let root = std::env::temp_dir().join(format!("dw-browser-ff-unblock-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = deepwork_core::testing::temp_dir();
     let state_dir = root.join("state");
     fs::create_dir_all(&state_dir).unwrap();
     let p = Policies::new(
@@ -1884,7 +1850,7 @@ fn firefox_started_during_a_block_keeps_it_until_restarted() {
             chromium_store: None,
             firefox: Some(("/etc/firefox/policies/policies.json", &[])),
         },
-        root.clone(),
+        root.to_path_buf(),
         state_dir,
         true,
     );
@@ -1944,5 +1910,4 @@ fn firefox_started_during_a_block_keeps_it_until_restarted() {
     assert!(apply(false, &procs));
     procs.set(vec![ff(41, 600)]);
     assert!(!apply(false, &procs));
-    let _ = fs::remove_dir_all(&root);
 }

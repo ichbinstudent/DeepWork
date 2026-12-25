@@ -25,24 +25,13 @@ fn capabilities_distinguish_network_chromium_and_firefox_coverage() {
         let dir = std::env::temp_dir().join(format!("dw-caps-{os}-{}", std::process::id()));
         let platform = Platform {
             os,
-            system: Box::new(FakeSystem {
+            browsers,
+            ..Platform::test(FakeSystem {
                 hosts: dir.join("hosts"),
                 ..Default::default()
-            }),
-            browsers,
-            processes: None,
-            windows: None,
-            net: None,
-            admin: None,
+            })
         };
-        let opts = Options {
-            root: dir.clone(),
-            state_dir: dir.join("state"),
-            sandbox: true,
-            force_net: false,
-            filter_uid_min: 1000,
-            filter_ports: (0, 0),
-        };
+        let opts = Options::test(&dir);
         Enforcer::new(platform, &opts)
     };
 
@@ -117,27 +106,16 @@ fn enforcer_enforces_window_titles_with_throttled_reporting() {
     let dir = std::env::temp_dir().join(format!("dw-win-guard-{}", std::process::id()));
     let platform = Platform {
         os: "Linux",
-        system: Box::new(FakeSystem {
-            hosts: dir.join("hosts"),
-            ..Default::default()
-        }),
-        browsers: None,
-        processes: None,
         windows: Some(Box::new(FakeWindowGuard {
             available: true,
             calls: 0,
         })),
-        net: None,
-        admin: None,
+        ..Platform::test(FakeSystem {
+            hosts: dir.join("hosts"),
+            ..Default::default()
+        })
     };
-    let opts = Options {
-        root: dir.clone(),
-        state_dir: dir.join("state"),
-        sandbox: true,
-        force_net: false,
-        filter_uid_min: 1000,
-        filter_ports: (0, 0),
-    };
+    let opts = Options::test(&dir);
     let mut enforcer = Enforcer::new(platform, &opts);
     assert!(enforcer.capabilities().window_titles);
 
@@ -163,18 +141,14 @@ fn enforcer_enforces_window_titles_with_throttled_reporting() {
     let unavailable = Enforcer::new(
         Platform {
             os: "Linux",
-            system: Box::new(FakeSystem {
-                hosts: dir.join("hosts"),
-                ..Default::default()
-            }),
-            browsers: None,
-            processes: None,
             windows: Some(Box::new(FakeWindowGuard {
                 available: false,
                 calls: 0,
             })),
-            net: None,
-            admin: None,
+            ..Platform::test(FakeSystem {
+                hosts: dir.join("hosts"),
+                ..Default::default()
+            })
         },
         &opts,
     );

@@ -7,7 +7,7 @@ use super::TestHarness;
 
 #[test]
 fn freeze_lock_errors_surface_on_transitions_and_clear_on_recovery() {
-    let mut h = TestHarness::immediate("lock-errors");
+    let mut h = TestHarness::immediate();
     let frozen = Plan {
         frozen: true,
         ..Plan::default()

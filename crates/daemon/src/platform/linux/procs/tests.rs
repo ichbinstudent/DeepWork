@@ -5,6 +5,17 @@ use std::time::{Duration, Instant};
 
 use super::*;
 
+impl<'a> ExeIdentity<'a> {
+    fn of(path: &'a str, system_exe: bool, meta: &fs::Metadata) -> Self {
+        Self {
+            path,
+            system_exe,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+}
+
 struct Child(libc::pid_t);
 
 impl Child {
@@ -490,12 +501,9 @@ fn applies_autostart_masking_without_mutating_cache() {
         let child = spawn_paused_user_child();
         let cpid = child.pid();
 
-        let dir =
-            std::env::temp_dir().join(format!("deepwork-autostart-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = deepwork_core::testing::temp_dir();
 
-        let procfs = ProcFs::new(uid_min, dir.clone());
+        let procfs = ProcFs::new(uid_min, dir.to_path_buf());
         assert!(procfs.list().iter().any(|p| p.pid == cpid));
         {
             let mut known = procfs.known.lock().unwrap();
@@ -560,8 +568,6 @@ fn applies_autostart_masking_without_mutating_cache() {
                 .as_deref(),
             Some("app-org.example.Demo-1.scope")
         );
-
-        let _ = fs::remove_dir_all(&dir);
     });
 }
 
@@ -847,12 +853,7 @@ name=org.mozilla.firefox
 
 #[test]
 fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
-    let base = std::env::temp_dir().join(format!(
-        "deepwork-linux-proc-sandbox-test-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&base);
-    fs::create_dir_all(&base).unwrap();
+    let base = deepwork_core::testing::temp_dir();
     let uid = fs::metadata(&base).unwrap().uid();
     let wrong_uid = uid.wrapping_add(1);
 
@@ -879,18 +880,8 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
     let canonical_fp_root = fs::canonicalize(&fp_root).unwrap();
     let fp_root_str = canonical_fp_root.to_str().unwrap();
 
-    let fp_exe = ExeIdentity {
-        path: "/app/bin/firefox",
-        system_exe: true,
-        dev: app_exe_meta.dev(),
-        ino: app_exe_meta.ino(),
-    };
-    let fp_runtime_exe = ExeIdentity {
-        path: "/usr/bin/python3",
-        system_exe: true,
-        dev: runtime_exe_meta.dev(),
-        ino: runtime_exe_meta.ino(),
-    };
+    let fp_exe = ExeIdentity::of("/app/bin/firefox", true, &app_exe_meta);
+    let fp_runtime_exe = ExeIdentity::of("/usr/bin/python3", true, &runtime_exe_meta);
 
     let fp_info = "[Application]\nname=org.mozilla.firefox\n";
     let fp_mountinfo = format!(
@@ -966,12 +957,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
     ));
 
     // Host binary executed outside /app and verified Flatpak runtime fails.
-    let fp_host_exe = ExeIdentity {
-        path: "/usr/bin/game",
-        system_exe: true,
-        dev: decoy_exe_meta.dev(),
-        ino: decoy_exe_meta.ino(),
-    };
+    let fp_host_exe = ExeIdentity::of("/usr/bin/game", true, &decoy_exe_meta);
     assert!(!verify_flatpak_sandbox(
         "org.mozilla.firefox",
         &fp_host_exe,
@@ -983,12 +969,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
     ));
 
     // Decoy executable with mismatched (dev, ino) at /app/bin/firefox fails.
-    let fp_mismatched_ino = ExeIdentity {
-        path: "/app/bin/firefox",
-        system_exe: true,
-        dev: decoy_exe_meta.dev(),
-        ino: decoy_exe_meta.ino(),
-    };
+    let fp_mismatched_ino = ExeIdentity::of("/app/bin/firefox", true, &decoy_exe_meta);
     assert!(!verify_flatpak_sandbox(
         "org.mozilla.firefox",
         &fp_mismatched_ino,
@@ -1097,12 +1078,8 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
     ));
 
     // User-owned blocked binary with squashfs root spoof -> REJECTED!
-    let strict_spoof_user_bin = ExeIdentity {
-        path: "/home/user/blocked-marker",
-        system_exe: false,
-        dev: decoy_exe_meta.dev(),
-        ino: decoy_exe_meta.ino(),
-    };
+    let strict_spoof_user_bin =
+        ExeIdentity::of("/home/user/blocked-marker", false, &decoy_exe_meta);
     assert!(!verify_snap_sandbox(
         "obsidian",
         "obsidian",
@@ -1150,12 +1127,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
          20 10 7:2 / {snap_root_str}/obsidian/42 ro,nodev,relatime shared:2 - squashfs /dev/loop2 ro\n"
     );
     let snap_bin_path = format!("{snap_root_str}/obsidian/42/obsidian");
-    let classic_snap_exe = ExeIdentity {
-        path: &snap_bin_path,
-        system_exe: true,
-        dev: snap_exe_meta.dev(),
-        ino: snap_exe_meta.ino(),
-    };
+    let classic_snap_exe = ExeIdentity::of(&snap_bin_path, true, &snap_exe_meta);
     assert!(verify_snap_sandbox(
         "obsidian",
         "obsidian",
@@ -1166,12 +1138,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
     ));
 
     // Spoofed user scope on a host where `/snap/obsidian/42` is mounted: ext4 `/` + non-snap exe -> REJECTED!
-    let host_game_exe = ExeIdentity {
-        path: "/usr/bin/game",
-        system_exe: true,
-        dev: decoy_exe_meta.dev(),
-        ino: decoy_exe_meta.ino(),
-    };
+    let host_game_exe = ExeIdentity::of("/usr/bin/game", true, &decoy_exe_meta);
     assert!(!verify_snap_sandbox(
         "obsidian",
         "obsidian",
@@ -1194,12 +1161,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         uid
     ));
     // Mismatched (dev, ino) at snap path -> REJECTED!
-    let classic_mismatched_ino = ExeIdentity {
-        path: &snap_bin_path,
-        system_exe: true,
-        dev: decoy_exe_meta.dev(),
-        ino: decoy_exe_meta.ino(),
-    };
+    let classic_mismatched_ino = ExeIdentity::of(&snap_bin_path, true, &decoy_exe_meta);
     assert!(!verify_snap_sandbox(
         "obsidian",
         "obsidian",
@@ -1230,17 +1192,11 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         &snap_root,
         wrong_uid
     ));
-
-    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
 fn verify_snap_sandbox_validates_snap_yaml_pkg_and_app() {
-    let base = std::env::temp_dir().join(format!(
-        "deepwork-linux-snap-yaml-test-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&base);
+    let base = deepwork_core::testing::temp_dir();
     let snap_root = base.join("snap");
     let snap_rev = snap_root.join("obsidian/42");
     fs::create_dir_all(snap_rev.join("bin")).unwrap();
@@ -1279,12 +1235,7 @@ apps:
 
     let obs_meta = fs::metadata(&obsidian_bin).unwrap();
     let obs_path = format!("{snap_root_str}/obsidian/42/bin/obsidian");
-    let obs_exe = ExeIdentity {
-        path: &obs_path,
-        system_exe: true,
-        dev: obs_meta.dev(),
-        ino: obs_meta.ino(),
-    };
+    let obs_exe = ExeIdentity::of(&obs_path, true, &obs_meta);
     assert!(verify_snap_sandbox(
         "obsidian", "obsidian", &obs_exe, &mountinfo, &snap_root, uid
     ));
@@ -1292,12 +1243,7 @@ apps:
     // Internal helper binary exec'd by wrapper under the same snap is accepted for a declared app.
     let core_meta = fs::metadata(&core_bin).unwrap();
     let core_path = format!("{snap_root_str}/obsidian/42/lib/obsidian-core");
-    let core_exe = ExeIdentity {
-        path: &core_path,
-        system_exe: true,
-        dev: core_meta.dev(),
-        ino: core_meta.ino(),
-    };
+    let core_exe = ExeIdentity::of(&core_path, true, &core_meta);
     assert!(verify_snap_sandbox(
         "obsidian", "obsidian", &core_exe, &mountinfo, &snap_root, uid
     ));
@@ -1315,12 +1261,7 @@ apps:
     // Binary belonging exclusively to a different app (`helper`) -> REJECTED for `obsidian`!
     let helper_meta = fs::metadata(&helper_bin).unwrap();
     let helper_path = format!("{snap_root_str}/obsidian/42/bin/helper");
-    let helper_exe = ExeIdentity {
-        path: &helper_path,
-        system_exe: true,
-        dev: helper_meta.dev(),
-        ino: helper_meta.ino(),
-    };
+    let helper_exe = ExeIdentity::of(&helper_path, true, &helper_meta);
     assert!(!verify_snap_sandbox(
         "obsidian",
         "obsidian",
@@ -1347,8 +1288,6 @@ apps:
     assert!(!verify_snap_sandbox(
         "obsidian", "obsidian", &obs_exe, &mountinfo, &snap_root, uid
     ));
-
-    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -1371,12 +1310,7 @@ fn killer_enforce_terminates_flatpak_and_snap_spoofs_and_unverified_siblings() {
         }
     }
 
-    let base = std::env::temp_dir().join(format!(
-        "deepwork-linux-sandbox-e2e-test-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&base);
-    fs::create_dir_all(&base).unwrap();
+    let base = deepwork_core::testing::temp_dir();
     let uid = fs::metadata(&base).unwrap().uid();
 
     let fp_root = base.join("flatpak");
@@ -1414,12 +1348,7 @@ fn killer_enforce_terminates_flatpak_and_snap_spoofs_and_unverified_siblings() {
         "10 1 0:50 / / rw,nosuid,nodev - tmpfs tmpfs rw\n\
          50 10 8:1 {fp_root_str}/app/org.mozilla.firefox/x86_64/stable/abcdef/files /app ro,nosuid,nodev - ext4 /dev/sda1 rw\n"
     );
-    let fp_spoof_exe = ExeIdentity {
-        path: "/home/user/blocked-marker",
-        system_exe: false,
-        dev: blocked_meta.dev(),
-        ino: blocked_meta.ino(),
-    };
+    let fp_spoof_exe = ExeIdentity::of("/home/user/blocked-marker", false, &blocked_meta);
     let fp_spoof_verified = verify_flatpak_sandbox(
         "org.mozilla.firefox",
         &fp_spoof_exe,
@@ -1437,12 +1366,7 @@ fn killer_enforce_terminates_flatpak_and_snap_spoofs_and_unverified_siblings() {
          20 10 0:51 /info /.flatpak-info ro,nosuid,nodev - tmpfs tmpfs rw\n\
          50 10 8:1 {fp_root_str}/app/org.mozilla.firefox/x86_64/stable/abcdef/files /app ro,nosuid,nodev - ext4 /dev/sda1 rw\n"
     );
-    let fp_real_exe = ExeIdentity {
-        path: "/app/bin/firefox",
-        system_exe: true,
-        dev: fp_real_meta.dev(),
-        ino: fp_real_meta.ino(),
-    };
+    let fp_real_exe = ExeIdentity::of("/app/bin/firefox", true, &fp_real_meta);
     let fp_real_verified = verify_flatpak_sandbox(
         "org.mozilla.firefox",
         &fp_real_exe,
@@ -1459,12 +1383,7 @@ fn killer_enforce_terminates_flatpak_and_snap_spoofs_and_unverified_siblings() {
         "10 1 7:1 / / ro,relatime - squashfs /dev/loop1 ro\n\
          20 10 7:2 / {snap_root_str}/obsidian/42 ro,nodev,relatime - squashfs /dev/loop2 ro\n"
     );
-    let snap_spoof_exe = ExeIdentity {
-        path: "/home/user/blocked-marker",
-        system_exe: false,
-        dev: blocked_meta.dev(),
-        ino: blocked_meta.ino(),
-    };
+    let snap_spoof_exe = ExeIdentity::of("/home/user/blocked-marker", false, &blocked_meta);
     let snap_spoof_verified = verify_snap_sandbox(
         "obsidian",
         "obsidian",
@@ -1476,12 +1395,7 @@ fn killer_enforce_terminates_flatpak_and_snap_spoofs_and_unverified_siblings() {
     assert!(!snap_spoof_verified);
 
     let snap_real_path = format!("{snap_root_str}/obsidian/42/obsidian");
-    let snap_real_exe = ExeIdentity {
-        path: &snap_real_path,
-        system_exe: true,
-        dev: snap_real_meta.dev(),
-        ino: snap_real_meta.ino(),
-    };
+    let snap_real_exe = ExeIdentity::of(&snap_real_path, true, &snap_real_meta);
     let snap_real_verified = verify_snap_sandbox(
         "obsidian",
         "obsidian",
@@ -1542,18 +1456,11 @@ fn killer_enforce_terminates_flatpak_and_snap_spoofs_and_unverified_siblings() {
     );
     killer.enforce(&rules);
     assert_eq!(*killed.lock().unwrap(), [5001, 5002, 6001]);
-
-    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
 fn read_regular_file_bounded_handles_valid_oversized_and_invalid_utf8() {
-    let base = std::env::temp_dir().join(format!(
-        "deepwork-bounded-read-regular-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&base);
-    fs::create_dir_all(&base).unwrap();
+    let base = deepwork_core::testing::temp_dir();
 
     let small_path = base.join(".flatpak-info");
     let small_content = "[Application]\nname=org.mozilla.firefox\n";
@@ -1595,8 +1502,6 @@ fn read_regular_file_bounded_handles_valid_oversized_and_invalid_utf8() {
         read_regular_file_bounded(&base.join("nonexistent"), MAX_FLATPAK_INFO_BYTES),
         None
     );
-
-    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -1604,12 +1509,7 @@ fn read_regular_file_bounded_rejects_fifo_symlink_and_special_files() {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::symlink;
 
-    let base = std::env::temp_dir().join(format!(
-        "deepwork-bounded-read-special-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&base);
-    fs::create_dir_all(&base).unwrap();
+    let base = deepwork_core::testing::temp_dir();
 
     // Regular target + symlink to it: symlink must be rejected via O_NOFOLLOW.
     let target_path = base.join("real-info");
@@ -1648,19 +1548,13 @@ fn read_regular_file_bounded_rejects_fifo_symlink_and_special_files() {
         read_regular_file_bounded(&base, MAX_FLATPAK_INFO_BYTES),
         None
     );
-
-    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
 fn verify_sandbox_from_proc_rejects_fifo_and_malformed_flatpak_app_id() {
     use std::os::unix::ffi::OsStrExt;
 
-    let base = std::env::temp_dir().join(format!(
-        "deepwork-verify-sandbox-fifo-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&base);
+    let base = deepwork_core::testing::temp_dir();
     let root_dir = base.join("root");
     fs::create_dir_all(&root_dir).unwrap();
 
@@ -1697,8 +1591,6 @@ fn verify_sandbox_from_proc_rejects_fifo_and_malformed_flatpak_app_id() {
         &exe,
     );
     assert_eq!(malformed, None);
-
-    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -1781,11 +1673,7 @@ apps:
 
 #[test]
 fn verify_snap_sandbox_rejects_non_squashfs_overmount_shadowing() {
-    let base = std::env::temp_dir().join(format!(
-        "deepwork-linux-snap-overmount-test-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&base);
+    let base = deepwork_core::testing::temp_dir();
     let snap_root = base.join("snap");
     let snap_rev = snap_root.join("obsidian/42");
     fs::create_dir_all(&snap_rev).unwrap();
@@ -1797,12 +1685,7 @@ fn verify_snap_sandbox_rejects_non_squashfs_overmount_shadowing() {
     let snap_root_str = canonical_snap_root.to_str().unwrap();
 
     let snap_bin_path = format!("{snap_root_str}/obsidian/42/obsidian");
-    let exe = ExeIdentity {
-        path: &snap_bin_path,
-        system_exe: true,
-        dev: snap_exe_meta.dev(),
-        ino: snap_exe_meta.ino(),
-    };
+    let exe = ExeIdentity::of(&snap_bin_path, true, &snap_exe_meta);
 
     // Earlier readonly squashfs mount is shadowed by a later tmpfs overmount at the same mount point.
     let overmounted = format!(
@@ -1818,6 +1701,4 @@ fn verify_snap_sandbox_rejects_non_squashfs_overmount_shadowing() {
         &snap_root,
         uid
     ));
-
-    let _ = fs::remove_dir_all(&base);
 }

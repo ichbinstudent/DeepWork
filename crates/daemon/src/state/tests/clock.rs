@@ -15,7 +15,7 @@ fn clock_jump_does_not_end_a_scheduled_window() {
         plan.domains.contains("reddit.com"),
         "still blocking after the jump"
     );
-    assert!(!d.handle(Request::stop(&id), jumped).ok, "still locked");
+    d.refuse(Request::stop(&id), jumped, ());
     // it ends after the hour that was left
     assert!(!d.step(jumped + 3500.0).domains.is_empty());
     assert!(d.step(jumped + 3700.0).domains.is_empty());
@@ -60,7 +60,7 @@ fn time_zone_change_does_not_end_a_scheduled_window() {
     d.zone = Some(east);
     let plan = d.step(T);
     assert!(plan.domains.contains("reddit.com"), "still blocking");
-    assert!(!d.handle(Request::stop(id), T + 1.0).ok, "still locked");
+    d.refuse(Request::stop(id), T + 1.0, ());
     assert!(d.events.iter().any(|e| e.title.contains("Time zone")));
     // It ends when the window would have ended.
     assert!(!d.step(T + 3500.0).domains.is_empty());
@@ -155,7 +155,7 @@ fn time_zone_change_is_noticed_by_requests() {
     let mut off = (*d.p.blocks[0].config).clone();
     off.schedule_enabled = false;
     d.refuse(Request::update(&id, off), T, ());
-    assert!(!d.handle(Request::delete(id), T).ok, "nor deleted");
+    d.refuse(Request::delete(id), T, ());
     assert!(d.step(T + 1.0).domains.contains("reddit.com"));
 }
 
@@ -268,10 +268,7 @@ fn end_break_after_time_zone_change_does_not_inflate_allowance() {
     assert!((d.p.blocks[0].rt.allowance_used[&prev_key] - 60.0).abs() < 1e-6);
     assert_eq!(d.p.blocks[0].rt.allowance_used[&sys_key], 600.0);
     assert_eq!(d.p.blocks[0].allowance_left(t + 60.0), 0.0);
-    assert!(
-        !d.handle(Request::take_break(&id, 1), t + 61.0).ok,
-        "cannot take another break after mid-break zone shift"
-    );
+    d.refuse(Request::take_break(&id, 1), t + 61.0, ());
 
     // Days that weren't today in either zone still have the full allowance.
     // (Tomorrow is short of the minute used if it was already on in `prev`.)
@@ -466,7 +463,7 @@ fn clock_jump_preserves_break_cooldown() {
     let jumped = T + 12.0 + 600.0;
     d.tick(jumped, 601.0, 1.0);
     assert!((d.p.blocks[0].rt.break_cooldown_until - (T + 310.0 + 600.0)).abs() < 1.0);
-    assert!(!d.handle(Request::take_break(&id, 1), jumped + 1.0).ok);
+    d.refuse(Request::take_break(&id, 1), jumped + 1.0, ());
 }
 
 #[test]
@@ -663,28 +660,13 @@ fn backward_clock_jump_preserves_scheduled_strict_and_hardcore_blocks() {
     );
 
     // Both blocks remain locked against stopping, weakening settings, and deletion.
-    assert!(
-        !d.handle(Request::stop(&strict_id), jumped).ok,
-        "strict block must stay locked after backward jump"
-    );
-    assert!(
-        !d.handle(Request::stop(&hardcore_id), jumped).ok,
-        "hardcore block must stay locked after backward jump"
-    );
+    d.refuse(Request::stop(&strict_id), jumped, ());
+    d.refuse(Request::stop(&hardcore_id), jumped, ());
     let mut disabled = strict_cfg;
     disabled.schedule_enabled = false;
-    assert!(
-        !d.handle(Request::update(&strict_id, disabled), jumped).ok,
-        "strict settings must remain protected after backward jump"
-    );
-    assert!(
-        !d.handle(Request::delete(&strict_id), jumped).ok,
-        "strict block must not be deletable after backward jump"
-    );
-    assert!(
-        !d.handle(Request::delete(&hardcore_id), jumped).ok,
-        "hardcore block must not be deletable after backward jump"
-    );
+    d.refuse(Request::update(&strict_id, disabled), jumped, ());
+    d.refuse(Request::delete(&strict_id), jumped, ());
+    d.refuse(Request::delete(&hardcore_id), jumped, ());
 
     // Still active just before remaining time elapses, then expires after.
     let before_end = jumped + expected_remaining - 60.0;
@@ -1136,14 +1118,8 @@ fn backward_zone_shift_pins_zone_during_imminent_commitment_lock() {
     // Weakening or deleting the block remains refused even though OS zone is `sys`.
     let mut disabled = cfg;
     disabled.schedule_enabled = false;
-    assert!(
-        !d.handle(Request::update(&id, disabled), base + 3.0).ok,
-        "schedule weakening must remain commitment-locked"
-    );
-    assert!(
-        !d.handle(Request::delete(id), base + 4.0).ok,
-        "block deletion must remain commitment-locked"
-    );
+    d.refuse(Request::update(&id, disabled), base + 3.0, ());
+    d.refuse(Request::delete(id), base + 4.0, ());
 
     // Restarting from persisted state while OS zone differs keeps old zone pinned.
     let mut restarted = Daemon::new_at(

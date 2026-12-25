@@ -170,12 +170,10 @@ fn session_lifecycle_notes_search_pagination_and_delete_preservation() {
         T + 605.0,
     );
     // Overly long note is rejected.
-    assert!(
-        !d.handle(
-            Request::note(&manual_id, "x".repeat(MAX_SESSION_NOTE_CHARS + 1)),
-            T + 606.0
-        )
-        .ok
+    d.refuse(
+        Request::note(&manual_id, "x".repeat(MAX_SESSION_NOTE_CHARS + 1)),
+        T + 606.0,
+        (),
     );
 
     let search_res = d.handle(

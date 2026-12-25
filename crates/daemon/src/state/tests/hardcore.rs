@@ -31,20 +31,16 @@ fn hardcore_blocks() {
     assert!(plan.block_doh && plan.https_filter);
 
     // Strict: no stopping, no unlocking, no changing the lock.
-    assert!(!d.handle(Request::stop(&id), after_grace + 1.0).ok);
-    assert!(
-        !d.handle(
-            Request::challenge(&id, UnlockScope::Session),
-            after_grace + 1.0
-        )
-        .ok
+    d.refuse(Request::stop(&id), after_grace + 1.0, ());
+    d.refuse(
+        Request::challenge(&id, UnlockScope::Session),
+        after_grace + 1.0,
+        (),
     );
-    assert!(
-        !d.handle(
-            Request::challenge(&id, UnlockScope::Settings),
-            after_grace + 1.0
-        )
-        .ok
+    d.refuse(
+        Request::challenge(&id, UnlockScope::Settings),
+        after_grace + 1.0,
+        (),
     );
     d.refuse(
         Request::update(

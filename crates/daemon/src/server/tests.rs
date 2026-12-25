@@ -264,15 +264,8 @@ fn status_ipc_roundtrip_20k_websites() {
         }
     }
 
-    let sock = std::env::temp_dir().join(format!(
-        "deepwork-bench-{}-{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_file(&sock);
+    let dir = deepwork_core::testing::temp_dir();
+    let sock = dir.join("file");
     let listener = UnixListener::bind(&sock).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_srv = stop.clone();
@@ -339,7 +332,6 @@ fn status_ipc_roundtrip_20k_websites() {
     stop.store(true, Ordering::Relaxed);
     let _ = std::os::unix::net::UnixStream::connect(&sock);
     srv.join().unwrap();
-    let _ = std::fs::remove_file(&sock);
 }
 
 fn send_req(
@@ -1063,9 +1055,7 @@ fn ipc_dispatch_compensates_clock_jump_before_next_tick() {
 fn critical_ipc_mutations_commit_synchronously_before_reply() {
     use deepwork_core::model::{BlockConfig, LockKind, Settings};
 
-    let dir = std::env::temp_dir().join(format!("dw-server-sync-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let state_path = dir.join("state.json");
     let config_path = crate::persist::config_path(&state_path);
     let config_backup = config_path.with_extension("json.bak");
@@ -1182,8 +1172,6 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
             .frozen_until
             > 0.0
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -22,8 +22,7 @@ fn with_local(site: &str) -> Vec<String> {
 #[test]
 fn registry_policies_round_trip() {
     let root = format!(r"Software\DeepWorkTest{}", std::process::id());
-    let dir = std::env::temp_dir().join(format!("deepwork-reg-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let hkcu = Hive::User.hkey();
     let chrome = format!(r"{root}\Google\Chrome");
 
@@ -130,9 +129,7 @@ fn merge_blocklist_preserves_order_dedups_and_caps() {
 #[test]
 fn registry_policies_skip_unchanged_writes_and_restore_cleanly() {
     let root = format!(r"Software\DeepWorkCacheTest{}", std::process::id());
-    let dir = std::env::temp_dir().join(format!("deepwork-reg-cache-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let hkcu = Hive::User.hkey();
     let chrome = format!(r"{root}\Google\Chrome");
 
@@ -178,9 +175,7 @@ fn registry_policies_skip_unchanged_writes_and_restore_cleanly() {
 #[test]
 fn registry_policies_detect_and_heal_live_tampering() {
     let root = format!(r"Software\DeepWorkHealTest{}", std::process::id());
-    let dir = std::env::temp_dir().join(format!("deepwork-reg-heal-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let hkcu = Hive::User.hkey();
     let chrome = format!(r"{root}\Google\Chrome");
 
@@ -278,9 +273,7 @@ fn registry_policies_detect_and_heal_live_tampering() {
 #[test]
 fn registry_policies_reconcile_stale_allowlist_after_daemon_restart() {
     let root = format!(r"Software\DeepWorkRestartTest{}", std::process::id());
-    let dir = std::env::temp_dir().join(format!("deepwork-reg-restart-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let hkcu = Hive::User.hkey();
     let chrome = format!(r"{root}\Google\Chrome");
 
@@ -367,9 +360,7 @@ fn registry_policies_reconcile_stale_allowlist_after_daemon_restart() {
 #[test]
 fn registry_policies_fast_path_reconciles_stale_allowlist_in_block_only_mode() {
     let root = format!(r"Software\DeepWorkFastPathTest{}", std::process::id());
-    let dir = std::env::temp_dir().join(format!("deepwork-reg-fastpath-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let hkcu = Hive::User.hkey();
     let chrome = format!(r"{root}\Google\Chrome");
 
@@ -423,9 +414,7 @@ fn settle_stamps() {
 #[test]
 fn registry_policies_fast_path_skips_rebuilds_and_list_reads_and_heals_tampering() {
     let root = format!(r"Software\DeepWorkStampFastPath{}", std::process::id());
-    let dir = std::env::temp_dir().join(format!("deepwork-reg-stamp-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let hkcu = Hive::User.hkey();
     let keys = four_browser_keys(&root);
     let s = RegistryPolicies::new(
@@ -583,9 +572,7 @@ fn registry_policies_fast_path_skips_rebuilds_and_list_reads_and_heals_tampering
 #[test]
 fn registry_policies_bench_unchanged_tick_1000_entries_four_keys() {
     let root = format!(r"Software\DeepWorkBenchTest{}", std::process::id());
-    let dir = std::env::temp_dir().join(format!("deepwork-reg-bench-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let hkcu = Hive::User.hkey();
     let keys = four_browser_keys(&root);
     let s = RegistryPolicies::new(
@@ -804,8 +791,7 @@ fn removed_policy_names_collects_stale_cached_and_backup_keys() {
 
 #[test]
 fn only_installed_browsers_are_listed() {
-    let dir = std::env::temp_dir().join(format!("dw-installed-browsers-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
+    let dir = deepwork_core::testing::temp_dir();
     let for_everyone = dir.join("Program Files (x86)");
     let for_one_person = dir.join(r"Users\kim\AppData\Local");
     let put = |folder: &std::path::Path, program: &str| {
@@ -823,8 +809,6 @@ fn only_installed_browsers_are_listed() {
     fs::create_dir_all(for_everyone.join(r"BraveSoftware\Brave-Browser\Application")).unwrap();
     assert_eq!(installed_browsers(&keys, &folders), ["Chrome", "Edge"]);
     assert_eq!(installed_browsers(&keys[1..], &folders), ["Edge"]);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -309,8 +309,7 @@ fn linux_allow_only_rules_require_canonical_root_owned_paths() {
     );
 
     // Rejects symlinks to root-owned binaries (not canonical).
-    let dir = std::env::temp_dir().join(format!("deepwork-allow-test-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = crate::testing::temp_dir();
     let canonical_dir = std::fs::canonicalize(&dir).unwrap();
     let link = canonical_dir.join("sh-link");
     let _ = std::fs::remove_file(&link);
@@ -358,7 +357,6 @@ fn linux_allow_only_rules_require_canonical_root_owned_paths() {
             err.0
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(target_os = "linux")]
@@ -379,8 +377,7 @@ fn resolve_linux_allow_rule_resolves_symlinks_and_validates() {
     );
 
     // Symlink to a root-owned file resolves to the canonical target (including when trimmed).
-    let dir = std::env::temp_dir().join(format!("deepwork-resolve-test-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = crate::testing::temp_dir();
     let link = dir.join("sh-link");
     let _ = std::fs::remove_file(&link);
     std::os::unix::fs::symlink(&root_bin, &link).unwrap();
@@ -462,8 +459,6 @@ fn resolve_linux_allow_rule_resolves_symlinks_and_validates() {
             err.0
         );
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1048,12 +1043,7 @@ fn verify_flatpak_and_snap_trees_on_disk() {
     use super::super::validation::{verify_flatpak_app_under, verify_snap_app_under};
     use std::os::unix::fs::MetadataExt;
 
-    let base = std::env::temp_dir().join(format!(
-        "deepwork-sandbox-verify-test-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).unwrap();
+    let base = crate::testing::temp_dir();
     let uid = std::fs::metadata(&base).unwrap().uid();
     let wrong_uid = uid.wrapping_add(1);
 
@@ -1108,8 +1098,6 @@ fn verify_flatpak_and_snap_trees_on_disk() {
     std::fs::create_dir_all(snap_root.join("evil")).unwrap();
     std::os::unix::fs::symlink(&outside, snap_root.join("evil/current")).unwrap();
     assert!(verify_snap_app_under(&snap_root, "evil", "evil", uid).is_err());
-
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]

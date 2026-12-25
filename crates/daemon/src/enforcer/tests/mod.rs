@@ -4,7 +4,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::platform::{Options, Platform, System};
 use crate::state::Plan;
@@ -62,7 +62,7 @@ impl System for FakeSystem {
 }
 
 pub(super) struct TestHarness {
-    pub(super) dir: PathBuf,
+    pub(super) _dir: deepwork_core::testing::TempDir,
     pub(super) hosts: PathBuf,
     pub(super) cuts: Arc<Mutex<Vec<Vec<IpAddr>>>>,
     pub(super) flushes: Arc<AtomicUsize>,
@@ -73,19 +73,12 @@ pub(super) struct TestHarness {
 
 impl TestHarness {
     pub(super) fn new(
-        name: &str,
         lookup: LookupFn,
         max_workers: usize,
         batch_deadline: Duration,
         hosts_defer_deadline: Duration,
     ) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "dw-enforcer-{name}-{}-{}",
-            std::process::id(),
-            Instant::now().elapsed().as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = deepwork_core::testing::temp_dir();
         let hosts = dir.join("hosts");
         let fake = FakeSystem {
             hosts: hosts.clone(),
@@ -95,27 +88,12 @@ impl TestHarness {
         let flushes = Arc::clone(&fake.flushes);
         let locks = Arc::clone(&fake.locks);
         let lock_result = Arc::clone(&fake.lock_result);
-        let platform = Platform {
-            os: "test",
-            system: Box::new(fake),
-            browsers: None,
-            processes: None,
-            windows: None,
-            net: None,
-            admin: None,
-        };
-        let opts = Options {
-            root: dir.clone(),
-            state_dir: dir.join("state"),
-            sandbox: true,
-            force_net: false,
-            filter_uid_min: 1000,
-            filter_ports: (0, 0),
-        };
+        let platform = Platform::test(fake);
+        let opts = Options::test(&dir);
         let resolver = Resolver::new(lookup, max_workers, batch_deadline);
         let enforcer = Enforcer::with_resolver(platform, &opts, resolver, hosts_defer_deadline);
         Self {
-            dir,
+            _dir: dir,
             hosts,
             cuts,
             flushes,
@@ -127,9 +105,8 @@ impl TestHarness {
 
     /// Harness with an immediate no-op DNS lookup and zero deferral deadline,
     /// suitable for synchronous hosts-caching tests.
-    pub(super) fn immediate(name: &str) -> Self {
+    pub(super) fn immediate() -> Self {
         Self::new(
-            name,
             Arc::new(|_| vec![]),
             1,
             Duration::from_secs(1),
@@ -148,12 +125,6 @@ impl TestHarness {
             .iter()
             .flat_map(|batch| batch.iter().copied())
             .collect()
-    }
-}
-
-impl Drop for TestHarness {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 

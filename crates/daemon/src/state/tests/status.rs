@@ -53,7 +53,7 @@ fn config_version_increments_on_config_and_settings_mutations() {
     assert_eq!(v2, v1 + 1);
 
     // Failed UpdateBlock does not bump version.
-    assert!(!d.handle(Request::update("missing", sites()), T).ok);
+    d.refuse(Request::update("missing", sites()), T, ());
     assert_eq!(d.status(T).config_version, v2);
 
     // SetSettings bumps version.

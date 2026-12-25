@@ -303,8 +303,7 @@ fn spawn_mock_active_window_server(
 
 #[test]
 fn mock_x11_server_closes_only_matching_non_protected_windows() {
-    let dir = std::env::temp_dir().join(format!("deepwork-x11-test-{}", std::process::id()));
-    let _ = fs::create_dir_all(&dir);
+    let dir = deepwork_core::testing::temp_dir();
     let sock_path = dir.join("X99");
     let _ = fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path).unwrap();
@@ -485,17 +484,11 @@ fn mock_x11_server_closes_only_matching_non_protected_windows() {
         *closed_windows.lock().unwrap(),
         vec![WIN_SPORTS, WIN_LEGACY]
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn mock_x11_server_resolves_active_window_pid_via_xres_and_ignores_spoofed_wm_pid() {
-    let dir = std::env::temp_dir().join(format!(
-        "deepwork-x11-active-pid-test-{}",
-        std::process::id()
-    ));
-    let _ = fs::create_dir_all(&dir);
+    let dir = deepwork_core::testing::temp_dir();
     let sock_path = dir.join("X98");
     let _ = fs::remove_file(&sock_path);
 
@@ -530,17 +523,11 @@ fn mock_x11_server_resolves_active_window_pid_via_xres_and_ignores_spoofed_wm_pi
     let mut guard = X11WindowGuard::new(u32::MAX);
     guard.cached_targets = Some((Instant::now(), Vec::new()));
     assert_eq!(guard.foreground_pids(), None);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn foreground_pids_fails_closed_when_active_window_pid_cannot_be_authenticated() {
-    let dir = std::env::temp_dir().join(format!(
-        "deepwork-x11-fail-closed-test-{}",
-        std::process::id()
-    ));
-    let _ = fs::create_dir_all(&dir);
+    let dir = deepwork_core::testing::temp_dir();
 
     const WIN_ACTIVE: u32 = 0x401;
 
@@ -640,8 +627,6 @@ fn foreground_pids_fails_closed_when_active_window_pid_cannot_be_authenticated()
         spawn_mock_active_window_server(&sock_no_ewmh, None, None, MockXResConfig::default());
     assert_eq!(collect_foreground_pids([(sock_no_ewmh, None, None)]), None);
     srv_no_ewmh.join().unwrap();
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 fn build_xauth_entry(num: &[u8], name: &[u8], cookie: &[u8]) -> Vec<u8> {
@@ -671,12 +656,7 @@ fn discover_proc_x11_targets_records_uid_and_resists_wayland_env_poisoning() {
         "discover_proc_x11_targets_records_uid_and_resists_wayland_env_poisoning",
         || {
             let uid = current_euid();
-            let dir = std::env::temp_dir().join(format!(
-                "deepwork-x11-proc-test-{}-{}",
-                std::process::id(),
-                uid
-            ));
-            let _ = fs::remove_dir_all(&dir);
+            let dir = deepwork_core::testing::temp_dir();
             fs::create_dir_all(dir.join("100")).unwrap();
             fs::create_dir_all(dir.join("101")).unwrap();
             fs::create_dir_all(dir.join("102")).unwrap();
@@ -718,17 +698,13 @@ fn discover_proc_x11_targets_records_uid_and_resists_wayland_env_poisoning() {
                     }
                 ]
             );
-
-            let _ = fs::remove_dir_all(&dir);
         },
     );
 }
 
 #[test]
 fn read_xauthority_cookie_rejects_fifo_without_blocking() {
-    let dir = std::env::temp_dir().join(format!("deepwork-x11-fifo-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let fifo_path = dir.join("hang.fifo");
     let c_path = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
@@ -740,8 +716,6 @@ fn read_xauthority_cookie_rejects_fifo_without_blocking() {
         start.elapsed() < Duration::from_secs(1),
         "read_xauthority_cookie blocked on FIFO"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -750,12 +724,7 @@ fn read_xauthority_cookie_rejects_symlinks_oversized_and_uid_mismatch() {
         "read_xauthority_cookie_rejects_symlinks_oversized_and_uid_mismatch",
         || {
             let uid = current_euid();
-            let dir = std::env::temp_dir().join(format!(
-                "deepwork-x11-xauth-hardening-test-{}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
+            let dir = deepwork_core::testing::temp_dir();
 
             let valid_path = dir.join("valid.xauth");
             let valid_bytes = build_xauth_entry(b"190", b"MIT-MAGIC-COOKIE-1", b"canarycookie1234");
@@ -782,8 +751,6 @@ fn read_xauthority_cookie_rejects_symlinks_oversized_and_uid_mismatch() {
             // Mismatched UID must be rejected (when the file is not root-owned in a safe dir).
             let other_uid = if uid == u32::MAX { 1 } else { uid + 1 };
             assert!(read_xauthority_cookie(&valid_path, ":190", Some(other_uid)).is_none());
-
-            let _ = fs::remove_dir_all(&dir);
         },
     );
 }
@@ -794,10 +761,7 @@ fn x11_connect_refuses_to_send_cookie_on_peer_uid_mismatch() {
         "x11_connect_refuses_to_send_cookie_on_peer_uid_mismatch",
         || {
             let uid = current_euid();
-            let dir = std::env::temp_dir()
-                .join(format!("deepwork-x11-peercred-test-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
+            let dir = deepwork_core::testing::temp_dir();
             let sock_path = dir.join("X190");
             let listener = UnixListener::bind(&sock_path).unwrap();
 
@@ -828,8 +792,6 @@ fn x11_connect_refuses_to_send_cookie_on_peer_uid_mismatch() {
                 received.lock().unwrap().is_empty(),
                 "auth cookie must never be sent to an unverified peer"
             );
-
-            let _ = fs::remove_dir_all(&dir);
         },
     );
 }
@@ -1047,10 +1009,7 @@ fn spawn_instrumented_mock_x11_server(
 
 #[test]
 fn persistent_connection_reuses_socket_and_caches_atoms_across_ticks() {
-    let dir =
-        std::env::temp_dir().join(format!("deepwork-x11-persist-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let sock_path = dir.join("X50");
 
     let metrics = Arc::new(Mutex::new(MockX11Metrics::default()));
@@ -1076,7 +1035,7 @@ fn persistent_connection_reuses_socket_and_caches_atoms_across_ticks() {
     );
 
     let mut guard = X11WindowGuard::new(0);
-    guard.socket_dir = dir.clone();
+    guard.socket_dir = dir.to_path_buf();
     guard.test_targets = Some(vec![X11Target {
         display: ":50".into(),
         xauthority: None,
@@ -1128,18 +1087,11 @@ fn persistent_connection_reuses_socket_and_caches_atoms_across_ticks() {
         0,
         "_NET_WM_PID must never be interned"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn title_first_skips_pid_queries_for_non_matching_windows_but_protects_matching() {
-    let dir = std::env::temp_dir().join(format!(
-        "deepwork-x11-title-first-test-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let sock_path = dir.join("X51");
 
     const WIN_DOCS: u32 = 0x401;
@@ -1208,15 +1160,11 @@ fn title_first_skips_pid_queries_for_non_matching_windows_but_protects_matching(
         "non-matching windows must not trigger XRes PID queries"
     );
     assert_eq!(m.closed_windows, vec![WIN_SPORTS]);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn evicts_stale_connection_and_reconnects_cleanly_on_server_restart() {
-    let dir = std::env::temp_dir().join(format!("deepwork-x11-evict-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let sock_path = dir.join("X52");
 
     // Server instance 1
@@ -1235,7 +1183,7 @@ fn evicts_stale_connection_and_reconnects_cleanly_on_server_restart() {
     );
 
     let mut guard = X11WindowGuard::new(0);
-    guard.socket_dir = dir.clone();
+    guard.socket_dir = dir.to_path_buf();
     guard.test_targets = Some(vec![X11Target {
         display: ":52".into(),
         xauthority: None,
@@ -1289,16 +1237,11 @@ fn evicts_stale_connection_and_reconnects_cleanly_on_server_restart() {
 
     assert_eq!(metrics1.lock().unwrap().accept_count, 1);
     assert_eq!(metrics2.lock().unwrap().accept_count, 1);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn timeout_evicts_connection_and_backs_off_without_stalling_subsequent_ticks() {
-    let dir =
-        std::env::temp_dir().join(format!("deepwork-x11-backoff-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let sock_path = dir.join("X53");
 
     // Hung server accepts a connection and never writes a reply.
@@ -1313,7 +1256,7 @@ fn timeout_evicts_connection_and_backs_off_without_stalling_subsequent_ticks() {
     });
 
     let mut guard = X11WindowGuard::new(0);
-    guard.socket_dir = dir.clone();
+    guard.socket_dir = dir.to_path_buf();
     guard.socket_timeout = Duration::from_millis(80);
     guard.reconnect_backoff_duration = Duration::from_millis(250);
     guard.test_targets = Some(vec![X11Target {
@@ -1371,7 +1314,6 @@ fn timeout_evicts_connection_and_backs_off_without_stalling_subsequent_ticks() {
     drop(guard);
     stop.store(true, std::sync::atomic::Ordering::Release);
     healthy_server.join().unwrap();
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1409,12 +1351,7 @@ fn single_pass_parse_environ_and_deduplicated_home_xauthority() {
         "single_pass_parse_environ_and_deduplicated_home_xauthority",
         || {
             let uid = current_euid();
-            let dir = std::env::temp_dir().join(format!(
-                "deepwork-x11-single-pass-test-{}-{}",
-                std::process::id(),
-                uid
-            ));
-            let _ = fs::remove_dir_all(&dir);
+            let dir = deepwork_core::testing::temp_dir();
             let proc_dir = dir.join("proc");
             let home_dir = dir.join("home");
             fs::create_dir_all(&home_dir).unwrap();
@@ -1474,17 +1411,13 @@ fn single_pass_parse_environ_and_deduplicated_home_xauthority() {
                     }
                 ]
             );
-
-            let _ = fs::remove_dir_all(&dir);
         },
     );
 }
 
 #[test]
 fn steady_state_round_trips_stay_bounded_across_ten_ticks() {
-    let dir = std::env::temp_dir().join(format!("deepwork-x11-bench-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let sock_path = dir.join("X54");
 
     let mut windows = Vec::with_capacity(10);
@@ -1512,7 +1445,7 @@ fn steady_state_round_trips_stay_bounded_across_ten_ticks() {
     );
 
     let mut guard = X11WindowGuard::new(0);
-    guard.socket_dir = dir.clone();
+    guard.socket_dir = dir.to_path_buf();
     guard.test_targets = Some(vec![X11Target {
         display: ":54".into(),
         xauthority: None,
@@ -1548,8 +1481,6 @@ fn steady_state_round_trips_stay_bounded_across_ten_ticks() {
     assert_eq!(m.xres_query_version_count, 1);
     assert_eq!(m.xres_client_id_queries.len(), 20);
     assert_eq!(m.get_property_count, 120);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1564,12 +1495,7 @@ fn xwayland_peer_detection_and_query_extension_fallback() {
     assert!(!is_xwayland_exe(0, Path::new("/usr/bin/Xvfb")));
     assert!(!is_xwayland_exe(1000, Path::new("/tmp/Xwayland")));
 
-    let dir = std::env::temp_dir().join(format!(
-        "deepwork-x11-xwayland-fallback-test-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let empty_proc = dir.join("empty-proc");
     fs::create_dir_all(&empty_proc).unwrap();
 
@@ -1658,7 +1584,7 @@ fn xwayland_peer_detection_and_query_extension_fallback() {
     // `available` looks at the other end first, then asks the server.
     let srv_kwin = spawn_ext_server(&sock_kwin, true, 2);
     let mut guard = X11WindowGuard::new(0);
-    guard.socket_dir = dir.clone();
+    guard.socket_dir = dir.to_path_buf();
     fs::remove_file(&sock_wl).unwrap();
     guard.test_targets = Some(vec![X11Target {
         display: ":62".into(),
@@ -1684,8 +1610,6 @@ fn xwayland_peer_detection_and_query_extension_fallback() {
             .expect("native X11 display without XWAYLAND extension should connect");
     drop(conn);
     srv_xorg.join().unwrap();
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1714,11 +1638,7 @@ fn is_pid_protected_rejects_comm_and_user_owned_exe_spoofing() {
                 .find(|p| Path::new(p).exists())
                 .expect("sleep binary present");
 
-            let dir = std::env::temp_dir().join(format!(
-                "deepwork-x11-exe-spoof-test-{}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&dir);
+            let dir = deepwork_core::testing::temp_dir();
             fs::create_dir_all(dir.join("comm-spoof")).unwrap();
             fs::create_dir_all(dir.join("exe-spoof")).unwrap();
 
@@ -1754,19 +1674,13 @@ fn is_pid_protected_rejects_comm_and_user_owned_exe_spoofing() {
             );
             let _ = exe_child.kill();
             let _ = exe_child.wait();
-            let _ = fs::remove_dir_all(&dir);
         },
     );
 }
 
 #[test]
 fn close_matching_windows_fails_closed_when_xres_absent_and_ignores_spoofed_wm_pid() {
-    let dir = std::env::temp_dir().join(format!(
-        "deepwork-x11-no-xres-close-test-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let sock_path = dir.join("X62");
     let listener = UnixListener::bind(&sock_path).unwrap();
 
@@ -1863,6 +1777,4 @@ fn close_matching_windows_fails_closed_when_xres_absent_and_ignores_spoofed_wm_p
 
     assert_eq!(closed.len(), 1);
     assert_eq!(*closed_windows.lock().unwrap(), vec![WIN_SPOOFED]);
-
-    let _ = fs::remove_dir_all(&dir);
 }
