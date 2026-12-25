@@ -1,10 +1,17 @@
-# a clean Windows and DLLs
+# the new installer on a clean Windows, and a restart with blocks on
 . ./w.sh
-for i in 1 2 3 4; do c 797 459; sleep 1; done; k esc; rm -f job result; sleep 3; s g1
-r 60 <<'P'
-Get-Process deepwork*, *setup* | Format-Table Name, Id
-$n = 'advapi32.dll bcrypt.dll bcryptprimitives.dll cfgmgr32.dll combase.dll comctl32.dll comdlg32.dll crypt32.dll d3d11.dll d3d12.dll dcomp.dll dnsapi.dll dwmapi.dll dwrite.dll dxgi.dll fwpuclnt.dll gdi32.dll gdiplus.dll hid.dll imm32.dll iphlpapi.dll kernel32.dll mmdevapi.dll msimg32.dll ntdll.dll ole32.dll oleaut32.dll opengl32.dll rpcrt4.dll setupapi.dll shcore.dll shell32.dll shlwapi.dll user32.dll userenv.dll usp10.dll vcruntime140.dll version.dll winmm.dll winspool.drv ws2_32.dll wtsapi32.dll'
-"missing: " + (($n -split ' ' | Where-Object { -not (Test-Path "C:\Windows\System32\$_") }) -join ' ')
-Get-ChildItem C:\Windows\System32\*vcruntime*, C:\Windows\System32\msvcp* -Name
+export GH_TOKEN=$INPUT_TOKEN; rm -rf rel2; gh run download 51713315630 -R "$GITHUB_REPOSITORY" -n windows-x64 -D rel2 && cp $(find rel2 -name '*x64-setup.exe') files/setup.exe; ls -la files
+r 300 <<'P'
+Get-Process *setup*, deepwork* -ErrorAction SilentlyContinue | Stop-Process -Force
+(New-Object Net.WebClient).DownloadFile('http://10.0.2.2:8000/files/setup.exe', 'C:\vm\setup.exe')
+$p = Start-Process C:\vm\setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -PassThru; $null = $p.Handle; $null = $p.WaitForExit(120000); "setup: $($p.ExitCode)"
+Start-Sleep 5; Get-Service DeepWork | Format-Table Name, Status, StartType
+Get-Process deepwork* | Format-Table Name, Id, SessionId
+$env:Path += ';C:\Program Files\DeepWork'
+deepworkctl add Work --lock none example.com example.org
+deepworkctl add Strict --lock strict example.net
+deepworkctl list 
+deepworkctl status
+Get-Content "$env:ProgramData\DeepWork\*.log" -Tail 10
 P
-s g2
+s h1
