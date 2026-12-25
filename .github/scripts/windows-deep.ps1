@@ -102,6 +102,9 @@ if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process e
 Start-Sleep 3; [M]::Key(0x1B); Start-Sleep 1
 Start-Process $Setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait; Start-Sleep 4; Get-Process deepwork -ErrorAction SilentlyContinue | Stop-Process -Force
 
+Section 'manifests'
+foreach ($exe in 'deepwork.exe', 'deepwork-daemon.exe', 'deepworkctl.exe') { $t = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes("$dir\$exe")); $m = [regex]::Matches($t, '(?s)<assembly\s.*?</assembly>'); "$exe : $($m.Count)"; $m | ForEach-Object { ($_.Value -replace '\s+', ' ').Substring(0, 200) } }
+
 Section 'first window by display scaling'
 foreach ($k in @(@(1920, 1080, 2, '150'), @(1920, 1080, 1, '125'), @(1920, 1080, 0, '100'), @(1366, 768, 0, 'small'))) {
     Write-Host "$($k[3]): $([M]::Size($k[0], $k[1])), $([M]::Scale($k[2]))"; Start-Sleep 4
@@ -136,7 +139,7 @@ Ctl add Web --lock none example.com youtube.com; Ctl export "$shots\e.json"
 $j = Get-Content "$shots\e.json" -Raw | ConvertFrom-Json; $j.blocks[0].config.name = 'Only'; $j.blocks[0].config.website_mode = 'allow'; $j.blocks[0].config.websites = @('example.org'); $j.blocks[0].id = 'onlyonlyonly'
 $j | ConvertTo-Json -Depth 20 | Set-Content -Encoding utf8 "$shots\only.json"; Ctl import --mode merge "$shots\only.json"
 $start = Start-ThreadJob { param($c) Start-Sleep 12; & $c start Web 30; Get-Date -Format HH:mm:ss.f } -ArgumentList $ctl
-Write-Host "example.com, a block starts 12 s in ($(Get-Date -Format HH:mm:ss.f))"; Watch 40 'https://example.com/'; Receive-Job $start -Wait
+Write-Host "example.com, a block starts 12 s in ($(Get-Date -Format HH:mm:ss.f))"; Watch 345 'https://example.com/'; Receive-Job $start -Wait
 Write-Host 'youtube.com'; Watch 6 'https://www.youtube.com/'
 netsh wfp show filters file="$shots\wfp.xml" | Out-Null; Write-Host "filters named DeepWork: $(([regex]::Matches((Get-Content "$shots\wfp.xml" -Raw), '<name>DeepWork</name>')).Count)"; Remove-Item "$shots\wfp.xml"
 Quiet stop Web | Out-Null; Start-Sleep 31
@@ -151,7 +154,8 @@ Write-Host "youtube.com, a block starts 10 s in ($(Get-Date -Format HH:mm:ss.f))
 StopBlock Web; Get-Process chrome, msedge, firefox -ErrorAction SilentlyContinue | Stop-Process -Force
 
 Section 'until restart'
-Ctl add Until --lock restart example.com; Ctl start Until 30 --yes; Ctl start Until; reg query HKLM\SOFTWARE\DeepWork /s; Ctl status
+$j.blocks[0].config.name = 'Until'; $j.blocks[0].config.website_mode = 'block'; $j.blocks[0].id = 'untiluntilun'; $j.blocks[0].config.lock = 'restart'
+$j | ConvertTo-Json -Depth 20 | Set-Content -Encoding utf8 "$shots\until.json"; Ctl import --mode merge "$shots\until.json"; Ctl start Until 30 --yes; reg query HKLM\SOFTWARE\DeepWork /s; Ctl status
 Restart-Service DeepWork -Force; Start-Sleep 4; Write-Host 'after a service restart:'; Ctl status; Ctl stop Until
 Stop-Process -Name deepwork-daemon -Force; Start-Sleep 5; Write-Host 'after a kill:'; Ctl status
 Stop-Service DeepWork -Force; reg delete HKLM\SOFTWARE\DeepWork\Volatile /f; Start-Service DeepWork; Start-Sleep 4; Write-Host 'as after a restart of Windows:'; Ctl status
@@ -167,12 +171,12 @@ public static class W {
 '@
 function LockState([int]$n) { foreach ($t in 1..$n) { Start-Sleep 1; "  $t s: $([W]::Flags()) $((Get-Process LogonUI, LockApp -ErrorAction SilentlyContinue | ForEach-Object Name) -join ' ')" } }
 $sys = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'; if (-not (Test-Path $sys)) { New-Item $sys -Force | Out-Null }
-Write-Host 'locking turned off (DisableLockWorkstation):'; Set-ItemProperty $sys DisableLockWorkstation 1 -Type DWord; Start-Sleep 1
-& "$dir\deepwork-daemon.exe" --lock-screen; "helper: exit $LASTEXITCODE"; LockState 3
-Ctl freeze --yes 1; LockState 8; Get-Content "$env:ProgramData\DeepWork\deepwork.log" -Tail 4; Ctl status; Remove-ItemProperty $sys DisableLockWorkstation; LockState 6; Start-Sleep 50
-Write-Host 'without automatic sign-in:'; $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+$wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 Set-ItemProperty $wl ForceAutoLogon '0'; Set-ItemProperty $wl AutoAdminLogon '0'
-Ctl freeze --yes 1; LockState 12; Shot 'frozen'; Start-Sleep 55; LockState 2; Ctl status
+Write-Host 'locking turned off (DisableLockWorkstation):'; Set-ItemProperty $sys DisableLockWorkstation 1 -Type DWord; Start-Sleep 1
+query session
+Ctl freeze --yes 1; foreach ($n in 1..4) { Start-Sleep 4; query session; "console: $([W]::Flags())" }
+Get-Content "$env:ProgramData\DeepWork\deepwork.log" -Tail 4; Ctl status; Start-Sleep 50; Ctl status; query session
 
 Section 'uninstall'
 Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait; Start-Sleep 5
