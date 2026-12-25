@@ -1,6 +1,28 @@
 use super::*;
+use crate::commands::*;
+use crate::custom_lists::{ListCmd, format_list_cooldown_lines, parse_list_cmd};
+use crate::format::*;
+use crate::parse::*;
+use crate::tty::*;
+use deepwork_core::client::ClientError;
+use deepwork_core::model::{AppMode, BlockConfig, ExitCooldownAction, LockKind, fixed_zone};
+use deepwork_core::protocol::{
+    BlockStatus, BrowserPolicyStatus, ErrorCode, Event, ImportMode, MAX_IPC_FRAME, NetStatus,
+    StateRecoveryOutcome, StateRecoveryStatus, Status,
+};
+use deepwork_core::{format_duration, lists};
+use std::time::{Duration, Instant};
 #[cfg(unix)]
-use deepwork_core::testing::MockDaemon;
+use {
+    crate::custom_lists::submit_list_refresh,
+    deepwork_core::model::CustomList,
+    deepwork_core::now,
+    deepwork_core::protocol::{Capabilities, Request, Response},
+    deepwork_core::testing::MockDaemon,
+    std::sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    std::sync::{Arc, Mutex},
+    std::thread,
+};
 
 fn format_status_line(b: &BlockStatus, now: f64) -> String {
     format_status_lines(std::slice::from_ref(b), now).remove(0)
@@ -391,8 +413,6 @@ fn cooldown_add_and_start_flags() {
 
 #[test]
 fn until_resolution_handles_today_tomorrow_extensions_and_freeze_limit() {
-    use deepwork_core::model::fixed_zone;
-
     let zone = fixed_zone(0);
     // 2026-06-15 14:00:00 UTC
     let now_ts = 1_781_532_000.0;
@@ -550,9 +570,6 @@ fn confirmation_prompt_suffixes_and_case_insensitive_strict_replies() {
 
 #[test]
 fn locked_exit_code_three_state_contract() {
-    use deepwork_core::client::ClientError;
-    use deepwork_core::protocol::Status;
-
     let mut status = Status::default();
     assert_eq!(locked_exit_code(Ok(status.clone()), 100.0), 1);
 
@@ -1214,8 +1231,6 @@ fn handle_cooldown_result_branches_cleanly() {
 #[cfg(unix)]
 #[test]
 fn run_stop_and_delete_handle_success_and_cooldown_refusal_in_process() {
-    use deepwork_core::protocol::{Request, Response, Status};
-
     fn with_mock_daemon(cooldown_refuse: bool, f: impl FnOnce(&Client)) {
         let daemon = MockDaemon::start(move |req| match req {
             Request::Status { .. } => {
@@ -1304,10 +1319,6 @@ fn clone_arguments_and_config_building() {
 #[cfg(unix)]
 #[test]
 fn clone_command_creates_duplicated_block_against_mock_daemon() {
-    use std::sync::{Arc, Mutex};
-
-    use deepwork_core::protocol::{Request, Response, Status};
-
     let created: Arc<Mutex<Vec<BlockConfig>>> = Arc::new(Mutex::new(Vec::new()));
     let created_srv = Arc::clone(&created);
     let mut source = sample_block("blk-1", "Social");
@@ -1504,10 +1515,6 @@ fn run_dispatches_break_and_end_break_argument_errors() {
 #[cfg(unix)]
 #[test]
 fn run_break_and_end_break_in_process() {
-    use std::sync::{Arc, Mutex};
-
-    use deepwork_core::protocol::{Request, Response, Status};
-
     struct MockState {
         block: BlockStatus,
         take_break_err: Option<(Option<ErrorCode>, String)>,
@@ -1858,10 +1865,6 @@ fn status_prints_recovery_warning_above_empty_state_and_shows_corrupt_path() {
 #[cfg(unix)]
 #[test]
 fn run_dismiss_recovery_and_status_dismiss_flag() {
-    use std::sync::{Arc, Mutex};
-
-    use deepwork_core::protocol::{Request, Response, Status};
-
     let recovery = Arc::new(Mutex::new(Some(StateRecoveryStatus {
         outcome: StateRecoveryOutcome::RestoredFromBackup,
         reason: "Saved state could not be read, so DeepWork restored the previous backup.".into(),
@@ -1906,8 +1909,6 @@ fn add_accepts_custom_list_reference() {
 
 #[test]
 fn parse_list_subcommands_cover_create_edit_delete_refresh() {
-    use crate::custom_lists::{ListCmd, parse_list_cmd};
-
     assert!(matches!(
         parse_list_cmd(&[
             "create",
@@ -1975,11 +1976,6 @@ fn parse_list_subcommands_cover_create_edit_delete_refresh() {
 #[cfg(unix)]
 #[test]
 fn custom_list_cli_round_trip_with_mock_daemon() {
-    use std::sync::{Arc, Mutex};
-
-    use deepwork_core::model::CustomList;
-    use deepwork_core::protocol::{Request, Response, Status};
-
     let lists: Arc<Mutex<Vec<CustomList>>> = Arc::new(Mutex::new(Vec::new()));
     let lists_bg = lists.clone();
 
@@ -2056,8 +2052,6 @@ fn commitment_locked_status_formatting_and_locked_exit() {
 #[cfg(unix)]
 #[test]
 fn pause_schedule_and_skip_next_handle_commitment_locked_refusal() {
-    use deepwork_core::protocol::{Request, Response, Status};
-
     let mut blk = sample_block("b1", "Deep");
     blk.config.lock = LockKind::Strict;
     blk.locked = true;
@@ -2086,8 +2080,6 @@ fn pause_schedule_and_skip_next_handle_commitment_locked_refusal() {
 
 #[test]
 fn start_at_and_cancel_scheduled_cli_parsing_and_formatting() {
-    use deepwork_core::model::fixed_zone;
-
     assert_eq!(
         parse_start(&["Focus", "--at", "2026-12-22T09:00", "120"]).unwrap(),
         StartArgs {
@@ -2349,8 +2341,6 @@ fn status_and_events_argument_parsing() {
 
 #[test]
 fn status_json_and_events_formatting() {
-    use deepwork_core::protocol::Event;
-
     let status = make!(
         Status, version: "0.4.0", now: 1_800_000_000.0, blocks: [sample_block("b1", "Deep Work")],
     );
@@ -2389,14 +2379,6 @@ fn status_json_and_events_formatting() {
 #[cfg(unix)]
 #[test]
 fn events_follow_skips_history_and_reconnects_after_daemon_restart() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
-    use std::thread;
-
-    use deepwork_core::protocol::{Event, Request, Response};
-
     let event = |seq, kind: &str, name: &str| Event {
         seq,
         ts: 1_800_000_000.0,
@@ -2511,8 +2493,6 @@ fn diagnostics_usage_and_offline_output() {
 #[cfg(unix)]
 #[test]
 fn diagnostics_online_includes_status_logs_and_excludes_blocks() {
-    use deepwork_core::protocol::{Capabilities, Response};
-
     let daemon = MockDaemon::start(|_| {
         let mut block = sample_block("blk-private", "Secret Block Name");
         block.config.websites = vec!["private-site.example".into()];
@@ -2541,9 +2521,6 @@ fn diagnostics_online_includes_status_logs_and_excludes_blocks() {
 
 #[test]
 fn format_list_cooldown_lines_includes_countdown_and_merge_tip() {
-    use crate::custom_lists::format_list_cooldown_lines;
-    use deepwork_core::model::ExitCooldownAction;
-
     let mut b1 = sample_block("blk-1", "Focus A");
     b1.config.lists = vec!["custom:news".into()];
     b1.exit_cooldown_until = 1_060.0;
@@ -2583,10 +2560,6 @@ fn format_list_cooldown_lines_includes_countdown_and_merge_tip() {
 #[cfg(unix)]
 #[test]
 fn custom_list_commands_handle_cooldown_refusal() {
-    use crate::custom_lists::submit_list_refresh;
-    use deepwork_core::model::{CustomList, ExitCooldownAction};
-    use deepwork_core::protocol::{Request, Response, Status};
-
     let daemon = MockDaemon::start(move |req| match req {
         Request::Status { .. } => {
             let mut blk = sample_block("blk-1", "Focus");
@@ -2654,8 +2627,6 @@ fn custom_list_commands_handle_cooldown_refusal() {
 
 #[test]
 fn write_status_prints_browser_policy_and_net_error_warnings_and_omits_when_clean() {
-    use deepwork_core::protocol::{BrowserPolicyStatus, NetStatus};
-
     // Clean status omits any warning lines.
     let clean = Status::default();
     let mut clean_buf = Vec::new();
@@ -2689,13 +2660,6 @@ fn write_status_prints_browser_policy_and_net_error_warnings_and_omits_when_clea
 #[cfg(unix)]
 #[test]
 fn cmd_start_prints_active_browser_policy_and_net_warnings() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-
-    use deepwork_core::protocol::{BrowserPolicyStatus, NetStatus, Request, Response, Status};
-
     let started = Arc::new(AtomicBool::new(false));
     let started_bg = Arc::clone(&started);
 

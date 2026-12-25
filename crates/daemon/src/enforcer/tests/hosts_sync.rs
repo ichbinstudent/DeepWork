@@ -1,13 +1,13 @@
-use std::fs;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
-
-use crate::state::Plan;
-
 use super::super::*;
 use super::web_rules::RecordingNet;
 use super::{TestHarness, plan_for};
+use crate::state::Plan;
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 #[test]
 fn steady_state_skips_unchanged_hosts_reads() {
@@ -27,7 +27,6 @@ fn steady_state_skips_unchanged_hosts_reads() {
     // succeeding proves sync_hosts(false) skipped fs::read via the stat check.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&h.hosts, fs::Permissions::from_mode(0o000)).unwrap();
     }
 
@@ -38,7 +37,6 @@ fn steady_state_skips_unchanged_hosts_reads() {
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&h.hosts, fs::Permissions::from_mode(0o644)).unwrap();
     }
 }

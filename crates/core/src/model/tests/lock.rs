@@ -1,5 +1,9 @@
 use super::super::*;
-use super::{block, validate_config_at, weakening_reasons};
+use super::{
+    COOLDOWN_CLAIM_MAX_EXTENSIONS, COOLDOWN_CLAIM_MAX_LIFETIME, COOLDOWN_CLAIM_WINDOW, MON, block,
+    ts, ts_in, validate_config_at, weakening_reasons,
+};
+use crate::protocol::Request;
 
 #[test]
 fn manual_session_and_locks() {
@@ -72,8 +76,6 @@ fn legacy_runtime_with_unlocked_until_deserializes_cleanly() {
 
 #[test]
 fn protocol_unlock_requests_default_scope_to_session() {
-    use crate::protocol::Request;
-
     let req: Request = serde_json::from_str(r#"{"cmd":"unlock_challenge","id":"b1"}"#).unwrap();
     match req {
         Request::UnlockChallenge { id, scope } => {
@@ -346,10 +348,6 @@ fn exit_cooldown_deserializes_legacy_f64_and_structured_json() {
 
 #[test]
 fn cooldown_claim_extension_bounds_and_legacy_runtime_fallback() {
-    use super::{
-        COOLDOWN_CLAIM_MAX_EXTENSIONS, COOLDOWN_CLAIM_MAX_LIFETIME, COOLDOWN_CLAIM_WINDOW,
-    };
-
     // Legacy runtime JSON without cooldown_unlock_first_ready_at / cooldown_unlock_extensions.
     let legacy_json = r#"{
         "session_until": 1700010000.0,
@@ -387,8 +385,6 @@ fn cooldown_claim_extension_bounds_and_legacy_runtime_fallback() {
 
 #[test]
 fn undo_grace_ends_on_scheduled_and_usage_windows() {
-    use super::{MON, ts, ts_in};
-
     let utc = fixed_zone(0);
     let sched_start_utc = ts_in(2026, 11, MON, 9, 0, &utc);
     let before_utc = sched_start_utc - 10.0;

@@ -1,5 +1,6 @@
 use super::super::*;
 use super::{MON, block, ts, validate_config, validate_config_at, weakening_reasons};
+use crate::lists::TargetOs;
 
 #[test]
 fn skip_suppresses_schedule() {
@@ -741,8 +742,6 @@ fn new_blocks_get_the_least_used_color() {
 
 #[test]
 fn apps_are_counted_once_and_only_where_they_exist() {
-    use crate::lists::TargetOs;
-
     // Spotify and TIDAL need two rules each on Linux, and iTunes isn't there.
     let mut cfg = make!(BlockConfig, lists: ["music"]);
     let on_linux = ["deezer", "ncspot", "spot", "spotify", "tidal hi-fi"];

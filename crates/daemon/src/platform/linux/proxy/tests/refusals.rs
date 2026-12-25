@@ -1,13 +1,13 @@
-use deepwork_core::doh::DOH_HOSTS;
-
 use super::super::*;
 use super::{LOCAL, drain, http_relay, pair, shared};
+use crate::state::Daemon;
 use crate::webfilter::AllowlistRule;
+use crate::webfilter::tests::{client_hello, client_hello_with_ech};
+use deepwork_core::doh::DOH_HOSTS;
+use std::time::Instant;
 
 #[test]
 fn tls_refuses_ech_when_blocking_and_allows_non_ech() {
-    use crate::webfilter::tests::{client_hello, client_hello_with_ech};
-
     let upstream_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let dst = upstream_listener.local_addr().unwrap();
     upstream_listener.set_nonblocking(true).unwrap();
@@ -73,8 +73,6 @@ fn tls_refuses_ech_when_blocking_and_allows_non_ech() {
 
 #[test]
 fn tls_refuses_ech_when_metering_and_allows_non_ech_metered() {
-    use crate::webfilter::tests::{client_hello, client_hello_with_ech};
-
     let upstream_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let dst = upstream_listener.local_addr().unwrap();
     upstream_listener.set_nonblocking(true).unwrap();
@@ -145,8 +143,6 @@ fn tls_refuses_ech_when_metering_and_allows_non_ech_metered() {
 
 #[test]
 fn blocked_tls_and_http_enqueue_throttled_refusals() {
-    use crate::webfilter::tests::client_hello;
-
     let meta = make!(
         BlockMeta, block_name: "Deep Focus", unblock_at: Some(deepwork_core::now() + 1800.0),
         break_available: true,
@@ -406,8 +402,6 @@ fn allowlist_excluded_domains_are_recorded_and_ip_literals_are_ignored() {
 
 #[test]
 fn metered_tls_and_http_observe_hosts_without_blocking_and_respect_inactivity_timeout() {
-    use crate::webfilter::tests::client_hello;
-
     let upstream_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let dst = upstream_listener.local_addr().unwrap();
 
@@ -615,8 +609,6 @@ fn refusal_tracker_throttles_distinct_hosts_under_same_allowlist_rule_key() {
 
 #[test]
 fn allowlist_http_tls_and_keepalive_refusals_include_metadata_and_throttle_by_rule() {
-    use crate::webfilter::tests::client_hello;
-
     let meta_a = make!(
         BlockMeta, block_name: "Docs Focus", unblock_at: Some(deepwork_core::now() + 1800.0),
         break_available: true,
@@ -756,8 +748,6 @@ fn allowlist_http_tls_and_keepalive_refusals_include_metadata_and_throttle_by_ru
 #[test]
 fn http_proxy_redirects_to_unblocked_target_and_falls_back_on_blocked_target_and_tls_carries_message()
  {
-    use crate::webfilter::tests::client_hello;
-
     let meta_redirect = BlockMeta {
         block_id: "b1".into(),
         block_name: "Work".into(),
@@ -892,10 +882,6 @@ fn allowlist_flood_caps_blocked_counts_and_aggregates_overflow() {
 #[test]
 #[ignore]
 fn bench_blocked_counts_flood() {
-    use crate::state::Daemon;
-
-    use std::time::Instant;
-
     let rules = WebRules {
         blocked: HashSet::new(),
         allowlists: vec![AllowlistRule {

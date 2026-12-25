@@ -1,6 +1,8 @@
 use super::*;
+use crate::persist::{PersistedConfig, Saver, load};
 use deepwork_core::model::{CustomList, MAX_WEBSITES};
 use deepwork_core::protocol::ErrorCode;
+use std::sync::{Arc, RwLock};
 
 fn make_daemon() -> Daemon {
     Daemon::fresh()
@@ -239,10 +241,6 @@ fn custom_lists_enforce_max_websites_and_total_cap() {
 
 #[test]
 fn persist_config_backward_compat_and_round_trip() {
-    use std::sync::{Arc, RwLock};
-
-    use crate::persist::{PersistedConfig, Saver, load};
-
     // Old config.json without custom_lists deserializes cleanly.
     let old_json = r#"{"blocks":[],"settings":{}}"#;
     let old_cfg: PersistedConfig = serde_json::from_str(old_json).unwrap();

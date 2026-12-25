@@ -1,4 +1,9 @@
 use super::*;
+use deepwork_core::model::{
+    DEFAULT_WARNING_MINUTES, minute_of_week_call_count, schedule_compile_count,
+};
+use std::collections::HashSet;
+use std::time::Instant;
 
 #[test]
 fn start_tick_and_plan() {
@@ -469,10 +474,6 @@ fn website_allowlist_plan_intersection_and_network_protections() {
 
 #[test]
 fn max_blocks_tick_and_status_wire_do_not_recompile_schedules() {
-    use deepwork_core::model::{
-        DEFAULT_WARNING_MINUTES, minute_of_week_call_count, schedule_compile_count,
-    };
-
     let week_start = T - minute_of_week_in(T, &system_zone()) * 60.0;
     let mut d = Daemon::booted("perf-boot", Default::default());
     let mon_1000 = week_start + 10.0 * 3600.0;
@@ -536,8 +537,6 @@ fn max_blocks_tick_and_status_wire_do_not_recompile_schedules() {
 
 #[test]
 fn compiled_schedule_lifecycle_and_break_resume_warnings() {
-    use deepwork_core::model::schedule_compile_count;
-
     let week_start = T - minute_of_week_in(T, &system_zone()) * 60.0;
     let mut d = Daemon::fresh();
     let mon_0900 = week_start + 9.0 * 3600.0;
@@ -599,8 +598,6 @@ fn compiled_schedule_lifecycle_and_break_resume_warnings() {
 #[test]
 #[ignore = "manual benchmark: run with --release -- --ignored --nocapture"]
 fn bench_max_blocks_tick_and_status_wire() {
-    use std::time::Instant;
-
     let mut d = Daemon::booted("bench-boot", Default::default());
     let week_start = T - minute_of_week_in(T, &system_zone()) * 60.0;
     let mon_1000 = week_start + 10.0 * 3600.0;
@@ -858,8 +855,6 @@ fn allowed_priority_empty_mixed_and_boundary_lock_order() {
 
 #[test]
 fn website_allowlist_parent_with_denied_subdomain_enforces_deny_precedence() {
-    use std::collections::HashSet;
-
     let mut d = Daemon::booted("b1", Default::default());
 
     // Block 1: Allow parent domain example.com and unrelated docs.rs.
@@ -1648,8 +1643,6 @@ fn demote_excepted_domains_strips_host_and_parent_domains_only() {
 #[test]
 #[ignore = "manual benchmark: run with --release -- --ignored --nocapture"]
 fn bench_path_exception_plan_rebuild() {
-    use std::time::Instant;
-
     let cases = [
         (
             "5 blocks, 10k sites, 50 exceptions",

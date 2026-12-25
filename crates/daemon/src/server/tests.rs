@@ -1,4 +1,10 @@
 use super::*;
+use deepwork_core::model::{BlockConfig, LockKind, Settings, fixed_zone};
+use deepwork_core::protocol::{Capabilities, Status, UnlockScope};
+use std::sync::Barrier;
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use {deepwork_core::client::Client, std::os::unix::net::UnixListener, std::time::Instant};
 
 #[test]
 fn who_may_connect() {
@@ -30,7 +36,6 @@ fn who_may_connect() {
 /// service keeps working.
 #[test]
 fn survives_garbage_and_mangled_requests() {
-    use deepwork_core::protocol::Capabilities;
     let daemon = Arc::new(RwLock::new(Daemon::new(
         crate::state::Persisted::default(),
         String::new(),
@@ -107,7 +112,6 @@ fn survives_garbage_and_mangled_requests() {
 
 #[test]
 fn refuses_strangers_and_huge_requests() {
-    use deepwork_core::protocol::Capabilities;
     let daemon = Arc::new(RwLock::new(Daemon::new(
         crate::state::Persisted::default(),
         String::new(),
@@ -174,9 +178,6 @@ fn connections_are_shared_fairly() {
 
 #[test]
 fn slim_status_omits_large_website_lists_on_the_wire() {
-    use deepwork_core::model::BlockConfig;
-    use deepwork_core::protocol::Status;
-
     let daemon = Arc::new(RwLock::new(Daemon::fresh()));
     {
         let mut d = daemon.write().unwrap();
@@ -241,13 +242,6 @@ fn slim_status_omits_large_website_lists_on_the_wire() {
 #[cfg(unix)]
 #[test]
 fn status_ipc_roundtrip_20k_websites() {
-    use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Instant;
-
-    use deepwork_core::client::Client;
-    use deepwork_core::model::BlockConfig;
-
     let daemon = Arc::new(RwLock::new(Daemon::fresh()));
     {
         let mut d = daemon.write().unwrap();
@@ -378,8 +372,6 @@ fn password_hash_rate_limiter_is_per_caller_and_refills() {
 
 #[test]
 fn rate_limit_rejects_password_burst_without_blocking_other_callers() {
-    use deepwork_core::model::{BlockConfig, LockKind};
-
     let daemon = Arc::new(RwLock::new(Daemon::fresh()));
     let limiter = HashRateLimiter::new(1, Duration::from_secs(60));
     let pw_cfg = make!(
@@ -442,8 +434,6 @@ fn rate_limit_rejects_password_burst_without_blocking_other_callers() {
 
 #[test]
 fn update_block_enforces_password_rate_limit_and_empty_password_bypass() {
-    use deepwork_core::model::{BlockConfig, LockKind};
-
     let daemon = Arc::new(RwLock::new(Daemon::fresh()));
     let limiter = HashRateLimiter::new(1, Duration::from_secs(60));
     let mut cfg = make!(
@@ -541,8 +531,6 @@ fn update_block_enforces_password_rate_limit_and_empty_password_bypass() {
 
 #[test]
 fn take_non_empty_password_clears_empty_and_non_empty_fields() {
-    use deepwork_core::model::BlockConfig;
-
     let mut create_empty = Request::CreateBlock {
         config: BlockConfig::default(),
         password: Some(String::new()),
@@ -581,11 +569,6 @@ fn take_non_empty_password_clears_empty_and_non_empty_fields() {
 
 #[test]
 fn concurrent_reads_stay_fast_during_password_operations() {
-    use std::sync::Barrier;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    use deepwork_core::model::{BlockConfig, LockKind};
-
     let daemon = Arc::new(RwLock::new(Daemon::fresh()));
     let limiter = Arc::new(HashRateLimiter::new(10, Duration::from_secs(1)));
 
@@ -747,10 +730,6 @@ fn concurrent_reads_stay_fast_during_password_operations() {
 
 #[test]
 fn parallel_wrong_unlocks_enforce_backoff_without_bypass() {
-    use std::sync::Barrier;
-
-    use deepwork_core::model::{BlockConfig, LockKind};
-
     let daemon = Arc::new(RwLock::new(Daemon::fresh()));
     let limiter = Arc::new(HashRateLimiter::new(10, Duration::from_secs(1)));
 
@@ -837,8 +816,6 @@ fn parallel_wrong_unlocks_enforce_backoff_without_bypass() {
 
 #[test]
 fn password_create_update_and_unlock_over_ipc() {
-    use deepwork_core::model::{BlockConfig, LockKind};
-
     let daemon = Arc::new(RwLock::new(Daemon::fresh()));
     let limiter = HashRateLimiter::new(10, Duration::from_secs(1));
 
@@ -911,9 +888,6 @@ fn password_create_update_and_unlock_over_ipc() {
 
 #[test]
 fn ipc_dispatch_compensates_clock_jump_before_next_tick() {
-    use deepwork_core::model::{BlockConfig, LockKind, fixed_zone};
-    use deepwork_core::protocol::{Status, UnlockScope};
-
     let utc = fixed_zone(0);
     let t0 = 1_800_000_000.0;
     let mono0 = 10_000.0;
@@ -1053,8 +1027,6 @@ fn ipc_dispatch_compensates_clock_jump_before_next_tick() {
 
 #[test]
 fn critical_ipc_mutations_commit_synchronously_before_reply() {
-    use deepwork_core::model::{BlockConfig, LockKind, Settings};
-
     let dir = deepwork_core::testing::temp_dir();
     let state_path = dir.join("state.json");
     let config_path = crate::persist::config_path(&state_path);

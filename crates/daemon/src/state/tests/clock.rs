@@ -1,4 +1,10 @@
 use super::*;
+use deepwork_core::model::{
+    COOLDOWN_CLAIM_MAX_EXTENSIONS, COOLDOWN_CLAIM_MAX_LIFETIME, EXIT_COOLDOWN_MAX_EXTENSIONS,
+    EXIT_COOLDOWN_MAX_LIFETIME, current_zone, fixed_zone, pin_zone, today_key_in, utc_offset,
+    zones_differ,
+};
+use std::collections::BTreeMap;
 
 #[test]
 fn clock_jump_does_not_end_a_scheduled_window() {
@@ -44,7 +50,6 @@ fn sleeping_past_a_scheduled_window_ends_it() {
 fn time_zone_change_does_not_end_a_scheduled_window() {
     // A schedule that runs around T in a zone 5 hours east of the
     // system's, so it isn't running in the system's own zone.
-    use deepwork_core::model::{fixed_zone, utc_offset};
     let east = fixed_zone(utc_offset(&system_zone(), T) + 5 * 3600);
     let m = deepwork_core::model::minute_of_week_in(T, &east) as u32;
     assert!(m >= 60 && m + 60 <= WEEK_MINUTES);
@@ -142,7 +147,6 @@ fn clock_jump_keeps_the_rhythm_of_focus_and_breaks() {
 /// the window that was running too: it can't delete or turn off the block.
 #[test]
 fn time_zone_change_is_noticed_by_requests() {
-    use deepwork_core::model::{fixed_zone, utc_offset};
     let east = fixed_zone(utc_offset(&system_zone(), T) + 5 * 3600);
     let m = deepwork_core::model::minute_of_week_in(T, &east) as u32;
     assert!(m >= 60 && m + 60 <= WEEK_MINUTES);
@@ -164,8 +168,6 @@ fn time_zone_change_is_noticed_by_requests() {
 /// can't reset early, while a normal local-midnight rollover still resets it.
 #[test]
 fn time_zone_change_carries_over_break_allowance() {
-    use deepwork_core::model::{fixed_zone, pin_zone, today_key_in};
-
     // 11:00 UTC spans three calendar dates across UTC-12, UTC, and UTC+14.
     let t = T - (T % DAY) + 11.0 * 3600.0;
     let west = fixed_zone(-12 * 3600);
@@ -235,8 +237,6 @@ fn time_zone_change_carries_over_break_allowance() {
 /// day's allowance.
 #[test]
 fn end_break_after_time_zone_change_does_not_inflate_allowance() {
-    use deepwork_core::model::{fixed_zone, pin_zone, today_key_in, utc_offset};
-
     let sys = system_zone();
     // Pick a timestamp at local noon in the system zone so shifting by ±14h
     // lands on a different calendar date regardless of the host time zone.
@@ -381,8 +381,6 @@ fn cumulative_sub_threshold_skew_compensates_and_ntp_slew_is_ignored() {
 
 #[test]
 fn clock_jump_shifts_password_backoff_and_carries_over_allowance_across_midnight() {
-    use deepwork_core::model::{fixed_zone, pin_zone};
-
     let utc = fixed_zone(0);
     pin_zone(utc.clone());
     // 23:50 UTC so a +20 minute clock jump crosses midnight into the next day.
@@ -527,8 +525,6 @@ fn clock_jump_shifts_all_per_action_exit_cooldowns() {
 
 #[test]
 fn clock_jump_shifts_exit_cooldown_first_ready_at_alongside_until() {
-    use deepwork_core::model::{EXIT_COOLDOWN_MAX_EXTENSIONS, EXIT_COOLDOWN_MAX_LIFETIME};
-
     let (mut d, id) = daemon(make!(BlockConfig, ..sites(), lock: LockKind::None));
     d.ok(Request::start(&id, 120), T);
 
@@ -569,8 +565,6 @@ fn clock_jump_shifts_exit_cooldown_first_ready_at_alongside_until() {
 
 #[test]
 fn clock_jump_shifts_cooldown_unlock_first_ready_at_alongside_unlock_at() {
-    use deepwork_core::model::{COOLDOWN_CLAIM_MAX_EXTENSIONS, COOLDOWN_CLAIM_MAX_LIFETIME};
-
     let (mut d, id) =
         daemon(make!(BlockConfig, ..sites(), lock: LockKind::Cooldown, cooldown_minutes: 5));
     d.ok(Request::start(&id, 120), T);
@@ -729,8 +723,6 @@ fn backward_clock_jump_keeps_suppressed_schedule_inactive_and_small_jump_keeps_w
 
 #[test]
 fn sync_clock_and_zone_and_follow_zone_mark_runtime_dirty() {
-    use deepwork_core::model::{fixed_zone, pin_zone};
-
     let utc = fixed_zone(0);
     let east = fixed_zone(5 * 3600);
     let mono0 = 1_000.0;
@@ -834,8 +826,6 @@ fn sync_clock_and_zone_and_follow_zone_mark_runtime_dirty() {
 
 #[test]
 fn carry_over_daily_counter_preserves_higher_usage_and_skips_noops() {
-    use std::collections::BTreeMap;
-
     use super::super::clock::carry_over_daily_counter;
 
     let mut map = BTreeMap::new();
@@ -943,8 +933,6 @@ fn shift_block_config_timers_is_lazy_and_shifts_only_pending_entries() {
 
 #[test]
 fn preserve_scheduled_window_respects_session_start_rules_across_zone_and_clock_jump() {
-    use deepwork_core::model::{fixed_zone, pin_zone, utc_offset};
-
     use super::super::clock::preserve_scheduled_window;
 
     // 1. Direct helper checks for pull_start_earlier = true vs false.
@@ -1017,8 +1005,6 @@ fn preserve_scheduled_window_respects_session_start_rules_across_zone_and_clock_
 
 #[test]
 fn scheduled_freeze_preserved_across_zone_change_and_clock_jump() {
-    use deepwork_core::model::{fixed_zone, pin_zone, utc_offset};
-
     let sys = system_zone();
     let east = fixed_zone(utc_offset(&sys, T) + 5 * 3600);
     let m_east = minute_of_week_in(T, &east) as u32;
@@ -1063,8 +1049,6 @@ fn scheduled_freeze_preserved_across_zone_change_and_clock_jump() {
 
 #[test]
 fn backward_zone_shift_pins_zone_during_imminent_commitment_lock() {
-    use deepwork_core::model::{current_zone, fixed_zone, pin_zone, utc_offset, zones_differ};
-
     let sys = system_zone();
     let base = (T / 60.0).floor() * 60.0;
     let east = fixed_zone(utc_offset(&sys, base) + 5 * 3600);
@@ -1164,8 +1148,6 @@ fn backward_zone_shift_pins_zone_during_imminent_commitment_lock() {
 
 #[test]
 fn backward_zone_shift_adopts_zone_after_commitment_unlock() {
-    use deepwork_core::model::{current_zone, fixed_zone, pin_zone, utc_offset, zones_differ};
-
     let sys = system_zone();
     let base = (T / 60.0).floor() * 60.0;
     let east = fixed_zone(utc_offset(&sys, base) + 5 * 3600);
@@ -1215,8 +1197,6 @@ fn backward_zone_shift_adopts_zone_after_commitment_unlock() {
 
 #[test]
 fn backward_zone_shift_pins_zone_during_imminent_scheduled_freeze() {
-    use deepwork_core::model::{current_zone, fixed_zone, pin_zone, utc_offset, zones_differ};
-
     let sys = system_zone();
     let base = (T / 60.0).floor() * 60.0;
     let east = fixed_zone(utc_offset(&sys, base) + 5 * 3600);

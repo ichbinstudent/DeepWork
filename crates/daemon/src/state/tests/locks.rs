@@ -1,6 +1,10 @@
-use deepwork_core::model::{BlockRuntime, COOLDOWN_CLAIM_MAX_EXTENSIONS};
-
 use super::*;
+use crate::state::locks::{
+    CHALLENGE_RATE_WINDOW, ChallengeContext, check_challenge_rate_limit, strict_challenge_refusal,
+};
+use deepwork_core::model::{
+    BlockRuntime, COOLDOWN_CLAIM_MAX_EXTENSIONS, COOLDOWN_CLAIM_MAX_LIFETIME, WEEK_MINUTES,
+};
 
 #[test]
 fn random_lock_flow() {
@@ -1020,8 +1024,6 @@ fn cooldown_ready_is_not_duplicated_across_clock_jump() {
 
 #[test]
 fn extend_cooldown_unlock_extends_claim_window_repeatedly_without_duplicate_events() {
-    use deepwork_core::model::{COOLDOWN_CLAIM_MAX_EXTENSIONS, COOLDOWN_CLAIM_MAX_LIFETIME};
-
     let (mut d, id) =
         daemon(make!(BlockConfig, ..sites(), lock: LockKind::Cooldown, cooldown_minutes: 5));
     d.ok(Request::start(&id, 120), T);
@@ -1218,8 +1220,6 @@ fn extend_cooldown_unlock_rejects_early_expired_non_cooldown_and_frozen() {
 
 #[test]
 fn check_challenge_rate_limit_enforces_interval_cap_and_window_pruning() {
-    use crate::state::locks::{CHALLENGE_RATE_WINDOW, check_challenge_rate_limit};
-
     let mut recent = VecDeque::new();
 
     // First request is always allowed and recorded.
@@ -1269,8 +1269,6 @@ fn check_challenge_rate_limit_enforces_interval_cap_and_window_pruning() {
 
 #[test]
 fn strict_challenge_refusal_preserves_branch_priority() {
-    use crate::state::locks::{ChallengeContext, strict_challenge_refusal};
-
     let commit_ts = T + 300.0;
     let formatted_commit = format_time(commit_ts);
     let until = format_time(T + 3600.0);
@@ -1344,8 +1342,6 @@ fn strict_challenge_refusal_preserves_branch_priority() {
 
 #[test]
 fn extend_cooldown_unlock_enforces_max_lifetime_bound() {
-    use deepwork_core::model::COOLDOWN_CLAIM_MAX_LIFETIME;
-
     let (mut d, id) =
         daemon(make!(BlockConfig, ..sites(), lock: LockKind::Cooldown, cooldown_minutes: 5));
     d.ok(Request::start(&id, 180), T);
@@ -1373,8 +1369,6 @@ fn extend_cooldown_unlock_enforces_max_lifetime_bound() {
 
 #[test]
 fn freeze_clears_armed_cooldown_unlocks_on_manual_and_scheduled_freeze() {
-    use deepwork_core::model::WEEK_MINUTES;
-
     let (mut d, id) =
         daemon(make!(BlockConfig, ..sites(), lock: LockKind::Cooldown, cooldown_minutes: 5));
     d.caps.freeze = true;

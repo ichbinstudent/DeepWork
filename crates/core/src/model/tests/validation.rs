@@ -1,9 +1,12 @@
-use std::collections::{BTreeSet, HashSet};
-
 use super::super::*;
 use super::{
     normalize_app, normalize_domain, validate_config, validate_config_at, weakening_reasons,
 };
+use crate::protocol::Capabilities;
+use std::collections::{BTreeSet, HashSet};
+use std::ops::ControlFlow;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
 
 /// Whatever is accepted as a website or app can't break out of the
 /// hosts file, a policy file or the registry.
@@ -348,7 +351,6 @@ fn linux_allow_only_rules_require_canonical_root_owned_paths() {
     );
 
     let meta = std::fs::metadata(&user_canonical).unwrap();
-    use std::os::unix::fs::MetadataExt;
     if meta.uid() != 0 {
         let err = verify_linux_allow_path(user_canonical.to_str().unwrap()).unwrap_err();
         assert!(
@@ -362,8 +364,6 @@ fn linux_allow_only_rules_require_canonical_root_owned_paths() {
 #[cfg(target_os = "linux")]
 #[test]
 fn resolve_linux_allow_rule_resolves_symlinks_and_validates() {
-    use std::os::unix::fs::MetadataExt;
-
     // Canonical root-owned file resolves to itself (including with surrounding whitespace).
     let root_bin = std::fs::canonicalize("/bin/sh").unwrap();
     let root_bin_str = root_bin.to_str().unwrap();
@@ -1041,7 +1041,6 @@ fn linux_allow_only_accepts_typed_flatpak_and_snap_rules() {
 #[test]
 fn verify_flatpak_and_snap_trees_on_disk() {
     use super::super::validation::{verify_flatpak_app_under, verify_snap_app_under};
-    use std::os::unix::fs::MetadataExt;
 
     let base = crate::testing::temp_dir();
     let uid = std::fs::metadata(&base).unwrap().uid();
@@ -1346,8 +1345,6 @@ fn validates_custom_block_messages_quotes_and_redirect_urls() {
 
 #[test]
 fn classify_usage_limit_meterability_covers_rules_and_platforms() {
-    use crate::protocol::Capabilities;
-
     let linux = Capabilities::all("Linux");
     let mut windows = Capabilities::all("Windows");
     windows.https_filter = false;
@@ -1663,8 +1660,6 @@ fn unsupported_reason_covers_all_flag_combinations() {
 
 #[test]
 fn usage_limit_hardcore_list_is_immune_to_website_exceptions() {
-    use crate::protocol::Capabilities;
-
     let mut web_only = Capabilities::all("Linux");
     web_only.apps = false;
     web_only.usage_limit_apps = false;
@@ -1707,10 +1702,6 @@ fn usage_limit_hardcore_list_is_immune_to_website_exceptions() {
 
 #[test]
 fn try_visit_effective_websites_tagged_short_circuits_and_tags_sources() {
-    use std::ops::ControlFlow;
-
-    use crate::protocol::Capabilities;
-
     let custom = CustomList {
         id: "custom-mixed".into(),
         name: "Mixed".into(),

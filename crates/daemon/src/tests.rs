@@ -1,4 +1,15 @@
 use super::*;
+use deepwork_core::model::{
+    Block, BlockConfig, LockKind, Settings, WEEK_MINUTES, fixed_zone, minute_of_week_in, pin_zone,
+    system_zone,
+};
+use deepwork_core::protocol::Capabilities;
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::time::Instant;
 
 #[test]
 fn allow_user_keeps_other_settings() {
@@ -40,7 +51,6 @@ fn allow_user_keeps_other_settings() {
 #[cfg(unix)]
 #[test]
 fn writes_never_follow_foreign_links() {
-    use std::os::unix::fs::symlink;
     let dir = deepwork_core::testing::temp_dir();
     // The test's folder isn't root's, so links in it are not followed.
     assert!(!admin_only(&dir));
@@ -85,7 +95,6 @@ fn writes_never_follow_foreign_links() {
 #[cfg(target_os = "linux")]
 #[test]
 fn replacements_keep_labels() {
-    use std::os::unix::ffi::OsStrExt;
     let dir = deepwork_core::testing::temp_dir();
     let old = dir.join("hosts");
     fs::write(&old, "old").unwrap();
@@ -108,11 +117,6 @@ fn replacements_keep_labels() {
 
 #[test]
 fn startup_enforcement_runs_immediately_without_waiting() {
-    use std::sync::atomic::AtomicBool;
-    use std::time::Instant;
-
-    use deepwork_core::model::{Block, BlockConfig};
-
     struct StopOnApply(Arc<AtomicBool>);
 
     impl browser::PolicyStore for StopOnApply {
@@ -225,8 +229,6 @@ fn capabilities_follow_the_session() {
 
 #[test]
 fn cleanup_enforces_locks_and_recovery_policy() {
-    use deepwork_core::model::{Block, BlockConfig, LockKind, system_zone};
-
     let dir = deepwork_core::testing::temp_dir();
     let state_file = dir.join("state.json");
     let now = 1_000.0;
@@ -318,11 +320,6 @@ fn cleanup_enforces_locks_and_recovery_policy() {
 
 #[test]
 fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
-    use deepwork_core::model::{
-        Block, BlockConfig, LockKind, Settings, WEEK_MINUTES, fixed_zone, minute_of_week_in,
-        pin_zone, system_zone,
-    };
-
     let dir = deepwork_core::testing::temp_dir();
     let state_file = dir.join("state.json");
 
@@ -752,8 +749,6 @@ fn parse_cli_args_rejects_invalid_flags_and_values() {
 
 #[test]
 fn format_startup_banner_lists_only_unavailable_capabilities() {
-    use deepwork_core::protocol::Capabilities;
-
     let all = Capabilities {
         os: "linux".into(),
         websites: true,
@@ -796,10 +791,6 @@ fn format_startup_banner_lists_only_unavailable_capabilities() {
 
 #[test]
 fn enforcement_loop_skips_user_activity_when_idle_and_resumes_when_rule_activates() {
-    use std::sync::atomic::AtomicUsize;
-
-    use deepwork_core::model::{Block, BlockConfig};
-
     struct CountingActivitySystem {
         hosts: PathBuf,
         calls: Arc<AtomicUsize>,

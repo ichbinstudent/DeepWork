@@ -1,4 +1,12 @@
 use super::*;
+use deepwork_core::model::{
+    domain_matches, website_rule_covered_by, website_rule_has_narrower_conflict, website_rule_host,
+    website_rule_overlaps,
+};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 #[test]
 fn firefox_merge_preserves_existing() {
@@ -298,9 +306,6 @@ impl PolicyStore for RecordingStore {
 
 #[test]
 fn apply_isolates_errors_across_targets_and_retries_only_failed_target() {
-    use std::sync::atomic::AtomicBool;
-    use std::sync::{Arc, Mutex};
-
     let root = deepwork_core::testing::temp_dir();
     let state_dir = root.join("state");
     fs::create_dir_all(&state_dir).unwrap();
@@ -715,8 +720,6 @@ fn status_reports_truncation_counts_and_firefox_restart_lifecycle() {
 #[cfg(unix)]
 #[test]
 fn status_reports_skipped_non_admin_firefox_directory() {
-    use std::os::unix::fs::PermissionsExt;
-
     let root = deepwork_core::testing::temp_dir();
     let ff_dir = root.join("firefox-dist");
     let state_dir = root.join("state");
@@ -1218,11 +1221,6 @@ fn linear_build_firefox_policy(
     allowed: Option<&[String]>,
     exceptions: &[String],
 ) -> (Value, usize) {
-    use deepwork_core::model::{
-        domain_matches, website_rule_covered_by, website_rule_has_narrower_conflict,
-        website_rule_host, website_rule_overlaps,
-    };
-
     let linear_exceptions =
         |candidates: &[String], denied: &[String], skip_denied: bool| -> (Vec<Value>, usize) {
             let mut ex_list: Vec<Value> = original

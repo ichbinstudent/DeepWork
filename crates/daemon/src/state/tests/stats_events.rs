@@ -1,4 +1,5 @@
 use super::*;
+use crate::platform::{AttributedBlockedWebsiteCounts, BlockedWebsiteCounts};
 
 #[test]
 fn kills_are_counted() {
@@ -52,8 +53,6 @@ fn update_stats_tracks_stats_dirty() {
 
 #[test]
 fn website_blocks_are_counted_capped_and_mark_stats_dirty() {
-    use crate::platform::BlockedWebsiteCounts;
-
     let mut d = Daemon::booted("b", Default::default());
     assert!(!d.config_dirty);
     assert!(!d.runtime_dirty);
@@ -118,8 +117,6 @@ fn website_blocks_are_counted_capped_and_mark_stats_dirty() {
 
 #[test]
 fn website_blocks_overflow_updates_totals_and_dirty_flag() {
-    use crate::platform::{AttributedBlockedWebsiteCounts, BlockedWebsiteCounts};
-
     let mut d = Daemon::booted("b", Default::default());
 
     // Empty batch with overflow == 0 leaves stats_dirty false and creates no DayStats.

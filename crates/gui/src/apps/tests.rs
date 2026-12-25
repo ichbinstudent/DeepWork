@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(target_os = "linux")]
 use crate::platform::gio_apps::CachedApp;
 
 fn sample(name: &str, rule: &str) -> AppEntry {

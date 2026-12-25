@@ -1,5 +1,8 @@
 use super::*;
 use deepwork_core::model::ExitCooldown;
+use deepwork_core::protocol::{
+    BlockDayStats, FREEZE_SESSION_BLOCK_ID, SessionRecord, SessionTrigger,
+};
 
 #[test]
 fn export_redacts_password_hash_and_runtime_and_serves_under_read_lock() {
@@ -1341,8 +1344,6 @@ fn import_replace_and_merge_honor_pinned_timezone() {
 
 #[test]
 fn import_rejects_invalid_stats_date_keys_and_block_ids() {
-    use deepwork_core::protocol::BlockDayStats;
-
     let mut d = Daemon::fresh();
     d.p.stats
         .insert("2026-01-10".into(), make!(DayStats, focus_seconds: 120.0));
@@ -1383,8 +1384,6 @@ fn import_rejects_invalid_stats_date_keys_and_block_ids() {
 
 #[test]
 fn import_rejects_invalid_session_ids_and_allows_safe_ids() {
-    use deepwork_core::protocol::{FREEZE_SESSION_BLOCK_ID, SessionRecord, SessionTrigger};
-
     let mut d = Daemon::fresh();
 
     let make_rec = |id: &str, block_id: &str| SessionRecord {

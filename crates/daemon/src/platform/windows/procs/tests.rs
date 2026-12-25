@@ -1,8 +1,15 @@
+use super::*;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
-
-use super::*;
+use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{
+    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, TokenElevationTypeDefault,
+    TokenElevationTypeFull,
+};
 
 #[test]
 fn people_and_services() {
@@ -62,12 +69,6 @@ fn formats_helper_command_lines() {
 
 #[test]
 fn session_helper_security_descriptor_restricts_to_system_and_admins() {
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
-    };
-    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
-
     let sd = session_helper_security_descriptor().unwrap();
     let sa = sd.security_attributes(false);
     assert_eq!(sa.nLength, size_of::<SECURITY_ATTRIBUTES>() as u32);
@@ -342,8 +343,6 @@ fn verifies_protected_store_packages() {
 
 #[test]
 fn selects_preferred_session_token() {
-    use windows_sys::Win32::Security::{TokenElevationTypeDefault, TokenElevationTypeFull};
-
     // Split-token administrator: limited token upgrades to linked elevated token.
     assert_eq!(
         select_session_token_with(

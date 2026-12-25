@@ -1,4 +1,6 @@
 use super::*;
+use crate::platform::UserActivity;
+use std::time::Duration;
 
 #[test]
 fn usage_limit_metering_activates_enforcement_and_emits_events() {
@@ -442,10 +444,6 @@ fn unlocked_metering_block_enforces_exit_cooldown_for_weakening_and_delete() {
 
 #[test]
 fn idle_and_locked_ticks_pause_focus_stats_and_metered_usage() {
-    use std::time::Duration;
-
-    use crate::platform::UserActivity;
-
     let mut d = Daemon::fresh();
 
     // Default idle_timeout_minutes is 3 (180s).
@@ -531,10 +529,6 @@ fn idle_and_locked_ticks_pause_focus_stats_and_metered_usage() {
 
 #[test]
 fn locked_usage_limit_fails_closed_when_input_unavailable_and_tracks_kernel_idle() {
-    use std::time::Duration;
-
-    use crate::platform::UserActivity;
-
     let (mut d, id) = daemon(make!(
         BlockConfig, name: "StrictChat", apps: ["discord"], usage_limit_enabled: true,
         usage_limit_minutes: 10, lock: LockKind::Strict,

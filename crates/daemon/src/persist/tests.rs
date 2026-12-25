@@ -1,6 +1,11 @@
 use super::*;
-use deepwork_core::model::{BlockConfig, LockKind};
-use deepwork_core::protocol::{Capabilities, Request};
+use deepwork_core::model::{
+    BlockConfig, DAY, LockKind, STRICT_UNDO_GRACE, Settings, WEEK_MINUTES, fixed_zone,
+    minute_of_week_in, pin_zone, system_zone,
+};
+use deepwork_core::protocol::{Capabilities, Request, SessionRecord, SessionTrigger};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 
 fn temp(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("dw-persist-{}-{name}", std::process::id()));
@@ -220,9 +225,6 @@ fn background_saver_persists_retries_and_flushes() {
 
 #[test]
 fn restart_on_same_boot_reconciles_clock_and_timezone_changes() {
-    use deepwork_core::model::{BlockConfig, DAY, fixed_zone, pin_zone, system_zone};
-    use deepwork_core::protocol::Request;
-
     let path = temp("restart-clock-sync");
     let utc = fixed_zone(0);
     let east = fixed_zone(5 * 3600);
@@ -297,12 +299,6 @@ fn restart_on_same_boot_reconciles_clock_and_timezone_changes() {
 
 #[test]
 fn restart_on_different_boot_backward_clock_jump_preserves_scheduled_block_and_freeze() {
-    use deepwork_core::model::{
-        BlockConfig, DAY, STRICT_UNDO_GRACE, Settings, WEEK_MINUTES, fixed_zone, minute_of_week_in,
-        pin_zone, system_zone,
-    };
-    use deepwork_core::protocol::Request;
-
     let path = temp("restart-backward-clock-sync");
     let utc = fixed_zone(0);
     // Align to an exact minute boundary at 12:00 UTC so m - 60..m + 60 fits cleanly within the week.
@@ -524,10 +520,7 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
     let cfg_seq_after_update = daemon.read().unwrap().config_save_seq;
     let cfg_bytes_before = fs::read(&cfg_file).unwrap();
     #[cfg(unix)]
-    let cfg_ino_before = {
-        use std::os::unix::fs::MetadataExt;
-        fs::metadata(&cfg_file).unwrap().ino()
-    };
+    let cfg_ino_before = fs::metadata(&cfg_file).unwrap().ino();
 
     // StartBlock, TakeBreak, StopBlock (after exit cooldown), Freeze, and update_stats
     // must update ONLY runtime.json and never rewrite config.json.
@@ -578,7 +571,6 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
     assert_eq!(fs::read(&cfg_file).unwrap(), cfg_bytes_before);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
         assert_eq!(
             fs::metadata(&cfg_file).unwrap().ino(),
             cfg_ino_before,
@@ -1013,8 +1005,6 @@ fn load_reports_recovery_metadata_for_all_four_fallback_branches_and_none_when_c
 
 #[test]
 fn sessions_persist_in_dedicated_file_without_bloating_runtime_json() {
-    use deepwork_core::protocol::{SessionRecord, SessionTrigger};
-
     let path = temp("sessions-separate");
     let mut daemon = Daemon::new(
         Persisted::default(),

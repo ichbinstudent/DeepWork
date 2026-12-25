@@ -1,4 +1,8 @@
 use super::*;
+use crate::state::blocks::{commitment_locked_error, commitment_weakening_error};
+use deepwork_core::model::{
+    BlockRuntime, EXIT_COOLDOWN_MAX_EXTENSIONS, EXIT_COOLDOWN_MAX_LIFETIME, ExitCooldown,
+};
 
 #[test]
 fn protection_date_follows_the_lock_type() {
@@ -1751,10 +1755,6 @@ fn commitment_horizon_respects_custom_warning_minutes_floor_none_lock_and_timezo
 
 #[test]
 fn extend_exit_caps_at_ten_extensions_and_enforces_lifetime_limit() {
-    use deepwork_core::model::{
-        EXIT_COOLDOWN_MAX_EXTENSIONS, EXIT_COOLDOWN_MAX_LIFETIME, ExitCooldown,
-    };
-
     let (mut d, id) = daemon(make!(BlockConfig, ..sites(), lock: LockKind::None));
     d.ok(Request::start(&id, 120), T);
 
@@ -1868,8 +1868,6 @@ fn extend_exit_is_refused_during_freeze_and_freeze_clears_armed_cooldowns() {
 
 #[test]
 fn legacy_persisted_exit_cooldown_json_loads_and_respects_extension_cap() {
-    use deepwork_core::model::{BlockRuntime, EXIT_COOLDOWN_MAX_EXTENSIONS};
-
     let (mut d, id) = daemon(make!(BlockConfig, ..sites(), lock: LockKind::None));
     let ready_at = T + EXIT_COOLDOWN_SECONDS;
     let legacy_rt: BlockRuntime = serde_json::from_str(&format!(
@@ -2414,8 +2412,6 @@ fn apply_block_update_transition_parity_password_guesses_boot_id_pomodoro_and_lo
 
 #[test]
 fn commitment_error_messages_match_lock_kind() {
-    use crate::state::blocks::{commitment_locked_error, commitment_weakening_error};
-
     let now = T;
     let start = T + 120.0;
     let at = format_time(start);

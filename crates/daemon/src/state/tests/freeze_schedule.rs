@@ -1,4 +1,5 @@
 use super::*;
+use deepwork_core::protocol::{FreezeBlockGuard, FreezeBlockGuardReason};
 
 fn daemon_with_caps(caps: Capabilities) -> Daemon {
     Daemon::new(Persisted::default(), "boot-1".into(), caps)
@@ -692,8 +693,6 @@ fn scheduled_freeze_blocks_merge_edits_but_allows_add_and_skip() {
 
 #[test]
 fn freeze_guard_status_distinguishes_weaken_skip_and_imminent_and_omits_default_on_wire() {
-    use deepwork_core::protocol::{FreezeBlockGuard, FreezeBlockGuardReason};
-
     let mut d = daemon_with_caps(Capabilities::all("Linux"));
     let zone = system_zone();
     let base = (T / 60.0).floor() * 60.0;

@@ -13,6 +13,15 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
+#[cfg(unix)]
+use {
+    deepwork_core::model::EXIT_COOLDOWN_GRACE,
+    deepwork_core::protocol::{ErrorCode, ExitCooldownAction, Request, Response},
+    std::sync::atomic::{AtomicBool, Ordering},
+    std::sync::{Arc, Mutex},
+    std::thread,
+    std::time::Instant,
+};
 
 fn make_block(id: &str, name: &str, active: bool, locked: bool) -> BlockStatus {
     let now = deepwork_core::now();
@@ -1118,6 +1127,7 @@ fn list_row_keys_in_group(group: &adw::PreferencesGroup) -> Vec<String> {
     rows.iter().filter_map(row_key).collect()
 }
 
+#[cfg(target_os = "linux")]
 fn open_choose_apps(ctx: &Ctx) -> adw::Dialog {
     let choose = |b: &gtk::Button| {
         b.child()
@@ -1129,6 +1139,7 @@ fn open_choose_apps(ctx: &Ctx) -> adw::Dialog {
     ctx.dialog()
 }
 
+#[cfg(target_os = "linux")]
 fn app_check(dialog: &adw::Dialog, app_name: &str) -> gtk::CheckButton {
     let row: adw::ActionRow = dialog.titled(app_name);
     row.activatable_widget().and_downcast().unwrap()
@@ -1869,15 +1880,6 @@ fn state_recovery_banner_formats_copy_and_optional_corrupt_path() {
 #[cfg(unix)]
 #[test]
 fn state_recovery_banner_shows_announces_and_dismisses() {
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    };
-    use std::thread;
-    use std::time::{Duration, Instant};
-
-    use deepwork_core::protocol::{Request, Response};
-
     run_on_gtk_thread(|| {
         let notice = StateRecoveryStatus {
             outcome: StateRecoveryOutcome::RestoredFromBackup,
@@ -2404,10 +2406,6 @@ fn submit_password_unlock(dialog: &adw::Dialog, button_label: &str) {
 #[cfg(unix)]
 #[test]
 fn standalone_unlock_emits_non_blocking_toast_without_alert_dialog() {
-    use std::sync::{Arc, Mutex};
-
-    use deepwork_core::protocol::{Request, Response, UnlockScope};
-
     run_on_gtk_thread(|| {
         let initial = make_locked_block("blk-pw", "Deep Focus", LockKind::Password, true);
         let state = Arc::new(Mutex::new(initial.clone()));
@@ -2476,10 +2474,6 @@ fn standalone_unlock_emits_non_blocking_toast_without_alert_dialog() {
 #[cfg(unix)]
 #[test]
 fn pause_schedule_unlock_opens_pause_dialog_for_password_and_cooldown() {
-    use std::sync::{Arc, Mutex};
-
-    use deepwork_core::protocol::{Request, Response, UnlockScope};
-
     run_on_gtk_thread(|| {
         for (lock, button_label) in [
             (LockKind::Password, "Unlock Settings"),
@@ -2565,13 +2559,6 @@ fn pause_schedule_unlock_opens_pause_dialog_for_password_and_cooldown() {
 #[cfg(unix)]
 #[test]
 fn skip_next_schedule_unlock_avoids_alert_and_preserves_outcome_toast_order() {
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    };
-
-    use deepwork_core::protocol::{ErrorCode, Request, Response, UnlockScope};
-
     run_on_gtk_thread(|| {
         // Case 1: skip_next_schedule succeeds immediately -> unlock toast precedes skip toast and
         // no AlertDialog is shown.
@@ -2710,10 +2697,6 @@ fn skip_next_schedule_unlock_avoids_alert_and_preserves_outcome_toast_order() {
 #[cfg(unix)]
 #[test]
 fn locked_banner_unlock_reopens_editor_with_preserved_draft_and_no_alert() {
-    use std::sync::{Arc, Mutex};
-
-    use deepwork_core::protocol::{Request, Response, UnlockScope};
-
     run_on_gtk_thread(|| {
         let initial = make_locked_block("blk-ed", "Deep Focus", LockKind::Password, false);
         let state = Arc::new(Mutex::new(initial.clone()));
@@ -3847,12 +3830,6 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
 #[cfg(unix)]
 #[test]
 fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
-
-    use deepwork_core::model::EXIT_COOLDOWN_GRACE;
-    use deepwork_core::protocol::{ErrorCode, ExitCooldownAction, Request, Response};
-
     run_on_gtk_thread(|| {
         // Case 1: Expired ready window with non-zero local exit_cooldown_until ->
         // shows Restart Cooldown, hides Extend 1 min, disables Stop Block;
@@ -4057,10 +4034,6 @@ fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
 #[cfg(unix)]
 #[test]
 fn unlock_cooldown_zero_crossing_before_poll_confirms_unlock_without_idle_flash() {
-    use std::sync::{Arc, Mutex};
-
-    use deepwork_core::protocol::{Request, Response, UnlockScope};
-
     run_on_gtk_thread(|| {
         let now = deepwork_core::now();
         let mut initial = make_locked_block("blk-cd-zero", "Deep Focus", LockKind::Cooldown, true);
@@ -4136,10 +4109,6 @@ fn unlock_cooldown_zero_crossing_before_poll_confirms_unlock_without_idle_flash(
 #[cfg(unix)]
 #[test]
 fn unlock_cooldown_start_and_cancel_errors_render_inline_without_window_toast() {
-    use std::sync::{Arc, Mutex};
-
-    use deepwork_core::protocol::{Request, Response};
-
     run_on_gtk_thread(|| {
         // Case 1: Start Cooldown failure displays inline in FormError, keeps dialog open, emits no window toast.
         {

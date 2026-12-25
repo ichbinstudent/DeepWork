@@ -1,13 +1,12 @@
-use crate::platform::{Options, Platform};
-
 use super::super::*;
 use super::FakeSystem;
+use crate::browser::{Layout, PolicyStore};
+use crate::platform::{Options, Platform, WindowClose, WindowGuard};
+use crate::state::Plan;
+use deepwork_core::protocol::WebsiteAllowlistCoverage;
 
 #[test]
 fn capabilities_distinguish_network_chromium_and_firefox_coverage() {
-    use crate::browser::{Layout, PolicyStore};
-    use deepwork_core::protocol::WebsiteAllowlistCoverage;
-
     #[derive(Default)]
     struct DummyStore;
     impl PolicyStore for DummyStore {
@@ -79,9 +78,6 @@ fn capabilities_distinguish_network_chromium_and_firefox_coverage() {
 
 #[test]
 fn enforcer_enforces_window_titles_with_throttled_reporting() {
-    use crate::platform::{WindowClose, WindowGuard};
-    use crate::state::Plan;
-
     struct FakeWindowGuard {
         available: bool,
         calls: usize,

@@ -1,4 +1,7 @@
 use super::*;
+use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows_sys::Win32::System::GroupPolicy::{RegisterGPNotification, UnregisterGPNotification};
+use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 fn store(root: &str, dir: &std::path::Path) -> RegistryPolicies {
     RegistryPolicies::new(
@@ -813,12 +816,6 @@ fn only_installed_browsers_are_listed() {
 
 #[test]
 fn policy_changes_reach_programs_that_wait_for_them() {
-    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-    use windows_sys::Win32::System::GroupPolicy::{
-        RegisterGPNotification, UnregisterGPNotification,
-    };
-    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-
     // Browsers wait for policy changes the same way.
     // SAFETY: valid arguments; the event is closed after its last use.
     unsafe {

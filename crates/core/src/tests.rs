@@ -1,4 +1,8 @@
 use super::*;
+use crate::protocol::{
+    Capabilities, ErrorCode, Request, Response, Status, WebsiteAllowlistCoverage,
+};
+use std::cmp::Ordering;
 
 #[test]
 fn times() {
@@ -99,8 +103,6 @@ fn durations() {
 
 #[test]
 fn response_codes_are_optional_and_forward_compatible() {
-    use crate::protocol::{ErrorCode, Response};
-
     let old: Response = serde_json::from_str(r#"{"ok":false,"error":"Already locked"}"#).unwrap();
     assert_eq!(old.error_code, None);
     assert_eq!(old.error.as_deref(), Some("Already locked"));
@@ -124,8 +126,6 @@ fn response_codes_are_optional_and_forward_compatible() {
 
 #[test]
 fn status_request_is_backwards_compatible() {
-    use crate::protocol::{Request, Status};
-
     // Older clients omit known_config_version.
     let old_req: Request = serde_json::from_str(r#"{"cmd":"status"}"#).unwrap();
     assert!(matches!(
@@ -166,8 +166,6 @@ fn status_request_is_backwards_compatible() {
 
 #[test]
 fn compares_semantic_versions_numerically() {
-    use std::cmp::Ordering;
-
     assert_eq!(compare_versions("0.3.0", "0.3.0"), Some(Ordering::Equal));
     assert_eq!(compare_versions("0.2.9", "0.10.0"), Some(Ordering::Less));
     assert_eq!(
@@ -183,8 +181,6 @@ fn compares_semantic_versions_numerically() {
 
 #[test]
 fn capabilities_deserialization_is_backwards_compatible() {
-    use crate::protocol::{Capabilities, WebsiteAllowlistCoverage};
-
     // Older daemon payload omitting chromium_policies, firefox_policies,
     // and website_allowlist_network must deserialize cleanly with defaults.
     let legacy_win: Capabilities = serde_json::from_str(

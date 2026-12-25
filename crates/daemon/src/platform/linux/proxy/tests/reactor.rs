@@ -1,12 +1,12 @@
+use super::super::reactor::{IncomingConn, ReactorTimeouts, TestReactorPool, run_single};
+use super::super::*;
+use super::{LOCAL, drain, pair, shared};
+use crate::webfilter::tests::client_hello;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-use super::super::reactor::{IncomingConn, ReactorTimeouts, TestReactorPool, run_single};
-use super::super::*;
-use super::{LOCAL, drain, pair, shared};
 
 fn process_thread_count() -> u64 {
     let status = fs::read_to_string("/proc/self/status").unwrap();
@@ -24,8 +24,6 @@ fn process_thread_count() -> u64 {
 
 #[test]
 fn partial_reads_tls_and_http_requests() {
-    use crate::webfilter::tests::client_hello;
-
     let upstream_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let dst = upstream_listener.local_addr().unwrap();
 
@@ -404,8 +402,6 @@ fn thread_count_stays_constant_for_64_concurrent_relays() {
 
 #[test]
 fn dns_cache_miss_offloads_to_lookup_pool_for_tls_and_http() {
-    use crate::webfilter::tests::client_hello;
-
     let upstream_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let dst = upstream_listener.local_addr().unwrap();
 

@@ -1,4 +1,5 @@
 use super::*;
+use std::os::unix::fs::PermissionsExt;
 
 const SUDOERS_MAIN: &str = "root ALL=(ALL:ALL) ALL\n@includedir /etc/sudoers.d\n";
 
@@ -201,7 +202,6 @@ fn release_script_validates_sudoers_with_visudo_and_replaces_atomically() {
     ] {
         let p = bin_ok.join(name);
         fs::write(&p, body).unwrap();
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
@@ -230,7 +230,6 @@ fn release_script_validates_sudoers_with_visudo_and_replaces_atomically() {
 
     // Now test visudo rejection: /etc/sudoers must remain intact and failure logged.
     {
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&sudoers, fs::Permissions::from_mode(0o644)).unwrap();
     }
     fs::write(&sudoers, &locked_sudoers).unwrap();
@@ -243,7 +242,6 @@ fn release_script_validates_sudoers_with_visudo_and_replaces_atomically() {
     ] {
         let p = bin_fail.join(name);
         fs::write(&p, body).unwrap();
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let path_env_fail = format!(

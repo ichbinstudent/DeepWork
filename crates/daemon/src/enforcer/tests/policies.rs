@@ -1,12 +1,11 @@
-use std::fs;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
-
-use crate::platform::Options;
-
 use super::super::*;
 use super::{CountingStore, FlakyStore, plan_for};
+use crate::platform::{Options, ProcessTable};
+use crate::procs::Proc;
+use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const ENFORCER_TEST_CHROMIUM: &[crate::browser::ChromiumFlavor] =
     &[crate::browser::ChromiumFlavor {
@@ -276,11 +275,6 @@ fn apply_shared_preserves_retries_periodic_checks_and_change_detection() {
 
 #[test]
 fn reconcile_browser_policies_clears_firefox_restart_after_process_exit() {
-    use std::sync::Mutex;
-
-    use crate::platform::ProcessTable;
-    use crate::procs::Proc;
-
     struct SharedProcs {
         procs: Arc<Mutex<Vec<Proc>>>,
         calls: Arc<AtomicUsize>,

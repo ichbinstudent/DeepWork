@@ -1,7 +1,7 @@
-use std::collections::BTreeSet;
-
 use super::*;
 use crate::model::{AppMode, normalize_app_rule, normalize_domain_cow};
+use std::collections::BTreeSet;
+use std::net::IpAddr;
 
 #[test]
 fn builtin_lists_are_valid() {
@@ -619,8 +619,6 @@ fn validate_remote_list_url_accepts_https_and_rejects_unsafe() {
 
 #[test]
 fn is_forbidden_ip_blocks_loopback_link_local_and_unspecified() {
-    use std::net::IpAddr;
-
     for ip in [
         "127.0.0.1",
         "127.255.0.1",

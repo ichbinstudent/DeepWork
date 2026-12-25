@@ -1,4 +1,5 @@
 use super::*;
+use deepwork_core::protocol::{StateRecoveryOutcome, StateRecoveryStatus};
 
 #[test]
 fn refusals_report_machine_readable_codes() {
@@ -224,8 +225,6 @@ fn status_wire_matches_status_across_lock_cooldown_grace_and_count_fields() {
 
 #[test]
 fn state_recovery_is_exposed_in_status_and_cleared_by_dismiss_request() {
-    use deepwork_core::protocol::{StateRecoveryOutcome, StateRecoveryStatus};
-
     let mut d = Daemon::new_at(
         Persisted::default(),
         "boot-1".into(),

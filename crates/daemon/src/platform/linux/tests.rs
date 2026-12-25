@@ -1,4 +1,12 @@
 use super::*;
+use crate::enforcer::Enforcer;
+use crate::platform::{NetWant, Options, Platform, ProcessTable};
+use crate::procs::Proc;
+use crate::state::Plan;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 #[test]
 fn cuts_only_peoples_web_connections() {
@@ -75,8 +83,6 @@ fn parses_loginctl_session_listing_and_properties() {
 
 #[test]
 fn input_monitor_device_filtering_and_trust_checks() {
-    use std::path::Path;
-
     // Event device naming.
     assert!(input::is_event_device_name("event0"));
     assert!(input::is_event_device_name("event42"));
@@ -167,7 +173,6 @@ fn input_monitor_device_filtering_and_trust_checks() {
 }
 
 fn make_test_pipe() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
-    use std::os::fd::FromRawFd;
     let mut fds = [0 as libc::c_int; 2];
     // SAFETY: pipe2 writes two valid fds into `fds`.
     assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
@@ -181,7 +186,6 @@ fn make_test_pipe() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
 }
 
 fn write_input_event(write_fd: &std::os::fd::OwnedFd, type_: u16, code: u16, value: i32) {
-    use std::os::fd::AsRawFd;
     let ev = input::InputEvent {
         time: libc::timeval {
             tv_sec: 0,
@@ -216,8 +220,6 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
 
 #[test]
 fn input_monitor_tracks_real_events_ignores_non_input_handles_unplug_hotplug_and_shutdown() {
-    use std::sync::atomic::Ordering;
-
     let (read1, write1) = make_test_pipe();
     let monitor = input::InputMonitor::with_test_fds(vec![read1]);
     let live = monitor.live_workers();
@@ -450,7 +452,6 @@ impl BlockingSocketCutter {
 
 impl SocketCutter for BlockingSocketCutter {
     fn list_established(&self) -> Result<String, String> {
-        use std::sync::atomic::Ordering;
         let cur = self.active_scans.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_concurrent.fetch_max(cur, Ordering::SeqCst);
         self.total_scans.fetch_add(1, Ordering::SeqCst);
@@ -515,9 +516,6 @@ fn http3_is_refused_with_each_cut_until_a_site_is_unblocked() {
 
 #[test]
 fn cut_connections_is_non_blocking_coalesces_scans_and_stops_cleanly() {
-    use std::sync::atomic::Ordering;
-    use std::time::Instant;
-
     let listing = "\
 0 0 10.0.0.5:52360 203.0.113.7:443 uid:1000 ino:1 sk:1 <->
 0 0 10.0.0.5:52361 203.0.113.8:443 uid:1000 ino:2 sk:2 <->
@@ -587,14 +585,6 @@ fn cut_connections_is_non_blocking_coalesces_scans_and_stops_cleanly() {
 
 #[test]
 fn enforcer_tick_does_not_block_when_all_linux_subprocesses_stall() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Instant;
-
-    use crate::enforcer::Enforcer;
-    use crate::platform::{NetWant, Options, Platform, ProcessTable};
-    use crate::procs::Proc;
-    use crate::state::Plan;
-
     struct SlowFirewall(Duration);
     impl net::Firewall for SlowFirewall {
         fn matches(&self, _cfg: &netfilter::Config, _want: NetWant) -> bool {
@@ -917,7 +907,6 @@ impl BlockingSessionLocker {
 
 impl SessionLocker for BlockingSessionLocker {
     fn run_loginctl(&self, args: &[&str]) -> Result<String, String> {
-        use std::sync::atomic::Ordering;
         match args.first().copied() {
             Some("lock-sessions") => {
                 let cur = self.active_cycles.fetch_add(1, Ordering::SeqCst) + 1;
@@ -944,9 +933,6 @@ impl SessionLocker for BlockingSessionLocker {
 
 #[test]
 fn lock_screen_is_non_blocking_coalesces_ticks_and_stops_cleanly() {
-    use std::sync::atomic::Ordering;
-    use std::time::Instant;
-
     let locker = BlockingSessionLocker::new();
     let gate = Arc::clone(&locker.gate);
     let entered = Arc::clone(&locker.entered);
@@ -1004,9 +990,6 @@ fn lock_screen_is_non_blocking_coalesces_ticks_and_stops_cleanly() {
 
 #[test]
 fn lock_worker_surfaces_error_transitions_and_recovery_through_enforcer() {
-    use crate::enforcer::Enforcer;
-    use crate::platform::{Options, Platform};
-
     enum Mode {
         Unlocked,
         Timeout,

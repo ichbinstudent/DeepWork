@@ -1,9 +1,13 @@
-use std::ffi::CString;
-use std::os::unix::process::CommandExt;
-use std::process::Command;
-use std::time::{Duration, Instant};
-
 use super::*;
+use crate::procs::{AppRules, Killer};
+use std::ffi::CString;
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 impl<'a> ExeIdentity<'a> {
     fn of(path: &'a str, system_exe: bool, meta: &fs::Metadata) -> Self {
@@ -306,10 +310,6 @@ fn refreshes_cache_on_execve() {
 #[test]
 fn refreshes_cache_on_execve_with_same_comm() {
     run_as_user("refreshes_cache_on_execve_with_same_comm", || {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-        use std::process::Stdio;
-
         struct TempDir(PathBuf);
         impl Drop for TempDir {
             fn drop(&mut self) {
@@ -407,9 +407,6 @@ fn refreshes_cache_on_execve_with_same_comm() {
 #[test]
 fn refreshes_cache_on_execve_same_binary_new_cmdline() {
     run_as_user("refreshes_cache_on_execve_same_binary_new_cmdline", || {
-        use std::io::Write;
-        use std::process::Stdio;
-
         let sh_bin = ["/bin/sh", "/usr/bin/sh"]
             .into_iter()
             .find(|p| std::path::Path::new(p).exists())
@@ -1292,10 +1289,6 @@ apps:
 
 #[test]
 fn killer_enforce_terminates_flatpak_and_snap_spoofs_and_unverified_siblings() {
-    use std::sync::{Arc, Mutex};
-
-    use crate::procs::{AppRules, Killer};
-
     struct FakeTable(Vec<Proc>, Arc<Mutex<Vec<u32>>>);
     impl ProcessTable for FakeTable {
         fn list(&self) -> Vec<Proc> {
@@ -1506,9 +1499,6 @@ fn read_regular_file_bounded_handles_valid_oversized_and_invalid_utf8() {
 
 #[test]
 fn read_regular_file_bounded_rejects_fifo_symlink_and_special_files() {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::symlink;
-
     let base = deepwork_core::testing::temp_dir();
 
     // Regular target + symlink to it: symlink must be rejected via O_NOFOLLOW.
@@ -1552,8 +1542,6 @@ fn read_regular_file_bounded_rejects_fifo_symlink_and_special_files() {
 
 #[test]
 fn verify_sandbox_from_proc_rejects_fifo_and_malformed_flatpak_app_id() {
-    use std::os::unix::ffi::OsStrExt;
-
     let base = deepwork_core::testing::temp_dir();
     let root_dir = base.join("root");
     fs::create_dir_all(&root_dir).unwrap();

@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::json;
 
 fn cfg() -> Config {
     Config {
@@ -65,8 +66,6 @@ fn ruleset_shapes() {
 }
 
 pub(crate) fn mock_nft_json(cfg: &Config, want: NetWant) -> serde_json::Value {
-    use serde_json::json;
-
     let mut entries = vec![json!({"metainfo": {"json_schema_version": 1}})];
     if !want.any() {
         return json!({"nftables": entries});
@@ -430,8 +429,6 @@ fn matches_json_handles_filter_down_and_ipv4_only() {
 
 #[test]
 fn matches_json_ignores_foreign_table_entries() {
-    use serde_json::json;
-
     let c = cfg();
     let want = NetWant {
         doh: true,
