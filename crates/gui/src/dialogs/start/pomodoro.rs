@@ -119,7 +119,7 @@ impl PomodoroSection {
             switch.set_sensitive(false);
             switch.set_subtitle(reason);
         }
-        let rounds_row = adw::SpinRow::with_range(0.0, 24.0, 1.0);
+        let rounds_row = crate::util::number_row(0.0, 24.0, 1.0);
         rounds_row.set_title("Work rounds");
         rounds_row.set_subtitle("0 to set duration manually");
         rounds_row.set_value(0.0);

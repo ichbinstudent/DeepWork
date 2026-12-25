@@ -1050,13 +1050,13 @@ impl ListPickerState {
             .valign(gtk::Align::Center)
             .build();
         set_control_name(&check, "toggle");
-        a11y::set_label(&check, &format!("Select custom list {}", cl.name));
         if is_fixed {
             check.set_sensitive(false);
             row.set_tooltip_text(Some("The block is locked, so this list can't be removed"));
         }
         row.add_suffix(&check);
         row.set_activatable_widget(Some(&check));
+        a11y::set_label(&check, &format!("Select custom list {}", cl.name));
 
         let state = self.clone();
         let id_t = cl.id.clone();
@@ -1160,13 +1160,13 @@ impl ListPickerState {
             .active(self.is_selected(list.id))
             .valign(gtk::Align::Center)
             .build();
-        a11y::set_label(&check, &format!("Select filter list {}", list.name));
         if self.is_fixed(list.id) {
             check.set_sensitive(false);
             row.set_tooltip_text(Some("The block is locked, so this list can't be removed"));
         }
         row.add_suffix(&check);
         row.set_activatable_widget(Some(&check));
+        a11y::set_label(&check, &format!("Select filter list {}", list.name));
         let state = self.clone();
         let id = list.id;
         check.connect_toggled(move |c| {
@@ -1189,6 +1189,7 @@ pub fn choose_lists(
         .valign(gtk::Align::Start)
         .build();
     custom_box.add_css_class("boxed-list");
+    a11y::set_label(&custom_box, "Custom lists");
 
     let new_custom_btn = gtk::Button::builder()
         .child(
@@ -1205,6 +1206,7 @@ pub fn choose_lists(
         .valign(gtk::Align::Start)
         .build();
     builtin_list.add_css_class("boxed-list");
+    a11y::set_label(&builtin_list, "Built-in lists");
 
     let state = ListPickerState {
         ctx: ctx.clone(),

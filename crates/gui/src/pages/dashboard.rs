@@ -1138,6 +1138,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .selection_mode(gtk::SelectionMode::None)
         .build();
     running_list.add_css_class("boxed-list");
+    a11y::set_label(&running_list, "Running now");
     {
         let ctx = ctx.clone();
         running_list.connect_row_activated(move |_, row| {
@@ -1161,6 +1162,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .selection_mode(gtk::SelectionMode::None)
         .build();
     others_list.add_css_class("boxed-list");
+    a11y::set_label(&others_list, "Your blocks");
     {
         let ctx = ctx.clone();
         others_list.connect_row_activated(move |_, row| {

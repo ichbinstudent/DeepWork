@@ -83,9 +83,9 @@ impl TimerControls {
             "Duration presets",
         );
 
-        let hours = adw::SpinRow::with_range(0.0, 24.0 * 30.0, 1.0);
+        let hours = crate::util::number_row(0.0, 24.0 * 30.0, 1.0);
         hours.set_title("Hours");
-        let minutes = adw::SpinRow::with_range(0.0, 59.0, 5.0);
+        let minutes = crate::util::number_row(0.0, 59.0, 5.0);
         minutes.set_title("Minutes");
         let group = adw::PreferencesGroup::new();
         group.add(&hours);

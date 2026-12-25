@@ -31,6 +31,7 @@ impl HardcoreSection {
 
         let warnings = gtk::ListBox::new();
         warnings.add_css_class("boxed-list");
+        crate::a11y::set_label(&warnings, "Warnings");
         warnings.set_selection_mode(gtk::SelectionMode::None);
         warnings.set_margin_top(12);
         group.add(&warnings);

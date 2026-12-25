@@ -467,6 +467,7 @@ impl SessionHistorySection {
             rec.block_name.as_str()
         };
 
+        crate::a11y::set_label(&row, display_name);
         let (top, edit_btn) = build_row_header(rec, display_name);
         outer.append(&top);
 

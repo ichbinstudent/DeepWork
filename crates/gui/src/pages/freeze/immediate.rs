@@ -45,7 +45,7 @@ impl ImmediateSection {
         );
         toggles.set_active(Some(30));
 
-        let custom = adw::SpinRow::with_range(1.0, f64::from(MAX_FREEZE_MINUTES), 5.0);
+        let custom = crate::util::number_row(1.0, f64::from(MAX_FREEZE_MINUTES), 5.0);
         custom.set_title("Minutes");
         custom.set_value(30.0);
         let immediate_group = adw::PreferencesGroup::new();

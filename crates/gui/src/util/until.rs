@@ -97,9 +97,9 @@ impl UntilPicker {
         init_now: f64,
         init_target: LocalDateTimeTarget,
     ) -> Self {
-        let hour = adw::SpinRow::with_range(0.0, 23.0, 1.0);
+        let hour = crate::util::number_row(0.0, 23.0, 1.0);
         hour.set_title(config.hour_title);
-        let minute = adw::SpinRow::with_range(0.0, 59.0, 5.0);
+        let minute = crate::util::number_row(0.0, 59.0, 5.0);
         minute.set_title(config.minute_title);
         // Read like a clock: 18:04, not 18:4.
         minute.connect_output(|row| {

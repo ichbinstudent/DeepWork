@@ -462,13 +462,13 @@ fn build_chooser_row(
             AppMode::Block => "Block",
             AppMode::Allow => "Allow",
         };
-        a11y::set_label(&check, &format!("{verb} {}", e.name));
         if locked {
             check.set_sensitive(false);
             row.set_tooltip_text(Some("The block is locked, so this app can't be removed"));
         }
         row.add_suffix(&check);
         row.set_activatable_widget(Some(&check));
+        a11y::set_label(&check, &format!("{verb} {}", e.name));
         controller.register_check(lower_rules, &check);
         let (e, controller, on_toggle) = (e.clone(), controller.clone(), on_toggle.clone());
         check.connect_toggled(move |c| {
@@ -678,6 +678,7 @@ fn build_unavailable_section(
         .valign(gtk::Align::Start)
         .build();
     container.add_css_class("boxed-list");
+    a11y::set_label(&container, "Unavailable apps");
 
     let expander = adw::ExpanderRow::builder()
         .title(glib_escape(&format_unavailable_section_title(
@@ -741,6 +742,7 @@ fn app_list(
         .overflow(gtk::Overflow::Hidden)
         .build();
     list.add_css_class("boxed-list");
+    a11y::set_label(&list, tab_label);
 
     let initial_query = tab_ctx.search.text();
     let placeholder = gtk::Label::builder()

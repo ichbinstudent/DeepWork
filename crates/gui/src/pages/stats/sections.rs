@@ -323,6 +323,7 @@ impl TopBlockedSection {
             .selection_mode(gtk::SelectionMode::None)
             .build();
         websites_list.add_css_class("boxed-list");
+        a11y::set_label(&websites_list, "Most blocked websites");
         websites_group.add(&websites_list);
 
         let apps_group = adw::PreferencesGroup::builder()
@@ -333,6 +334,7 @@ impl TopBlockedSection {
             .selection_mode(gtk::SelectionMode::None)
             .build();
         apps_list.add_css_class("boxed-list");
+        a11y::set_label(&apps_list, "Most blocked apps");
         apps_group.add(&apps_list);
 
         Self {

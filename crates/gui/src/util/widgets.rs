@@ -133,9 +133,10 @@ pub fn action_button_row(
         .title(title)
         .subtitle(subtitle)
         .build();
-    let button = text_button_labeled(button_label, button_classes, accessible_name);
+    let button = text_button(button_label, button_classes);
     row.add_suffix(&button);
     row.set_activatable_widget(Some(&button));
+    crate::a11y::set_label(&button, accessible_name);
     row.set_focusable(false);
     (row, button)
 }
@@ -372,6 +373,19 @@ pub fn pass_on_vertical_scroll(scrolled: &gtk::ScrolledWindow) {
         glib::Propagation::Proceed
     });
     scrolled.add_controller(watcher);
+}
+
+/// An `adw::SpinRow` for whole numbers that assistive technologies can see.
+/// libadwaita gives it the role "presentation", which hides it with everything
+/// in it; the role can only be set while it's created.
+pub fn number_row(min: f64, max: f64, step: f64) -> adw::SpinRow {
+    adw::SpinRow::builder()
+        .accessible_role(gtk::AccessibleRole::ListItem)
+        .adjustment(&gtk::Adjustment::new(min, min, max, step, step * 10.0, 0.0))
+        .climb_rate(step)
+        .digits(0)
+        .numeric(true)
+        .build()
 }
 
 /// A segmented switch between the modes of a form ("Duration", "Until"), set

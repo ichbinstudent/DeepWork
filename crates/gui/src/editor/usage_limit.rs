@@ -84,7 +84,7 @@ impl UsageLimitControls {
             .sensitive(can_apps || can_websites || usage_active)
             .build();
 
-        let usage_minutes = adw::SpinRow::with_range(1.0, initial_period as f64, 5.0);
+        let usage_minutes = crate::util::number_row(1.0, initial_period as f64, 5.0);
         usage_minutes.set_title("Allowed time (minutes)");
         usage_minutes.set_subtitle(limit_minutes_subtitle(initial_period));
         usage_minutes.set_value(if cfg.usage_limit_minutes > 0 {

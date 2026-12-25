@@ -133,6 +133,31 @@ pub(crate) fn build_test_ctx(blocks: Vec<BlockStatus>) -> (adw::Application, Rc<
 }
 
 #[test]
+fn controls_are_exposed_to_assistive_technologies() {
+    run_on_gtk_thread(|| {
+        let idle = make_block("blk-idle", "Social", false, false);
+        let running = make_block("blk-running", "Deep Focus", true, false);
+        let (_app, _store, ctx) = build_test_ctx(vec![idle.clone(), running.clone()]);
+        let check = || crate::util::tests::assert_controls_exposed(ctx.window.upcast_ref());
+        for page in ["focus", "freeze", "stats", "settings"] {
+            ctx.go(page);
+            check();
+        }
+        ctx.go("focus");
+        crate::dialogs::start(&ctx, &idle, None);
+        check();
+        crate::dialogs::start_session(&ctx, std::slice::from_ref(&idle));
+        check();
+        crate::dialogs::confirm_stop(&ctx, &running);
+        check();
+        crate::dialogs::choose_lists(&ctx, vec![], vec![], |_| {});
+        check();
+        crate::editor::open(&ctx, Some(&idle));
+        check();
+    });
+}
+
+#[test]
 fn editor_pushes_onto_focus_without_switching_sidebar_page() {
     run_on_gtk_thread(|| {
         let idle = make_block("blk-idle", "Social", false, false);

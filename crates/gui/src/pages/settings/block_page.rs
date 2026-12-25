@@ -265,6 +265,7 @@ impl QuotesController {
             .visible(false)
             .build();
         list.add_css_class("boxed-list");
+        crate::a11y::set_label(&list, "Quotes");
         group.add(&list);
 
         let controller = Self {

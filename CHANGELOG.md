@@ -72,6 +72,9 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
   in the history or announces the block again.
 - **"Skip next" and "Pause schedule"** name the weekly window they're about, not a one-off session
   that comes before it.
+- **Screen readers**: Fields for numbers (minutes, breaks, limits) were hidden from them, and buttons
+  only said "Start" or "Stop" without the name of the block. Pages in the sidebar and lists have
+  names too.
 - **Browser extension**: It notices when the service has stopped; before, it kept showing "Connected"
   and the old blocks. DeepWork no longer asks to restart Firefox while the extension blocks there
   already.

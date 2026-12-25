@@ -193,13 +193,13 @@ impl Editor {
             draft: RefCell::new(BlockDraft::from_baseline(original, cfg.clone(), locked)),
             original_hooks,
             hooks: RefCell::new(initial_hooks),
-            sites: boxed_list(),
-            exceptions: boxed_list(),
-            url_patterns: boxed_list(),
-            url_pattern_exceptions: boxed_list(),
-            apps: boxed_list(),
-            window_titles: boxed_list(),
-            lists: boxed_list(),
+            sites: boxed_list("Blocked websites"),
+            exceptions: boxed_list("Website exceptions"),
+            url_patterns: boxed_list("URL patterns"),
+            url_pattern_exceptions: boxed_list("URL pattern exceptions"),
+            apps: boxed_list("Applications"),
+            window_titles: boxed_list("Window titles"),
+            lists: boxed_list("Filter lists"),
             lists_group: group(
                 "Filter lists",
                 "Ready-made collections of websites and apps, kept up to date with DeepWork.",
@@ -337,12 +337,14 @@ fn group(title: &str, description: &str) -> adw::PreferencesGroup {
     g
 }
 
-fn boxed_list() -> gtk::ListBox {
+/// `name` is for screen readers.
+fn boxed_list(name: &str) -> gtk::ListBox {
     let l = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .overflow(gtk::Overflow::Hidden)
         .margin_top(12)
         .build();
+    crate::a11y::set_label(&l, name);
     l.add_css_class("boxed-list");
     l
 }

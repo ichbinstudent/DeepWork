@@ -323,7 +323,7 @@ impl ScheduleView {
 }
 
 fn build_ranges_list() -> gtk::ListBox {
-    let ranges_list = boxed_list();
+    let ranges_list = boxed_list("Scheduled times");
     ranges_list.set_placeholder(Some(
         &gtk::Label::builder()
             .label("No scheduled times yet. Add a range above or select slots in the grid.")
@@ -373,7 +373,7 @@ fn render_schedule_ranges(view: &ScheduleView) {
                 let rm = icon_button("user-trash-symbolic", tooltip);
                 set_control_name(&rm, "remove");
                 let rm_label = format!("Remove {} {time_str}", FULL_DAY_NAMES[day_idx]);
-                rm.update_property(&[gtk::accessible::Property::Label(&rm_label)]);
+                a11y::set_label(&rm, &rm_label);
                 rm.set_sensitive(lock_state != RangeLockState::Locked);
                 let view_rm = view.clone();
                 rm.connect_clicked(move |_| {
@@ -484,7 +484,7 @@ fn build_day_toggles(schedule_error: &FormError) -> (adw::WrapBox, Vec<gtk::Togg
             .active(idx < 5)
             .build();
         btn.add_css_class("schedule-day-btn");
-        btn.update_property(&[gtk::accessible::Property::Label(FULL_DAY_NAMES[idx])]);
+        a11y::set_label(&btn, FULL_DAY_NAMES[idx]);
         let err = schedule_error.clone();
         btn.connect_toggled(move |_| err.clear());
         day_box.append(&btn);
@@ -1085,7 +1085,7 @@ fn build_queued_sessions_section(
         .visible(false)
         .css_classes(["caption", "muted-text"])
         .build();
-    let list = boxed_list();
+    let list = boxed_list("Upcoming sessions");
 
     section.append(&heading);
     section.append(&notice);

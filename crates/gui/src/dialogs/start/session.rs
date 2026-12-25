@@ -134,6 +134,7 @@ impl SessionChecklist {
             .overflow(gtk::Overflow::Hidden)
             .build();
         checklist.add_css_class("boxed-list");
+        a11y::set_label(&checklist, "Blocks");
         let empty_placeholder = gtk::Label::builder()
             .label("No matching blocks")
             .margin_top(16)
@@ -156,9 +157,9 @@ impl SessionChecklist {
             let check = gtk::CheckButton::builder()
                 .valign(gtk::Align::Center)
                 .build();
-            a11y::set_label(&check, &format!("Select {}", b.config.name));
             row.add_suffix(&check);
             row.set_activatable_widget(Some(&check));
+            a11y::set_label(&check, &format!("Select {}", b.config.name));
             checks.borrow_mut().push((b.id.clone(), check));
             checklist.append(&row);
         }

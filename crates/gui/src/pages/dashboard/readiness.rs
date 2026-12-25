@@ -134,6 +134,7 @@ impl SetupReadinessCard {
 
         let warnings_list = gtk::ListBox::new();
         warnings_list.add_css_class("boxed-list");
+        a11y::set_label(&warnings_list, "Protection warnings");
         warnings_list.set_selection_mode(gtk::SelectionMode::None);
         warnings_list.set_margin_top(12);
         warnings_list.set_visible(false);

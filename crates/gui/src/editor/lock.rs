@@ -327,11 +327,11 @@ pub(super) fn build_lock_group(
     lock_row.set_selected(kinds.iter().position(|l| *l == cfg.lock).unwrap_or(0) as u32);
     lock_row.set_subtitle(cfg.lock.description());
     let random_len =
-        adw::SpinRow::with_range(MIN_RANDOM_LENGTH as f64, MAX_RANDOM_LENGTH as f64, 8.0);
+        crate::util::number_row(MIN_RANDOM_LENGTH as f64, MAX_RANDOM_LENGTH as f64, 8.0);
     random_len.set_title("Characters to type");
     random_len.set_subtitle("Longer is harder to get through on a whim");
     random_len.set_value(cfg.random_length as f64);
-    let cooldown_mins = adw::SpinRow::with_range(
+    let cooldown_mins = crate::util::number_row(
         MIN_COOLDOWN_MINUTES as f64,
         MAX_COOLDOWN_MINUTES as f64,
         5.0,
