@@ -6,12 +6,15 @@ mod format;
 mod forms;
 mod lists;
 mod resize_edges;
+mod tasks;
 mod until;
 mod widgets;
 
-pub use file_io::{ReadImportError, read_file_bounded_async, write_file_bytes_async};
+#[cfg(test)]
+pub(crate) use file_io::tests::block_on;
+pub use file_io::{ReadError, file_dialog, file_name, read_file, write_file};
 pub use focus::{
-    AsyncFocusGuard, has_focus_within, present_alert_dialog_with_focus, present_dialog_with_focus,
+    AsyncFocusGuard, answer, ask, can_focus, has_focus_within, present_dialog_with_focus,
     set_banner_revealed_with_fallback, set_sensitive_with_fallback, set_visible_with_fallback,
 };
 pub use format::{
@@ -21,16 +24,18 @@ pub use format::{
     log_and_format_json_serialize_error, plural, schedule_paused_pill_text, short_duration,
     usage_quota_label,
 };
-pub use forms::{FormError, FormStatus};
+pub use forms::{FormError, FormStatus, Notice};
 pub use lists::{
-    focus_listbox, rebuild_listbox, row_key, set_control_name, set_row_key, signature,
+    focus_listbox, list_rows, rebuild_listbox, row_key, set_control_name, set_row_key,
 };
-pub use until::{MODE_CHOICES, MODE_DURATION, MODE_UNTIL, UntilPicker, UntilPickerConfig};
+pub use tasks::{Debounce, on_click, spawn};
+pub use until::{MODE_CHOICES, MODE_DURATION, MODE_UNTIL, UntilPicker};
 pub use widgets::{
-    ModeSwitch, WrapToggleGroup, WrappingActionRow, action_button_row, color_rgba,
-    decorative_gicon, decorative_icon, decorative_image, decorative_lock_icon, dot, icon_button,
-    icon_button_labeled, ignore_wheel, number_row, pass_on_vertical_scroll, pill,
-    remove_window_shadow, text_button, text_button_labeled, text_px, wire_search_escape,
+    Margins, ModeSwitch, WrapToggleGroup, WrappingActionRow, action_button_row, boxed_list,
+    color_rgba, decorative_gicon, decorative_icon, decorative_image, decorative_lock_icon, dot,
+    hbox, icon_button, icon_button_labeled, ignore_wheel, number_row, pass_on_vertical_scroll,
+    pill, remove_window_shadow, set_sensitive, start_label, text_button, text_button_labeled,
+    text_px, vbox, wire_search_escape, wrap_box, wrap_label, wrapping_button,
 };
 
 /// Groups of the current user that give root-equivalent access (e.g.

@@ -58,40 +58,6 @@ fn record_updates_state_silently() {
 }
 
 #[test]
-fn search_match_counting_and_formatting() {
-    let haystacks: Vec<String> = vec![
-        "firefox web browser".into(),
-        "discord chat".into(),
-        "steam games".into(),
-    ];
-    assert_eq!(count_search_matches(&haystacks, ""), 3);
-    assert_eq!(count_search_matches(&haystacks, "FIRE"), 1);
-    assert_eq!(count_search_matches(&haystacks, "a"), 2);
-    assert_eq!(count_search_matches(&haystacks, "zzz"), 0);
-
-    assert_eq!(
-        format_search_announcement(0, "installed"),
-        "No matching installed apps"
-    );
-    assert_eq!(
-        format_search_announcement(1, "running"),
-        "1 matching running app"
-    );
-    assert_eq!(
-        format_search_announcement(4, "installed"),
-        "4 matching installed apps"
-    );
-}
-
-#[test]
-fn duration_announcement_is_plain_text() {
-    let msg = format_duration_announcement("1 h", "until 15:30");
-    assert_eq!(msg, "1 h, until 15:30");
-    assert!(!msg.contains('·'));
-    assert!(!msg.contains('<'));
-}
-
-#[test]
 fn clear_resets_tracked_key_for_reopened_dialog() {
     let mut a = Announcer::new();
     a.record("exit_cooldown", "starting");

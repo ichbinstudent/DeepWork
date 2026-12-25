@@ -187,10 +187,7 @@ pub(super) fn build_usage_limit_group(ed: &Rc<Editor>) -> adw::PreferencesGroup 
             refresh_usage_limit(&ed);
         });
     }
-    {
-        let f = sync_usage.clone();
-        usage_minutes.connect_value_notify(move |_| f());
-    }
+    usage_minutes.connect_value_notify(with!([sync_usage], move |_| sync_usage()));
     usage_period.connect_selected_notify(move |_| sync_usage());
 
     if locked_usage {

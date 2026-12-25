@@ -1,4 +1,15 @@
 use super::*;
+use deepwork_core::model::{
+    Block, BlockConfig, LockKind, Settings, WEEK_MINUTES, fixed_zone, minute_of_week, pin_zone,
+    system_zone,
+};
+use deepwork_core::protocol::Capabilities;
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::time::Instant;
 
 #[test]
 fn allow_user_keeps_other_settings() {
@@ -40,10 +51,7 @@ fn allow_user_keeps_other_settings() {
 #[cfg(unix)]
 #[test]
 fn writes_never_follow_foreign_links() {
-    use std::os::unix::fs::symlink;
-    let dir = std::env::temp_dir().join(format!("dw-links-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     // The test's folder isn't root's, so links in it are not followed.
     assert!(!admin_only(&dir));
     let target = dir.join("target");
@@ -80,7 +88,6 @@ fn writes_never_follow_foreign_links() {
     assert!(admin_only(Path::new("/")));
     assert!(admin_only(Path::new("/nonexistent-deepwork/x")));
     assert!(!admin_only(Path::new("/tmp")));
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// A replaced file's labels go to the new one (tested with a user
@@ -88,10 +95,7 @@ fn writes_never_follow_foreign_links() {
 #[cfg(target_os = "linux")]
 #[test]
 fn replacements_keep_labels() {
-    use std::os::unix::ffi::OsStrExt;
-    let dir = std::env::temp_dir().join(format!("dw-labels-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let old = dir.join("hosts");
     fs::write(&old, "old").unwrap();
     let path = std::ffi::CString::new(old.as_os_str().as_bytes()).unwrap();
@@ -100,7 +104,6 @@ fn replacements_keep_labels() {
     let set = unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), b"lbl".as_ptr().cast(), 3, 0) };
     if set != 0 {
         eprintln!("skipped: no extended attributes here");
-        let _ = fs::remove_dir_all(&dir);
         return;
     }
     let new = fs::File::create(dir.join("new")).unwrap();
@@ -110,65 +113,31 @@ fn replacements_keep_labels() {
     // SAFETY: as above.
     let n = unsafe { libc::getxattr(new.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), 16) };
     assert_eq!(&buf[..usize::try_from(n).unwrap()], b"lbl");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn startup_enforcement_runs_immediately_without_waiting() {
-    use std::sync::atomic::AtomicBool;
-    use std::time::Instant;
-
-    use deepwork_core::model::{Block, BlockConfig};
-
-    struct StopOnApply(Arc<AtomicBool>);
-
-    impl browser::PolicyStore for StopOnApply {
-        fn apply(
-            &self,
-            _domains: &[String],
-            _allowed: Option<&[String]>,
-            _exceptions: &[String],
-        ) -> std::io::Result<()> {
-            self.0.store(true, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
-    let root = std::env::temp_dir().join(format!("dw-startup-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = deepwork_core::testing::temp_dir();
     fs::create_dir_all(root.join("etc")).unwrap();
     fs::create_dir_all(root.join("state")).unwrap();
 
-    let opts = Options {
-        root: root.clone(),
-        state_dir: root.join("state"),
-        sandbox: true,
-        force_net: false,
-        filter_uid_min: 1000,
-        filter_ports: (0, 0),
-    };
-    let applied = Arc::new(AtomicBool::new(false));
+    let opts = Options::test(&root);
+    let store = browser::tests::Store::default();
+    let applied = || !store.applied.lock().unwrap().is_empty();
     let mut plat = platform::unsupported(&opts);
     plat.browsers = Some(browser::Layout {
         chromium: &[],
-        chromium_store: Some(Box::new(StopOnApply(Arc::clone(&applied)))),
+        chromium_store: Some(Box::new(store.clone())),
         firefox: None,
     });
     let mut enforcer = Enforcer::new(plat, &opts);
 
     let now = deepwork_core::now();
-    let mut block = Block::new(BlockConfig {
-        name: "Focus".into(),
-        websites: vec!["example.com".into()],
-        ..BlockConfig::default()
-    });
+    let mut block = Block::new(make!(BlockConfig, name: "Focus", websites: ["example.com"]));
     block.rt.session_start = now - 5.0;
     block.rt.session_until = now + 300.0;
 
-    let persisted = state::Persisted {
-        blocks: vec![block],
-        ..state::Persisted::default()
-    };
+    let persisted = make!(state::Persisted, blocks: [block]);
     let daemon = Arc::new(RwLock::new(Daemon::new(
         persisted,
         enforcer.boot_id(),
@@ -181,21 +150,13 @@ fn startup_enforcement_runs_immediately_without_waiting() {
         &daemon,
         &mut enforcer,
         &saver,
-        || applied.load(Ordering::SeqCst),
+        applied,
         Duration::from_millis(100),
     );
     let elapsed = started.elapsed();
 
-    assert!(
-        applied.load(Ordering::SeqCst),
-        "first apply should have run"
-    );
-    assert!(
-        elapsed < Duration::from_millis(500),
-        "first enforcement tick waited too long: {elapsed:?}"
-    );
-
-    let _ = fs::remove_dir_all(&root);
+    assert!(applied());
+    assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
 }
 
 /// The service starts before anyone signs in, so what a session supports has to
@@ -216,17 +177,9 @@ fn capabilities_follow_the_session() {
         }
     }
 
-    let root = std::env::temp_dir().join(format!("dw-session-caps-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = deepwork_core::testing::temp_dir();
     fs::create_dir_all(root.join("state")).unwrap();
-    let opts = Options {
-        root: root.clone(),
-        state_dir: root.join("state"),
-        sandbox: true,
-        force_net: false,
-        filter_uid_min: 1000,
-        filter_ports: (0, 0),
-    };
+    let opts = Options::test(&root);
     let signed_in = Arc::new(AtomicBool::new(false));
     let mut plat = platform::unsupported(&opts);
     plat.windows = Some(Box::new(Session(Arc::clone(&signed_in))));
@@ -253,17 +206,11 @@ fn capabilities_follow_the_session() {
     tick(false);
     signed_in.store(true, Ordering::SeqCst);
     tick(true);
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn cleanup_enforces_locks_and_recovery_policy() {
-    use deepwork_core::model::{Block, BlockConfig, LockKind, system_zone};
-
-    let dir = std::env::temp_dir().join(format!("dw-cleanup-policy-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let state_file = dir.join("state.json");
     let now = 1_000.0;
     let mono = 100.0;
@@ -275,31 +222,18 @@ fn cleanup_enforces_locks_and_recovery_policy() {
     );
 
     // Unlocked block: allowed.
-    let mut unlocked = Block::new(BlockConfig {
-        lock: LockKind::None,
-        ..BlockConfig::default()
-    });
+    let mut unlocked = Block::new(make!(BlockConfig, lock: LockKind::None));
     unlocked.rt.session_until = now + 600.0;
-    let p_unlocked = state::Persisted {
-        blocks: vec![unlocked],
-        ..state::Persisted::default()
-    };
+    let p_unlocked = make!(state::Persisted, blocks: [unlocked]);
     fs::write(&state_file, serde_json::to_vec(&p_unlocked).unwrap()).unwrap();
     assert!(
         check_cleanup_allowed(&state_file, now, mono, zone.clone(), "boot-1", false, false).is_ok()
     );
 
     // Active locked block: refused normally and refused with --force-recovery outside rescue.
-    let mut locked = Block::new(BlockConfig {
-        name: "Focus".into(),
-        lock: LockKind::Strict,
-        ..BlockConfig::default()
-    });
+    let mut locked = Block::new(make!(BlockConfig, name: "Focus", lock: LockKind::Strict));
     locked.rt.session_until = now + 600.0;
-    let p_locked = state::Persisted {
-        blocks: vec![locked],
-        ..state::Persisted::default()
-    };
+    let p_locked = make!(state::Persisted, blocks: [locked]);
     fs::write(&state_file, serde_json::to_vec(&p_locked).unwrap()).unwrap();
     assert!(
         check_cleanup_allowed(&state_file, now, mono, zone.clone(), "boot-1", false, false)
@@ -326,10 +260,7 @@ fn cleanup_enforces_locks_and_recovery_policy() {
     );
 
     // Active freeze: refused normally and with --force-recovery outside rescue; allowed in rescue.
-    let p_frozen = state::Persisted {
-        frozen_until: now + 300.0,
-        ..state::Persisted::default()
-    };
+    let p_frozen = make!(state::Persisted, frozen_until: now + 300.0);
     fs::write(&state_file, serde_json::to_vec(&p_frozen).unwrap()).unwrap();
     assert!(
         check_cleanup_allowed(&state_file, now, mono, zone.clone(), "boot-1", false, false)
@@ -366,20 +297,11 @@ fn cleanup_enforces_locks_and_recovery_policy() {
             .is_err()
     );
     assert!(check_cleanup_allowed(&state_file, now, mono, zone, "boot-1", true, false).is_err());
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
-    use deepwork_core::model::{
-        Block, BlockConfig, LockKind, Settings, WEEK_MINUTES, fixed_zone, minute_of_week_in,
-        pin_zone, system_zone,
-    };
-
-    let dir = std::env::temp_dir().join(format!("dw-cleanup-clock-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = deepwork_core::testing::temp_dir();
     let state_file = dir.join("state.json");
 
     // Wednesday 12:00:00 UTC in 2026.
@@ -387,27 +309,23 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
     let mono0 = 5_000.0;
     let utc = fixed_zone(0);
     let east = fixed_zone(5 * 3600);
-    let mow_utc = minute_of_week_in(t0, &utc).floor() as u32;
+    pin_zone(utc.clone());
+    let mow_utc = minute_of_week(t0).floor() as u32;
     assert!(mow_utc >= 120 && mow_utc + 120 <= WEEK_MINUTES);
     let window = vec![[mow_utc - 60, mow_utc + 60]];
 
     // 1. Forward wall-clock jump on the same boot does not bypass an active locked session
     //    and leaves state.json untouched on disk.
-    let mut session_block = Block::new(BlockConfig {
-        name: "Session".into(),
-        lock: LockKind::Strict,
-        ..BlockConfig::default()
-    });
+    let mut session_block = Block::new(make!(
+        BlockConfig, name: "Session", lock: LockKind::Strict,
+    ));
     session_block.rt.session_start = t0 - 120.0;
     session_block.rt.session_until = t0 + 1_800.0;
-    let p_session = state::Persisted {
-        blocks: vec![session_block],
-        last_wall: Some(t0),
-        last_mono: Some(mono0),
-        last_boot_id: Some("boot-1".into()),
+    let p_session = make!(
+        state::Persisted, blocks: [session_block], last_wall: Some(t0),
+        last_mono: Some(mono0), last_boot_id: Some("boot-1".into()),
         last_zone: Some(state::PersistedZone::from_zone(&utc, t0)),
-        ..state::Persisted::default()
-    };
+    );
     let raw_bytes = serde_json::to_vec(&p_session).unwrap();
     fs::write(&state_file, &raw_bytes).unwrap();
     let jumped_forward = t0 + 7_205.0;
@@ -421,10 +339,9 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
                 utc.clone(),
                 "boot-1",
                 false,
-                false,
+                false
             )
-            .is_err(),
-            "forward clock jump on same boot must not bypass locked session"
+            .is_err()
         );
         // Refused cleanup must remain read-only on disk.
         assert_eq!(fs::read(&state_file).unwrap(), raw_bytes);
@@ -440,28 +357,21 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
             utc.clone(),
             "boot-2",
             false,
-            false,
+            false
         )
-        .is_ok(),
-        "elapsed time across a different boot should allow cleanup after expiry"
+        .is_ok()
     );
 
     // 2. Forward and backward clock jumps during an active scheduled block.
-    let sched_block = Block::new(BlockConfig {
-        name: "Scheduled".into(),
-        lock: LockKind::Strict,
-        schedule: window.clone(),
+    let sched_block = Block::new(make!(
+        BlockConfig, name: "Scheduled", lock: LockKind::Strict, schedule: window.clone(),
         schedule_enabled: true,
-        ..BlockConfig::default()
-    });
-    let p_sched = state::Persisted {
-        blocks: vec![sched_block],
-        last_wall: Some(t0),
-        last_mono: Some(mono0),
-        last_boot_id: Some("boot-1".into()),
+    ));
+    let p_sched = make!(
+        state::Persisted, blocks: [sched_block], last_wall: Some(t0),
+        last_mono: Some(mono0), last_boot_id: Some("boot-1".into()),
         last_zone: Some(state::PersistedZone::from_zone(&utc, t0)),
-        ..state::Persisted::default()
-    };
+    );
     fs::write(&state_file, serde_json::to_vec(&p_sched).unwrap()).unwrap();
     if STEADY_IS_BOOT_TIME {
         assert!(
@@ -472,10 +382,9 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
                 utc.clone(),
                 "boot-1",
                 false,
-                false,
+                false
             )
-            .is_err(),
-            "forward clock jump must not bypass active scheduled block"
+            .is_err()
         );
     }
     let jumped_backward = t0 - 7_200.0;
@@ -487,10 +396,9 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
             utc.clone(),
             "boot-1",
             false,
-            false,
+            false
         )
-        .is_err(),
-        "backward clock jump on same boot must not bypass active scheduled block"
+        .is_err()
     );
     assert!(
         check_cleanup_allowed(
@@ -500,10 +408,9 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
             utc.clone(),
             "boot-2",
             false,
-            false,
+            false
         )
-        .is_err(),
-        "backward clock jump across boots must not bypass active scheduled block"
+        .is_err()
     );
 
     // 3. Time zone change during an active scheduled locked block.
@@ -516,10 +423,9 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
             east.clone(),
             "boot-1",
             false,
-            false,
+            false
         )
-        .is_err(),
-        "time zone change must not bypass active scheduled block"
+        .is_err()
     );
     // Also holds across a different boot.
     assert!(
@@ -530,25 +436,17 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
             east.clone(),
             "boot-2",
             false,
-            false,
+            false
         )
-        .is_err(),
-        "time zone change across boots must not bypass active scheduled block"
+        .is_err()
     );
 
     // 4. Time zone change and clock jumps during an active scheduled freeze.
-    let p_freeze_sched = state::Persisted {
-        settings: Settings {
-            freeze_schedule: window,
-            freeze_schedule_enabled: true,
-            ..Settings::default()
-        },
-        last_wall: Some(t0),
-        last_mono: Some(mono0),
-        last_boot_id: Some("boot-1".into()),
+    let p_freeze_sched = make!(
+        state::Persisted, settings: make!(Settings, freeze_schedule: window, freeze_schedule_enabled: true),
+        last_wall: Some(t0), last_mono: Some(mono0), last_boot_id: Some("boot-1".into()),
         last_zone: Some(state::PersistedZone::from_zone(&utc, t0)),
-        ..state::Persisted::default()
-    };
+    );
     fs::write(&state_file, serde_json::to_vec(&p_freeze_sched).unwrap()).unwrap();
     assert!(
         check_cleanup_allowed(
@@ -558,10 +456,9 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
             east.clone(),
             "boot-1",
             false,
-            false,
+            false
         )
-        .is_err(),
-        "time zone change must not bypass active scheduled freeze"
+        .is_err()
     );
     assert!(
         check_cleanup_allowed(
@@ -571,10 +468,9 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
             utc.clone(),
             "boot-2",
             false,
-            false,
+            false
         )
-        .is_err(),
-        "backward clock jump must not bypass active scheduled freeze"
+        .is_err()
     );
     if STEADY_IS_BOOT_TIME {
         assert!(
@@ -585,15 +481,13 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
                 utc,
                 "boot-1",
                 false,
-                false,
+                false
             )
-            .is_err(),
-            "forward clock jump must not bypass active scheduled freeze"
+            .is_err()
         );
     }
 
     pin_zone(system_zone());
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -771,7 +665,7 @@ fn parse_cli_args_one_shot_commands_and_version_short_circuit() {
     assert!(matches!(
         parse_cli_args(
             ["--force-recovery", "--version", "--unknown-flag"],
-            test_defaults(),
+            test_defaults()
         ),
         Ok(CliAction::Version)
     ));
@@ -796,7 +690,7 @@ fn parse_cli_args_rejects_invalid_flags_and_values() {
         assert_eq!(
             parse_cli_args([flag], test_defaults()).unwrap_err(),
             CliError::Usage,
-            "expected usage error for missing value after {flag}"
+            "{flag}"
         );
     }
 
@@ -805,7 +699,7 @@ fn parse_cli_args_rejects_invalid_flags_and_values() {
         assert_eq!(
             parse_cli_args(["--filter-uid-min", bad], test_defaults()).unwrap_err(),
             CliError::Usage,
-            "expected usage error for --filter-uid-min {bad}"
+            "{bad}"
         );
     }
 
@@ -814,7 +708,7 @@ fn parse_cli_args_rejects_invalid_flags_and_values() {
         assert_eq!(
             parse_cli_args(["--proxy-ports", bad], test_defaults()).unwrap_err(),
             CliError::Usage,
-            "expected usage error for --proxy-ports {bad}"
+            "{bad}"
         );
     }
 
@@ -827,8 +721,6 @@ fn parse_cli_args_rejects_invalid_flags_and_values() {
 
 #[test]
 fn format_startup_banner_lists_only_unavailable_capabilities() {
-    use deepwork_core::protocol::Capabilities;
-
     let all = Capabilities {
         os: "linux".into(),
         websites: true,
@@ -859,12 +751,7 @@ fn format_startup_banner_lists_only_unavailable_capabilities() {
         )
     );
 
-    let partial = Capabilities {
-        apps: false,
-        https_filter: false,
-        hardcore: false,
-        ..all
-    };
+    let partial = make!(Capabilities, ..all, apps: false, https_filter: false, hardcore: false);
     assert_eq!(
         format_startup_banner(&partial, Path::new("/tmp/dw.sock")),
         format!(
@@ -876,10 +763,6 @@ fn format_startup_banner_lists_only_unavailable_capabilities() {
 
 #[test]
 fn enforcement_loop_skips_user_activity_when_idle_and_resumes_when_rule_activates() {
-    use std::sync::atomic::AtomicUsize;
-
-    use deepwork_core::model::{Block, BlockConfig};
-
     struct CountingActivitySystem {
         hosts: PathBuf,
         calls: Arc<AtomicUsize>,
@@ -903,19 +786,11 @@ fn enforcement_loop_skips_user_activity_when_idle_and_resumes_when_rule_activate
         }
     }
 
-    let root = std::env::temp_dir().join(format!("dw-activity-gate-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = deepwork_core::testing::temp_dir();
     fs::create_dir_all(root.join("etc")).unwrap();
     fs::create_dir_all(root.join("state")).unwrap();
 
-    let opts = Options {
-        root: root.clone(),
-        state_dir: root.join("state"),
-        sandbox: true,
-        force_net: false,
-        filter_uid_min: 1000,
-        filter_ports: (0, 0),
-    };
+    let opts = Options::test(&root);
     let activity_calls = Arc::new(AtomicUsize::new(0));
     let mut plat = platform::unsupported(&opts);
     plat.system = Box::new(CountingActivitySystem {
@@ -948,26 +823,14 @@ fn enforcement_loop_skips_user_activity_when_idle_and_resumes_when_rule_activate
 
     // 1. Idle daemon (no blocks, no freeze, no usage limits): 0 user_activity() calls.
     run_ticks(3, &mut enforcer);
-    assert_eq!(
-        activity_calls.load(Ordering::SeqCst),
-        0,
-        "idle daemon must skip user_activity()"
-    );
+    assert_eq!(activity_calls.load(Ordering::SeqCst), 0);
 
     // 2. Inactive block (configured but not enforcing and no usage limit): still 0 calls.
     let now = deepwork_core::now();
-    let inactive = Block::new(BlockConfig {
-        name: "Inactive".into(),
-        websites: vec!["example.com".into()],
-        ..BlockConfig::default()
-    });
+    let inactive = Block::new(make!(BlockConfig, name: "Inactive", websites: ["example.com"]));
     daemon.write().unwrap().p.blocks.push(inactive);
     run_ticks(2, &mut enforcer);
-    assert_eq!(
-        activity_calls.load(Ordering::SeqCst),
-        0,
-        "inactive block must skip user_activity()"
-    );
+    assert_eq!(activity_calls.load(Ordering::SeqCst), 0);
 
     // 3. Enforcing block activates: resumes immediately on the very first tick.
     {
@@ -977,11 +840,7 @@ fn enforcement_loop_skips_user_activity_when_idle_and_resumes_when_rule_activate
         b.rt.session_until = now + 300.0;
     }
     run_ticks(2, &mut enforcer);
-    assert_eq!(
-        activity_calls.load(Ordering::SeqCst),
-        2,
-        "enforcing block must resume user_activity() immediately"
-    );
+    assert_eq!(activity_calls.load(Ordering::SeqCst), 2);
 
     // 4. Block goes on break: skipped again.
     {
@@ -990,11 +849,7 @@ fn enforcement_loop_skips_user_activity_when_idle_and_resumes_when_rule_activate
         b.rt.pause_until = now + 60.0;
     }
     run_ticks(2, &mut enforcer);
-    assert_eq!(
-        activity_calls.load(Ordering::SeqCst),
-        2,
-        "block on break must skip user_activity()"
-    );
+    assert_eq!(activity_calls.load(Ordering::SeqCst), 2);
 
     // 5. Block stops, freeze activates: resumes immediately.
     {
@@ -1003,39 +858,22 @@ fn enforcement_loop_skips_user_activity_when_idle_and_resumes_when_rule_activate
         d.p.frozen_until = now + 300.0;
     }
     run_ticks(1, &mut enforcer);
-    assert_eq!(
-        activity_calls.load(Ordering::SeqCst),
-        3,
-        "active freeze must call user_activity() immediately"
-    );
+    assert_eq!(activity_calls.load(Ordering::SeqCst), 3);
 
     // 6. Freeze ends, usage-limited block activates: resumes immediately.
     {
         let mut d = daemon.write().unwrap();
         d.p.frozen_until = 0.0;
-        d.p.blocks.push(Block::new(BlockConfig {
-            name: "Limited".into(),
-            websites: vec!["example.com".into()],
-            usage_limit_enabled: true,
+        d.p.blocks.push(Block::new(make!(
+            BlockConfig, name: "Limited", websites: ["example.com"], usage_limit_enabled: true,
             usage_limit_minutes: 30,
-            ..BlockConfig::default()
-        }));
+        )));
     }
     run_ticks(1, &mut enforcer);
-    assert_eq!(
-        activity_calls.load(Ordering::SeqCst),
-        4,
-        "usage-limited block must call user_activity() immediately"
-    );
+    assert_eq!(activity_calls.load(Ordering::SeqCst), 4);
 
     // 7. All rules cleared: skipped again.
     daemon.write().unwrap().p.blocks.clear();
     run_ticks(2, &mut enforcer);
-    assert_eq!(
-        activity_calls.load(Ordering::SeqCst),
-        4,
-        "clearing all rules must stop calling user_activity()"
-    );
-
-    let _ = fs::remove_dir_all(&root);
+    assert_eq!(activity_calls.load(Ordering::SeqCst), 4);
 }

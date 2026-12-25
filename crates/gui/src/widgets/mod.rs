@@ -1,223 +1,111 @@
+//! Widgets that draw themselves, and what they share.
+
 pub mod chart;
 pub mod hooks;
 pub mod ring;
 pub mod schedule;
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::f64::consts::PI;
 
-use adw::prelude::{AdwApplicationWindowExt, AdwWindowExt};
-use gtk::prelude::*;
+use adw::prelude::*;
 use gtk::{cairo, gdk, glib, pango};
 
-/// Set the Cairo source color using a normalized target alpha rather than
-/// multiplying by `c.alpha()`. This keeps contrast consistent across Adwaita
-/// Light (where foreground alpha is 0.80) and Adwaita Dark (1.00).
-pub fn set_source_alpha(cr: &cairo::Context, c: &gdk::RGBA, alpha: f64) {
-    cr.set_source_rgba(
-        c.red() as f64,
-        c.green() as f64,
-        c.blue() as f64,
-        alpha.clamp(0.0, 1.0),
+use crate::theme::{
+    CAIRO_LABEL_HIGHLIGHT_ALPHA, CELL_BORDER_ALPHA, FOCUS_RING_ALPHA, FOCUS_RING_WIDTH,
+};
+
+/// The size relative to the font of the widget, and whether it's bold.
+pub type Font = (f64, bool);
+
+const CALLOUT_FONT: Font = (8.0 / 11.0, true);
+const CALLOUT_PADDING: (f64, f64) = (8.0, 4.0);
+
+/// Calls `f` when `property` of `object` changes, for as long as `widget` exists.
+fn while_alive(
+    widget: &impl IsA<gtk::Widget>,
+    object: &impl IsA<glib::Object>,
+    property: &str,
+    f: impl Fn(&gtk::Widget) + 'static,
+) {
+    let widget = widget.upcast_ref::<gtk::Widget>();
+    let changed = glib::closure_local!(
+        #[watch]
+        widget,
+        move |_: glib::Object, _: glib::ParamSpec| f(widget)
     );
+    object.connect_closure(&format!("notify::{property}"), false, changed);
 }
 
-pub fn set_source_opaque(cr: &cairo::Context, c: &gdk::RGBA) {
-    set_source_alpha(cr, c, 1.0);
-}
-
-pub fn is_dark() -> bool {
-    adw::StyleManager::default().is_dark()
-}
-
-/// Queue a redraw on `widget` whenever Adwaita switches between Light and Dark
-/// or changes the system accent color.
+/// Draws `widget` again when the theme or the accent color of the system changes.
 pub fn connect_theme_redraw(widget: &impl IsA<gtk::Widget>) {
     let style = adw::StyleManager::default();
-    let w_dark = widget.downgrade();
-    let dark_id = style.connect_dark_notify(move |_| {
-        if let Some(w) = w_dark.upgrade() {
-            w.queue_draw();
-        }
-    });
-    let w_accent = widget.downgrade();
-    let accent_id = style.connect_accent_color_notify(move |_| {
-        if let Some(w) = w_accent.upgrade() {
-            w.queue_draw();
-        }
-    });
-    let ids = std::cell::RefCell::new(Some((dark_id, accent_id)));
-    widget.connect_destroy(move |_| {
-        if let Some((dark_id, accent_id)) = ids.borrow_mut().take() {
-            let style = adw::StyleManager::default();
-            style.disconnect(dark_id);
-            style.disconnect(accent_id);
-        }
-    });
-}
-
-pub fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
-    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
-    let pi = std::f64::consts::PI;
-    cr.new_sub_path();
-    cr.arc(x + w - r, y + r, r, -pi / 2.0, 0.0);
-    cr.arc(x + w - r, y + h - r, r, 0.0, pi / 2.0);
-    cr.arc(x + r, y + h - r, r, pi / 2.0, pi);
-    cr.arc(x + r, y + r, r, pi, 1.5 * pi);
-    cr.close_path();
-}
-
-/// Build a Pango layout using the widget's Pango context font scaled by `scale`.
-fn scaled_layout(widget: &impl IsA<gtk::Widget>, s: &str, scale: f64, bold: bool) -> pango::Layout {
-    let layout = widget.create_pango_layout(Some(s));
-    let mut fd = layout.context().font_description().unwrap_or_default();
-    let base = if fd.size() > 0 {
-        fd.size() as f64
-    } else {
-        11.0 * pango::SCALE as f64
-    };
-    let size = (base * scale).round().max(1.0) as i32;
-    if fd.is_size_absolute() {
-        fd.set_absolute_size(size as f64);
-    } else {
-        fd.set_size(size);
+    for property in ["dark", "accent-color"] {
+        while_alive(widget, &style, property, |widget| widget.queue_draw());
     }
-    if bold {
-        fd.set_weight(pango::Weight::Bold);
-    }
-    layout.set_font_description(Some(&fd));
-    layout
 }
 
-/// Measure pixel extents `(width, height)` of `s` using the widget's font
-/// scaled by `scale`.
-pub fn measure_text(widget: &impl IsA<gtk::Widget>, s: &str, scale: f64, bold: bool) -> (f64, f64) {
-    let (w, h) = scaled_layout(widget, s, scale, bold).pixel_size();
-    (w as f64, h as f64)
-}
-
-/// Draw text with the widget's font scaled by `scale`. `align`: 0 = left,
-/// 0.5 = centre, 1 = right relative to `x`; `y` is the top edge.
-#[allow(clippy::too_many_arguments)]
-pub fn text(
-    widget: &impl IsA<gtk::Widget>,
-    cr: &cairo::Context,
-    s: &str,
-    x: f64,
-    y: f64,
-    align: f64,
-    scale: f64,
-    bold: bool,
-) -> (f64, f64) {
-    let layout = scaled_layout(widget, s, scale, bold);
-    let (w, h) = layout.pixel_size();
-    cr.move_to(x - w as f64 * align, y);
-    pangocairo::functions::show_layout(cr, &layout);
-    (w as f64, h as f64)
-}
-
-/// Invoke `f` whenever the widget is realized or system font / DPI settings change,
-/// automatically disconnecting the settings handlers when `widget` is destroyed.
-pub fn on_font_change(widget: &impl IsA<gtk::Widget>, f: impl Fn() + 'static) {
-    let f = std::rc::Rc::new(f);
-    {
-        let f = f.clone();
-        widget.connect_realize(move |_| f());
+/// Calls `f` when `widget` gets its fonts and when they change.
+pub fn on_font_change(widget: &impl IsA<gtk::Widget>, f: impl Fn() + Clone + 'static) {
+    let settings = widget.settings();
+    for property in ["gtk-xft-dpi", "gtk-font-name"] {
+        while_alive(widget, &settings, property, with!([f], move |_| f()));
     }
-    if let Some(settings) = gtk::Settings::default() {
-        let f1 = f.clone();
-        let h1 = settings.connect_notify_local(Some("gtk-xft-dpi"), move |_, _| f1());
-        let f2 = f.clone();
-        let h2 = settings.connect_notify_local(Some("gtk-font-name"), move |_, _| f2());
-        let ids = std::rc::Rc::new(std::cell::RefCell::new(Some((h1, h2))));
-        widget.connect_destroy(move |_| {
-            if let Some((h1, h2)) = ids.borrow_mut().take() {
-                settings.disconnect(h1);
-                settings.disconnect(h2);
-            }
-        });
-    }
+    widget.connect_realize(move |_| f());
 }
 
 pub fn accent() -> gdk::RGBA {
     adw::StyleManager::default().accent_color_rgba()
 }
 
-/// Clamp a callout rectangle of size `(box_w, box_h)` centered horizontally on
-/// `anchor_x` and placed at `preferred_y` (or `fallback_y` if `preferred_y`
-/// would clip `min_y`) strictly inside `[min_x, max_x]` × `[min_y, max_y]`.
-#[allow(clippy::too_many_arguments)]
-pub fn clamp_callout_rect(
-    anchor_x: f64,
-    preferred_y: f64,
-    fallback_y: f64,
-    box_w: f64,
-    box_h: f64,
-    min_x: f64,
-    max_x: f64,
-    min_y: f64,
-    max_y: f64,
-) -> (f64, f64) {
-    let max_left = (max_x - box_w).max(min_x);
-    let x = (anchor_x - box_w / 2.0).clamp(min_x, max_left);
-    let max_top = (max_y - box_h).max(min_y);
-    let y = if preferred_y >= min_y {
-        preferred_y.clamp(min_y, max_top)
+fn is_dark() -> bool {
+    adw::StyleManager::default().is_dark()
+}
+
+fn layout(widget: &impl IsA<gtk::Widget>, text: &str, (scale, bold): Font) -> pango::Layout {
+    let layout = widget.create_pango_layout(Some(text));
+    let mut font = layout.context().font_description().unwrap_or_default();
+    let normal = if font.size() > 0 {
+        font.size()
     } else {
-        fallback_y.clamp(min_y, max_top)
+        11 * pango::SCALE
     };
-    (x, y)
-}
-
-/// Draw a theme-aware, high-contrast rounded callout box containing `label` at `(x, y)`.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_callout(
-    widget: &impl IsA<gtk::Widget>,
-    cr: &cairo::Context,
-    fg: &gdk::RGBA,
-    label: &str,
-    x: f64,
-    y: f64,
-    box_w: f64,
-    box_h: f64,
-    pad_x: f64,
-    pad_y: f64,
-    scale: f64,
-) {
-    if is_dark() {
-        cr.set_source_rgba(0.14, 0.14, 0.16, 0.96);
+    let size = (normal as f64 * scale).round().max(1.0);
+    if font.is_size_absolute() {
+        font.set_absolute_size(size);
     } else {
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.96);
+        font.set_size(size as i32);
     }
-    rounded_rect(cr, x, y, box_w, box_h, 6.0);
-    let _ = cr.fill();
-
-    set_source_alpha(cr, fg, crate::theme::CELL_BORDER_ALPHA);
-    cr.set_line_width(1.0);
-    rounded_rect(
-        cr,
-        x + 0.5,
-        y + 0.5,
-        (box_w - 1.0).max(1.0),
-        (box_h - 1.0).max(1.0),
-        5.5,
-    );
-    let _ = cr.stroke();
-
-    set_source_alpha(cr, fg, crate::theme::CAIRO_LABEL_HIGHLIGHT_ALPHA);
-    text(widget, cr, label, x + pad_x, y + pad_y, 0.0, scale, true);
+    if bold {
+        font.set_weight(pango::Weight::Bold);
+    }
+    layout.set_font_description(Some(&font));
+    layout
 }
 
-/// Axis-aligned rectangle in widget coordinates for callout hit-testing.
+/// The largest width and height of these texts in pixels.
+pub fn text_size<S: AsRef<str>>(
+    widget: &impl IsA<gtk::Widget>,
+    texts: impl IntoIterator<Item = (S, Font)>,
+) -> (f64, f64) {
+    texts
+        .into_iter()
+        .fold((0.0, 0.0), |(max_w, max_h): (f64, f64), (text, font)| {
+            let (w, h) = layout(widget, text.as_ref(), font).pixel_size();
+            (max_w.max(w.into()), max_h.max(h.into()))
+        })
+}
+
+/// A rectangle within a widget.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CalloutRect {
+pub struct Rect {
     pub x: f64,
     pub y: f64,
     pub w: f64,
     pub h: f64,
 }
 
-impl CalloutRect {
+impl Rect {
     pub fn new(x: f64, y: f64, w: f64, h: f64) -> Self {
         Self {
             x,
@@ -235,232 +123,264 @@ impl CalloutRect {
         self.y + self.h
     }
 
-    pub fn contains(self, px: f64, py: f64) -> bool {
-        px >= self.x && px <= self.right() && py >= self.y && py <= self.bottom()
+    pub fn contains(self, x: f64, y: f64) -> bool {
+        (self.x..=self.right()).contains(&x) && (self.y..=self.bottom()).contains(&y)
+    }
+
+    /// Smaller by `by` on every side.
+    pub fn inset(self, by: f64) -> Self {
+        Self::new(
+            self.x + by,
+            self.y + by,
+            self.w - 2.0 * by,
+            self.h - 2.0 * by,
+        )
     }
 }
 
-/// Compute a narrow pointer-retention bridge corridor strictly spanning the
-/// vertical gap between a trigger item and its callout pill.
-///
-/// Returns `None` when the callout already overlaps or touches the trigger
-/// vertically.
-pub fn bridge_corridor(trigger: CalloutRect, callout: CalloutRect) -> Option<CalloutRect> {
-    let (gap_y, gap_h) = if callout.bottom() < trigger.y {
-        (callout.bottom(), trigger.y - callout.bottom())
+/// Where a widget draws itself.
+pub struct Canvas<'a> {
+    pub area: &'a gtk::DrawingArea,
+    pub cr: &'a cairo::Context,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// Lets `draw` draw the widget.
+pub fn set_draw(area: &gtk::DrawingArea, draw: impl Fn(&Canvas) + 'static) {
+    area.set_draw_func(move |area, cr, w, h| {
+        draw(&Canvas {
+            area,
+            cr,
+            w: w.into(),
+            h: h.into(),
+        });
+    });
+}
+
+impl Canvas<'_> {
+    pub fn color(&self, color: &gdk::RGBA) {
+        self.cr.set_source_rgb(
+            color.red().into(),
+            color.green().into(),
+            color.blue().into(),
+        );
+    }
+
+    /// Draws in the color of the text with this opacity. The color's own opacity
+    /// is ignored, because it differs between the light and the dark theme.
+    pub fn ink(&self, alpha: f64) {
+        let c = self.area.color();
+        self.cr
+            .set_source_rgba(c.red().into(), c.green().into(), c.blue().into(), alpha);
+    }
+
+    pub fn path(&self, Rect { x, y, w, h }: Rect, radius: f64) {
+        let r = radius.min(w / 2.0).min(h / 2.0);
+        self.cr.new_sub_path();
+        for (x, y, quarter) in [
+            (x + w - r, y + r, -1.0),
+            (x + w - r, y + h - r, 0.0),
+            (x + r, y + h - r, 1.0),
+            (x + r, y + r, 2.0),
+        ] {
+            self.cr
+                .arc(x, y, r, quarter * PI / 2.0, (quarter + 1.0) * PI / 2.0);
+        }
+        self.cr.close_path();
+    }
+
+    pub fn fill(&self, rect: Rect, radius: f64) {
+        self.path(rect, radius);
+        let _ = self.cr.fill();
+    }
+
+    pub fn outline(&self, rect: Rect, radius: f64, width: f64) {
+        self.cr.set_line_width(width);
+        self.path(rect, radius);
+        let _ = self.cr.stroke();
+    }
+
+    pub fn line(&self, from: (f64, f64), to: (f64, f64), width: f64) {
+        self.cr.set_line_width(width);
+        self.cr.move_to(from.0, from.1);
+        self.cr.line_to(to.0, to.1);
+        let _ = self.cr.stroke();
+    }
+
+    /// Runs `draw` with dashed lines.
+    pub fn dashed(&self, dashes: [f64; 2], draw: impl FnOnce()) {
+        self.cr.set_dash(&dashes, 0.0);
+        draw();
+        self.cr.set_dash(&[], 0.0);
+    }
+
+    /// Runs `draw`, which draws only within `rect`.
+    pub fn clipped(&self, rect: Rect, radius: f64, draw: impl FnOnce()) {
+        let _ = self.cr.save();
+        self.path(rect, radius);
+        self.cr.clip();
+        draw();
+        let _ = self.cr.restore();
+    }
+
+    /// Draws `text` below `y`. `align` is the part of it that is left of `x`.
+    pub fn text(&self, text: &str, (x, y): (f64, f64), align: f64, font: Font) {
+        let layout = layout(self.area, text, font);
+        self.cr.move_to(x - layout.pixel_size().0 as f64 * align, y);
+        pangocairo::functions::show_layout(self.cr, &layout);
+    }
+
+    pub fn focus_ring(&self, rect: Rect, radius: f64) {
+        self.ink(FOCUS_RING_ALPHA);
+        self.outline(rect, radius, FOCUS_RING_WIDTH);
+    }
+
+    /// Draws a callout about `trigger`, unless it was dismissed: above it if
+    /// there is room, else at `other_y`, and always `within` a part of the widget.
+    pub fn callout<T: Copy + PartialEq>(
+        &self,
+        state: &RefCell<CalloutState<T>>,
+        (target, label): (T, &str),
+        trigger: Rect,
+        other_y: f64,
+        within: Rect,
+    ) {
+        let mut state = state.borrow_mut();
+        if !state.should_show(target) {
+            return;
+        }
+        let (w, h) = text_size(self.area, [(label, CALLOUT_FONT)]);
+        let (pad_x, pad_y) = CALLOUT_PADDING;
+        let size = (w + 2.0 * pad_x, h + 2.0 * pad_y);
+        let callout = place_callout(size, trigger, other_y, within);
+        state.set_visible(target, callout, trigger);
+        let (r, g, b) = if is_dark() {
+            (0.14, 0.14, 0.16)
+        } else {
+            (1.0, 1.0, 1.0)
+        };
+        self.cr.set_source_rgba(r, g, b, 0.96);
+        self.fill(callout, 6.0);
+        self.ink(CELL_BORDER_ALPHA);
+        self.outline(callout.inset(0.5), 5.5, 1.0);
+        self.ink(CAIRO_LABEL_HIGHLIGHT_ALPHA);
+        self.text(
+            label,
+            (callout.x + pad_x, callout.y + pad_y),
+            0.0,
+            CALLOUT_FONT,
+        );
+    }
+}
+
+fn place_callout((w, h): (f64, f64), trigger: Rect, other_y: f64, within: Rect) -> Rect {
+    let x = trigger.x + (trigger.w - w) / 2.0;
+    let above = trigger.y - h - 6.0;
+    let y = if above >= within.y { above } else { other_y };
+    let x = x.min(within.right() - w).max(within.x);
+    Rect::new(x, y.min(within.bottom() - h).max(within.y), w, h)
+}
+
+/// The gap between an item and its callout, which the pointer may cross. It's
+/// little wider than the item, so that its neighbors stay reachable.
+fn bridge(trigger: Rect, callout: Rect) -> Option<Rect> {
+    let (top, bottom) = if callout.bottom() < trigger.y {
+        (callout.bottom(), trigger.y)
     } else if callout.y > trigger.bottom() {
-        (trigger.bottom(), callout.y - trigger.bottom())
+        (trigger.bottom(), callout.y)
     } else {
         return None;
     };
-
-    let overlap_l = trigger.x.max(callout.x);
-    let overlap_r = trigger.right().min(callout.right());
-    let (x0, x1) = if overlap_l <= overlap_r {
-        // Keep the corridor narrow around the trigger while allowing slight
-        // diagonal pointer movement across the gap, clamped to the callout box.
+    let left = trigger.x.max(callout.x);
+    let right = trigger.right().min(callout.right());
+    let (left, right) = if left <= right {
         (
-            (overlap_l - 4.0).max(callout.x),
-            (overlap_r + 4.0).min(callout.right()),
+            (left - 4.0).max(callout.x),
+            (right + 4.0).min(callout.right()),
         )
     } else {
-        (
-            trigger.right().min(callout.right()),
-            trigger.x.max(callout.x),
-        )
+        (right, left)
     };
-    Some(CalloutRect::new(x0, gap_y, (x1 - x0).max(0.0), gap_h))
+    Some(Rect::new(left, top, right - left, bottom - top))
 }
 
-/// Shared WCAG 2.2 SC 1.4.13 hover/focus callout state controller.
-///
-/// Tracks the currently rendered callout box and its bridge corridor so the
-/// pointer can move onto the callout without hiding or switching it, and
-/// tracks explicit Escape dismissal per target until the target changes or
-/// hover/focus leaves.
+/// The callout for what the pointer or the keyboard focus is on (WCAG 2.2,
+/// 1.4.13): the pointer can move onto it, and Escape hides it until there is
+/// another target.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CalloutState<T: Copy + PartialEq> {
-    active: Option<T>,
-    rect: Option<CalloutRect>,
-    bridge: Option<CalloutRect>,
-    dismissed_for: Option<T>,
+pub struct CalloutState<T> {
+    visible: Option<(T, Rect, Option<Rect>)>,
+    dismissed: Option<T>,
 }
 
-impl<T: Copy + PartialEq> Default for CalloutState<T> {
+impl<T> Default for CalloutState<T> {
     fn default() -> Self {
         Self {
-            active: None,
-            rect: None,
-            bridge: None,
-            dismissed_for: None,
+            visible: None,
+            dismissed: None,
         }
     }
 }
 
 impl<T: Copy + PartialEq> CalloutState<T> {
-    pub fn is_visible(&self) -> bool {
-        self.active.is_some()
-    }
-
-    #[cfg(test)]
-    pub fn active(&self) -> Option<T> {
-        self.active
-    }
-
     pub fn should_show(&self, target: T) -> bool {
-        self.dismissed_for != Some(target)
+        self.dismissed != Some(target)
     }
 
-    pub fn set_visible(&mut self, target: T, rect: CalloutRect, trigger: CalloutRect) {
-        self.active = Some(target);
-        self.rect = Some(rect);
-        self.bridge = bridge_corridor(trigger, rect);
+    pub fn set_visible(&mut self, target: T, callout: Rect, trigger: Rect) {
+        self.visible = Some((target, callout, bridge(trigger, callout)));
     }
 
-    /// Clear rendered callout geometry while preserving `dismissed_for`.
-    pub fn clear_visible(&mut self) {
-        self.active = None;
-        self.rect = None;
-        self.bridge = None;
+    /// Whether the pointer is on the callout or on the way to it.
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        self.visible.is_some_and(|(_, callout, bridge)| {
+            callout.contains(x, y) || bridge.is_some_and(|b| b.contains(x, y))
+        })
     }
 
-    /// Returns `true` when `(x, y)` lies inside the visible callout pill or
-    /// its bridge corridor.
-    pub fn contains_pointer(&self, x: f64, y: f64) -> bool {
-        if !self.is_visible() {
-            return false;
-        }
-        self.rect.is_some_and(|r| r.contains(x, y)) || self.bridge.is_some_and(|b| b.contains(x, y))
-    }
-
-    /// Dismiss the currently visible callout via Escape.
-    ///
-    /// Returns `true` if a callout was visible and dismissed (caller should
-    /// stop Escape propagation and redraw), or `false` if no callout was
-    /// visible.
+    /// Hides the callout. Returns whether there was one.
     pub fn dismiss(&mut self) -> bool {
-        let Some(target) = self.active.take() else {
+        let Some((target, ..)) = self.visible.take() else {
             return false;
         };
-        self.rect = None;
-        self.bridge = None;
-        self.dismissed_for = Some(target);
+        self.dismissed = Some(target);
         true
     }
 
-    /// Notify the controller that the active hover or focus target changed.
-    /// Resets `dismissed_for` and clears stale geometry.
-    pub fn on_target_changed(&mut self, next: Option<T>) {
-        if self.dismissed_for != next {
-            self.dismissed_for = None;
-        }
-        self.clear_visible();
-    }
-
-    pub fn reset_dismissed(&mut self) {
-        self.dismissed_for = None;
-    }
-
-    pub fn clear(&mut self) {
-        self.active = None;
-        self.rect = None;
-        self.bridge = None;
-        self.dismissed_for = None;
+    /// Hides the callout until it's drawn for the new target.
+    pub fn change_to(&mut self, target: Option<T>) {
+        self.visible = None;
+        self.dismissed = self.dismissed.filter(|_| self.dismissed == target);
     }
 }
 
-/// Returns `true` for an unmodified Escape press (ignoring lock modifiers).
-pub fn is_unmodified_escape(key: gdk::Key, mods: gdk::ModifierType) -> bool {
-    let disallowed = gdk::ModifierType::SHIFT_MASK
-        | gdk::ModifierType::CONTROL_MASK
-        | gdk::ModifierType::ALT_MASK
-        | gdk::ModifierType::SUPER_MASK;
-    key == gdk::Key::Escape && !mods.intersects(disallowed)
-}
-
-/// Attach a Capture-phase Escape handler on `widget`'s root window so hovered
-/// callouts can be dismissed even when `widget` does not hold keyboard focus.
-///
-/// Only consumes Escape when `widget` is mapped and visible, no Adwaita dialog
-/// or popover menu is active, and `callout` is currently visible.
-pub fn connect_escape_dismiss<T: Copy + PartialEq + 'static>(
+/// Lets Escape hide a callout of `widget`, also while the keyboard focus is
+/// elsewhere in the window. `dismiss` returns whether there was one; otherwise
+/// the key does what it usually does.
+pub fn connect_escape_dismiss(
     widget: &impl IsA<gtk::Widget>,
-    callout: Rc<RefCell<CalloutState<T>>>,
+    dismiss: impl Fn() -> bool + 'static,
 ) {
-    type AttachedKeyController = Option<(glib::WeakRef<gtk::Widget>, gtk::EventControllerKey)>;
-    let attached: Rc<RefCell<AttachedKeyController>> = Rc::default();
-
-    let detach = {
-        let attached = attached.clone();
-        move || {
-            if let Some((root_weak, ctrl)) = attached.borrow_mut().take()
-                && let Some(root) = root_weak.upgrade()
-            {
-                root.remove_controller(&ctrl);
-            }
+    let action = gtk::CallbackAction::new(move |widget, _| {
+        let window = widget.root().and_downcast::<adw::ApplicationWindow>();
+        let is_covered = window.is_some_and(|window| {
+            let focus = GtkWindowExt::focus(&window);
+            window.visible_dialog().is_some()
+                || focus.is_some_and(|w| w.ancestor(gtk::Popover::static_type()).is_some())
+        });
+        if is_covered || !widget.is_mapped() || !dismiss() {
+            return glib::Propagation::Proceed;
         }
-    };
-
-    let attach = {
-        let attached = attached.clone();
-        let detach = detach.clone();
-        let callout = callout.clone();
-        move |w: &gtk::Widget| {
-            detach();
-            let Some(root) = w.root() else {
-                return;
-            };
-            let root_widget: gtk::Widget = root.upcast();
-            let ctrl = gtk::EventControllerKey::new();
-            ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
-            let w_weak = w.downgrade();
-            let callout = callout.clone();
-            ctrl.connect_key_pressed(move |_, key, _, mods| {
-                if !is_unmodified_escape(key, mods) {
-                    return glib::Propagation::Proceed;
-                }
-                let Some(w) = w_weak.upgrade() else {
-                    return glib::Propagation::Proceed;
-                };
-                if !w.is_mapped() || !w.is_visible() {
-                    return glib::Propagation::Proceed;
-                }
-                if let Some(root) = w.root() {
-                    if let Some(win) = root.downcast_ref::<adw::ApplicationWindow>()
-                        && win.visible_dialog().is_some()
-                    {
-                        return glib::Propagation::Proceed;
-                    }
-                    if let Some(win) = root.downcast_ref::<adw::Window>()
-                        && win.visible_dialog().is_some()
-                    {
-                        return glib::Propagation::Proceed;
-                    }
-                    if let Some(win) = root.downcast_ref::<gtk::Window>()
-                        && let Some(focus) = gtk::prelude::GtkWindowExt::focus(win)
-                        && focus.ancestor(gtk::Popover::static_type()).is_some()
-                    {
-                        return glib::Propagation::Proceed;
-                    }
-                }
-                if callout.borrow_mut().dismiss() {
-                    w.queue_draw();
-                    glib::Propagation::Stop
-                } else {
-                    glib::Propagation::Proceed
-                }
-            });
-            root_widget.add_controller(ctrl.clone());
-            *attached.borrow_mut() = Some((root_widget.downgrade(), ctrl));
-        }
-    };
-
-    {
-        let attach = attach.clone();
-        widget.connect_root_notify(move |w| attach(w.upcast_ref()));
-    }
-    widget.connect_destroy(move |_| detach());
-    attach(widget.upcast_ref());
+        widget.queue_draw();
+        glib::Propagation::Stop
+    });
+    let escape = gtk::KeyvalTrigger::new(gdk::Key::Escape, gdk::ModifierType::empty());
+    let keys = gtk::ShortcutController::new();
+    keys.set_scope(gtk::ShortcutScope::Global);
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.add_shortcut(gtk::Shortcut::new(Some(escape), Some(action)));
+    widget.add_controller(keys);
 }
 
 #[cfg(test)]

@@ -523,8 +523,7 @@ impl Tray {
             save_show_timer(on);
         }
         // Run after the D-Bus reply so dialogs and window changes don't block it.
-        let t = self.clone();
-        glib::idle_add_local_once(move || (t.on_action)(action));
+        glib::idle_add_local_once(with!([t = self], move || (t.on_action)(action)));
     }
 
     /// Recompute icon, label and menu from the latest status.

@@ -5,6 +5,7 @@
 //! windows from its own session, so it starts itself in the person's session
 //! for that ([`CLOSE_WINDOWS`]).
 
+use deepwork_core::Held;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs::File;
@@ -103,7 +104,7 @@ pub struct Processes {
 
 impl ProcessTable for Processes {
     fn list(&self) -> Vec<Proc> {
-        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        let mut known = self.known.lock().held();
         let mut now = HashMap::new();
         for (pid, name) in snapshot() {
             let Some(process) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
@@ -588,9 +589,7 @@ fn close_window_titles_in(session: u32, rules: &[(String, String)]) {
 
 /// The [`CLOSE_WINDOW_TITLES`] one-shot fallback command.
 pub fn close_window_titles_command(encoded: Option<String>) {
-    let Some(encoded) = encoded else {
-        return;
-    };
+    let Some(encoded) = encoded else { return };
     let Some(bytes) = decode_hex(&encoded) else {
         eprintln!("deepwork: invalid --close-window-titles payload");
         return;
@@ -683,7 +682,7 @@ impl WindowsHelperControl {
 
 impl HelperControl for WindowsHelperControl {
     fn terminate(&self) {
-        let guard = self.process.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.process.lock().held();
         if let Some(process) = guard.as_ref() {
             // SAFETY: `process` is a valid process handle owned by us from
             // `CreateProcessAsUserW` (which grants PROCESS_ALL_ACCESS).

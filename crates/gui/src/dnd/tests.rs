@@ -8,12 +8,9 @@ use crate::platform::dnd_model::DndBackendKind;
 fn controller_notifies_subscribers_on_status_change() {
     let ctrl = DndController::new();
     let seen: Rc<RefCell<Vec<DndStatus>>> = Rc::new(RefCell::new(Vec::new()));
-    {
-        let seen = seen.clone();
-        ctrl.subscribe(move |status| {
-            seen.borrow_mut().push(status.clone());
-        });
-    }
+    ctrl.subscribe(with!([seen], move |status| {
+        seen.borrow_mut().push(status.clone());
+    }));
 
     let next = DndStatus {
         backend: DndBackendKind::Gnome,

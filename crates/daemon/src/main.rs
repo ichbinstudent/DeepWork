@@ -2,6 +2,10 @@
 //!
 //! Everything OS-specific lives in [`platform`]; the rest is portable.
 
+#[cfg(test)]
+#[macro_use(make)]
+extern crate deepwork_core;
+
 mod browser;
 mod enforcer;
 mod hosts;
@@ -13,6 +17,7 @@ mod server;
 mod state;
 mod webfilter;
 
+use deepwork_core::Held;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -182,6 +187,19 @@ pub fn read_managed(path: &Path) -> std::io::Result<String> {
         )));
     }
     fs::read_to_string(path)
+}
+
+/// Changes when somebody writes to a file: size, time and (on Unix) inode.
+#[derive(PartialEq, Debug)]
+pub struct FileStamp(u64, Option<std::time::SystemTime>, u64);
+
+pub fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some(FileStamp(meta.len(), meta.modified().ok(), inode))
 }
 
 /// Whether only administrators can decide what `dir` is and what's in it:
@@ -752,7 +770,7 @@ fn format_startup_banner(caps: &deepwork_core::protocol::Capabilities, socket: &
 
 fn run_daemon(opts: &Options, config_path: &Path, socket: PathBuf) -> Result<(), String> {
     let (state_file, mut enforcer) = prepare_runtime(opts)?;
-    let loaded = persist::load(&state_file).map_err(|e| e.to_string())?;
+    let loaded = persist::load(&state_file)?;
     // A sandbox without a config file is a developer's test: anyone may use it.
     let allowed = if opts.sandbox && !config_path.exists() {
         None
@@ -761,11 +779,12 @@ fn run_daemon(opts: &Options, config_path: &Path, socket: PathBuf) -> Result<(),
     };
 
     let caps = enforcer.capabilities();
-    let mut daemon_state = Daemon::new_with_sessions(
+    let mut daemon_state = Daemon::with_sessions(
         loaded.persisted,
         loaded.sessions,
         enforcer.boot_id(),
         caps.clone(),
+        deepwork_core::now(),
     );
     daemon_state.state_recovery = loaded.recovery;
     daemon_state.sync_clock_and_zone(
@@ -778,17 +797,14 @@ fn run_daemon(opts: &Options, config_path: &Path, socket: PathBuf) -> Result<(),
     #[cfg(unix)]
     install_shutdown_handlers();
 
-    {
-        let daemon = daemon.clone();
-        let saver = saver.clone();
-        let socket = socket.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = platform::serve(&socket, daemon, saver, allowed) {
-                eprintln!("deepwork: socket {} failed: {e}", socket.display());
-                std::process::exit(1);
-            }
-        });
-    }
+    let server = server::Server::new(daemon.clone(), saver.clone(), allowed);
+    let path = socket.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = platform::serve(&path, &server) {
+            eprintln!("deepwork: socket {} failed: {e}", path.display());
+            std::process::exit(1);
+        }
+    });
     eprintln!("{}", format_startup_banner(&caps, &socket));
 
     run_enforcement_loop(
@@ -855,7 +871,7 @@ fn run_enforcement_loop(
         let mono_dt = prev_mono.map(|p| (mono - p).max(0.0)).unwrap_or(0.0);
         prev_mono = Some(mono);
         let needs_activity = {
-            let d = daemon.read().unwrap_or_else(|e| e.into_inner());
+            let d = daemon.read().held();
             d.needs_user_activity(wall)
         };
         let activity = if needs_activity {
@@ -864,27 +880,23 @@ fn run_enforcement_loop(
             None
         };
         let (plan, user_active) = {
-            let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+            let mut d = daemon.write().held();
             let active = d.is_user_active(activity);
             let plan = d.tick_clock(wall, mono, active);
             (plan, active)
         };
 
         let outcome = enforcer.apply_shared(&plan);
-        let website_blocks = enforcer.drain_blocked_websites_attributed();
+        let website_blocks = enforcer.drain_blocked_websites();
         let new_caps = (mono - caps_checked >= CAPABILITIES_EVERY).then(|| {
             caps_checked = mono;
-            let mut caps = daemon
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .caps
-                .clone();
+            let mut caps = daemon.read().held().caps.clone();
             enforcer.refresh_session_capabilities(&mut caps);
             caps
         });
 
         {
-            let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+            let mut d = daemon.write().held();
             if !outcome.kills.is_empty() {
                 d.record_kills(wall, outcome.kills);
             }
@@ -895,14 +907,9 @@ fn run_enforcement_loop(
                 d.record_window_closes(wall, outcome.window_closes);
             }
             if !website_blocks.is_empty() {
-                d.record_website_blocks_attributed(wall, website_blocks);
+                d.record_website_blocks(wall, website_blocks);
             }
-            d.record_metered_usage_with_activity(
-                wall,
-                mono_dt,
-                outcome.active_metered_blocks,
-                user_active,
-            );
+            d.record_metered_usage(wall, mono_dt, &outcome.active_metered_blocks, user_active);
             if let Some(caps) = new_caps {
                 d.caps = caps;
             }
@@ -910,7 +917,7 @@ fn run_enforcement_loop(
             d.browser_policies = enforcer.browser_policy_status();
             d.hardcore = enforcer.hardcore_status();
         }
-        saver.save_if_needed(daemon);
+        saver.save_if_needed();
 
         for _ in 0..10 {
             if should_stop() {
@@ -920,10 +927,10 @@ fn run_enforcement_loop(
         }
     }
     {
-        let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+        let mut d = daemon.write().held();
         d.finalize_open_sessions(deepwork_core::now());
     }
-    saver.flush(daemon);
+    saver.flush();
 }
 
 /// Whether [`steady_seconds`] measures time since OS boot (persisting across

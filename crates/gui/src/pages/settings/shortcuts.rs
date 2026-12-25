@@ -1,11 +1,14 @@
 //! "Keyboard shortcuts" section in Settings for configuring the native OS global hotkey.
 
+use gdk::{Key, ModifierType};
+use glib::Propagation;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::protocol::Status;
-use gtk::{gdk, glib};
+use gtk::pango::WrapMode;
+use gtk::{AccessibleAnnouncementPriority, Align, Justification, Orientation, gdk, glib};
 
 use crate::a11y;
 use crate::platform::hotkey_model::{
@@ -17,7 +20,7 @@ use crate::prefs::{
     MIN_DURATION_MINUTES,
 };
 use crate::util::{
-    FormError, decorative_icon, decorative_image, has_focus_within, present_dialog_with_focus,
+    FormError, decorative_icon, decorative_image, has_focus_within, present_dialog_with_focus, vbox,
 };
 use crate::window::Ctx;
 
@@ -55,7 +58,7 @@ struct ShortcutStatusAnnouncement {
     state_key: String,
     message: Option<String>,
     alert: bool,
-    priority: gtk::AccessibleAnnouncementPriority,
+    priority: AccessibleAnnouncementPriority,
 }
 
 fn shortcut_status_announcement(status_row: Option<&StatusRowView>) -> ShortcutStatusAnnouncement {
@@ -64,19 +67,19 @@ fn shortcut_status_announcement(status_row: Option<&StatusRowView>) -> ShortcutS
             state_key: format!("error:{}:{}", row.title, row.subtitle),
             message: Some(format!("{}: {}", row.title, row.subtitle)),
             alert: true,
-            priority: gtk::AccessibleAnnouncementPriority::High,
+            priority: AccessibleAnnouncementPriority::High,
         },
         Some(row) => ShortcutStatusAnnouncement {
             state_key: format!("info:{}:{}", row.title, row.subtitle),
             message: Some(format!("{}: {}", row.title, row.subtitle)),
             alert: false,
-            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            priority: AccessibleAnnouncementPriority::Medium,
         },
         None => ShortcutStatusAnnouncement {
             state_key: "ok".to_string(),
             message: None,
             alert: false,
-            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            priority: AccessibleAnnouncementPriority::Medium,
         },
     }
 }
@@ -116,21 +119,19 @@ enum RecorderKeyAction {
     Error(String),
 }
 
-fn classify_recorder_key(key: gdk::Key, mods: gdk::ModifierType) -> RecorderKeyAction {
+fn classify_recorder_key(key: Key, mods: ModifierType) -> RecorderKeyAction {
     let significant_mods = mods
-        & (gdk::ModifierType::CONTROL_MASK
-            | gdk::ModifierType::ALT_MASK
-            | gdk::ModifierType::SHIFT_MASK
-            | gdk::ModifierType::SUPER_MASK
-            | gdk::ModifierType::META_MASK);
+        & (ModifierType::CONTROL_MASK
+            | ModifierType::ALT_MASK
+            | ModifierType::SHIFT_MASK
+            | ModifierType::SUPER_MASK
+            | ModifierType::META_MASK);
 
-    if key == gdk::Key::Escape && significant_mods.is_empty() {
+    if key == Key::Escape && significant_mods.is_empty() {
         return RecorderKeyAction::Close;
     }
-    if matches!(
-        key,
-        gdk::Key::Tab | gdk::Key::ISO_Left_Tab | gdk::Key::KP_Tab
-    ) && (significant_mods.is_empty() || significant_mods == gdk::ModifierType::SHIFT_MASK)
+    if matches!(key, Key::Tab | Key::ISO_Left_Tab | Key::KP_Tab)
+        && (significant_mods.is_empty() || significant_mods == ModifierType::SHIFT_MASK)
     {
         return RecorderKeyAction::PassThrough;
     }
@@ -307,10 +308,10 @@ impl StatusWidgets {
 
         let binding_row = adw::ActionRow::builder().build();
         let shortcut_badge = gtk::Label::builder()
-            .valign(gtk::Align::Center)
+            .valign(Align::Center)
             .css_classes(["muted-text"])
             .build();
-        let bind_btn = gtk::Button::builder().valign(gtk::Align::Center).build();
+        let bind_btn = gtk::Button::builder().valign(Align::Center).build();
         a11y::set_described_by(&bind_btn, &[shortcut_badge.upcast_ref()]);
         binding_row.add_suffix(&shortcut_badge);
         binding_row.add_suffix(&bind_btn);
@@ -320,7 +321,7 @@ impl StatusWidgets {
             .visible(false)
             .build();
         let status_icon = decorative_image();
-        status_icon.set_valign(gtk::Align::Center);
+        status_icon.set_valign(Align::Center);
         status_row.add_prefix(&status_icon);
 
         Rc::new(Self {
@@ -405,12 +406,11 @@ fn build_overlay_row(window: &adw::ApplicationWindow) -> adw::ActionRow {
         .activatable(true)
         .build();
     overlay_row.add_suffix(&decorative_icon("go-next-symbolic"));
-    let window = window.clone();
-    overlay_row.connect_activated(move |_| {
+    overlay_row.connect_activated(with!([window], move |_| {
         if let Some(app) = window.application() {
             app.activate_action("shortcuts", None);
         }
-    });
+    }));
     overlay_row
 }
 
@@ -430,36 +430,30 @@ fn wire_status_handlers(
         });
     }
 
-    {
-        let state = state.clone();
-        let ctx = ctx.clone();
-        let widgets = status_widgets.clone();
-        status_widgets.enable_row.connect_active_notify(move |row| {
+    status_widgets.enable_row.connect_active_notify(with!(
+        [state, ctx, widgets = status_widgets],
+        move |row| {
             let active = row.is_active();
             update_shortcut_prefs(&ctx, &state, |prefs| {
                 prefs.enabled = active;
                 true
             });
             widgets.apply(&ctx, &ctx.hotkeys.status(), &state);
-        });
-    }
+        }
+    ));
 
-    {
-        let state = state.clone();
-        let ctx = ctx.clone();
-        let widgets = status_widgets.clone();
-        status_widgets
-            .bind_btn
-            .connect_clicked(move |_| match ctx.hotkeys.status().backend {
-                HotkeyBackendKind::Portal => {
-                    ctx.hotkeys.configure(Some(ctx.window.upcast_ref()));
-                }
-                HotkeyBackendKind::InAppRecorder => {
-                    open_recorder_dialog(&ctx, &state, &widgets);
-                }
-                HotkeyBackendKind::Unsupported => {}
-            });
-    }
+    status_widgets.bind_btn.connect_clicked(with!(
+        [state, ctx, widgets = status_widgets],
+        move |_| match ctx.hotkeys.status().backend {
+            HotkeyBackendKind::Portal => {
+                ctx.hotkeys.configure(Some(ctx.window.upcast_ref()));
+            }
+            HotkeyBackendKind::InAppRecorder => {
+                open_recorder_dialog(&ctx, &state, &widgets);
+            }
+            HotkeyBackendKind::Unsupported => {}
+        }
+    ));
 }
 
 fn wire_block_row_handler(
@@ -469,11 +463,7 @@ fn wire_block_row_handler(
     block_options: &Rc<RefCell<Vec<TargetBlockOption>>>,
     block_row: &adw::ComboRow,
 ) {
-    let state = state.clone();
-    let syncing = syncing.clone();
-    let block_options = block_options.clone();
-    let ctx = ctx.clone();
-    block_row.connect_selected_notify(move |row| {
+    block_row.connect_selected_notify(with!([state, syncing, block_options, ctx], move |row| {
         if syncing.get() {
             return;
         }
@@ -489,7 +479,7 @@ fn wire_block_row_handler(
             prefs.block_id = selected_id;
             true
         });
-    });
+    }));
 }
 
 fn wire_duration_row_handler(
@@ -497,9 +487,7 @@ fn wire_duration_row_handler(
     state: &Rc<RefCell<GlobalShortcutPrefs>>,
     duration_row: &adw::SpinRow,
 ) {
-    let state = state.clone();
-    let ctx = ctx.clone();
-    duration_row.connect_value_notify(move |row| {
+    duration_row.connect_value_notify(with!([state, ctx], move |row| {
         let minutes = (row.value() as u32).clamp(MIN_DURATION_MINUTES, MAX_DURATION_MINUTES);
         update_shortcut_prefs(&ctx, &state, |prefs| {
             if prefs.duration_minutes == Some(minutes) {
@@ -508,7 +496,7 @@ fn wire_duration_row_handler(
             prefs.duration_minutes = Some(minutes);
             true
         });
-    });
+    }));
 }
 
 pub(super) struct ShortcutsSection {
@@ -618,9 +606,7 @@ struct RecorderDialogWidgets {
 }
 
 fn build_recorder_dialog(current_accel: &str) -> RecorderDialogWidgets {
-    let content = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(16)
+    let content = vbox(16)
         .margin_top(16)
         .margin_bottom(24)
         .margin_start(24)
@@ -632,25 +618,25 @@ fn build_recorder_dialog(current_accel: &str) -> RecorderDialogWidgets {
             "Press your new shortcut combination now.\n\
              Include Ctrl, Alt, or Win with a key. Press Tab to move to buttons or Escape to cancel.",
         )
-        .justify(gtk::Justification::Center)
+        .justify(Justification::Center)
         .wrap(true)
-        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .wrap_mode(WrapMode::WordChar)
         .build();
     content.append(&prompt);
 
     let current = display_accelerator(current_accel);
     let preview = gtk::Label::builder()
         .label(format!("Current: {current}"))
-        .justify(gtk::Justification::Center)
+        .justify(Justification::Center)
         .wrap(true)
-        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .wrap_mode(WrapMode::WordChar)
         .hexpand(true)
         .css_classes(["title-3"])
         .build();
 
     let recorder_target = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .halign(gtk::Align::Fill)
+        .orientation(Orientation::Vertical)
+        .halign(Align::Fill)
         .hexpand(true)
         .focusable(true)
         .css_classes(["shortcut-recorder-target"])
@@ -660,10 +646,9 @@ fn build_recorder_dialog(current_accel: &str) -> RecorderDialogWidgets {
     a11y::set_described_by(&recorder_target, &[prompt.upcast_ref()]);
     {
         let target_click = gtk::GestureClick::new();
-        let target_ref = recorder_target.clone();
-        target_click.connect_pressed(move |_, _, _, _| {
+        target_click.connect_pressed(with!([target_ref = recorder_target], move |_, _, _, _| {
             let _ = target_ref.grab_focus();
-        });
+        }));
         recorder_target.add_controller(target_click);
     }
     content.append(&recorder_target);
@@ -671,15 +656,10 @@ fn build_recorder_dialog(current_accel: &str) -> RecorderDialogWidgets {
     let feedback = FormError::new(&recorder_target);
     content.append(feedback.widget());
 
-    let actions = adw::WrapBox::builder()
-        .child_spacing(12)
-        .line_spacing(8)
-        .align(0.5)
-        .build();
+    let actions = crate::util::wrap_box(12, 8).align(0.5).build();
     let reset_btn = gtk::Button::with_label("Reset to Default");
     let cancel_btn = gtk::Button::with_label("Cancel");
-    actions.append(&reset_btn);
-    actions.append(&cancel_btn);
+    append!(actions; reset_btn, cancel_btn);
     content.append(&actions);
 
     let tv = adw::ToolbarView::new();
@@ -710,19 +690,15 @@ fn wire_recorder_key_controller(
 ) {
     let key_ctrl = gtk::EventControllerKey::new();
 
-    let dialog_clone = dialog.clone();
-    let state = state.clone();
-    let ctx = ctx.clone();
-    let status_widgets = status_widgets.clone();
-    let feedback = feedback.clone();
-    key_ctrl.connect_key_pressed(
+    key_ctrl.connect_key_pressed(with!(
+        [dialog, state, ctx, status_widgets, feedback],
         move |_, key, _, mods| match classify_recorder_key(key, mods) {
             RecorderKeyAction::Close => {
-                dialog_clone.close();
-                glib::Propagation::Stop
+                dialog.close();
+                Propagation::Stop
             }
-            RecorderKeyAction::PassThrough => glib::Propagation::Proceed,
-            RecorderKeyAction::Ignore => glib::Propagation::Stop,
+            RecorderKeyAction::PassThrough => Propagation::Proceed,
+            RecorderKeyAction::Ignore => Propagation::Stop,
             RecorderKeyAction::Apply(parsed) => {
                 feedback.clear();
                 let accel = parsed.to_gtk_accel();
@@ -744,16 +720,16 @@ fn wire_recorder_key_controller(
                         "Global shortcut set to {}",
                         parsed.to_display_label()
                     ));
-                    dialog_clone.close();
+                    dialog.close();
                 }
-                glib::Propagation::Stop
+                Propagation::Stop
             }
             RecorderKeyAction::Error(err) => {
                 feedback.set(&err);
-                glib::Propagation::Stop
+                Propagation::Stop
             }
-        },
-    );
+        }
+    ));
     recorder_target.add_controller(key_ctrl);
 }
 
@@ -764,27 +740,23 @@ fn open_recorder_dialog(
 ) {
     let widgets = build_recorder_dialog(&state.borrow().accelerator);
 
-    {
-        let dialog = widgets.dialog.clone();
-        widgets.cancel_btn.connect_clicked(move |_| {
+    widgets
+        .cancel_btn
+        .connect_clicked(with!([dialog = widgets.dialog], move |_| {
             dialog.close();
-        });
-    }
+        }));
 
-    {
-        let dialog = widgets.dialog.clone();
-        let state = state.clone();
-        let ctx = ctx.clone();
-        let status_widgets = status_widgets.clone();
-        widgets.reset_btn.connect_clicked(move |_| {
+    widgets.reset_btn.connect_clicked(with!(
+        [dialog = widgets.dialog, state, ctx, status_widgets],
+        move |_| {
             update_shortcut_prefs(&ctx, &state, |prefs| {
                 prefs.accelerator = DEFAULT_GLOBAL_SHORTCUT_ACCEL.to_string();
                 true
             });
             status_widgets.apply(&ctx, &ctx.hotkeys.status(), &state);
             dialog.close();
-        });
-    }
+        }
+    ));
 
     wire_recorder_key_controller(
         ctx,

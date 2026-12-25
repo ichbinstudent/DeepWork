@@ -7,7 +7,7 @@ use adw::prelude::*;
 use deepwork_core::model::Settings;
 use deepwork_core::protocol::Status;
 
-use crate::util::{AsyncFocusGuard, FormError, log_and_format_client_error};
+use crate::util::{AsyncFocusGuard, FormError, log_and_format_client_error, spawn};
 use crate::window::Ctx;
 
 /// Persist a `Settings` mutation asynchronously while guarding against
@@ -39,20 +39,13 @@ pub(super) fn save_settings<W>(
         .unwrap_or_default();
     mutate(&mut settings);
 
-    let ctx2 = ctx.clone();
-    let in_flight = in_flight.clone();
-    let error = error.clone();
-    let target = target.clone();
-    ctx.store.run_and_refresh(
-        move |c| c.set_settings(settings),
-        move |res| {
-            in_flight.set(false);
-            let status = ctx2.store.status();
-            on_finish(&ctx2, status.as_deref());
-            if let Err(e) = res {
-                error.set_for(&target, &log_and_format_client_error(&e));
-            }
-            focus_guard.restore();
-        },
-    );
+    spawn(with!([ctx, in_flight, error, target], async move {
+        let result = ctx.store.run(move |c| c.set_settings(settings)).await;
+        in_flight.set(false);
+        on_finish(&ctx, ctx.store.status().as_deref());
+        if let Err(e) = result {
+            error.set_for(&target, &log_and_format_client_error(&e));
+        }
+        focus_guard.restore();
+    }));
 }

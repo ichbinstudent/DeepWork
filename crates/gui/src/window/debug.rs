@@ -2,6 +2,7 @@
 //!
 //! Kept compiled and active in release builds so CI can take screenshots of the real program.
 
+use glib::ControlFlow;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -97,10 +98,12 @@ fn parse_debug_size() -> Option<(i32, i32)> {
 }
 
 fn schedule_debug_open(ctx: &Rc<Ctx>) {
-    let ctx2 = ctx.clone();
-    glib::timeout_add_local_once(Duration::from_millis(600), move || {
-        open_debug_target(&ctx2);
-    });
+    glib::timeout_add_local_once(
+        Duration::from_millis(600),
+        with!([ctx], move || {
+            open_debug_target(&ctx);
+        }),
+    );
 }
 
 fn open_debug_target(ctx: &Rc<Ctx>) {
@@ -139,49 +142,27 @@ fn open_debug_target(ctx: &Rc<Ctx>) {
 
 fn open_debug_apps(ctx: &Rc<Ctx>) {
     let installed = crate::apps::installed();
-    let running = crate::apps::running(&installed);
-    log_debug_apps("installed", &installed);
-    log_debug_apps("running", &running);
-
-    let chosen: Rc<RefCell<Vec<String>>> = Default::default();
-    crate::dialogs::choose_app(
-        ctx,
-        &installed,
-        deepwork_core::model::AppMode::Block,
-        vec![],
-        vec![],
-        move |entry, active| toggle_debug_app_rules(&chosen, entry, active),
-    );
-}
-
-fn log_debug_apps(kind: &str, apps: &[crate::apps::AppEntry]) {
-    let list: Vec<String> = apps
-        .iter()
-        .map(|a| format!("{} [{}]", a.name, a.detail))
-        .collect();
-    eprintln!("{kind} apps ({}): {}", list.len(), list.join("; "));
-}
-
-fn toggle_debug_app_rules(
-    chosen: &RefCell<Vec<String>>,
-    entry: &crate::apps::AppEntry,
-    active: bool,
-) -> Result<Vec<String>, String> {
-    let mut list = chosen.borrow_mut();
-    if active {
-        add_missing_rules(&mut list, &entry.rules);
-    } else {
-        list.retain(|x| !entry.rules.iter().any(|r| x.eq_ignore_ascii_case(r)));
+    for (kind, apps) in [
+        ("installed", &installed),
+        ("running", &crate::apps::running(&installed)),
+    ] {
+        let list: Vec<_> = apps
+            .iter()
+            .map(|a| format!("{} [{}]", a.name, a.detail))
+            .collect();
+        eprintln!("{kind} apps ({}): {}", list.len(), list.join("; "));
     }
-    Ok(list.clone())
-}
-
-fn add_missing_rules(list: &mut Vec<String>, rules: &[String]) {
-    for rule in rules {
-        if !list.iter().any(|x| x.eq_ignore_ascii_case(rule)) {
-            list.push(rule.clone());
+    let chosen: RefCell<Vec<String>> = RefCell::default();
+    let toggle = move |rules: &[String], add| {
+        let mut chosen = chosen.borrow_mut();
+        chosen.retain(|rule| !rules.contains(rule));
+        if add {
+            chosen.extend_from_slice(rules);
         }
-    }
+        Ok(chosen.clone())
+    };
+    let mode = deepwork_core::model::AppMode::Block;
+    crate::dialogs::choose_app(ctx, &installed, None, mode, [&[], &[]], toggle);
 }
 
 fn schedule_debug_scroll(window: &adw::ApplicationWindow) {
@@ -191,10 +172,12 @@ fn schedule_debug_scroll(window: &adw::ApplicationWindow) {
     else {
         return;
     };
-    let win = window.clone();
-    glib::timeout_add_local_once(Duration::from_millis(1800), move || {
-        scroll_mapped_windows(win.upcast_ref(), frac);
-    });
+    glib::timeout_add_local_once(
+        Duration::from_millis(1800),
+        with!([win = window], move || {
+            scroll_mapped_windows(win.upcast_ref(), frac);
+        }),
+    );
 }
 
 fn scroll_mapped_windows(widget: &gtk::Widget, frac: f64) {
@@ -227,7 +210,7 @@ fn schedule_debug_shot_step(
 ) {
     let started = Instant::now();
     glib::timeout_add_local_once(delay, move || {
-        if try_debug_shot(&ctx, &plan, index, started) == glib::ControlFlow::Continue {
+        if try_debug_shot(&ctx, &plan, index, started) == ControlFlow::Continue {
             start_debug_shot_poll(ctx, plan, index, started);
         }
     });
@@ -284,7 +267,7 @@ fn try_debug_shot(
     plan: &Rc<Vec<DebugShotTarget>>,
     index: usize,
     started: Instant,
-) -> glib::ControlFlow {
+) -> ControlFlow {
     let win = &ctx.window;
     let shot_win: gtk::Window =
         if std::env::var("DEEPWORK_DEBUG_OPEN").as_deref() == Ok("shortcuts") {
@@ -331,9 +314,9 @@ fn try_debug_shot(
             } else if let Some(app) = win.application() {
                 app.quit();
             }
-            glib::ControlFlow::Break
+            ControlFlow::Break
         }
-        DebugShotAction::Retry => glib::ControlFlow::Continue,
+        DebugShotAction::Retry => ControlFlow::Continue,
         DebugShotAction::Timeout => {
             eprintln!(
                 "debug shot: timed out after {:.2}s ({} {}x{}, node={}, renderer={})",
@@ -357,6 +340,14 @@ fn snapshot_widget(target: &gtk::Widget, width: i32, height: i32) -> Option<gtk:
     let snap = gtk::Snapshot::new();
     paintable.snapshot(&snap, width as f64, height as f64);
     snap.to_node()
+}
+
+/// Saves a picture of `window` as a PNG file.
+pub fn save_shot(window: &gtk::Window, path: &Path) {
+    let node = snapshot_widget(window.upcast_ref(), window.width(), window.height());
+    if let (Some(node), Some(renderer)) = (node, window.renderer()) {
+        save_debug_shot(&renderer, &node, path);
+    }
 }
 
 fn save_debug_shot(renderer: &gtk::gsk::Renderer, node: &gtk::gsk::RenderNode, path: &Path) {
@@ -386,7 +377,7 @@ fn measure_frames(window: &adw::ApplicationWindow) {
             // Skip the first second: start-up isn't what we measure.
             first.set(Some(t + 1_000_000));
             last.set(t);
-            return glib::ControlFlow::Continue;
+            return ControlFlow::Continue;
         };
         if t >= start {
             frames.set(frames.get() + 1);
@@ -396,9 +387,9 @@ fn measure_frames(window: &adw::ApplicationWindow) {
         let elapsed = t - start;
         if elapsed >= 3_000_000 {
             report_fps(w, clock, t, elapsed, frames.get().max(1), longest.get());
-            return glib::ControlFlow::Break;
+            return ControlFlow::Break;
         }
-        glib::ControlFlow::Continue
+        ControlFlow::Continue
     });
 }
 

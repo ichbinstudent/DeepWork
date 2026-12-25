@@ -1,18 +1,14 @@
-use std::collections::BTreeSet;
-
 use super::*;
 use crate::model::{AppMode, normalize_app_rule, normalize_domain_cow};
+use std::collections::BTreeSet;
+use std::net::IpAddr;
 
 #[test]
 fn builtin_lists_are_valid() {
     let mut ids = BTreeSet::new();
     for l in LISTS {
         assert!(ids.insert(l.id), "duplicate list id {}", l.id);
-        assert!(
-            !l.websites.is_empty() || !l.apps.is_empty(),
-            "{} is empty",
-            l.id
-        );
+        assert!(!l.websites.is_empty() || !l.apps.is_empty(), "{}", l.id);
         let mut seen = BTreeSet::new();
         for w in l.websites {
             assert_eq!(normalize_domain_cow(w).as_deref(), Ok(*w), "{}: {w}", l.id);
@@ -23,23 +19,14 @@ fn builtin_lists_are_valid() {
             assert_eq!(
                 normalize_app_rule(a.rule, AppMode::Block).as_deref(),
                 Ok(a.rule),
-                "{}: {}",
+                "{} {}",
                 l.id,
                 a.rule
             );
-            assert!(
-                seen.insert(a.rule.to_lowercase()),
-                "{}: duplicate {}",
-                l.id,
-                a.rule
-            );
-            let label = a.label.expect("built-in app rule should have a label");
+            assert!(seen.insert(a.rule.to_lowercase()), "{} {}", l.id, a.rule);
+            let label = a.label.unwrap();
             assert!(!label.trim().is_empty(), "{}: empty label", l.id);
-            assert!(
-                !label.contains('_'),
-                "{}: label should not be an AppX family ID: {label}",
-                l.id
-            );
+            assert!(!label.contains('_'), "{} {label}", l.id);
         }
     }
 }
@@ -54,15 +41,11 @@ fn windows_appx_ids_are_only_targeted_at_windows() {
                     .rule
                     .rsplit_once('_')
                     .is_some_and(|(prefix, suffix)| prefix.contains('.') && suffix.len() == 13);
-                assert!(
-                    !is_appx,
-                    "{} exposes Windows AppX ID {} on {os:?}",
-                    l.id, a.rule
-                );
+                assert!(!is_appx, "{} {} {os:?}", l.id, a.rule);
             }
         }
     }
-    let social = get("social").expect("social list");
+    let social = get("social").unwrap();
     let linux_rules: Vec<&str> = social.apps_for(TargetOs::Linux).map(|a| a.rule).collect();
     assert!(linux_rules.contains(&"tokodon"));
     assert!(!linux_rules.contains(&"BytedancePte.Ltd.TikTok_6yccndn6064se"));
@@ -90,7 +73,7 @@ not a domain
     let (domains, skipped) = parse_domain_list(text);
     assert_eq!(
         domains,
-        vec![
+        [
             "ads.example.com",
             "tracker.example.com",
             "adblock.example",
@@ -184,7 +167,7 @@ not a domain
     let parsed = parse_domain_list_with_exceptions(text);
     assert_eq!(
         parsed.domains,
-        vec![
+        [
             "ads.example.com",
             "tracker.example.com",
             "adblock.example",
@@ -192,21 +175,21 @@ not a domain
             "youtube.com/shorts",
             "reddit.com/r/*",
             "example.com/watch?v=123",
-            "plain.example.net",
+            "plain.example.net"
         ]
     );
     assert_eq!(
         parsed.exceptions,
-        vec![
+        [
             "docs.reddit.com",
             "allowed.example",
             "mail.google.com",
             "sub.allowed.org",
             "youtube.com/@mitocw",
-            "reddit.com/r/rust",
+            "reddit.com/r/rust"
         ]
     );
-    assert_eq!(parsed.url_patterns, vec!["/regex.*pattern/", "*wildcard*"]);
+    assert_eq!(parsed.url_patterns, ["/regex.*pattern/", "*wildcard*"]);
     // Skipped: localhost, youtube.com/shorts#fragment, chrome://settings, file:///etc/hosts,
     // printer.local, sub.localhost, not a domain
     assert_eq!(parsed.skipped, 7);
@@ -216,8 +199,8 @@ not a domain
 fn parse_domain_list_with_exceptions_preserves_040_path_rules_with_zero_skipped() {
     let text = "youtube.com/shorts\nreddit.com/r/*\n@@youtube.com/@mitocw\n";
     let parsed = parse_domain_list_with_exceptions(text);
-    assert_eq!(parsed.domains, vec!["youtube.com/shorts", "reddit.com/r/*"]);
-    assert_eq!(parsed.exceptions, vec!["youtube.com/@mitocw"]);
+    assert_eq!(parsed.domains, ["youtube.com/shorts", "reddit.com/r/*"]);
+    assert_eq!(parsed.exceptions, ["youtube.com/@mitocw"]);
     assert_eq!(parsed.skipped, 0);
 }
 
@@ -227,13 +210,13 @@ fn domain_list_parsers_preserve_bom_and_multi_token_allow_contracts() {
     // first token to fail normalization), while parse_domain_list_with_exceptions strips it.
     let bom_input = "\u{feff}first.example.com\nsecond.example.com\n";
     let (plain_domains, plain_skipped) = parse_domain_list(bom_input);
-    assert_eq!(plain_domains, vec!["second.example.com"]);
+    assert_eq!(plain_domains, ["second.example.com"]);
     assert_eq!(plain_skipped, 1);
 
     let with_exc = parse_domain_list_with_exceptions(bom_input);
     assert_eq!(
         with_exc.domains,
-        vec!["first.example.com", "second.example.com"]
+        ["first.example.com", "second.example.com"]
     );
     assert!(with_exc.exceptions.is_empty());
     assert_eq!(with_exc.skipped, 0);
@@ -246,17 +229,17 @@ fn domain_list_parsers_preserve_bom_and_multi_token_allow_contracts() {
 plain-only.example.com$third-party
 ";
     let (plain_domains, plain_skipped) = parse_domain_list(allow_lines);
-    assert_eq!(plain_domains, vec!["plain-only.example.com"]);
+    assert_eq!(plain_domains, ["plain-only.example.com"]);
     assert_eq!(plain_skipped, 2);
 
     let with_exc = parse_domain_list_with_exceptions(allow_lines);
-    assert_eq!(with_exc.domains, vec!["blocked.example.com"]);
+    assert_eq!(with_exc.domains, ["blocked.example.com"]);
     assert_eq!(
         with_exc.exceptions,
-        vec![
+        [
             "allowed.example.com",
             "first-allow.example.com",
-            "second-allow.example.com",
+            "second-allow.example.com"
         ]
     );
     // `plain-only.example.com$third-party` lacks `||` or `^`, so strict normalization rejects `$`.
@@ -326,7 +309,7 @@ fn parse_competitor_import_cold_turkey_single_block() {
         "folders": ["C:\\Games"]
     }"#;
 
-    let imported = parse_competitor_import(ctb).expect("Cold Turkey .ctb should parse");
+    let imported = parse_competitor_import(ctb).unwrap();
     assert_eq!(imported.format, CompetitorFormat::ColdTurkey);
     assert_eq!(imported.imported_domains, 3);
     assert_eq!(imported.imported_exceptions, 3);
@@ -345,23 +328,19 @@ fn parse_competitor_import_cold_turkey_single_block() {
     assert_eq!(block.config.website_mode, WebsiteMode::Block);
     assert_eq!(
         block.config.websites,
-        vec!["reddit.com", "twitter.com", "youtube.com/shorts/*"]
+        ["reddit.com", "twitter.com", "youtube.com/shorts/*"]
     );
     assert_eq!(
         block.config.website_exceptions,
-        vec!["docs.reddit.com", "mail.google.com", "reddit.com/r/rust"]
+        ["docs.reddit.com", "mail.google.com", "reddit.com/r/rust"]
     );
-    assert_eq!(block.config.url_patterns, vec!["/.*gaming.*/"]);
+    assert_eq!(block.config.url_patterns, ["/.*gaming.*/"]);
     assert_eq!(
         block.config.window_titles,
-        vec!["Discord", "Steam", "*YouTube*"]
+        ["Discord", "Steam", "*YouTube*"]
     );
-    assert_eq!(
-        block.config.apps,
-        vec!["C:\\Program Files\\Steam\\steam.exe"]
-    );
-    crate::model::validate_config_with_lists_at(block.config.clone(), &[], 0.0)
-        .expect("imported Cold Turkey block must pass daemon validation");
+    assert_eq!(block.config.apps, ["C:\\Program Files\\Steam\\steam.exe"]);
+    crate::model::validate_config_with_lists_at(block.config.clone(), &[], 0.0).unwrap();
 }
 
 #[test]
@@ -372,8 +351,7 @@ fn parse_competitor_import_cold_turkey_apps_and_window_titles_only_block() {
         "apps": ["steam", "lutris"]
     }"#;
 
-    let imported = parse_competitor_import(ctb)
-        .expect("Cold Turkey block with only apps/window titles should parse");
+    let imported = parse_competitor_import(ctb).unwrap();
     assert_eq!(imported.format, CompetitorFormat::ColdTurkey);
     assert_eq!(imported.bundle.blocks.len(), 1);
     assert_eq!(imported.imported_domains, 0);
@@ -383,10 +361,9 @@ fn parse_competitor_import_cold_turkey_apps_and_window_titles_only_block() {
     assert_eq!(imported.skipped_rules, 0);
     let block = &imported.bundle.blocks[0];
     assert!(block.config.websites.is_empty());
-    assert_eq!(block.config.window_titles, vec!["*Steam*", "Epic Games"]);
-    assert_eq!(block.config.apps, vec!["steam", "lutris"]);
-    crate::model::validate_config_with_lists_at(block.config.clone(), &[], 0.0)
-        .expect("apps/window-titles-only block must pass daemon validation");
+    assert_eq!(block.config.window_titles, ["*Steam*", "Epic Games"]);
+    assert_eq!(block.config.apps, ["steam", "lutris"]);
+    crate::model::validate_config_with_lists_at(block.config.clone(), &[], 0.0).unwrap();
 }
 
 #[test]
@@ -404,7 +381,7 @@ fn parse_competitor_import_cold_turkey_multi_block_and_whitelist() {
         }
     }"#;
 
-    let imported = parse_competitor_import(ctb).expect("multi-block Cold Turkey should parse");
+    let imported = parse_competitor_import(ctb).unwrap();
     assert_eq!(imported.format, CompetitorFormat::ColdTurkey);
     assert_eq!(imported.bundle.blocks.len(), 2);
     assert_eq!(imported.imported_domains, 3);
@@ -415,9 +392,9 @@ fn parse_competitor_import_cold_turkey_multi_block_and_whitelist() {
         .blocks
         .iter()
         .find(|b| b.config.name == "Work Allowlist")
-        .expect("Work Allowlist block");
+        .unwrap();
     assert_eq!(allow_block.config.website_mode, WebsiteMode::Allow);
-    assert_eq!(allow_block.config.websites, vec!["docs.rs", "github.com"]);
+    assert_eq!(allow_block.config.websites, ["docs.rs", "github.com"]);
     assert!(allow_block.config.website_exceptions.is_empty());
 }
 
@@ -446,7 +423,7 @@ setName5=Invalid Limit\r\n\
 sites5=vimeo.com\r\n\
 limitMins5=not-a-number\r\n";
 
-    let imported = parse_competitor_import(options).expect("LeechBlockOptions.txt should parse");
+    let imported = parse_competitor_import(options).unwrap();
     assert_eq!(imported.format, CompetitorFormat::LeechBlock);
     assert_eq!(imported.bundle.blocks.len(), 4);
     assert_eq!(imported.imported_domains, 6);
@@ -465,21 +442,21 @@ limitMins5=not-a-number\r\n";
     assert_eq!(b1.config.name, "Social Media");
     assert_eq!(
         b1.config.websites,
-        vec!["facebook.com", "reddit.com", "youtube.com/shorts/*"]
+        ["facebook.com", "reddit.com", "youtube.com/shorts/*"]
     );
     assert_eq!(
         b1.config.website_exceptions,
-        vec!["developers.facebook.com", "reddit.com/r/rust"]
+        ["developers.facebook.com", "reddit.com/r/rust"]
     );
-    assert_eq!(b1.config.url_patterns, vec!["/.*shorts.*/"]);
+    assert_eq!(b1.config.url_patterns, ["/.*shorts.*/"]);
     assert!(b1.config.usage_limit_enabled);
     assert_eq!(b1.config.usage_limit_minutes, 30);
     assert_eq!(b1.config.usage_limit_period_minutes, 1440);
 
     let b2 = &imported.bundle.blocks[1];
     assert_eq!(b2.config.name, "LeechBlock Set 3");
-    assert_eq!(b2.config.websites, vec!["news.ycombinator.com"]);
-    assert_eq!(b2.config.website_exceptions, vec!["docs.ycombinator.com"]);
+    assert_eq!(b2.config.websites, ["news.ycombinator.com"]);
+    assert_eq!(b2.config.website_exceptions, ["docs.ycombinator.com"]);
     assert_eq!(
         b2.config.url_pattern_exceptions,
         vec!["/^https://ok\\.example//"]
@@ -500,8 +477,7 @@ limitMins5=not-a-number\r\n";
     assert_eq!(b4.config.usage_limit_minutes, 0);
 
     for b in &imported.bundle.blocks {
-        crate::model::validate_config_with_lists_at(b.config.clone(), &[], 0.0)
-            .expect("imported LeechBlock block must pass daemon validation");
+        crate::model::validate_config_with_lists_at(b.config.clone(), &[], 0.0).unwrap();
     }
 }
 
@@ -515,10 +491,7 @@ fn parse_competitor_import_rejects_malformed_and_unknown_inputs() {
     let only_unsupported =
         br#"{"name": "Empty", "web": ["chrome://settings", "file:///etc/hosts"]}"#;
     let err = parse_competitor_import(only_unsupported).unwrap_err();
-    assert!(
-        err.contains("2 unsupported rules skipped"),
-        "unexpected: {err}"
-    );
+    assert!(err.contains("2 unsupported rules skipped"), "{err}");
 }
 
 #[test]
@@ -530,9 +503,9 @@ fn parse_website_import_bytes_flattens_ctb_and_falls_back_to_text() {
         "apps": ["steam"]
     }"#;
     let parsed = parse_website_import_bytes(ctb);
-    assert_eq!(parsed.domains, vec!["reddit.com", "youtube.com/shorts"]);
-    assert_eq!(parsed.exceptions, vec!["docs.reddit.com"]);
-    assert_eq!(parsed.url_patterns, vec!["/regex/"]);
+    assert_eq!(parsed.domains, ["reddit.com", "youtube.com/shorts"]);
+    assert_eq!(parsed.exceptions, ["docs.reddit.com"]);
+    assert_eq!(parsed.url_patterns, ["/regex/"]);
     assert_eq!(parsed.skipped, 0);
     assert_eq!(parsed.ignored_window_titles, 1);
     assert_eq!(parsed.ignored_apps, 1);
@@ -540,17 +513,17 @@ fn parse_website_import_bytes_flattens_ctb_and_falls_back_to_text() {
 
     let lb = b"setName1=Video\nsites1=youtube.com/shorts\nlimitMins1=20\n";
     let parsed = parse_website_import_bytes(lb);
-    assert_eq!(parsed.domains, vec!["youtube.com/shorts"]);
+    assert_eq!(parsed.domains, ["youtube.com/shorts"]);
     assert!(parsed.exceptions.is_empty());
     assert_eq!(parsed.skipped, 0);
     assert_eq!(parsed.ignored_usage_limits, 1);
 
     let text = b"example.com\n+allowed.example.com\n@@other.example.com\n";
     let parsed = parse_website_import_bytes(text);
-    assert_eq!(parsed.domains, vec!["example.com"]);
+    assert_eq!(parsed.domains, ["example.com"]);
     assert_eq!(
         parsed.exceptions,
-        vec!["allowed.example.com", "other.example.com"]
+        ["allowed.example.com", "other.example.com"]
     );
     assert_eq!(parsed.skipped, 0);
     assert_eq!(parsed.ignored_window_titles, 0);
@@ -607,23 +580,15 @@ fn validate_remote_list_url_accepts_https_and_rejects_unsafe() {
         "https://example.com:99999/hosts.txt",
         "https:///no-host.txt",
     ] {
-        assert!(
-            validate_remote_list_url(bad).is_err(),
-            "expected URL to be rejected: {bad}"
-        );
+        assert!(validate_remote_list_url(bad).is_err(), "{bad}");
     }
 
     let err = validate_remote_list_url("https://10.0.0.1/hosts.txt").unwrap_err();
-    assert!(
-        err.contains("private, loopback, or link-local"),
-        "unexpected error: {err}"
-    );
+    assert!(err.contains("private, loopback, or link-local"), "{err}");
 }
 
 #[test]
 fn is_forbidden_ip_blocks_loopback_link_local_and_unspecified() {
-    use std::net::IpAddr;
-
     for ip in [
         "127.0.0.1",
         "127.255.0.1",
@@ -712,7 +677,7 @@ regexpAllow1=reddit\\.com/r/news/wiki
     assert!(cfg.usage_limit_enabled);
     assert_eq!(cfg.usage_limit_minutes, 10);
     assert_eq!(cfg.usage_limit_period_minutes, 60);
-    assert_eq!(cfg.websites, vec!["news.ycombinator.com"]);
+    assert_eq!(cfg.websites, ["news.ycombinator.com"]);
     assert!(cfg.url_patterns.contains(&"*gambling*".to_string()));
     assert!(
         cfg.url_patterns
@@ -740,10 +705,10 @@ fn cold_turkey_wildcard_and_regex_import_without_skips() {
     assert_eq!(imported.imported_url_pattern_exceptions, 1);
 
     let cfg = &imported.bundle.blocks[0].config;
-    assert_eq!(cfg.websites, vec!["reddit.com"]);
+    assert_eq!(cfg.websites, ["reddit.com"]);
     assert_eq!(
         cfg.url_patterns,
         vec!["*gambling*", r"/youtube\.com\/shorts/"]
     );
-    assert_eq!(cfg.url_pattern_exceptions, vec!["*edu-allowed*"]);
+    assert_eq!(cfg.url_pattern_exceptions, ["*edu-allowed*"]);
 }

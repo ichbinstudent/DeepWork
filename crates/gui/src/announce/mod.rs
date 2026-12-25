@@ -1,5 +1,6 @@
 //! Deduplicated screen reader announcement tracking and plain-text formatting.
 
+use gtk::AccessibleAnnouncementPriority;
 use std::collections::HashMap;
 
 /// Tracks the last observed state per semantic key so 1-second daemon polls
@@ -52,30 +53,6 @@ impl Announcer {
     }
 }
 
-/// Count how many pre-lowercased haystacks match `query` (case-insensitive).
-pub fn count_search_matches(haystacks: &[String], query: &str) -> usize {
-    let q = query.to_lowercase();
-    if q.is_empty() {
-        haystacks.len()
-    } else {
-        haystacks.iter().filter(|h| h.contains(q.as_str())).count()
-    }
-}
-
-/// Plain-text screen reader summary for filtered app search results.
-pub fn format_search_announcement(count: usize, tab_label: &str) -> String {
-    match count {
-        0 => format!("No matching {tab_label} apps"),
-        1 => format!("1 matching {tab_label} app"),
-        n => format!("{n} matching {tab_label} apps"),
-    }
-}
-
-/// Plain-text screen reader summary for the start-block duration and end time.
-pub fn format_duration_announcement(duration: &str, ends: &str) -> String {
-    format!("{duration}, {ends}")
-}
-
 /// Whether the active `GtkATContext` implementation provides the `announce`
 /// vfunc.
 ///
@@ -93,7 +70,7 @@ pub(crate) fn at_context_supports_announce(type_name: &str) -> bool {
 pub(crate) struct RecordedAnnouncement {
     pub(crate) widget: gtk::Widget,
     pub(crate) message: String,
-    pub(crate) priority: gtk::AccessibleAnnouncementPriority,
+    pub(crate) priority: AccessibleAnnouncementPriority,
 }
 
 #[cfg(test)]
@@ -124,7 +101,7 @@ pub(crate) fn capture_announcements<F: FnOnce()>(f: F) -> Vec<RecordedAnnounceme
 pub fn announce_widget(
     widget: &impl gtk::prelude::IsA<gtk::Widget>,
     message: &str,
-    priority: gtk::AccessibleAnnouncementPriority,
+    priority: AccessibleAnnouncementPriority,
 ) {
     use gtk::prelude::{AccessibleExt, Cast, ObjectExt, WidgetExt};
 

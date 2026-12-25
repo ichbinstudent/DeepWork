@@ -7,11 +7,12 @@
 //! the block started. Nothing of it is visible: the spot is a few pixels
 //! large and nearly transparent.
 
+use glib::ControlFlow;
 use std::cell::Cell;
 
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
-use gtk::{gdk, glib, graphene, gsk};
+use gtk::{Align, gdk, glib, graphene, gsk};
 
 /// Less than one step of a colour, but not so little that GTK leaves it out.
 const FAINT: gdk::RGBA = gdk::RGBA::new(0.5, 0.5, 0.5, 0.005);
@@ -109,8 +110,8 @@ glib::wrapper! {
 
 pub(super) fn add_to(content: &impl IsA<gtk::Widget>) -> gtk::Widget {
     let spot: WarmUp = glib::Object::builder()
-        .property("halign", gtk::Align::Center)
-        .property("valign", gtk::Align::Start)
+        .property("halign", Align::Center)
+        .property("valign", Align::Start)
         .property("width-request", SIZE as i32)
         .property("height-request", SIZE as i32)
         .property("can-target", false)
@@ -122,12 +123,12 @@ pub(super) fn add_to(content: &impl IsA<gtk::Widget>) -> gtk::Widget {
     spot.add_tick_callback(move |spot, _| {
         let imp::WarmUp { step, drawn } = spot.imp();
         if !drawn.take() {
-            return glib::ControlFlow::Continue;
+            return ControlFlow::Continue;
         }
         step.set(step.get() + 1);
         spot.queue_draw();
         if step.get() <= EFFECTS.len() {
-            return glib::ControlFlow::Continue;
+            return ControlFlow::Continue;
         }
         let (holder, spot) = (holder.clone(), spot.clone());
         glib::idle_add_local_once(move || {
@@ -135,7 +136,7 @@ pub(super) fn add_to(content: &impl IsA<gtk::Widget>) -> gtk::Widget {
                 overlay.remove_overlay(&spot);
             }
         });
-        glib::ControlFlow::Break
+        ControlFlow::Break
     });
     overlay.upcast()
 }

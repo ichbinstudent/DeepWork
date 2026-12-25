@@ -1,5 +1,6 @@
 use super::super::tests::{assert_accessible_label, pump_events, run_on_gtk_thread};
 use super::*;
+use gtk::AccessibleRole;
 
 #[test]
 fn accessibility_helpers_expose_roles_icons_and_labels() {
@@ -12,7 +13,7 @@ fn accessibility_helpers_expose_roles_icons_and_labels() {
                 .upcast_ref::<gtk::Widget>()
                 .upcast_ref::<gtk::Accessible>()
                 .accessible_role(),
-            gtk::AccessibleRole::Group
+            AccessibleRole::Group
         );
         crate::a11y::set_label(
             toggles.widget.upcast_ref::<gtk::Widget>(),
@@ -22,19 +23,13 @@ fn accessibility_helpers_expose_roles_icons_and_labels() {
 
         // decorative_image sets Presentation role and keeps it when icon name updates
         let dynamic_icon = decorative_image();
-        assert_eq!(
-            dynamic_icon.accessible_role(),
-            gtk::AccessibleRole::Presentation
-        );
+        assert_eq!(dynamic_icon.accessible_role(), AccessibleRole::Presentation);
         dynamic_icon.set_icon_name(Some("security-high-symbolic"));
         assert_eq!(
             dynamic_icon.icon_name().as_deref(),
             Some("security-high-symbolic")
         );
-        assert_eq!(
-            dynamic_icon.accessible_role(),
-            gtk::AccessibleRole::Presentation
-        );
+        assert_eq!(dynamic_icon.accessible_role(), AccessibleRole::Presentation);
 
         // decorative_gicon falls back to icon name when None
         let fallback = decorative_gicon(None, "application-x-executable-symbolic", 32);
@@ -43,10 +38,7 @@ fn accessibility_helpers_expose_roles_icons_and_labels() {
             Some("application-x-executable-symbolic")
         );
         assert_eq!(fallback.pixel_size(), 32);
-        assert_eq!(
-            fallback.accessible_role(),
-            gtk::AccessibleRole::Presentation
-        );
+        assert_eq!(fallback.accessible_role(), AccessibleRole::Presentation);
 
         // decorative_gicon uses provided gio::Icon when Some
         let themed: gtk::gio::Icon =
@@ -54,10 +46,7 @@ fn accessibility_helpers_expose_roles_icons_and_labels() {
         let with_icon = decorative_gicon(Some(&themed), "application-x-executable-symbolic", 24);
         assert!(with_icon.gicon().is_some());
         assert_eq!(with_icon.pixel_size(), 24);
-        assert_eq!(
-            with_icon.accessible_role(),
-            gtk::AccessibleRole::Presentation
-        );
+        assert_eq!(with_icon.accessible_role(), AccessibleRole::Presentation);
 
         // text_button_labeled keeps visible label and CSS classes while setting accessible name
         let end_break = text_button_labeled("End Break", &["flat"], "End break for Work");
@@ -109,10 +98,7 @@ fn action_button_row_avoids_duplicate_tab_stops_and_wires_single_activation() {
 
         // Both clicking the button and activating the row invoke the single callback once each.
         let calls = std::rc::Rc::new(std::cell::Cell::new(0u32));
-        {
-            let calls = calls.clone();
-            button.connect_clicked(move |_| calls.set(calls.get() + 1));
-        }
+        button.connect_clicked(with!([calls], move |_| calls.set(calls.get() + 1)));
 
         let group = adw::PreferencesGroup::new();
         group.add(&row);
@@ -156,11 +142,7 @@ fn wrapping_action_row_exposes_a11y_relations_and_triggers_activation() {
         assert!(wrap_row.subtitle.is_visible());
         assert!(wrap_row.actions.hexpands());
         assert_eq!(wrap_row.actions.align(), 1.0);
-        let outer = wrap_row
-            .row
-            .child()
-            .and_downcast::<adw::WrapBox>()
-            .expect("WrappingActionRow child should be adw::WrapBox");
+        let outer = wrap_row.row.child().and_downcast::<adw::WrapBox>().unwrap();
         assert_eq!(outer.align(), 0.0);
 
         let row_a11y = wrap_row
@@ -185,12 +167,9 @@ fn wrapping_action_row_exposes_a11y_relations_and_triggers_activation() {
         list.append(&wrap_row.row);
 
         let activated = std::rc::Rc::new(std::cell::Cell::new(0u32));
-        {
-            let activated = activated.clone();
-            list.connect_row_activated(move |_, _| {
-                activated.set(activated.get() + 1);
-            });
-        }
+        list.connect_row_activated(with!([activated], move |_, _| {
+            activated.set(activated.get() + 1);
+        }));
         wrap_row.row.emit_activate();
         assert_eq!(activated.get(), 1);
 
@@ -210,10 +189,7 @@ fn mode_switch_starts_on_the_first_mode_and_reports_changes() {
         assert_eq!(switch.widget.active(), 0);
 
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        switch.connect_changed({
-            let seen = seen.clone();
-            move |mode| seen.borrow_mut().push(mode)
-        });
+        switch.connect_changed(with!([seen], move |mode| seen.borrow_mut().push(mode)));
         switch.widget.set_active(1);
         switch.widget.set_active(0);
         assert_eq!(*seen.borrow(), [3, 7]);
@@ -226,11 +202,7 @@ fn inputs_leave_the_wheel_to_the_page() {
         let spin = gtk::SpinButton::with_range(0.0, 10.0, 1.0);
         let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 10.0, 1.0);
         for input in [spin.upcast_ref::<gtk::Widget>(), scale.upcast_ref()] {
-            assert!(
-                !scroll_controllers(input).is_empty(),
-                "GTK scrolls {}",
-                input.type_()
-            );
+            assert!(!scroll_controllers(input).is_empty(), "{}", input.type_());
             ignore_wheel(input);
             assert!(
                 scroll_controllers(input)
@@ -246,8 +218,10 @@ fn escape_clears_a_search_before_it_closes() {
     run_on_gtk_thread(|| {
         let search = gtk::SearchEntry::new();
         let closed = std::rc::Rc::new(std::cell::Cell::new(0));
-        let count = closed.clone();
-        wire_search_escape(&search, move || count.set(count.get() + 1));
+        wire_search_escape(
+            &search,
+            with!([count = closed], move || count.set(count.get() + 1)),
+        );
         search.set_text("steam");
         search.emit_stop_search();
         assert_eq!((search.text().as_str(), closed.get()), ("", 0));

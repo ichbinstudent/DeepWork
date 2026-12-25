@@ -1,6 +1,9 @@
+use std::collections::BTreeSet;
+
 use deepwork_core::format_time;
 use deepwork_core::model::{
-    BlockConfig, HARDCORE_BREAK, LockKind, MAX_HARDCORE_SECONDS, WEEK_MINUTES, schedule_minutes,
+    Block, BlockConfig, HARDCORE_BREAK, LockKind, MAX_HARDCORE_SECONDS, WEEK_MINUTES,
+    schedule_minutes,
 };
 
 use super::{Daemon, R};
@@ -37,7 +40,7 @@ impl Daemon {
                 self.push_event(
                     now,
                     "hardcore_break",
-                    "Administrator rights are back for an hour".into(),
+                    "Administrator rights are back for an hour",
                     format!(
                         "Hardcore blocks kept them away for 7 days in a row. Blocking goes on; \
                          hardcore mode resumes after {}.",
@@ -91,28 +94,35 @@ impl Daemon {
         .into())
     }
 
-    /// Hardcore blocks take administrator rights away while they run, so
-    /// their schedules (together) must leave time free every week.
-    pub(super) fn check_hardcore(&self, id: Option<&str>, cfg: &BlockConfig) -> R<()> {
-        if cfg.lock != LockKind::Hardcore || !cfg.schedule_enabled {
-            return Ok(());
-        }
-        let mut minutes = schedule_minutes(&cfg.schedule);
-        for b in &self.p.blocks {
-            if Some(b.id.as_str()) != id
-                && b.config.lock == LockKind::Hardcore
-                && b.config.schedule_enabled
-            {
-                minutes.extend(schedule_minutes(&b.config.schedule));
+    /// [`Self::check_hardcore_length`] for a block that is on with new settings,
+    /// unless they don't make its window longer.
+    pub(super) fn check_hardcore_end(&self, b: &Block, old: Option<&Block>, now: f64) -> R<()> {
+        let before = old.and_then(|b| b.hardcore_until(now)).unwrap_or(0.0);
+        match b.window(now) {
+            Some((start, end)) if b.config.lock == LockKind::Hardcore && end > before => {
+                self.check_hardcore_length(&b.config.name, start, end, now)
             }
+            _ => Ok(()),
         }
-        if minutes.len() >= WEEK_MINUTES as usize {
-            return Err(
-                "Hardcore schedules must leave some time free every week, so \
-                        administrator rights come back now and then (e.g. for updates)"
-                    .into(),
-            );
-        }
-        Ok(())
     }
+}
+
+/// Hardcore blocks take administrator rights away while they run, so their
+/// schedules (together) must leave time free every week.
+pub(super) fn check_hardcore_schedules<'a>(
+    configs: impl IntoIterator<Item = &'a BlockConfig>,
+) -> R<()> {
+    let hardcore = |c: &&BlockConfig| c.lock == LockKind::Hardcore && c.schedule_enabled;
+    let hardcore = configs.into_iter().filter(hardcore);
+    let minutes: BTreeSet<_> = hardcore
+        .flat_map(|c| schedule_minutes(&c.schedule))
+        .collect();
+    if minutes.len() >= WEEK_MINUTES as usize {
+        return Err(
+            "Hardcore schedules must leave some time free every week, so \
+                    administrator rights come back now and then (e.g. for updates)"
+                .into(),
+        );
+    }
+    Ok(())
 }

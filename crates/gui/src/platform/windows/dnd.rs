@@ -175,15 +175,12 @@ impl SystemDnd {
         let weak = Rc::downgrade(&this);
         glib::spawn_future_local(async move {
             while let Ok(reply) = reply_rx.recv().await {
-                let Some(this) = weak.upgrade() else {
-                    break;
-                };
+                let Some(this) = weak.upgrade() else { break };
                 this.handle_reply(reply);
             }
         });
 
-        let shutdown_ref = this.clone();
-        app.connect_shutdown(move |_| shutdown_ref.shutdown());
+        app.connect_shutdown(with!([shutdown_ref = this], move |_| shutdown_ref.shutdown()));
 
         let left_on = dnd_left_on(DndBackendKind::Windows);
         let action = this.state.borrow_mut().start(left_on);

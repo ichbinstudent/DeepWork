@@ -32,12 +32,9 @@ pub(super) fn build_block_page_group(ed: &Rc<Editor>, cfg: &BlockConfig) -> Bloc
         .build();
     let message_error = FormError::new(&message_row);
     message_error.clear_on_changed(&message_row);
-    {
-        let ed = ed.clone();
-        message_row.connect_changed(move |e| {
-            ed.draft.borrow_mut().config.block_message = e.text().to_string();
-        });
-    }
+    message_row.connect_changed(with!([ed], move |e| {
+        ed.draft.borrow_mut().config.block_message = e.text().to_string();
+    }));
     block_page.add(&message_row);
     block_page.add(&message_error.list_row());
 
@@ -48,12 +45,9 @@ pub(super) fn build_block_page_group(ed: &Rc<Editor>, cfg: &BlockConfig) -> Bloc
         .build();
     let redirect_error = FormError::new(&redirect_row);
     redirect_error.clear_on_changed(&redirect_row);
-    {
-        let ed = ed.clone();
-        redirect_row.connect_changed(move |e| {
-            ed.draft.borrow_mut().config.redirect_url = e.text().to_string();
-        });
-    }
+    redirect_row.connect_changed(with!([ed], move |e| {
+        ed.draft.borrow_mut().config.redirect_url = e.text().to_string();
+    }));
     block_page.add(&redirect_row);
     block_page.add(&redirect_error.list_row());
 
@@ -75,10 +69,8 @@ pub(super) fn build_general_group(
         .title("Name")
         .text(&cfg.name)
         .build();
-    {
-        let ed = ed.clone();
-        name.connect_changed(move |e| ed.draft.borrow_mut().config.name = e.text().to_string());
-    }
+    name.connect_changed(with!([ed], move |e| ed.draft.borrow_mut().config.name =
+        e.text().to_string()));
     general.add(&name);
     let color_row = adw::ActionRow::builder().title("Color").build();
     let colors = a11y::radio_group(4, &color_row);

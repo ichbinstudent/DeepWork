@@ -36,13 +36,13 @@ fn ttl_guards_refresh_and_marks_stale_entries() {
 
     // Within TTL: fresh and no refresh allowed.
     let (entries, stale) = cache.get_cached(t0 + Duration::from_secs(29), ttl).unwrap();
-    assert_eq!(entries, vec!["Firefox"]);
+    assert_eq!(entries, ["Firefox"]);
     assert!(!stale);
     assert!(!cache.begin_refresh(t0 + Duration::from_secs(29), ttl));
 
     // At/after TTL: returns cached entries marked stale and allows a single refresh.
     let (entries, stale) = cache.get_cached(t0 + Duration::from_secs(30), ttl).unwrap();
-    assert_eq!(entries, vec!["Firefox"]);
+    assert_eq!(entries, ["Firefox"]);
     assert!(stale);
     assert!(cache.begin_refresh(t0 + Duration::from_secs(30), ttl));
     assert!(!cache.begin_refresh(t0 + Duration::from_secs(30), ttl));
@@ -58,13 +58,15 @@ fn concurrent_preload_and_scan_never_overlap() {
     let release = Arc::new(Barrier::new(2));
 
     // Start a background preload and pause inside the scan.
-    {
-        let active = active_scans.clone();
-        let max_c = max_concurrent.clone();
-        let total = total_scans.clone();
-        let started = started.clone();
-        let release = release.clone();
-        cache.preload(move || {
+    cache.preload(with!(
+        [
+            active = active_scans,
+            max_c = max_concurrent,
+            total = total_scans,
+            started,
+            release
+        ],
+        move || {
             let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
             max_c.fetch_max(cur, Ordering::SeqCst);
             total.fetch_add(1, Ordering::SeqCst);
@@ -72,8 +74,8 @@ fn concurrent_preload_and_scan_never_overlap() {
             release.wait();
             active.fetch_sub(1, Ordering::SeqCst);
             vec!["AppA".into(), "AppB".into()]
-        });
-    }
+        }
+    ));
 
     // Wait until preload is actively scanning.
     started.wait();
@@ -83,34 +85,28 @@ fn concurrent_preload_and_scan_never_overlap() {
 
     // A second preload while scanning is ignored.
     let extra_preload_ran = Arc::new(AtomicBool::new(false));
-    {
-        let flag = extra_preload_ran.clone();
-        cache.preload(move || {
-            flag.store(true, Ordering::SeqCst);
-            vec![]
-        });
-    }
+    cache.preload(with!([flag = extra_preload_ran], move || {
+        flag.store(true, Ordering::SeqCst);
+        vec![]
+    }));
 
     // A concurrent scan_installed waits for the in-flight preload instead of scanning again.
     let scan_fallback_ran = Arc::new(AtomicBool::new(false));
-    let waiter = {
-        let flag = scan_fallback_ran.clone();
-        std::thread::spawn(move || {
-            cache.scan_installed(
-                || {
-                    flag.store(true, Ordering::SeqCst);
-                    vec!["Fallback".into()]
-                },
-                || {},
-            )
-        })
-    };
+    let waiter = std::thread::spawn(with!([flag = scan_fallback_ran], move || {
+        cache.scan_installed(
+            || {
+                flag.store(true, Ordering::SeqCst);
+                vec!["Fallback".into()]
+            },
+            || {},
+        )
+    }));
 
     // Let preload finish.
     release.wait();
 
     let result = waiter.join().unwrap();
-    assert_eq!(result, vec!["AppA", "AppB"]);
+    assert_eq!(result, ["AppA", "AppB"]);
     assert_eq!(total_scans.load(Ordering::SeqCst), 1);
     assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
     assert!(!extra_preload_ran.load(Ordering::SeqCst));
@@ -121,6 +117,6 @@ fn concurrent_preload_and_scan_never_overlap() {
     let cached = cache
         .cached_installed(|| stale_called.store(true, Ordering::SeqCst))
         .unwrap();
-    assert_eq!(cached, vec!["AppA", "AppB"]);
+    assert_eq!(cached, ["AppA", "AppB"]);
     assert!(!stale_called.load(Ordering::SeqCst));
 }

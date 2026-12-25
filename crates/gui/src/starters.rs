@@ -1,6 +1,7 @@
 //! Curated one-click starter block templates for empty Focus and Blocks pages.
 
-use std::cell::{Cell, RefCell};
+use gtk::Align;
+use std::cell::Cell;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -10,7 +11,10 @@ use deepwork_core::protocol::Capabilities;
 
 use crate::a11y;
 use crate::editor;
-use crate::util::{AsyncFocusGuard, dot, plural, text_button};
+use crate::util::{
+    AsyncFocusGuard, dot, hbox, plural, set_visible_with_fallback, spawn, start_label, text_button,
+    vbox,
+};
 use crate::window::Ctx;
 
 /// A curated starter block backed by built-in filter list IDs.
@@ -115,103 +119,57 @@ fn starter_card(
     ctx: &Rc<Ctx>,
     template: &'static StarterTemplate,
     caps: &Capabilities,
-    fallbacks: &Rc<RefCell<Vec<gtk::Widget>>>,
+    fallbacks: &Rc<[gtk::Widget]>,
 ) -> gtk::Box {
-    let card = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(8)
-        .hexpand(true)
-        .build();
-    card.add_css_class("starter-card");
-
-    let header = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(10)
-        .valign(gtk::Align::Center)
-        .build();
-    header.append(&dot(template.color));
-
-    let title = gtk::Label::builder()
-        .label(template.name)
-        .xalign(0.0)
+    let name = template.name;
+    let muted = ["caption", "muted-text"];
+    let title = start_label(name)
         .wrap(true)
         .hexpand(true)
         .css_classes(["heading"])
         .build();
-    header.append(&title);
-    card.append(&header);
-
-    a11y::label_container(&card, gtk::AccessibleRole::Group, &title);
-
-    let desc = gtk::Label::builder()
-        .label(template.description)
-        .xalign(0.0)
-        .wrap(true)
-        .max_width_chars(36)
+    let header = hbox(10).valign(Align::Center).build();
+    append!(header; dot(template.color), title);
+    let text = |text: &str| start_label(text).wrap(true).max_width_chars(36);
+    let description = text(template.description)
         .css_classes(["muted-text"])
         .build();
-    card.append(&desc);
-
-    let summary = gtk::Label::builder()
-        .label(template.summary(caps))
-        .xalign(0.0)
-        .wrap(true)
-        .max_width_chars(36)
+    let summary = text(&template.summary(caps))
         .vexpand(true)
-        .valign(gtk::Align::Start)
-        .css_classes(["caption", "muted-text"])
-        .build();
-    card.append(&summary);
+        .valign(Align::Start);
+    let summary = summary.css_classes(muted).build();
 
-    let actions = adw::WrapBox::builder()
-        .child_spacing(8)
-        .line_spacing(6)
-        .margin_top(6)
-        .build();
+    let add = text_button("Add", &["suggested-action"]);
+    add.set_tooltip_text(Some(&format!("Create {name} block")));
+    a11y::set_label(&add, &format!("Add {name} block"));
+    add.connect_clicked(with!([ctx, fallbacks], move |add| {
+        let focus = AsyncFocusGuard::capture(add);
+        add.set_sensitive(false);
+        spawn(with!([ctx, add, fallbacks], async move {
+            let added = ctx
+                .act(move |c| c.create_block(template.to_block_config(), None))
+                .await;
+            add.set_sensitive(true);
+            if added.is_some() {
+                ctx.toast(&format!("Added “{name}” block"));
+            }
+            focus.restore_or_fallback(&fallbacks.iter().collect::<Vec<_>>());
+        }));
+    }));
+    let customize = text_button("Customize", &[]);
+    customize.set_tooltip_text(Some(&format!("Customize {name} before saving")));
+    a11y::set_label(&customize, &format!("Customize {name} block"));
+    customize.connect_clicked(with!([ctx], move |_| {
+        editor::open_draft(&ctx, template.to_block_config());
+    }));
+    let actions = crate::util::wrap_box(8, 6);
+    let actions = actions.margin_top(6).build();
+    append!(actions; add, customize);
 
-    let add_btn = text_button("Add", &["suggested-action"]);
-    add_btn.set_tooltip_text(Some(&format!("Create {} block", template.name)));
-    a11y::set_label(&add_btn, &format!("Add {} block", template.name));
-    {
-        let ctx = ctx.clone();
-        let fallbacks = fallbacks.clone();
-        add_btn.connect_clicked(move |btn| {
-            let focus_guard = AsyncFocusGuard::capture(btn);
-            btn.set_sensitive(false);
-            let cfg = template.to_block_config();
-            let (ctx2, btn2, fallbacks) = (ctx.clone(), btn.clone(), fallbacks.clone());
-            ctx.act(
-                move |c| c.create_block(cfg, None),
-                move |res| {
-                    btn2.set_sensitive(true);
-                    if res.is_some() {
-                        ctx2.toast(&format!("Added “{}” block", template.name));
-                    }
-                    let fbs = fallbacks.borrow();
-                    let refs: Vec<&gtk::Widget> = fbs.iter().collect();
-                    focus_guard.restore_or_fallback(&refs);
-                },
-            );
-        });
-    }
-
-    let customize_btn = text_button("Customize", &[]);
-    customize_btn.set_tooltip_text(Some(&format!("Customize {} before saving", template.name)));
-    a11y::set_label(
-        &customize_btn,
-        &format!("Customize {} block", template.name),
-    );
-    {
-        let ctx = ctx.clone();
-        customize_btn.connect_clicked(move |_| {
-            editor::open_draft(&ctx, template.to_block_config());
-        });
-    }
-
-    actions.append(&add_btn);
-    actions.append(&customize_btn);
-    card.append(&actions);
-
+    let card = vbox(8).hexpand(true).build();
+    card.add_css_class("starter-card");
+    a11y::label_container(&card, gtk::AccessibleRole::Group, &title);
+    append!(card; header, description, summary, actions);
     card
 }
 
@@ -222,11 +180,13 @@ pub struct StarterSection {
     group: adw::PreferencesGroup,
     flow: gtk::FlowBox,
     last_caps: Cell<Option<(bool, bool)>>,
-    focus_fallbacks: Rc<RefCell<Vec<gtk::Widget>>>,
+    fallbacks: Rc<[gtk::Widget]>,
 }
 
 impl StarterSection {
-    pub fn new(ctx: &Rc<Ctx>) -> Self {
+    /// Keyboard focus goes to the first of `fallbacks` that can have it when its
+    /// card disappears.
+    pub fn new(ctx: &Rc<Ctx>, fallbacks: &[&gtk::Widget]) -> Self {
         let group = adw::PreferencesGroup::builder()
             .title("Quick start")
             .description("Add a ready-made block in one click, or customize it first.")
@@ -252,12 +212,8 @@ impl StarterSection {
             group,
             flow,
             last_caps: Cell::new(None),
-            focus_fallbacks: Rc::default(),
+            fallbacks: fallbacks.iter().map(|&w| w.clone()).collect(),
         }
-    }
-
-    pub fn set_focus_fallbacks(&self, fallbacks: Vec<gtk::Widget>) {
-        *self.focus_fallbacks.borrow_mut() = fallbacks;
     }
 
     pub fn widget(&self) -> &adw::PreferencesGroup {
@@ -274,7 +230,7 @@ impl StarterSection {
                 self.flow.remove(&child);
             }
             for template in &templates {
-                let card = starter_card(&self.ctx, template, caps, &self.focus_fallbacks);
+                let card = starter_card(&self.ctx, template, caps, &self.fallbacks);
                 let item = gtk::FlowBoxChild::builder()
                     .child(&card)
                     .focusable(false)
@@ -282,7 +238,8 @@ impl StarterSection {
                 self.flow.insert(&item, -1);
             }
         }
-        self.group.set_visible(empty && !templates.is_empty());
+        let fallbacks: Vec<_> = self.fallbacks.iter().collect();
+        set_visible_with_fallback(&self.group, empty && !templates.is_empty(), &fallbacks);
     }
 }
 

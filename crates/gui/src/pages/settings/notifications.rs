@@ -1,6 +1,7 @@
 //! "Notifications" preference section: advance warning lead times and native OS
 //! Do Not Disturb synchronization.
 
+use gtk::AccessibleAnnouncementPriority;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -37,7 +38,7 @@ struct DndStatusAnnouncement {
     state_key: String,
     message: Option<String>,
     alert: bool,
-    priority: gtk::AccessibleAnnouncementPriority,
+    priority: AccessibleAnnouncementPriority,
 }
 
 fn dnd_status_announcement(status_row: Option<&DndStatusRowView>) -> DndStatusAnnouncement {
@@ -46,19 +47,19 @@ fn dnd_status_announcement(status_row: Option<&DndStatusRowView>) -> DndStatusAn
             state_key: format!("error:{}:{}", row.title, row.subtitle),
             message: Some(format!("{}: {}", row.title, row.subtitle)),
             alert: true,
-            priority: gtk::AccessibleAnnouncementPriority::High,
+            priority: AccessibleAnnouncementPriority::High,
         },
         Some(row) => DndStatusAnnouncement {
             state_key: format!("info:{}:{}", row.title, row.subtitle),
             message: Some(format!("{}: {}", row.title, row.subtitle)),
             alert: false,
-            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            priority: AccessibleAnnouncementPriority::Medium,
         },
         None => DndStatusAnnouncement {
             state_key: "ok".to_string(),
             message: None,
             alert: false,
-            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            priority: AccessibleAnnouncementPriority::Medium,
         },
     }
 }
@@ -243,11 +244,9 @@ impl NotificationsSection {
             });
         }
 
-        {
-            let state = dnd_state.clone();
-            let ctx = ctx.clone();
-            let widgets = dnd_widgets.clone();
-            dnd_widgets.enable_row.connect_active_notify(move |row| {
+        dnd_widgets.enable_row.connect_active_notify(with!(
+            [state = dnd_state, ctx, widgets = dnd_widgets],
+            move |row| {
                 let active = row.is_active();
                 if update_dnd_prefs(&ctx, &state, |prefs| {
                     if prefs.enabled == active {
@@ -258,28 +257,24 @@ impl NotificationsSection {
                 }) {
                     widgets.apply(&ctx, &ctx.dnd.status(), &state);
                 }
-            });
-        }
+            }
+        ));
 
-        {
-            let state = dnd_state.clone();
-            let ctx = ctx.clone();
-            let widgets = dnd_widgets.clone();
-            dnd_widgets
-                .pause_breaks_row
-                .connect_active_notify(move |row| {
-                    let active = row.is_active();
-                    if update_dnd_prefs(&ctx, &state, |prefs| {
-                        if prefs.pause_during_breaks == active {
-                            return false;
-                        }
-                        prefs.pause_during_breaks = active;
-                        true
-                    }) {
-                        widgets.apply(&ctx, &ctx.dnd.status(), &state);
+        dnd_widgets.pause_breaks_row.connect_active_notify(with!(
+            [state = dnd_state, ctx, widgets = dnd_widgets],
+            move |row| {
+                let active = row.is_active();
+                if update_dnd_prefs(&ctx, &state, |prefs| {
+                    if prefs.pause_during_breaks == active {
+                        return false;
                     }
-                });
-        }
+                    prefs.pause_during_breaks = active;
+                    true
+                }) {
+                    widgets.apply(&ctx, &ctx.dnd.status(), &state);
+                }
+            }
+        ));
 
         let last_synced_warnings: Rc<RefCell<Option<Vec<u32>>>> = Rc::new(RefCell::new(None));
         let in_flight = Rc::new(Cell::new(false));

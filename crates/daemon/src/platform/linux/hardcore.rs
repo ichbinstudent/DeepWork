@@ -18,6 +18,7 @@
 //! gives the rights back shortly after the deadline even if this binary is
 //! broken or gone.
 
+use deepwork_core::Held;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -194,27 +195,22 @@ impl Hardcore {
     #[cfg(test)]
     pub(super) fn wait_idle(&self) {
         let (lock, cvar) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock.lock().held();
         while (state.pending.is_some() || state.in_flight.is_some() || state.sync_release)
             && !state.shutdown
         {
-            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            state = cvar.wait(state).held();
         }
     }
 
     pub fn warnings(&self) -> Vec<String> {
-        self.shared
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .warnings
-            .clone()
+        self.shared.0.lock().held().warnings.clone()
     }
 
     /// Keep administrator rights away until `until`, or give them back when
     /// it is 0.
     pub fn apply(&mut self, until: f64) {
-        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.shared.0.lock().held();
         if until > 0.0 {
             let recheck = self.last_check.elapsed() > Duration::from_secs(30);
             let same_applied = state.applied == Some(until);
@@ -242,7 +238,7 @@ impl Hardcore {
     /// Give administrator rights back synchronously (uninstall / explicit release).
     pub fn release(&mut self) {
         let (lock, cvar) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock.lock().held();
         if state.shutdown {
             return;
         }
@@ -250,14 +246,14 @@ impl Hardcore {
         state.sync_release = true;
         cvar.notify_all();
         while state.sync_release && !state.shutdown {
-            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            state = cvar.wait(state).held();
         }
     }
 }
 
 impl Drop for Hardcore {
     fn drop(&mut self) {
-        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.shared.0.lock().held();
         state.shutdown = true;
         state.pending = None;
         state.sync_release = false;
@@ -276,7 +272,7 @@ fn hardcore_worker_loop(
     let (lock, cvar) = &*shared;
     loop {
         let task = {
-            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = lock.lock().held();
             loop {
                 if state.shutdown {
                     return;
@@ -289,14 +285,14 @@ fn hardcore_worker_loop(
                     state.in_flight = Some(until);
                     break HardcoreTask::Apply(until);
                 }
-                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                state = cvar.wait(state).held();
             }
         };
 
         match task {
             HardcoreTask::SyncRelease => {
                 core.release();
-                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = lock.lock().held();
                 state.applied = Some(0.0);
                 state.warnings.clear();
                 state.sync_release = false;
@@ -309,7 +305,7 @@ fn hardcore_worker_loop(
                     core.release();
                     vec![]
                 };
-                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = lock.lock().held();
                 state.in_flight = None;
                 state.applied = Some(until);
                 state.warnings = warnings;
