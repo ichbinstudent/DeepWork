@@ -780,13 +780,15 @@ fn enforcer_tick_does_not_block_when_all_linux_subprocesses_stall() {
         "killer.enforce must run every tick"
     );
 
-    // Cleanup and drop must complete cleanly without hanging.
+    // Cleanup and drop must complete cleanly without hanging. They wait for six
+    // tools one after the other; the rest is room for a busy CI machine.
+    let bound = stall * 6 + Duration::from_secs(10);
     let cleanup_start = Instant::now();
     enforcer.cleanup().unwrap();
     drop(enforcer);
     assert!(
-        cleanup_start.elapsed() < Duration::from_secs(3),
-        "cleanup and drop should complete within bounded time"
+        cleanup_start.elapsed() < bound,
+        "cleanup and drop should complete within {bound:?}"
     );
 
     let _ = fs::remove_dir_all(&dir);

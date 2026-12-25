@@ -11,14 +11,16 @@ import struct
 import sys
 from pathlib import Path
 
-# DLLs of Windows itself (10 and later), as far as DeepWork needs them.
+# DLLs of Windows itself (10 and later), as far as DeepWork needs them. The
+# builds of pull requests name more than releases do: they're less optimized,
+# so unused functions stay in.
 SYSTEM = {
     name if "." in name else f"{name}.dll"
     for name in """
     advapi32 bcrypt bcryptprimitives cfgmgr32 combase comctl32 comdlg32 crypt32 d3d11
     d3d12 dcomp dnsapi dwmapi dwrite dxgi fwpuclnt gdi32 gdiplus hid imm32 iphlpapi
-    kernel32 mmdevapi msimg32 ntdll ole32 oleaut32 opengl32 rpcrt4 setupapi shcore
-    shell32 shlwapi user32 userenv usp10 winmm winspool.drv ws2_32 wtsapi32
+    kernel32 mmdevapi msimg32 ntdll ole32 oleaut32 opengl32 propsys rpcrt4 setupapi
+    shcore shell32 shlwapi user32 userenv usp10 winmm winspool.drv ws2_32 wtsapi32
     """.split()
 }
 
