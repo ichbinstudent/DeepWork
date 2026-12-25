@@ -13,10 +13,6 @@ fn with_day(day: &str, stats: DayStats) -> ExportBundle {
     make!(ExportBundle, format_version: EXPORT_FORMAT_VERSION, stats: stats)
 }
 
-fn counted<const N: usize>(counts: [(&str, u32); N]) -> BTreeMap<String, u32> {
-    counts.map(|(name, n)| (name.into(), n)).into()
-}
-
 /// How many blocks an import added, changed and left as they were.
 fn counts(report: &ImportReport) -> [usize; 3] {
     [

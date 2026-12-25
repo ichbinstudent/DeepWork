@@ -3,15 +3,6 @@ use crate::platform::UserActivity;
 use deepwork_core::model::usage_period_bounds_in;
 use std::time::Duration;
 
-/// A block whose apps and websites may be used for some minutes a day.
-fn limited(config: BlockConfig, minutes: u32) -> BlockConfig {
-    make!(BlockConfig, ..config, usage_limit_enabled: true, usage_limit_minutes: minutes)
-}
-
-fn with_lock(config: BlockConfig, lock: LockKind) -> BlockConfig {
-    make!(BlockConfig, ..config, lock: lock)
-}
-
 fn chat() -> BlockConfig {
     make!(BlockConfig, name: "Chat", apps: ["discord"])
 }

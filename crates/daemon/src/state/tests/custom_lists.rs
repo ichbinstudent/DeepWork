@@ -1,541 +1,254 @@
 use super::*;
 use crate::persist::{PersistedConfig, Saver, load};
-use deepwork_core::model::{CustomList, MAX_WEBSITES};
-use deepwork_core::protocol::ErrorCode;
-use std::sync::{Arc, RwLock};
+use deepwork_core::model::{MAX_WEBSITES, today_key_in};
+use std::sync::RwLock;
 
-fn make_daemon() -> Daemon {
-    Daemon::fresh()
+fn list(name: &str, websites: &[&str]) -> CustomList {
+    let websites: Vec<_> = websites.iter().map(|site| site.to_string()).collect();
+    make!(CustomList, name: name, websites: websites)
 }
 
-fn create_list(d: &mut Daemon, name: &str, websites: &[&str], url: Option<&str>) -> CustomList {
-    let r = d.ok(
-        Request::create_list(CustomList {
-            id: String::new(),
-            name: name.into(),
-            websites: websites.iter().map(|s| (*s).into()).collect(),
-            source_url: url.map(Into::into),
-            last_refreshed: url.map(|_| T),
-        }),
-        T,
+/// A service with a list and one block that uses it.
+fn with_list(websites: &[&str], config: BlockConfig) -> (Daemon, CustomList) {
+    let mut d = Daemon::fresh();
+    let list = make!(
+        CustomList, ..list("Feeds", websites), source_url: Some("https://example.com/a.txt".into()),
+        last_refreshed: Some(T),
     );
-    let id = r.as_str().unwrap().to_string();
-    d.p.custom_lists
-        .iter()
-        .find(|l| l.id == id)
-        .cloned()
-        .unwrap()
-}
-
-fn create_block(d: &mut Daemon, cfg: BlockConfig) -> String {
-    let r = d.ok(Request::create(cfg), T);
-    r.as_str().unwrap().to_string()
-}
-
-#[test]
-fn custom_list_shared_by_two_blocks_propagates_updates_to_plan() {
-    let mut d = make_daemon();
-    let list = create_list(
-        &mut d,
-        "Distractions",
-        &["news.ycombinator.com", "lobste.rs"],
-        Some("https://example.com/distractions.txt"),
-    );
-    assert!(list.id.starts_with("custom:"));
-
-    let b1 = create_block(
-        &mut d,
-        make!(BlockConfig, name: "Work", lists: [list.id.clone()], lock: LockKind::None),
-    );
-    let b2 = create_block(
-        &mut d,
-        make!(
-            BlockConfig, name: "Study", lists: [list.id.clone()], websites: ["reddit.com"],
-            lock: LockKind::None,
-        ),
-    );
-
-    d.ok(Request::start(&b1, 30), T);
-    let plan = d.step(T);
-    assert!(plan.domains.contains("news.ycombinator.com"));
-    assert!(plan.domains.contains("lobste.rs"));
-    assert!(!plan.domains.contains("slashdot.org"));
-
-    let st: Status = serde_json::from_value(d.handle(Request::status(), T).data).unwrap();
-    assert_eq!(st.custom_lists.len(), 1);
-    assert_eq!(
-        st.blocks
-            .iter()
-            .find(|b| b.id == b1)
-            .unwrap()
-            .effective_website_count,
-        2
-    );
-    assert_eq!(
-        st.blocks
-            .iter()
-            .find(|b| b.id == b2)
-            .unwrap()
-            .effective_website_count,
-        3
-    );
-
-    // Update the custom list and verify both blocks and active plan reflect the change.
-    let mut updated = list.clone();
-    updated.websites.push("slashdot.org".into());
-    d.ok(Request::update_list(&list.id, updated), T + 10.0);
-
-    let plan2 = d.step(T + 10.0);
-    assert!(plan2.domains.contains("slashdot.org"));
-
-    let st2: Status = serde_json::from_value(d.handle(Request::status(), T + 10.0).data).unwrap();
-    assert_eq!(
-        st2.blocks
-            .iter()
-            .find(|b| b.id == b1)
-            .unwrap()
-            .effective_website_count,
-        3
-    );
-    assert_eq!(
-        st2.blocks
-            .iter()
-            .find(|b| b.id == b2)
-            .unwrap()
-            .effective_website_count,
-        4
-    );
-}
-
-#[test]
-fn locked_block_prevents_custom_list_delete_and_domain_removal_but_allows_merge() {
-    let mut d = make_daemon();
-    let list = create_list(&mut d, "LockedList", &["a.com", "b.com"], None);
-
-    let b1 = create_block(
-        &mut d,
-        make!(BlockConfig, name: "StrictWork", lists: [list.id.clone()], lock: LockKind::Strict),
-    );
-    d.ok(Request::start(b1, 60), T);
-
-    // Past the strict undo grace window, the block is locked.
-    let locked_t = T + STRICT_UNDO_GRACE + 10.0;
-
-    // Deleting the list while attached to a locked block must fail with ErrorCode::Locked.
-    d.refuse(Request::delete_list(&list.id), locked_t, ErrorCode::Locked);
-
-    // Replacing with fewer domains must fail with ErrorCode::Locked.
-    d.refuse(
-        Request::update_list(
-            &list.id,
-            CustomList {
-                id: list.id.clone(),
-                name: "LockedList".into(),
-                websites: vec!["a.com".into(), "c.com".into()],
-                source_url: None,
-                last_refreshed: None,
-            },
-        ),
-        locked_t,
-        ErrorCode::Locked,
-    );
-
-    // Additive merge_only preserves existing b.com while adding c.com.
+    let id = d.id(Request::create_list(list), T);
+    assert!(id.starts_with("custom:"));
     d.ok(
-        Request::UpdateCustomList {
-            id: list.id.clone(),
-            list: CustomList {
-                id: list.id.clone(),
-                name: "LockedList".into(),
-                websites: vec!["a.com".into(), "c.com".into()],
-                source_url: None,
-                last_refreshed: Some(locked_t + 10.0),
-            },
-            merge_only: true,
-        },
-        locked_t + 10.0,
-    );
-    let saved = d.p.custom_lists.iter().find(|l| l.id == list.id).unwrap();
-    assert_eq!(saved.websites, ["a.com", "b.com", "c.com"]);
-}
-
-#[test]
-fn deleting_custom_list_strips_reference_from_unlocked_blocks() {
-    let mut d = make_daemon();
-    let list = create_list(&mut d, "Temp", &["a.com"], None);
-    let b1 = create_block(
-        &mut d,
-        make!(
-            BlockConfig, name: "Unlocked", lists: [list.id.clone()], websites: ["b.com"],
-            lock: LockKind::None,
-        ),
-    );
-
-    d.ok(Request::delete_list(&list.id), T);
-
-    let st: Status = serde_json::from_value(d.handle(Request::status(), T).data).unwrap();
-    assert!(st.custom_lists.is_empty());
-    let blk = st.blocks.iter().find(|b| b.id == b1).unwrap();
-    assert!(blk.config.lists.is_empty());
-    assert_eq!(blk.effective_website_count, 1);
-}
-
-#[test]
-fn custom_lists_enforce_max_websites_and_total_cap() {
-    let mut d = make_daemon();
-
-    // Exceeding MAX_WEBSITES in a single custom list is rejected.
-    let too_many: Vec<String> = (0..=MAX_WEBSITES)
-        .map(|i| format!("s{i}.example.com"))
-        .collect();
-    d.refuse(
-        Request::create_list(CustomList {
-            id: String::new(),
-            name: "Huge".into(),
-            websites: too_many,
-            source_url: None,
-            last_refreshed: None,
-        }),
+        Request::create(make!(BlockConfig, ..config, lists: [id])),
         T,
-        (),
     );
+    d.p.blocks[0].id = ID.into();
+    d.plan_dirty = true;
+    let list = d.p.custom_lists[0].clone();
+    (d, list)
+}
 
-    // Create custom lists up to MAX_TOTAL_WEBSITES and verify the next overflow is rejected.
-    let half = MAX_WEBSITES;
-    let mut created = 0usize;
-    let mut idx = 0usize;
-    while created + half <= MAX_TOTAL_WEBSITES {
-        let sites: Vec<String> = (0..half)
-            .map(|i| format!("l{idx}-{i}.example.com"))
-            .collect();
-        d.ok(
-            Request::create_list(CustomList {
-                id: String::new(),
-                name: format!("List {idx}"),
-                websites: sites,
-                source_url: None,
-                last_refreshed: None,
-            }),
-            T,
-        );
-        created += half;
-        idx += 1;
+/// The list with other websites.
+fn change(list: &CustomList, websites: &[&str]) -> CustomList {
+    CustomList {
+        websites: self::list("", websites).websites,
+        ..list.clone()
     }
+}
 
-    let overflow = MAX_TOTAL_WEBSITES - created + 1;
-    let extra_sites: Vec<String> = (0..overflow)
-        .map(|i| format!("overflow-{i}.example.com"))
-        .collect();
-    d.refuse(
-        Request::create_list(CustomList {
-            id: String::new(),
-            name: "Overflow".into(),
-            websites: extra_sites,
-            source_url: None,
-            last_refreshed: None,
-        }),
-        T,
-        &*MAX_TOTAL_WEBSITES.to_string(),
-    );
+fn update(list: &CustomList, websites: &[&str]) -> Request {
+    Request::update_list(&list.id, change(list, websites))
+}
+
+/// Adds websites to a list.
+fn extend(list: &CustomList, websites: &[&str]) -> Request {
+    let (id, list) = (list.id.clone(), change(list, websites));
+    Request::UpdateCustomList {
+        id,
+        list,
+        merge_only: true,
+    }
+}
+
+fn open(config: BlockConfig) -> BlockConfig {
+    with_lock(config, LockKind::None)
 }
 
 #[test]
-fn persist_config_backward_compat_and_round_trip() {
-    // Old config.json without custom_lists deserializes cleanly.
-    let old_json = r#"{"blocks":[],"settings":{}}"#;
-    let old_cfg: PersistedConfig = serde_json::from_str(old_json).unwrap();
-    assert!(old_cfg.custom_lists.is_empty());
-
-    // Round-trip save & load preserves custom_lists.
-    let dir = deepwork_core::testing::temp_dir();
-    let state_path = dir.join("state.json");
-
-    let mut d = make_daemon();
-    let list = create_list(
-        &mut d,
-        "Persisted",
-        &["example.com"],
-        Some("https://example.com/list.txt"),
-    );
-
-    let shared = Arc::new(RwLock::new(d));
-    let saver = Saver::new(state_path.clone(), shared.clone());
-    saver.save_sync(&shared).unwrap();
-    drop(saver);
-
-    let loaded = load(&state_path).unwrap();
-    assert_eq!(loaded.persisted.custom_lists, vec![list]);
-}
-
-#[test]
-fn export_and_import_round_trip_custom_lists() {
-    let mut d = make_daemon();
-    let list = create_list(
-        &mut d,
-        "Feeds",
+fn all_blocks_with_a_list_follow_it() {
+    let (mut d, list) = with_list(
         &["news.ycombinator.com", "lobste.rs"],
-        Some("https://example.com/feeds.txt"),
+        open(BlockConfig::default()),
     );
-    create_block(
-        &mut d,
-        make!(BlockConfig, name: "Focus", lists: [list.id.clone()], lock: LockKind::None),
+    let study = make!(BlockConfig, ..open(sites()), lists: [list.id.clone()]);
+    d.ok(Request::create(study), T);
+    d.ok(Request::start(ID, 30), T);
+    let counts = |d: &Daemon| {
+        let status = d.status(T);
+        assert_eq!(status.custom_lists.len(), 1);
+        [0, 1].map(|i| status.blocks[i].effective_website_count)
+    };
+    assert!(
+        d.step(T)
+            .domains
+            .iter()
+            .eq(["lobste.rs", "news.ycombinator.com"])
     );
+    assert_eq!(counts(&d), [2, 3]);
+    d.ok(extend(&list, &["slashdot.org"]), T + 10.0);
+    assert!(d.step(T + 10.0).domains.contains("slashdot.org"));
+    assert_eq!(counts(&d), [3, 4]);
 
-    let exp = d.ok(
+    // A deleted one is taken out of them.
+    let (mut d, list) = with_list(&["a.com"], open(sites()));
+    d.ok(Request::delete_list(&list.id), T);
+    assert!(d.status(T).custom_lists.is_empty() && d.cfg().lists.is_empty());
+    assert_eq!(d.block(T).effective_website_count, 1);
+}
+
+#[test]
+fn lists_of_a_locked_block_can_only_grow() {
+    let (mut d, list) = with_list(&["a.com", "b.com"], with_lock(sites(), LockKind::Strict));
+    d.ok(Request::start(ID, 60), T);
+    let now = T + STRICT_UNDO_GRACE + 10.0;
+    d.refuse(Request::delete_list(&list.id), now, Locked);
+    d.refuse(update(&list, &["a.com", "c.com"]), now, Locked);
+    d.ok(extend(&list, &["a.com", "c.com"]), now);
+    assert_eq!(d.p.custom_lists[0].websites, ["a.com", "b.com", "c.com"]);
+}
+
+#[test]
+fn lists_have_a_limit() {
+    let mut d = Daemon::fresh();
+    let mut create = |name: &str, n: usize| {
+        let websites: Vec<_> = (0..n).map(|i| format!("{name}-{i}.example.com")).collect();
+        d.handle(
+            Request::create_list(make!(CustomList, name: name, websites: websites)),
+            T,
+        )
+    };
+    assert!(!create("huge", MAX_WEBSITES + 1).ok);
+    for i in 0..MAX_TOTAL_WEBSITES / MAX_WEBSITES {
+        assert!(create(&format!("list{i}"), MAX_WEBSITES).ok);
+    }
+    let error = create("last", MAX_TOTAL_WEBSITES % MAX_WEBSITES + 1)
+        .error
+        .unwrap();
+    assert!(error.contains(&MAX_TOTAL_WEBSITES.to_string()), "{error}");
+}
+
+#[test]
+fn lists_are_saved() {
+    let old: PersistedConfig = serde_json::from_str(r#"{"blocks":[],"settings":{}}"#).unwrap();
+    assert!(old.custom_lists.is_empty());
+    let dir = deepwork_core::testing::temp_dir();
+    let path = dir.join("state.json");
+    let (d, list) = with_list(&["example.com"], sites());
+    let shared = Arc::new(RwLock::new(d));
+    Saver::new(path.clone(), shared.clone())
+        .save_sync(&shared)
+        .unwrap();
+    assert_eq!(load(&path).unwrap().persisted.custom_lists, [list]);
+}
+
+#[test]
+fn lists_are_exported_and_imported() {
+    let (mut d, list) = with_list(
+        &["news.ycombinator.com", "lobste.rs"],
+        open(BlockConfig::default()),
+    );
+    let export = d.ok(
         Request::ExportConfig {
             include_stats: false,
         },
         T,
     );
-    let bundle: ExportBundle = serde_json::from_value(exp).unwrap();
-    assert_eq!(bundle.custom_lists.len(), 1);
-    assert_eq!(bundle.custom_lists[0].id, list.id);
+    let bundle: ExportBundle = serde_json::from_value(export).unwrap();
+    assert_eq!(bundle.custom_lists, [list]);
+    let mut more = bundle.clone();
+    more.custom_lists[0].websites.push("slashdot.org".into());
 
-    // Import into a fresh daemon in Merge mode.
-    let mut d2 = make_daemon();
-    let imp = d2.ok(Request::import(bundle.clone(), ImportMode::Merge, false), T);
-    let report: ImportReport = serde_json::from_value(imp).unwrap();
-    assert_eq!(report.custom_lists_added, 1);
-    assert_eq!(report.blocks_added, 1);
-
-    let st: Status = serde_json::from_value(d2.handle(Request::status(), T).data).unwrap();
-    assert_eq!(st.custom_lists.len(), 1);
-    assert_eq!(st.blocks.len(), 1);
-    assert_eq!(st.blocks[0].effective_website_count, 2);
-
-    // Re-importing identical bundle in Merge mode skips unchanged custom list.
-    let imp_same = d2.ok(
-        Request::import(bundle.clone(), ImportMode::Merge, false),
-        T + 5.0,
-    );
-    let report_same: ImportReport = serde_json::from_value(imp_same).unwrap();
-    assert_eq!(report_same.custom_lists_skipped, 1);
-
-    // Re-importing a modified bundle in Merge mode updates the existing custom list.
-    let mut updated_bundle = bundle.clone();
-    updated_bundle.custom_lists[0]
-        .websites
-        .push("slashdot.org".into());
-    let imp2 = d2.ok(
-        Request::import(updated_bundle, ImportMode::Merge, false),
-        T + 10.0,
-    );
-    let report2: ImportReport = serde_json::from_value(imp2).unwrap();
-    assert_eq!(report2.custom_lists_updated, 1);
-
-    // Re-importing in Replace mode replaces cleanly.
-    let imp3 = d2.ok(
-        Request::import(bundle, ImportMode::Replace, false),
-        T + 20.0,
-    );
-    let report3: ImportReport = serde_json::from_value(imp3).unwrap();
-    assert_eq!(report3.custom_lists_added, 1);
+    let mut d = Daemon::fresh();
+    for (i, (request, expected)) in [
+        (merge(bundle.clone()), [1, 0, 0]),
+        (merge(bundle.clone()), [0, 1, 0]),
+        (merge(more), [0, 0, 1]),
+        (replace(bundle), [1, 0, 0]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let report: ImportReport = serde_json::from_value(d.ok(request, T + i as f64)).unwrap();
+        let ImportReport {
+            custom_lists_added,
+            custom_lists_skipped,
+            custom_lists_updated,
+            ..
+        } = report;
+        assert_eq!(
+            [
+                custom_lists_added,
+                custom_lists_skipped,
+                custom_lists_updated
+            ],
+            expected,
+            "{i}"
+        );
+        assert_eq!((d.p.blocks.len(), d.p.custom_lists.len()), (1, 1));
+        let count = if i == 2 { 3 } else { 2 };
+        assert_eq!(d.block(T).effective_website_count, count);
+    }
 }
 
+/// A list that an active block uses can't be weakened right away either.
 #[test]
-fn active_unlocked_block_requires_exit_cooldown_for_weakening_custom_list_edit_and_delete() {
-    let mut d = make_daemon();
-    let list = create_list(&mut d, "Social", &["reddit.com", "x.com"], None);
-    let empty_list = create_list(&mut d, "Empty", &[], None);
-
-    let b_id = create_block(
-        &mut d,
-        make!(
-            BlockConfig, name: "Focus", lists: [list.id.clone(), empty_list.id.clone()],
-            lock: LockKind::None,
-        ),
+fn weakening_a_list_takes_a_while() {
+    let armed = |d: &Daemon| -> Vec<bool> {
+        let blocks = d.p.blocks.iter();
+        blocks
+            .map(|b| {
+                b.rt.exit_cooldowns
+                    .contains_key(&ExitCooldownAction::Update)
+            })
+            .collect()
+    };
+    let both = &["reddit.com", "x.com"];
+    let (mut d, list) = with_list(both, open(BlockConfig::default()));
+    let empty = d.id(Request::create_list(self::list("Empty", &[])), T);
+    let second = make!(
+        BlockConfig, ..open(BlockConfig::default()), name: "B",
+        lists: [list.id.clone(), empty.clone()],
     );
-    d.ok(Request::start(&b_id, 30), T);
-
-    // 1. Additive / non-weakening edit succeeds immediately without cooldown.
-    let mut add_only = list.clone();
-    add_only.websites.push("news.ycombinator.com".into());
-    d.ok(Request::update_list(&list.id, add_only.clone()), T + 5.0);
-
-    // Additive --merge edit also succeeds immediately without cooldown.
-    let mut merge_req = list.clone();
-    merge_req.websites = vec!["lobste.rs".into()];
-    d.ok(
-        Request::UpdateCustomList {
-            id: list.id.clone(),
-            list: merge_req,
-            merge_only: true,
-        },
-        T + 6.0,
-    );
-
-    // Deleting an empty custom list does not weaken the block and needs no cooldown.
-    d.ok(Request::delete_list(&empty_list.id), T + 7.0);
-
-    // 2. Removing a site from the list arms a 60s exit cooldown.
-    let mut weakened = list.clone();
-    weakened.websites = vec!["reddit.com".into()];
-    d.refuse(
-        Request::update_list(&list.id, weakened.clone()),
-        T + 10.0,
-        ErrorCode::Cooldown,
-    );
-    assert!(
-        d.p.blocks[0]
-            .rt
-            .exit_cooldowns
-            .contains_key(&ExitCooldownAction::Update)
-    );
-
-    // Too early -> still refused with Cooldown.
-    d.refuse(
-        Request::update_list(&list.id, weakened.clone()),
-        T + 10.0 + EXIT_COOLDOWN_SECONDS - 1.0,
-        ErrorCode::Cooldown,
-    );
-
-    // After 60s -> succeeds and clears the exit cooldown.
-    d.ok(
-        Request::update_list(&list.id, weakened),
-        T + 10.0 + EXIT_COOLDOWN_SECONDS,
-    );
-    assert!(
-        !d.p.blocks[0]
-            .rt
-            .exit_cooldowns
-            .contains_key(&ExitCooldownAction::Update)
-    );
-
-    // 3. Deleting the non-empty custom list also requires an exit cooldown.
-    let t_del = T + 100.0;
-    d.refuse(Request::delete_list(&list.id), t_del, ErrorCode::Cooldown);
-
-    d.ok(
-        Request::delete_list(&list.id),
-        t_del + EXIT_COOLDOWN_SECONDS,
-    );
-    assert!(d.p.custom_lists.is_empty());
-    assert!(
-        !d.p.blocks[0]
-            .rt
-            .exit_cooldowns
-            .contains_key(&ExitCooldownAction::Update)
-    );
-}
-
-#[test]
-fn custom_list_shared_by_multiple_active_unlocked_blocks_arms_all_cooldowns_in_one_pass() {
-    let mut d = make_daemon();
-    let list = create_list(&mut d, "Shared", &["reddit.com", "x.com"], None);
-    let b1 = create_block(
-        &mut d,
-        make!(BlockConfig, name: "Work A", lists: [list.id.clone()], lock: LockKind::None),
-    );
-    let b2 = create_block(
-        &mut d,
-        make!(BlockConfig, name: "Work B", lists: [list.id.clone()], lock: LockKind::None),
-    );
-    for id in [&b1, &b2] {
+    let second = d.id(Request::create(second), T);
+    for id in [ID, &second] {
         d.ok(Request::start(id, 30), T);
     }
-
-    let mut weakened = list.clone();
-    weakened.websites = vec!["reddit.com".into()];
-    d.refuse(
-        Request::update_list(&list.id, weakened.clone()),
-        T + 10.0,
-        ErrorCode::Cooldown,
-    );
-
-    // Both blocks must be armed in the same pass so retrying after 60s succeeds immediately.
-    for id in [&b1, &b2] {
-        let b = d.p.blocks.iter().find(|b| b.id == *id).unwrap();
-        assert!(
-            b.rt.exit_cooldowns
-                .contains_key(&ExitCooldownAction::Update),
-            "{id}"
-        );
-    }
-
+    // These take nothing away.
     d.ok(
-        Request::update_list(&list.id, weakened),
-        T + 10.0 + EXIT_COOLDOWN_SECONDS,
-    );
-    for id in [&b1, &b2] {
-        let b = d.p.blocks.iter().find(|b| b.id == *id).unwrap();
-        assert!(
-            !b.rt
-                .exit_cooldowns
-                .contains_key(&ExitCooldownAction::Update),
-            "{id}"
-        );
-    }
-}
-
-#[test]
-fn usage_metering_unlocked_block_requires_exit_cooldown_for_custom_list_edit_and_delete() {
-    let mut d = make_daemon();
-    let list = create_list(&mut d, "Metered", &["reddit.com", "x.com"], None);
-    let _b_id = create_block(
-        &mut d,
-        make!(
-            BlockConfig, name: "Daily Limit", lists: [list.id.clone()], lock: LockKind::None,
-            usage_limit_enabled: true, usage_limit_minutes: 30,
-        ),
-    );
-    let zone = d.effective_zone();
-    d.p.blocks[0]
-        .rt
-        .usage_used
-        .insert(deepwork_core::model::today_key_in(T, &zone), 120.0);
-    assert!(!d.p.blocks[0].in_window(T));
-    assert!(d.p.blocks[0].usage_metering_protected_in(T, &zone));
-
-    let mut weakened = list.clone();
-    weakened.websites = vec!["reddit.com".into()];
-    d.refuse(
-        Request::update_list(&list.id, weakened.clone()),
+        update(&list, &["reddit.com", "x.com", "news.ycombinator.com"]),
         T + 5.0,
-        ErrorCode::Cooldown,
     );
-
-    d.ok(
-        Request::update_list(&list.id, weakened),
-        T + 5.0 + EXIT_COOLDOWN_SECONDS,
-    );
-
-    let t_del = T + 100.0;
-    d.refuse(Request::delete_list(&list.id), t_del, ErrorCode::Cooldown);
-
+    d.ok(extend(&list, &["lobste.rs"]), T + 6.0);
+    d.ok(Request::delete_list(empty), T + 7.0);
+    // The wait is for all blocks at once.
+    let ready = T + 10.0 + EXIT_COOLDOWN_SECONDS;
+    for now in [T + 10.0, ready - 1.0] {
+        d.refuse(update(&list, &["reddit.com"]), now, Cooldown);
+        assert_eq!(armed(&d), [true, true]);
+    }
+    d.ok(update(&list, &["reddit.com"]), ready);
+    assert_eq!(armed(&d), [false, false]);
+    d.refuse(Request::delete_list(&list.id), T + 100.0, Cooldown);
     d.ok(
         Request::delete_list(&list.id),
-        t_del + EXIT_COOLDOWN_SECONDS,
+        T + 100.0 + EXIT_COOLDOWN_SECONDS,
     );
-}
+    assert!(d.p.custom_lists.is_empty());
+    assert_eq!(armed(&d), [false, false]);
 
-#[test]
-fn pinned_timezone_enforces_exit_cooldown_for_custom_list_and_block_delete() {
+    // The same while a block counts the time, or runs only in the chosen zone.
+    let (mut d, list) = with_list(both, open(limited(BlockConfig::default(), 30)));
+    let zone = d.effective_zone();
+    d.rt().usage_used.insert(today_key_in(T, &zone), 120.0);
+    assert!(!d.p.blocks[0].in_window(T));
+    assert!(d.p.blocks[0].usage_metering_protected_in(T, &zone));
+    d.refuse(update(&list, &["reddit.com"]), T + 5.0, Cooldown);
+    d.ok(
+        update(&list, &["reddit.com"]),
+        T + 5.0 + EXIT_COOLDOWN_SECONDS,
+    );
+    d.refuse(Request::delete_list(&list.id), T + 100.0, Cooldown);
+    d.ok(
+        Request::delete_list(&list.id),
+        T + 100.0 + EXIT_COOLDOWN_SECONDS,
+    );
+
     let east = fixed_zone(utc_offset(&system_zone(), T) + 5 * 3600);
-    let m = deepwork_core::model::minute_of_week_in(T, &east) as u32;
-    assert!(m >= 60 && m + 60 <= WEEK_MINUTES);
-
-    let mut d = make_daemon();
-    let list = create_list(&mut d, "Pinned", &["reddit.com", "x.com"], None);
-    let b_id = create_block(
-        &mut d,
-        make!(
-            BlockConfig, name: "Scheduled", lists: [list.id.clone()],
-            schedule: [[m - 60, m + 60]], schedule_enabled: true, lock: LockKind::None,
-        ),
-    );
+    let m = minute_of_week_in(T, &east) as u32;
+    let pinned = make!(BlockConfig, schedule: [[m - 60, m + 60]], schedule_enabled: true);
+    let (mut d, list) = with_list(both, open(pinned));
     assert!(d.p.blocks[0].sched_window_in(T, &east).is_some());
     assert!(d.p.blocks[0].sched_window(T).is_none());
     d.zone = Some(east);
-
-    // Weakening the custom list must enforce cooldown under the pinned zone.
-    let mut weakened = list.clone();
-    weakened.websites = vec!["reddit.com".into()];
-    d.refuse(
-        Request::update_list(&list.id, weakened),
-        T + 1.0,
-        ErrorCode::Cooldown,
-    );
-
-    // Direct block deletion (via require_exit_cooldown) must also honor the pinned zone.
-    d.refuse(Request::delete(b_id), T + 2.0, ErrorCode::Cooldown);
+    d.refuse(update(&list, &["reddit.com"]), T + 1.0, Cooldown);
+    d.refuse(Request::delete(ID), T + 2.0, Cooldown);
 }

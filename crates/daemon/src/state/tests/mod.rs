@@ -147,6 +147,11 @@ impl Daemon {
         serde_json::from_slice(&self.handle_prehashed_to_wire_synced(req, None, now)).unwrap()
     }
 
+    /// The kinds of the events since the last call.
+    fn new_events(&mut self) -> Vec<String> {
+        self.events.drain(..).map(|event| event.kind).collect()
+    }
+
     /// The settings of the first block.
     fn cfg(&self) -> &BlockConfig {
         &self.p.blocks[0].config
@@ -291,6 +296,19 @@ fn test_password() -> (String, String) {
 
 fn sites() -> BlockConfig {
     make!(BlockConfig, name: "Social", websites: ["reddit.com"])
+}
+
+/// A block whose apps and websites may be used for some minutes a day.
+fn limited(config: BlockConfig, minutes: u32) -> BlockConfig {
+    make!(BlockConfig, ..config, usage_limit_enabled: true, usage_limit_minutes: minutes)
+}
+
+fn with_lock(config: BlockConfig, lock: LockKind) -> BlockConfig {
+    make!(BlockConfig, ..config, lock: lock)
+}
+
+fn counted<const N: usize>(counts: [(&str, u32); N]) -> BTreeMap<String, u32> {
+    counts.map(|(name, n)| (name.into(), n)).into()
 }
 
 /// Checks that two times are the same.
