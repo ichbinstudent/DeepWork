@@ -1,6 +1,9 @@
 . ./lib.sh
-./g 'which gwenview okular kcalc kate; deepworkctl events | tail -12'
-u 'systemd-run --user -q --collect konsole'; for i in 1 2 3 4 5; do sleep 0.6; s b$i; done
-./g 'deepworkctl events | tail -5; journalctl -u deepwork --no-pager | tail'
-u 'systemd-run --user -q --collect kwrite'; for i in 6 7 8 9; do sleep 1; s b$i; done
-./g 'deepworkctl events | tail -5; ls /usr/share/applications | grep -i kwr'
+./g 'pkill kwrite; cat > n.sh' <<'X'
+n() { gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications --method org.freedesktop.Notifications.Notify DeepWork $1 "" "$2" body "[]" "{'desktop-entry': <'io.github.ichbinstudent.DeepWork'>}" -- -1 | grep -oE "[0-9]+" | tail -1; }
+i=$(n 0 first); sleep 9; n $i second; sleep 1.5
+X
+u 'bash n.sh'; s n1
+u '. ./n.sh; gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications --method org.freedesktop.Notifications.CloseNotification $i; n 0 third; sleep 1.5'; s n2
+# mini timer
+c 982 769 right; sleep 1; s m1
