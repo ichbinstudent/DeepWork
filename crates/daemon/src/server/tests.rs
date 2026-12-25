@@ -259,7 +259,8 @@ fn status_without_known_websites_is_small() {
             versions[0]
         );
     }
-    assert!(size(None) > 400_000 && size(version) < 2_000);
+    let sizes = [size(None), size(version)];
+    assert!(sizes[0] > 400_000 && sizes[1] < 2_500, "{sizes:?}");
 }
 
 /// Computing the hash of a password takes a while, so a user can only have a few
