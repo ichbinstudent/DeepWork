@@ -33,6 +33,18 @@ pub fn normalize_schedule(ranges: &[[u32; 2]]) -> Vec<[u32; 2]> {
     merged(clamped.filter(|r| r[1] > r[0]).collect())
 }
 
+/// What of `ranges` is not in `remove`.
+pub fn subtract_schedule(ranges: &[[u32; 2]], remove: &[[u32; 2]]) -> Vec<[u32; 2]> {
+    let rest = remove.iter().fold(ranges.to_vec(), |rest, [from, to]| {
+        let around = |[start, end]: [u32; 2]| [[start, end.min(*from)], [start.max(*to), end]];
+        rest.into_iter()
+            .flat_map(around)
+            .filter(|[start, end]| start < end)
+            .collect()
+    });
+    normalize_schedule(&rest)
+}
+
 pub fn schedule_minutes(ranges: &[[u32; 2]]) -> BTreeSet<u32> {
     ranges.iter().flat_map(|r| r[0]..r[1]).collect()
 }

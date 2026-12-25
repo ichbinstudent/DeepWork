@@ -1,63 +1,80 @@
-//! Recurring weekly freeze schedule UI, draft sync, and save/skip handlers.
+//! The weekly schedule for freezing the computer.
 
-use gtk::glib::ControlFlow;
-use gtk::{AccessibleAnnouncementPriority, AccessibleRole, Align};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
 
 use adw::prelude::*;
-use deepwork_core::client::ClientError;
-use deepwork_core::model::{EXIT_COOLDOWN_SECONDS, Settings, freeze_restore_window};
+use deepwork_core::client;
+use deepwork_core::model::{
+    EXIT_COOLDOWN_SECONDS, Settings, freeze_restore_window, normalize_schedule,
+    validate_freeze_schedule,
+};
 use deepwork_core::protocol::{ErrorCode, Status};
+use deepwork_core::{describe_schedule, format_time, now};
+use gtk::{AccessibleAnnouncementPriority as Priority, Align};
 
-use crate::announce::{Announcer, announce_widget};
+use super::state::{
+    describe_cooldown, guard_notice, next_freeze, schedule_presets, skip_blocked, weaken_blocked,
+    weakening_question,
+};
+use crate::announce::announce_widget;
 use crate::util::{
-    AsyncFocusGuard, FormError, hbox, log_and_format_client_error, present_alert_dialog_with_focus,
-    set_sensitive_with_fallback, set_visible_with_fallback, vbox,
+    AsyncFocusGuard, FormError, Notice, ask, log_and_format_client_error,
+    set_sensitive_with_fallback, set_visible_with_fallback, spawn, text_button, vbox, wrap_box,
 };
 use crate::widgets::schedule::ScheduleGrid;
 use crate::window::Ctx;
 
-use super::state::{
-    RemoteSync, SaveStart, ScheduleDraftState, WeakeningPromptCopy, freeze_cooldown_display,
-    freeze_guard_notice, next_freeze_display, restore_confirmation_copy, schedule_presets,
-    skip_blocked_message, weaken_blocked_message, weakening_confirmation_copy,
-};
+/// When to freeze, and whether to do so.
+#[derive(Default, Clone, PartialEq)]
+struct Plan {
+    ranges: Vec<[u32; 2]>,
+    enabled: bool,
+}
 
-const COOLDOWN_ANNOUNCE_KEY: &str = "freeze_schedule_cooldown";
-const COOLDOWN_ENDED_ANNOUNCEMENT: &str =
-    "Freeze schedule cooldown ended. You can now change or skip the schedule.";
+impl Plan {
+    fn of(settings: &Settings) -> Self {
+        let ranges = normalize_schedule(&settings.freeze_schedule);
+        Self {
+            ranges,
+            enabled: settings.freeze_schedule_enabled,
+        }
+    }
+}
 
-#[derive(Clone)]
 pub(super) struct ScheduleSection {
     pub(super) root: adw::PreferencesGroup,
-    state: Rc<RefCell<ScheduleDraftState>>,
-    sched_switch: adw::SwitchRow,
-    next_row: adw::ActionRow,
-    pub(super) skip_btn: gtk::Button,
-    pub(super) restore_btn: gtk::Button,
-    skip_in_flight: Rc<Cell<bool>>,
-    restore_in_flight: Rc<Cell<bool>>,
-    pub(super) guard_box: gtk::Box,
-    guard_icon: gtk::Image,
-    pub(super) guard_label: gtk::Label,
-    grid: ScheduleGrid,
+    pub(super) switch: adw::SwitchRow,
+    pub(super) guard: Notice,
+    pub(super) cooldown: Notice,
+    ctx: Rc<Ctx>,
+    next: adw::ActionRow,
+    pub(super) skip: gtk::Button,
+    pub(super) restore: gtk::Button,
+    grid: Rc<ScheduleGrid>,
     grid_card: gtk::Box,
-    pub(super) cooldown_box: gtk::Box,
-    cooldown_label: gtk::Label,
-    cooldown_until: Rc<Cell<f64>>,
-    cooldown_timer: Rc<RefCell<Option<gtk::glib::SourceId>>>,
-    cooldown_announcer: Rc<RefCell<Announcer>>,
-    sched_error: FormError,
-    save_btn: gtk::Button,
-    reset_btn: gtk::Button,
-    action_bar: adw::WrapBox,
-    undo_toast: Rc<RefCell<Option<gtk::glib::WeakRef<adw::Toast>>>>,
+    pub(super) error: FormError,
+    save: gtk::Button,
+    reset: gtk::Button,
+    actions: adw::WrapBox,
+    /// What the page shows, and what the service has.
+    draft: RefCell<Plan>,
+    saved: RefCell<Plan>,
+    saving: Cell<bool>,
+    /// The next freeze is being skipped or restored.
+    skipping: Cell<bool>,
+    cooldown_until: Cell<f64>,
+    counts_down: Cell<bool>,
+}
+
+/// Whether confirming a change will only start a cooldown.
+fn cooldown_comes_first(status: &Status) -> bool {
+    status.freeze_guard.imminent_cooldown_required
+        && describe_cooldown(status.freeze_exit_cooldown_until, now()).is_none()
 }
 
 impl ScheduleSection {
-    pub(super) fn new(ctx: &Rc<Ctx>) -> Self {
+    pub(super) fn new(ctx: &Rc<Ctx>) -> Rc<Self> {
         let root = adw::PreferencesGroup::builder()
             .title("Recurring freeze schedule")
             .description(
@@ -66,839 +83,372 @@ impl ScheduleSection {
                  least a 30-minute unlocked gap.",
             )
             .build();
-
-        let sched_switch = adw::SwitchRow::builder()
+        let switch = adw::SwitchRow::builder()
             .title("Freeze on a schedule")
-            .subtitle("No times selected")
             .build();
-        root.add(&sched_switch);
-
-        let next_row = adw::ActionRow::builder()
-            .title("Next scheduled freeze")
-            .visible(false)
-            .build();
-        let skip_btn = gtk::Button::builder()
-            .label("Skip next freeze")
-            .valign(Align::Center)
-            .build();
-        let restore_btn = gtk::Button::builder()
-            .label("Restore scheduled freeze")
-            .valign(Align::Center)
-            .visible(false)
-            .build();
-        next_row.add_suffix(&skip_btn);
-        next_row.add_suffix(&restore_btn);
-        root.add(&next_row);
-
-        let guard_icon = gtk::Image::builder()
-            .icon_name("dialog-warning-symbolic")
-            .valign(Align::Start)
-            .margin_top(2)
-            .accessible_role(AccessibleRole::Presentation)
-            .build();
-        let guard_label = gtk::Label::builder()
-            .wrap(true)
-            .xalign(0.0)
-            .hexpand(true)
-            .max_width_chars(48)
-            .css_classes(["caption"])
-            .build();
-        let guard_box = hbox(8)
-            .margin_top(8)
-            .visible(false)
-            .accessible_role(AccessibleRole::Status)
-            .css_classes(["form-status"])
-            .build();
-        append!(guard_box; guard_icon, guard_label);
-        root.add(&guard_box);
-
-        let grid = ScheduleGrid::new();
-        let grid_card = vbox(12).margin_top(12).build();
-        grid_card.add_css_class("schedule-card");
-        grid_card.append(&grid.widget);
-
-        let preset_row = adw::WrapBox::builder()
-            .child_spacing(6)
-            .line_spacing(6)
-            .align(0.5)
-            .build();
-
-        let cooldown_icon = gtk::Image::builder()
-            .icon_name("alarm-symbolic")
-            .valign(Align::Start)
-            .margin_top(2)
-            .accessible_role(AccessibleRole::Presentation)
-            .build();
-        let cooldown_label = gtk::Label::builder()
-            .wrap(true)
-            .xalign(0.0)
-            .hexpand(true)
-            .max_width_chars(48)
-            .css_classes(["caption"])
-            .build();
-        let cooldown_box = hbox(8)
-            .margin_top(8)
-            .visible(false)
-            .accessible_role(AccessibleRole::Status)
-            .css_classes(["form-status"])
-            .build();
-        append!(cooldown_box; cooldown_icon, cooldown_label);
-
-        let sched_error = FormError::unbound();
-
-        let save_btn = gtk::Button::builder()
-            .label("Save schedule")
-            .sensitive(false)
-            .build();
-        save_btn.add_css_class("suggested-action");
-        let reset_btn = gtk::Button::builder()
-            .label("Reset")
-            .sensitive(false)
-            .build();
-        reset_btn.add_css_class("flat");
-        let action_bar = adw::WrapBox::builder()
-            .child_spacing(8)
-            .line_spacing(8)
-            .align(1.0)
-            .margin_top(8)
-            .build();
-        append!(action_bar; reset_btn, save_btn);
-
-        let section = Self {
-            root: root.clone(),
-            state: Rc::new(RefCell::new(ScheduleDraftState::new())),
-            sched_switch,
-            next_row,
-            skip_btn,
-            restore_btn,
-            skip_in_flight: Rc::new(Cell::new(false)),
-            restore_in_flight: Rc::new(Cell::new(false)),
-            guard_box,
-            guard_icon,
-            guard_label,
-            grid,
-            grid_card: grid_card.clone(),
-            cooldown_box: cooldown_box.clone(),
-            cooldown_label,
-            cooldown_until: Rc::new(Cell::new(0.0)),
-            cooldown_timer: Rc::new(RefCell::new(None)),
-            cooldown_announcer: Rc::new(RefCell::new(Announcer::new())),
-            sched_error: sched_error.clone(),
-            save_btn,
-            reset_btn,
-            action_bar: action_bar.clone(),
-            undo_toast: Rc::default(),
-        };
-
-        for (label, ranges) in schedule_presets() {
-            let btn = gtk::Button::builder().label(label).build();
-            btn.add_css_class("flat");
-            let (s, ctx) = (section.clone(), ctx.clone());
-            btn.connect_clicked(move |_| {
-                s.apply_preset(&ctx, label, &ranges);
-            });
-            preset_row.append(&btn);
+        let next = adw::ActionRow::builder().visible(false).build();
+        let skip = text_button("Skip next freeze", &[]);
+        let restore = text_button("Restore scheduled freeze", &[]);
+        for button in [&skip, &restore] {
+            button.set_valign(Align::Center);
+            next.add_suffix(button);
         }
-        grid_card.append(&preset_row);
-        root.add(&grid_card);
-        root.add(&cooldown_box);
-        root.add(sched_error.widget());
-        root.add(&action_bar);
-
-        section.connect_signals(ctx);
-        section.refresh_draft_ui();
+        let guard = Notice::status("dialog-warning-symbolic");
+        let cooldown = Notice::status("alarm-symbolic");
+        let grid = ScheduleGrid::new();
+        let presets = wrap_box(6, 6).align(0.5).build();
+        let grid_card = vbox(12)
+            .margin_top(12)
+            .css_classes(["schedule-card"])
+            .build();
+        append!(grid_card; grid.widget, presets);
+        let error = FormError::unbound();
+        let save = text_button("Save schedule", &["suggested-action"]);
+        let reset = text_button("Reset", &["flat"]);
+        let actions = wrap_box(8, 8).align(1.0).build();
+        append!(actions; reset, save);
+        for widget in widgets![guard.widget, cooldown.widget, actions] {
+            widget.set_margin_top(8);
+        }
+        let (error_box, ctx) = (error.widget().clone(), ctx.clone());
+        let parts = widgets![
+            switch,
+            next,
+            guard.widget,
+            grid_card,
+            cooldown.widget,
+            error_box,
+            actions
+        ];
+        for part in parts {
+            root.add(part);
+        }
+        let section = Rc::new(Self {
+            root,
+            switch,
+            guard,
+            cooldown,
+            ctx,
+            next,
+            skip,
+            restore,
+            grid,
+            grid_card,
+            error,
+            save,
+            reset,
+            actions,
+            draft: RefCell::default(),
+            saved: RefCell::default(),
+            saving: Cell::default(),
+            skipping: Cell::default(),
+            cooldown_until: Cell::default(),
+            counts_down: Cell::default(),
+        });
+        for (label, ranges) in schedule_presets() {
+            let preset = text_button(label, &["flat"]);
+            presets.append(&preset);
+            preset.connect_clicked(weak!([section], |_| section.apply_preset(label, &ranges)));
+        }
+        section.connect();
+        section.refresh();
         section
     }
 
-    pub(super) fn focus_fallback(&self) -> gtk::Widget {
-        self.sched_switch.clone().upcast()
-    }
-
-    pub(super) fn update(&self, status: &Status, freeze_supported: bool, frozen: bool, now: f64) {
-        self.root.set_sensitive(freeze_supported && !frozen);
-
-        let sync = self.state.borrow_mut().reconcile_remote(
-            &status.settings.freeze_schedule,
-            status.settings.freeze_schedule_enabled,
-        );
-        match sync {
-            RemoteSync::Unchanged => {}
-            RemoteSync::UpdatedClean => {
-                self.sync_widgets(
-                    &status.settings.freeze_schedule,
-                    status.settings.freeze_schedule_enabled,
-                );
-                self.refresh_draft_ui();
-            }
-            RemoteSync::UpdatedWhileDirty => {
-                self.refresh_draft_ui();
-            }
-        }
-
-        if let Some(display) = next_freeze_display(
-            &status.settings,
-            status.freeze_skip_until,
-            now,
-            frozen,
-            freeze_supported,
-        ) {
-            self.next_row.set_visible(true);
-            self.next_row.set_title(&display.title);
-            self.next_row.set_subtitle(&display.subtitle);
-            set_visible_with_fallback(
-                &self.skip_btn,
-                display.can_skip,
-                &widgets![self.sched_switch],
-            );
-            set_visible_with_fallback(
-                &self.restore_btn,
-                display.can_restore,
-                &widgets![self.sched_switch],
-            );
-            if let Some(guard) = status.freeze_guard.skip_blocked_by.as_ref() {
-                set_sensitive_with_fallback(&self.skip_btn, false, &widgets![self.sched_switch]);
-                self.skip_btn
-                    .set_tooltip_text(Some(&skip_blocked_message(guard)));
-                self.skip_btn.remove_css_class("suggested-action");
-            } else {
-                set_sensitive_with_fallback(
-                    &self.skip_btn,
-                    !self.skip_in_flight.get(),
-                    &widgets![self.sched_switch],
-                );
-                self.skip_btn.set_tooltip_text(None);
-                if display.imminent {
-                    self.skip_btn.add_css_class("suggested-action");
-                } else {
-                    self.skip_btn.remove_css_class("suggested-action");
-                }
-            }
-            set_sensitive_with_fallback(
-                &self.restore_btn,
-                !self.restore_in_flight.get(),
-                &widgets![self.sched_switch],
-            );
-        } else {
-            set_visible_with_fallback(&self.next_row, false, &widgets![self.sched_switch]);
-        }
-
-        self.set_cooldown_until(status.freeze_exit_cooldown_until, now);
-        let cooldown_active = freeze_cooldown_display(self.cooldown_until.get(), now).is_some();
-        if let Some(notice) = freeze_guard_notice(
-            &status.freeze_guard,
-            cooldown_active,
-            freeze_supported,
-            frozen,
-        ) {
-            self.guard_icon.set_icon_name(Some(notice.icon_name));
-            self.guard_label.set_label(&notice.message);
-            self.guard_box.set_visible(true);
-        } else {
-            self.guard_box.set_visible(false);
-        }
-    }
-
-    pub(super) fn set_cooldown_until(&self, until: f64, now: f64) {
-        self.cooldown_until.set(until);
-        self.refresh_cooldown_ui(now);
-    }
-
-    fn refresh_cooldown_ui(&self, now: f64) {
-        let until = self.cooldown_until.get();
-        if let Some(display) = freeze_cooldown_display(until, now) {
-            self.cooldown_label.set_label(&display.message);
-            self.cooldown_box.set_visible(true);
-            if self.cooldown_announcer.borrow_mut().check_change(
-                COOLDOWN_ANNOUNCE_KEY,
-                "active",
-                true,
-            ) {
-                announce_widget(
-                    &self.cooldown_box,
-                    &display.message,
-                    AccessibleAnnouncementPriority::Medium,
-                );
-            }
-            self.ensure_cooldown_timer();
-        } else {
-            self.cooldown_until.set(0.0);
-            if self.cooldown_announcer.borrow_mut().check_change(
-                COOLDOWN_ANNOUNCE_KEY,
-                "inactive",
-                false,
-            ) {
-                announce_widget(
-                    &self.cooldown_box,
-                    COOLDOWN_ENDED_ANNOUNCEMENT,
-                    AccessibleAnnouncementPriority::Medium,
-                );
-            }
-            self.cooldown_box.set_visible(false);
-            if let Some(id) = self.cooldown_timer.borrow_mut().take() {
-                id.remove();
-            }
-        }
-    }
-
-    fn ensure_cooldown_timer(&self) {
-        if self.cooldown_timer.borrow().is_some() {
-            return;
-        }
-        let weak_box = self.cooldown_box.downgrade();
-        let weak_label = self.cooldown_label.downgrade();
-        let id = gtk::glib::timeout_add_local(
-            Duration::from_secs(1),
-            with!(
-                [
-                    cooldown_until = self.cooldown_until,
-                    cooldown_timer = self.cooldown_timer,
-                    cooldown_announcer = self.cooldown_announcer
-                ],
-                move || {
-                    let (Some(cbox), Some(label)) = (weak_box.upgrade(), weak_label.upgrade())
-                    else {
-                        cooldown_timer.borrow_mut().take();
-                        return ControlFlow::Break;
-                    };
-                    let until = cooldown_until.get();
-                    if let Some(display) = freeze_cooldown_display(until, deepwork_core::now()) {
-                        label.set_label(&display.message);
-                        cbox.set_visible(true);
-                        ControlFlow::Continue
-                    } else {
-                        cooldown_until.set(0.0);
-                        if cooldown_announcer.borrow_mut().check_change(
-                            COOLDOWN_ANNOUNCE_KEY,
-                            "inactive",
-                            false,
-                        ) {
-                            announce_widget(
-                                &cbox,
-                                COOLDOWN_ENDED_ANNOUNCEMENT,
-                                AccessibleAnnouncementPriority::Medium,
-                            );
-                        }
-                        cbox.set_visible(false);
-                        cooldown_timer.borrow_mut().take();
-                        ControlFlow::Break
-                    }
-                }
-            ),
-        );
-        *self.cooldown_timer.borrow_mut() = Some(id);
-    }
-
-    pub(super) fn show_cooldown_or_error(&self, ctx: &Rc<Ctx>, err: &ClientError) {
-        if matches!(
-            err,
-            ClientError::Refused {
-                code: Some(ErrorCode::Cooldown),
-                ..
-            }
-        ) {
-            let until = ctx
-                .store
-                .status()
-                .map_or(0.0, |s| s.freeze_exit_cooldown_until);
-            let now = deepwork_core::now();
-            if until > 0.0 {
-                self.sched_error.clear();
-                self.set_cooldown_until(until, now);
-                return;
-            }
-            if let ClientError::Refused { message, .. } = err {
-                self.sched_error.clear();
-                self.cooldown_label.set_label(message);
-                self.cooldown_box.set_visible(true);
-                if self.cooldown_announcer.borrow_mut().check_change(
-                    COOLDOWN_ANNOUNCE_KEY,
-                    "active",
-                    true,
-                ) {
-                    announce_widget(
-                        &self.cooldown_box,
-                        message,
-                        AccessibleAnnouncementPriority::Medium,
-                    );
-                }
-                return;
-            }
-        }
-        self.sched_error.set(&log_and_format_client_error(err));
-    }
-
-    fn refresh_draft_ui(&self) {
-        let (subtitle, can_act, saving, enabled) = {
-            let st = self.state.borrow();
-            (
-                st.subtitle(),
-                st.can_save_or_reset(),
-                st.is_saving(),
-                st.draft_enabled(),
-            )
-        };
-        self.sched_switch.set_subtitle(&subtitle);
-        let switch = widgets![self.sched_switch];
-        set_visible_with_fallback(&self.grid_card, enabled, &switch);
-        // While the schedule is off, there is only something to save after a change.
-        set_visible_with_fallback(&self.action_bar, enabled || can_act || saving, &switch);
-        if saving {
-            self.save_btn.set_sensitive(false);
-            self.reset_btn.set_sensitive(false);
-        } else {
-            let fallbacks = widgets![self.sched_switch];
-            set_sensitive_with_fallback(&self.save_btn, can_act, &fallbacks);
-            set_sensitive_with_fallback(&self.reset_btn, can_act, &fallbacks);
-        }
-    }
-
-    fn dismiss_undo_toast(&self) {
-        if let Some(toast) = self
-            .undo_toast
-            .borrow_mut()
-            .take()
-            .and_then(|w| w.upgrade())
-        {
-            toast.dismiss();
-        }
-    }
-
-    fn sync_widgets(&self, ranges: &[[u32; 2]], enabled: bool) {
-        self.dismiss_undo_toast();
-        self.state.borrow_mut().set_syncing(true);
-        self.sched_switch.set_active(enabled);
-        self.grid.set_ranges(ranges);
-        self.state.borrow_mut().set_syncing(false);
-    }
-
-    fn apply_preset(&self, ctx: &Ctx, label: &str, ranges: &[[u32; 2]]) {
-        self.dismiss_undo_toast();
-        self.sched_error.clear();
-        let next = self.state.borrow_mut().apply_preset(ranges);
-        self.grid.set_ranges(&next);
-        self.refresh_draft_ui();
-        let msg = if ranges.is_empty() {
-            "Cleared freeze schedule. Save to apply.".to_string()
-        } else {
-            let subtitle = self.state.borrow().subtitle();
-            format!("Applied {label} preset. {subtitle}")
-        };
-        ctx.announce(&msg, AccessibleAnnouncementPriority::Medium);
-    }
-
-    fn on_grid_changed(&self, ranges: &[[u32; 2]]) {
-        self.dismiss_undo_toast();
-        self.sched_error.clear();
-        if let Some(normalized) = self.state.borrow_mut().apply_grid_change(ranges) {
-            self.grid.set_ranges(&normalized);
-        }
-        self.refresh_draft_ui();
-    }
-
-    fn restore_grid_ranges(&self, ctx: &Ctx, previous: &[[u32; 2]]) {
-        self.dismiss_undo_toast();
-        self.sched_error.clear();
-        let normalized = self
-            .state
-            .borrow_mut()
-            .apply_grid_change(previous)
-            .unwrap_or_else(|| previous.to_vec());
-        self.grid.set_ranges(&normalized);
-        self.refresh_draft_ui();
-        ctx.announce(
-            "Restored previous schedule",
-            AccessibleAnnouncementPriority::Medium,
-        );
-    }
-
-    fn on_switch_toggled(&self, active: bool) {
-        if !self.state.borrow_mut().set_draft_enabled(active) {
-            return;
-        }
-        self.sched_error.clear();
-        self.refresh_draft_ui();
-    }
-
-    fn on_reset_clicked(&self, ctx: &Ctx) {
-        self.sched_error.clear();
-        let (saved_ranges, saved_enabled) = self.state.borrow_mut().reset();
-        self.sync_widgets(&saved_ranges, saved_enabled);
-        self.refresh_draft_ui();
-        ctx.announce(
-            "Freeze schedule changes reset.",
-            AccessibleAnnouncementPriority::Medium,
-        );
-    }
-
-    fn on_save_clicked(&self, ctx: &Rc<Ctx>, btn: &gtk::Button) {
-        let (validated, enabled) = match self.state.borrow().validate_draft() {
-            SaveStart::AlreadySaving => return,
-            SaveStart::Invalid(msg) => {
-                self.sched_error.set(&msg);
-                return;
-            }
-            SaveStart::Started { ranges, enabled } => (ranges, enabled),
-        };
-        self.sched_error.clear();
-
-        let status = ctx.store.status();
-        let current = status
-            .as_ref()
-            .map(|s| s.settings.clone())
-            .unwrap_or_default();
-        let settings = Settings {
-            freeze_schedule: validated,
-            freeze_schedule_enabled: enabled,
-            ..current.clone()
-        };
-        let focus_guard = AsyncFocusGuard::capture(btn);
-
-        if let Some(prompt) = weakening_confirmation_copy(&current, &settings) {
-            if let Some(guard) = status
-                .as_ref()
-                .and_then(|s| s.freeze_guard.weaken_blocked_by.as_ref())
-            {
-                self.sched_error.set(&weaken_blocked_message(guard));
-                return;
-            }
-            let now = deepwork_core::now();
-            let cd_until = status
-                .as_ref()
-                .map_or(0.0, |s| s.freeze_exit_cooldown_until);
-            let cd = freeze_cooldown_display(cd_until, now);
-            if cd.as_ref().is_some_and(|d| !d.ready) {
-                self.set_cooldown_until(cd_until, now);
-                return;
-            }
-            let imminent_note = status
-                .as_ref()
-                .is_some_and(|s| s.freeze_guard.imminent_cooldown_required)
-                && cd.is_none();
-            self.present_weakening_confirm_dialog(
-                ctx,
-                settings,
-                prompt,
-                imminent_note,
-                focus_guard,
-            );
-        } else {
-            self.commit_save(ctx, settings, focus_guard);
-        }
-    }
-
-    fn present_weakening_confirm_dialog(
-        &self,
-        ctx: &Rc<Ctx>,
-        settings: Settings,
-        prompt: WeakeningPromptCopy,
-        imminent_cooldown_note: bool,
-        focus_guard: AsyncFocusGuard,
-    ) {
-        let body = if imminent_cooldown_note {
-            format!(
-                "{} Because a scheduled freeze starts soon, confirming starts a {}-second \
-                 cooldown before the change can take effect.",
-                prompt.body, EXIT_COOLDOWN_SECONDS as u64
-            )
-        } else {
-            prompt.body.to_string()
-        };
-        let d = adw::AlertDialog::new(Some(prompt.heading), Some(&body));
-        d.add_response("cancel", "Keep Schedule");
-        d.add_response("confirm", prompt.confirm_label);
-        d.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
-        d.set_default_response(Some("cancel"));
-        d.set_close_response("cancel");
-
-        let (ctx2, section) = (ctx.clone(), self.clone());
-        present_alert_dialog_with_focus(
-            &d,
-            &ctx.window,
-            &widgets![self.sched_switch],
-            move |resp| {
-                if resp == "confirm" {
-                    section.commit_save(&ctx2, settings.clone(), focus_guard.clone());
-                } else {
-                    focus_guard.restore_or_fallback(&widgets![section.sched_switch]);
-                }
-            },
-        );
-    }
-
-    fn commit_save(&self, ctx: &Rc<Ctx>, settings: Settings, focus_guard: AsyncFocusGuard) {
-        match self.state.borrow_mut().begin_save() {
-            SaveStart::Started { .. } => {}
-            SaveStart::AlreadySaving => return,
-            SaveStart::Invalid(msg) => {
-                self.sched_error.set(&msg);
-                focus_guard.restore();
-                return;
-            }
-        }
-        self.refresh_draft_ui();
-
-        let (ctx2, section) = (ctx.clone(), self.clone());
-        ctx.store.run_and_refresh(
-            move |c| c.set_settings(settings),
-            move |res| {
-                section.finish_save(&ctx2, res, focus_guard);
-            },
-        );
-    }
-
-    fn finish_save(
-        &self,
-        ctx: &Rc<Ctx>,
-        res: Result<(), ClientError>,
-        focus_guard: AsyncFocusGuard,
-    ) {
-        match res {
-            Ok(()) => {
-                let synced = ctx.store.status().map(|s| {
-                    (
-                        s.settings.freeze_schedule.clone(),
-                        s.settings.freeze_schedule_enabled,
-                    )
-                });
-                let synced_ref = synced
-                    .as_ref()
-                    .map(|(ranges, enabled)| (ranges.as_slice(), *enabled));
-                self.state.borrow_mut().finish_save(synced_ref);
-                ctx.announce(
-                    "Freeze schedule saved.",
-                    AccessibleAnnouncementPriority::Medium,
-                );
-            }
-            Err(e) => {
-                self.state.borrow_mut().finish_save(None);
-                self.show_cooldown_or_error(ctx, &e);
-            }
-        }
-        self.refresh_draft_ui();
-        focus_guard.restore_or_fallback(&widgets![self.sched_switch]);
-    }
-
-    pub(super) fn prompt_skip_next_freeze(&self, ctx: &Rc<Ctx>) {
-        self.on_skip_clicked(ctx, &self.skip_btn);
-    }
-
-    pub(super) fn prompt_resume_freeze_schedule(&self, ctx: &Rc<Ctx>) {
-        self.on_restore_clicked(ctx, &self.restore_btn);
-    }
-
-    fn on_skip_clicked(&self, ctx: &Rc<Ctx>, btn: &gtk::Button) {
-        if self.skip_in_flight.get() {
-            return;
-        }
-        let status = ctx.store.status();
-        if let Some(guard) = status
-            .as_ref()
-            .and_then(|s| s.freeze_guard.skip_blocked_by.as_ref())
-        {
-            self.sched_error.set(&skip_blocked_message(guard));
-            return;
-        }
-        let now = deepwork_core::now();
-        let cd_until = status
-            .as_ref()
-            .map_or(0.0, |s| s.freeze_exit_cooldown_until);
-        let cd = freeze_cooldown_display(cd_until, now);
-        if cd.as_ref().is_some_and(|d| !d.ready) {
-            self.sched_error.clear();
-            self.set_cooldown_until(cd_until, now);
-            return;
-        }
-        if !btn.is_sensitive() {
-            return;
-        }
-        let focus_guard = AsyncFocusGuard::capture(btn);
-        self.sched_error.clear();
-
-        let imminent_note = status
-            .as_ref()
-            .is_some_and(|s| s.freeze_guard.imminent_cooldown_required)
-            && cd.is_none();
-        let body = if imminent_note {
-            format!(
-                "Your computer won't lock during the next scheduled freeze window. Later windows \
-                 will still run. Because a scheduled freeze starts soon, confirming starts a \
-                 {}-second cooldown before the skip can take effect.",
-                EXIT_COOLDOWN_SECONDS as u64
-            )
-        } else {
-            "Your computer won't lock during the next scheduled freeze window. Later windows \
-             will still run."
-                .to_string()
-        };
-
-        let d = adw::AlertDialog::new(Some("Skip the next scheduled freeze?"), Some(&body));
-        d.add_response("cancel", "Keep Schedule");
-        d.add_response("skip", "Skip Next Freeze");
-        d.set_response_appearance("skip", adw::ResponseAppearance::Destructive);
-        d.set_default_response(Some("cancel"));
-        d.set_close_response("cancel");
-
-        let (ctx2, section, btn) = (ctx.clone(), self.clone(), btn.clone());
-        present_alert_dialog_with_focus(
-            &d,
-            &ctx.window,
-            &widgets![self.sched_switch],
-            move |resp| {
-                if resp != "skip" {
-                    focus_guard.restore_or_fallback(&widgets![section.sched_switch]);
-                    return;
-                }
-                section.skip_in_flight.set(true);
-                btn.set_sensitive(false);
-                let (btn2, section2, ctx3, focus_guard) = (
-                    btn.clone(),
-                    section.clone(),
-                    ctx2.clone(),
-                    focus_guard.clone(),
-                );
-                ctx2.store.run_and_refresh(
-                    move |c| c.skip_next_freeze().map(|_| ()),
-                    move |res| {
-                        section2.skip_in_flight.set(false);
-                        let still_blocked = ctx3
-                            .store
-                            .status()
-                            .is_some_and(|s| s.freeze_guard.skip_blocked_by.is_some());
-                        btn2.set_sensitive(!still_blocked);
-                        match res {
-                            Ok(()) => {
-                                ctx3.announce(
-                                    "Next scheduled freeze skipped.",
-                                    AccessibleAnnouncementPriority::Medium,
-                                );
-                            }
-                            Err(e) => {
-                                section2.show_cooldown_or_error(&ctx3, &e);
-                            }
-                        }
-                        focus_guard.restore_or_fallback(&widgets![section2.sched_switch]);
-                    },
-                );
-            },
-        );
-    }
-
-    fn on_restore_clicked(&self, ctx: &Rc<Ctx>, btn: &gtk::Button) {
-        if self.restore_in_flight.get() {
-            return;
-        }
-        let Some(status) = ctx.store.status() else {
-            return;
-        };
-        let now = deepwork_core::now();
-        if status.freeze_skip_until <= now {
-            return;
-        }
-        let focus_guard = AsyncFocusGuard::capture(btn);
-        self.sched_error.clear();
-
-        if let Some((_, end)) =
-            freeze_restore_window(&status.settings, status.freeze_skip_until, now)
-        {
-            let prompt = restore_confirmation_copy(end);
-            let d = adw::AlertDialog::new(Some(prompt.heading), Some(&prompt.body));
-            d.add_response("cancel", "Cancel");
-            d.add_response("restore", prompt.confirm_label);
-            d.set_response_appearance("restore", adw::ResponseAppearance::Destructive);
-            d.set_default_response(Some("cancel"));
-            d.set_close_response("cancel");
-
-            let (ctx2, section, btn) = (ctx.clone(), self.clone(), btn.clone());
-            present_alert_dialog_with_focus(
-                &d,
-                &ctx.window,
-                &widgets![self.sched_switch],
-                move |resp| {
-                    if resp == "restore" {
-                        section.commit_restore(&ctx2, &btn, focus_guard.clone());
-                    } else {
-                        focus_guard.restore_or_fallback(&widgets![section.sched_switch]);
-                    }
-                },
-            );
-        } else {
-            self.commit_restore(ctx, btn, focus_guard);
-        }
-    }
-
-    fn commit_restore(&self, ctx: &Rc<Ctx>, btn: &gtk::Button, focus_guard: AsyncFocusGuard) {
-        self.restore_in_flight.set(true);
-        btn.set_sensitive(false);
-        let (btn2, section2, ctx2) = (btn.clone(), self.clone(), ctx.clone());
-        ctx.store.run_and_refresh(
-            move |c| c.resume_freeze_schedule(),
-            move |res| {
-                section2.restore_in_flight.set(false);
-                btn2.set_sensitive(true);
-                match res {
-                    Ok(()) => {
-                        ctx2.announce(
-                            "Scheduled freeze restored.",
-                            AccessibleAnnouncementPriority::Medium,
-                        );
-                    }
-                    Err(e) => {
-                        section2.show_cooldown_or_error(&ctx2, &e);
-                    }
-                }
-                focus_guard.restore_or_fallback(&widgets![section2.sched_switch]);
-            },
-        );
-    }
-
-    fn connect_signals(&self, ctx: &Rc<Ctx>) {
-        let s = self.clone();
-        self.grid.connect_changed(move |ranges| {
-            s.on_grid_changed(&ranges);
-        });
-
-        let (s, ctx_partial) = (self.clone(), ctx.clone());
-        self.grid.connect_partial_modified(move |previous| {
-            s.dismiss_undo_toast();
-            let (s_undo, ctx_undo) = (s.clone(), ctx_partial.clone());
-            let toast =
-                ctx_partial.toast_with_action("Updated exact time span", "Undo", move || {
-                    s_undo.restore_grid_ranges(&ctx_undo, &previous);
-                });
-            *s.undo_toast.borrow_mut() = Some(toast.downgrade());
-        });
-
+    fn connect(self: &Rc<Self>) {
         self.grid
-            .widget
-            .connect_unmap(with!([undo_toast = self.undo_toast], move |_| {
-                if let Some(toast) = undo_toast.borrow_mut().take().and_then(|w| w.upgrade()) {
-                    toast.dismiss();
+            .connect_changed(weak!([this = self], |ranges| this.edit(|p| p.ranges = ranges)));
+        self.grid.offer_undo(
+            &self.ctx,
+            weak!([this = self], |ranges| this.edit(|p| p.ranges = ranges)),
+        );
+        self.switch
+            .connect_active_notify(weak!([this = self], |switch| {
+                let enabled = switch.is_active();
+                if this.draft.borrow().enabled != enabled {
+                    this.edit(|p| p.enabled = enabled);
                 }
             }));
+        self.reset.connect_clicked(weak!([this = self], |_| {
+            let saved = this.saved.borrow().clone();
+            this.edit(|p| *p = saved);
+            this.ctx
+                .announce("Freeze schedule changes reset.", Priority::Medium);
+        }));
+        self.save
+            .connect_clicked(weak!([this = self], |_| spawn(this.save())));
+        self.skip
+            .connect_clicked(weak!([this = self], |_| spawn(this.skip_next())));
+        self.restore
+            .connect_clicked(weak!([this = self], |_| spawn(this.restore())));
+    }
 
-        let s = self.clone();
-        self.sched_switch.connect_active_notify(move |sw| {
-            s.on_switch_toggled(sw.is_active());
-        });
+    fn edit(&self, change: impl FnOnce(&mut Plan)) {
+        self.error.clear();
+        let mut plan = self.draft.borrow().clone();
+        change(&mut plan);
+        self.show(plan);
+    }
 
-        let (s, ctx_reset) = (self.clone(), ctx.clone());
-        self.reset_btn.connect_clicked(move |_| {
-            s.on_reset_clicked(&ctx_reset);
-        });
+    fn show(&self, mut plan: Plan) {
+        plan.ranges = normalize_schedule(&plan.ranges);
+        if self.grid.ranges() != plan.ranges {
+            self.grid.set_ranges(&plan.ranges);
+        }
+        let enabled = plan.enabled;
+        self.draft.replace(plan);
+        self.switch.set_active(enabled);
+        self.refresh();
+    }
 
-        let (s, ctx1) = (self.clone(), ctx.clone());
-        self.save_btn.connect_clicked(move |btn| {
-            s.on_save_clicked(&ctx1, btn);
-        });
+    fn apply_preset(&self, label: &str, ranges: &[[u32; 2]]) {
+        self.edit(|p| p.ranges = ranges.to_vec());
+        let message = if ranges.is_empty() {
+            "Cleared freeze schedule. Save to apply.".to_string()
+        } else {
+            format!("Applied {label} preset. {}", describe_schedule(ranges))
+        };
+        self.ctx.announce(&message, Priority::Medium);
+    }
 
-        let (s, ctx2) = (self.clone(), ctx.clone());
-        self.skip_btn.connect_clicked(move |btn| {
-            s.on_skip_clicked(&ctx2, btn);
-        });
+    fn refresh(&self) {
+        let (draft, saving) = (self.draft.borrow().clone(), self.saving.get());
+        let is_dirty = draft != *self.saved.borrow();
+        self.switch.set_subtitle(&describe_schedule(&draft.ranges));
+        let switch = widgets![self.switch];
+        set_visible_with_fallback(&self.grid_card, draft.enabled, &switch);
+        // While the schedule is off, there is only something to save after a change.
+        set_visible_with_fallback(&self.actions, draft.enabled || is_dirty || saving, &switch);
+        for button in [&self.save, &self.reset] {
+            if saving {
+                button.set_sensitive(false);
+            } else {
+                set_sensitive_with_fallback(button, is_dirty, &switch);
+            }
+        }
+    }
 
-        let (s, ctx3) = (self.clone(), ctx.clone());
-        self.restore_btn.connect_clicked(move |btn| {
-            s.on_restore_clicked(&ctx3, btn);
-        });
+    pub(super) fn update(self: &Rc<Self>, status: &Status, is_usable: bool, now: f64) {
+        self.root.set_sensitive(is_usable);
+        let saved = Plan::of(&status.settings);
+        let before = self.saved.replace(saved.clone());
+        if before != saved {
+            let was_dirty = *self.draft.borrow() != before;
+            self.show(if was_dirty {
+                self.draft.borrow().clone()
+            } else {
+                saved
+            });
+        }
+
+        let switch = widgets![self.switch];
+        let next = next_freeze(&status.settings, status.freeze_skip_until, now);
+        let next = next.filter(|_| is_usable);
+        if let Some(next) = &next {
+            self.next.set_title(next.title);
+            self.next.set_subtitle(&next.subtitle);
+            set_visible_with_fallback(&self.skip, !next.is_skipped, &switch);
+            set_visible_with_fallback(&self.restore, next.is_skipped, &switch);
+            let (guard, is_idle) = (&status.freeze_guard.skip_blocked_by, !self.skipping.get());
+            set_sensitive_with_fallback(&self.skip, is_idle && guard.is_none(), &switch);
+            set_sensitive_with_fallback(&self.restore, is_idle, &switch);
+            self.skip
+                .set_tooltip_text(guard.as_ref().map(skip_blocked).as_deref());
+            if next.is_soon && guard.is_none() {
+                self.skip.add_css_class("suggested-action");
+            } else {
+                self.skip.remove_css_class("suggested-action");
+            }
+        }
+        set_visible_with_fallback(&self.next, next.is_some(), &switch);
+
+        self.set_cooldown(status.freeze_exit_cooldown_until, now);
+        let is_cooling_down = self.cooldown.widget.get_visible();
+        let notice = guard_notice(&status.freeze_guard, is_cooling_down).filter(|_| is_usable);
+        self.guard.widget.set_visible(notice.is_some());
+        if let Some((icon, message)) = notice {
+            self.guard.icon.set_icon_name(Some(icon));
+            self.guard.show(&message);
+        }
+    }
+
+    pub(super) fn set_cooldown(self: &Rc<Self>, until: f64, now: f64) {
+        self.cooldown_until.set(until);
+        let widget = &self.cooldown.widget;
+        let was_shown = widget.get_visible();
+        let Some((message, _)) = describe_cooldown(until, now) else {
+            if was_shown {
+                let message =
+                    "Freeze schedule cooldown ended. You can now change or skip the schedule.";
+                announce_widget(widget, message, Priority::Medium);
+                widget.set_visible(false);
+            }
+            return;
+        };
+        self.cooldown.show(&message);
+        if !was_shown {
+            announce_widget(widget, &message, Priority::Medium);
+        }
+        if !self.counts_down.replace(true) {
+            let this = Rc::downgrade(self);
+            spawn(async move {
+                loop {
+                    gtk::glib::timeout_future_seconds(1).await;
+                    let Some(this) = this.upgrade() else { break };
+                    this.set_cooldown(this.cooldown_until.get(), deepwork_core::now());
+                    if !this.cooldown.widget.get_visible() {
+                        this.counts_down.set(false);
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    /// The seconds of a cooldown have to pass first.
+    fn is_cooling_down(self: &Rc<Self>, until: f64) -> bool {
+        let now = now();
+        let waits = describe_cooldown(until, now).is_some_and(|(_, is_over)| !is_over);
+        if waits {
+            self.set_cooldown(until, now);
+        }
+        waits
+    }
+
+    /// Says that it worked, or what has to be done first, or what's wrong.
+    pub(super) fn finish(self: &Rc<Self>, result: client::Result<()>, done: &str) {
+        let Err(error) = result else {
+            return self.ctx.announce(done, Priority::Medium);
+        };
+        let until = self
+            .ctx
+            .store
+            .status()
+            .map_or(0.0, |s| s.freeze_exit_cooldown_until);
+        if error.code() == Some(ErrorCode::Cooldown) && until > 0.0 {
+            self.error.clear();
+            self.set_cooldown(until, now());
+        } else {
+            self.error.set(&log_and_format_client_error(&error));
+        }
+    }
+
+    async fn save(self: Rc<Self>) {
+        if self.saving.get() {
+            return;
+        }
+        let Plan { ranges, enabled } = self.draft.borrow().clone();
+        let freeze_schedule = match validate_freeze_schedule(&ranges) {
+            Ok(ranges) => ranges,
+            Err(why) => return self.error.set(&why.0),
+        };
+        self.error.clear();
+        let status = self.ctx.store.status().unwrap_or_default();
+        let old = status.settings.clone();
+        let settings = Settings {
+            freeze_schedule,
+            freeze_schedule_enabled: enabled,
+            ..old
+        };
+        let focus = AsyncFocusGuard::capture(&self.save);
+        let fallback = widgets![self.switch];
+        if let Some([heading, text, yes]) = weakening_question(&status.settings, &settings) {
+            if let Some(guard) = &status.freeze_guard.weaken_blocked_by {
+                return self.error.set(&weaken_blocked(guard));
+            }
+            if self.is_cooling_down(status.freeze_exit_cooldown_until) {
+                return;
+            }
+            let mut text = text.to_string();
+            if cooldown_comes_first(&status) {
+                text += &format!(
+                    " Because a scheduled freeze starts soon, confirming starts a {EXIT_COOLDOWN_SECONDS}-second cooldown before the change can take effect."
+                );
+            }
+            let answers = ["Keep Schedule", yes];
+            if !ask(&self.ctx.window, heading, &text, answers, &fallback).await {
+                focus.restore_or_fallback(&fallback);
+                return;
+            }
+        }
+        self.saving.set(true);
+        self.refresh();
+        let result = self.ctx.store.run(move |c| c.set_settings(settings)).await;
+        self.saving.set(false);
+        if result.is_ok()
+            && let Some(status) = self.ctx.store.status()
+        {
+            let plan = Plan::of(&status.settings);
+            self.saved.replace(plan.clone());
+            self.show(plan);
+        }
+        self.finish(result, "Freeze schedule saved.");
+        self.refresh();
+        focus.restore_or_fallback(&fallback);
+    }
+
+    pub(super) async fn skip_next(self: Rc<Self>) {
+        if self.skipping.get() {
+            return;
+        }
+        let status = self.ctx.store.status().unwrap_or_default();
+        if let Some(guard) = &status.freeze_guard.skip_blocked_by {
+            return self.error.set(&skip_blocked(guard));
+        }
+        self.error.clear();
+        if self.is_cooling_down(status.freeze_exit_cooldown_until) || !self.skip.is_sensitive() {
+            return;
+        }
+        let focus = AsyncFocusGuard::capture(&self.skip);
+        let mut text = "Your computer won't lock during the next scheduled freeze window. Later windows will still run.".to_string();
+        if cooldown_comes_first(&status) {
+            text += &format!(
+                " Because a scheduled freeze starts soon, confirming starts a {EXIT_COOLDOWN_SECONDS}-second cooldown before the skip can take effect."
+            );
+        }
+        let heading = "Skip the next scheduled freeze?";
+        let answers = ["Keep Schedule", "Skip Next Freeze"];
+        let fallback = widgets![self.switch];
+        if ask(&self.ctx.window, heading, &text, answers, &fallback).await {
+            self.skipping.set(true);
+            self.skip.set_sensitive(false);
+            let result = self.ctx.store.run(|c| c.skip_next_freeze().map(drop)).await;
+            self.skipping.set(false);
+            let status = self.ctx.store.status();
+            let blocked = status.is_some_and(|s| s.freeze_guard.skip_blocked_by.is_some());
+            self.skip.set_sensitive(!blocked);
+            self.finish(result, "Next scheduled freeze skipped.");
+        }
+        focus.restore_or_fallback(&fallback);
+    }
+
+    pub(super) async fn restore(self: Rc<Self>) {
+        let (status, now) = (self.ctx.store.status().unwrap_or_default(), now());
+        if self.skipping.get() || status.freeze_skip_until <= now {
+            return;
+        }
+        let focus = AsyncFocusGuard::capture(&self.restore);
+        self.error.clear();
+        let fallback = widgets![self.switch];
+        let window = freeze_restore_window(&status.settings, status.freeze_skip_until, now);
+        if let Some((_, end)) = window {
+            let text = format!(
+                "A scheduled freeze window is active right now. Restoring it will lock your computer immediately until {}.",
+                format_time(end)
+            );
+            let heading = "Restore active freeze window?";
+            let answers = ["Cancel", "Restore & Lock Now"];
+            if !ask(&self.ctx.window, heading, &text, answers, &fallback).await {
+                focus.restore_or_fallback(&fallback);
+                return;
+            }
+        }
+        self.skipping.set(true);
+        self.restore.set_sensitive(false);
+        let result = self.ctx.store.run(|c| c.resume_freeze_schedule()).await;
+        self.skipping.set(false);
+        self.restore.set_sensitive(true);
+        self.finish(result, "Scheduled freeze restored.");
+        focus.restore_or_fallback(&fallback);
     }
 }

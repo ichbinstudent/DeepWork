@@ -1,551 +1,305 @@
-//! Multi-block focus session start dialog.
+//! Dialog to start several blocks with one timer.
 
-use gtk::Align;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::format_time;
 use deepwork_core::model::LockKind;
 use deepwork_core::protocol::BlockStatus;
+use gtk::Align;
 
-use crate::a11y;
+use super::confirm::{confirm_start, describe_locks};
+use super::timer::Timer;
 use crate::announce::announce_widget;
-use crate::dialogs::timers::DebounceTimer;
-use crate::dialogs::{DEBOUNCE, big_button, dialog_box, dialog_shell_with_footer};
+use crate::dialogs::{big_button, dialog_box, dialog_shell_with_footer};
 use crate::pages::dashboard::block_matches_search;
 use crate::util::{
-    AsyncFocusGuard, MODE_CHOICES, decorative_icon, decorative_lock_icon, dot, glib_escape,
-    idle_block_summary, plural, present_dialog_with_focus, row_key, set_row_key,
-    set_sensitive_with_fallback, start_label, text_button, wire_search_escape,
+    MODE_CHOICES, MODE_DURATION, MODE_UNTIL, boxed_list, decorative_icon, decorative_lock_icon,
+    dot, glib_escape, hbox, idle_block_summary, plural, present_dialog_with_focus, set_row_key,
+    set_sensitive_with_fallback, spawn, start_label, text_button, wire_search_escape,
 };
 use crate::window::Ctx;
+use crate::{a11y, prefs};
 
-use super::confirm::{confirm_strict_start_blocks, update_session_lock_row};
-use super::timer_controls::{PreviewOptions, TimerControls};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ChecklistSelectionSummary {
-    pub(super) selected_count: usize,
-    pub(super) total_blocks: usize,
-    pub(super) hidden_selected_count: usize,
-    pub(super) has_unchecked_visible: bool,
-}
-
-impl ChecklistSelectionSummary {
-    pub(super) fn label(self) -> String {
-        if self.hidden_selected_count > 0 {
-            format!(
-                "{} of {} selected ({} hidden)",
-                self.selected_count, self.total_blocks, self.hidden_selected_count
-            )
-        } else {
-            format!("{} of {} selected", self.selected_count, self.total_blocks)
-        }
-    }
-
-    pub(super) fn can_select_all(self) -> bool {
-        self.has_unchecked_visible
-    }
-
-    pub(super) fn can_clear(self) -> bool {
-        self.selected_count > 0
-    }
-}
-
-pub(super) fn summarize_checklist_selection(
-    blocks: &[BlockStatus],
-    selected_ids: &BTreeSet<String>,
-    query: &str,
-) -> ChecklistSelectionSummary {
-    let mut selected_count = 0;
-    let mut hidden_selected_count = 0;
-    let mut has_unchecked_visible = false;
-    for b in blocks {
-        let visible = block_matches_search(&b.config, query);
-        let selected = selected_ids.contains(&b.id);
-        if selected {
-            selected_count += 1;
-            if !visible {
-                hidden_selected_count += 1;
-            }
-        } else if visible {
-            has_unchecked_visible = true;
-        }
-    }
-    ChecklistSelectionSummary {
-        selected_count,
-        total_blocks: blocks.len(),
-        hidden_selected_count,
-        has_unchecked_visible,
-    }
-}
-
-pub(super) struct SessionChecklist {
+/// The blocks to choose from, with a search.
+pub(super) struct Checklist {
     blocks: Rc<Vec<BlockStatus>>,
-    pub(super) filter_entry: gtk::SearchEntry,
-    filter_query: Rc<RefCell<String>>,
-    selection_bar: gtk::Box,
-    pub(super) selection_label: gtk::Label,
-    pub(super) select_all_btn: gtk::Button,
-    pub(super) clear_sel_btn: gtk::Button,
-    pub(super) checklist: gtk::ListBox,
-    scroller: gtk::ScrolledWindow,
-    checks: Rc<RefCell<Vec<(String, gtk::CheckButton)>>>,
-    selected_ids: Rc<RefCell<BTreeSet<String>>>,
-    bulk_updating: Rc<Cell<bool>>,
-    last_announced_summary: RefCell<String>,
+    /// One for each block.
+    checks: Vec<gtk::CheckButton>,
+    pub(super) search: gtk::SearchEntry,
+    pub(super) summary: gtk::Label,
+    pub(super) select_all: gtk::Button,
+    pub(super) clear: gtk::Button,
+    list: gtk::ListBox,
+    /// Several blocks are being checked.
+    quiet: Cell<bool>,
+    said: RefCell<String>,
 }
 
-impl SessionChecklist {
-    pub(super) fn new(blocks: &Rc<Vec<BlockStatus>>, init_now: f64) -> Self {
-        let selected_ids: Rc<RefCell<BTreeSet<String>>> = Rc::default();
-        let filter_query: Rc<RefCell<String>> = Rc::default();
-        let checks: Rc<RefCell<Vec<(String, gtk::CheckButton)>>> = Rc::default();
-
-        let filter_entry = gtk::SearchEntry::builder()
+impl Checklist {
+    /// Adds itself to `content`.
+    pub(super) fn new(blocks: &[BlockStatus], content: &gtk::Box) -> Rc<Self> {
+        let blocks = Rc::new(blocks.to_vec());
+        let search = gtk::SearchEntry::builder()
             .placeholder_text("Filter blocks…")
             .hexpand(true)
             .search_delay(0)
             .build();
-        a11y::set_label(&filter_entry, "Filter blocks");
-
-        let selection_bar = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(8)
-            .build();
-        let initial_label = format!("0 of {} selected", blocks.len());
-        let selection_label = start_label(&initial_label)
+        a11y::set_label(&search, "Filter blocks");
+        let summary = start_label("")
             .hexpand(true)
             .accessible_role(gtk::AccessibleRole::Status)
             .css_classes(["muted-text", "caption"])
             .build();
-        let select_all_btn = text_button("Select all", &["flat"]);
-        let clear_sel_btn = text_button("Clear", &["flat"]);
-        append!(selection_bar; selection_label, select_all_btn, clear_sel_btn);
+        let [select_all, clear] =
+            ["Select all", "Clear"].map(|label| text_button(label, &["flat"]));
+        let bar = hbox(8).build();
+        append!(bar; summary, select_all, clear);
 
-        let checklist = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .valign(Align::Start)
-            .overflow(gtk::Overflow::Hidden)
-            .build();
-        checklist.add_css_class("boxed-list");
-        a11y::set_label(&checklist, "Blocks");
-        let empty_placeholder = gtk::Label::builder()
+        let list = boxed_list("Blocks");
+        list.set_valign(Align::Start);
+        list.set_overflow(gtk::Overflow::Hidden);
+        let none = gtk::Label::builder()
             .label("No matching blocks")
             .margin_top(16)
             .margin_bottom(16)
             .css_classes(["muted-text"])
             .build();
-        checklist.set_placeholder(Some(&empty_placeholder));
-
-        for b in blocks.iter() {
+        list.set_placeholder(Some(&none));
+        let now = deepwork_core::now();
+        let checks = blocks.iter().map(|b| {
+            let name = &b.config.name;
+            let check = gtk::CheckButton::builder().valign(Align::Center).build();
             let row = adw::ActionRow::builder()
-                .title(glib_escape(&b.config.name))
-                .subtitle(glib_escape(&idle_block_summary(b, init_now)))
-                .activatable(true)
+                .title(glib_escape(name))
+                .subtitle(glib_escape(&idle_block_summary(b, now)))
+                .activatable_widget(&check)
                 .build();
+            a11y::set_label(&check, &format!("Select {name}"));
             set_row_key(&row, &b.id);
             row.add_prefix(&dot(&b.config.color));
             if b.config.lock != LockKind::None {
                 row.add_suffix(&decorative_lock_icon(b.config.lock));
             }
-            let check = gtk::CheckButton::builder().valign(Align::Center).build();
             row.add_suffix(&check);
-            row.set_activatable_widget(Some(&check));
-            a11y::set_label(&check, &format!("Select {}", b.config.name));
-            checks.borrow_mut().push((b.id.clone(), check));
-            checklist.append(&row);
-        }
-
-        checklist.set_filter_func(with!([blocks, query_filter = filter_query], move |row| {
-            let Some(id) = row_key(row) else {
-                return true;
-            };
-            let q = query_filter.borrow();
-            blocks
-                .iter()
-                .find(|b| b.id == id)
-                .is_none_or(|b| block_matches_search(&b.config, &q))
+            list.append(&row);
+            check
+        });
+        let checks = checks.collect();
+        list.set_filter_func(with!([blocks, search], move |row| {
+            let block = blocks.get(row.index() as usize);
+            block.is_none_or(|b| block_matches_search(&b.config, &search.text()))
         }));
-
-        let visible_rows = blocks.len().clamp(2, 4) as i32;
         let scroller = gtk::ScrolledWindow::builder()
-            .child(&checklist)
+            .child(&list)
             .hscrollbar_policy(gtk::PolicyType::Never)
             .propagate_natural_height(true)
-            .min_content_height(visible_rows * 56)
+            .min_content_height(blocks.len().clamp(2, 4) as i32 * 56)
             .max_content_height(240)
             .build();
-
-        Self {
-            blocks: blocks.clone(),
-            filter_entry,
-            filter_query,
-            selection_bar,
-            selection_label,
-            select_all_btn,
-            clear_sel_btn,
-            checklist,
-            scroller,
+        append!(content; search, bar, scroller);
+        Rc::new(Self {
+            blocks,
             checks,
-            selected_ids,
-            bulk_updating: Rc::new(Cell::new(false)),
-            last_announced_summary: RefCell::new(initial_label),
-        }
+            search,
+            summary,
+            select_all,
+            clear,
+            list,
+            quiet: Cell::default(),
+            said: RefCell::default(),
+        })
     }
 
-    pub(super) fn append_to(&self, content: &gtk::Box) {
-        append!(content; self.filter_entry, self.selection_bar, self.scroller);
-    }
-
-    pub(super) fn connect_selection(&self, on_changed: Rc<dyn Fn()>) {
-        for (id, check) in self.checks.borrow().iter() {
-            let (id, selected_ids, bulk_updating, on_changed) = (
-                id.clone(),
-                self.selected_ids.clone(),
-                self.bulk_updating.clone(),
-                on_changed.clone(),
-            );
-            check.connect_toggled(move |c| {
-                if c.is_active() {
-                    selected_ids.borrow_mut().insert(id.clone());
-                } else {
-                    selected_ids.borrow_mut().remove(&id);
-                }
-                if !bulk_updating.get() {
-                    on_changed();
-                }
-            });
+    pub(super) fn connect(self: &Rc<Self>, changed: impl Fn() + 'static) {
+        let changed = Rc::new(changed);
+        for check in &self.checks {
+            check.connect_toggled(with!(
+                [changed],
+                weak!([this = self], |_| if !this.quiet.get() {
+                    changed();
+                })
+            ));
         }
-        {
-            let (checklist_ref, filter_query, on_changed) = (
-                self.checklist.clone(),
-                self.filter_query.clone(),
-                on_changed.clone(),
-            );
-            self.filter_entry.connect_changed(move |entry| {
-                *filter_query.borrow_mut() = entry.text().to_string();
-                checklist_ref.invalidate_filter();
-                on_changed();
-            });
-        }
-        {
-            let (blocks, filter_query, checks, bulk_updating, on_changed) = (
-                self.blocks.clone(),
-                self.filter_query.clone(),
-                self.checks.clone(),
-                self.bulk_updating.clone(),
-                on_changed.clone(),
-            );
-            self.select_all_btn.connect_clicked(move |_| {
-                let query = filter_query.borrow().clone();
-                bulk_updating.set(true);
-                for (id, check) in checks.borrow().iter() {
-                    let visible = blocks
-                        .iter()
-                        .find(|b| b.id == *id)
-                        .is_none_or(|b| block_matches_search(&b.config, &query));
-                    if visible && !check.is_active() {
-                        check.set_active(true);
+        self.search.connect_changed(with!(
+            [changed],
+            weak!([this = self], |_| {
+                this.list.invalidate_filter();
+                changed();
+            })
+        ));
+        for (button, active) in [(&self.select_all, true), (&self.clear, false)] {
+            button.connect_clicked(with!(
+                [changed],
+                weak!([this = self], |_| {
+                    this.quiet.set(true);
+                    let query = this.search.text();
+                    for (block, check) in this.blocks.iter().zip(&this.checks) {
+                        if !active || block_matches_search(&block.config, &query) {
+                            check.set_active(active);
+                        }
                     }
-                }
-                bulk_updating.set(false);
-                on_changed();
-            });
-        }
-        {
-            let (checks, bulk_updating) = (self.checks.clone(), self.bulk_updating.clone());
-            self.clear_sel_btn.connect_clicked(move |_| {
-                bulk_updating.set(true);
-                for (_, check) in checks.borrow().iter() {
-                    if check.is_active() {
-                        check.set_active(false);
-                    }
-                }
-                bulk_updating.set(false);
-                on_changed();
-            });
+                    this.quiet.set(false);
+                    changed();
+                })
+            ));
         }
     }
 
-    fn selected_blocks<'a>(&self, blocks: &'a [BlockStatus]) -> Vec<&'a BlockStatus> {
-        let chosen = self.selected_ids.borrow();
-        blocks.iter().filter(|b| chosen.contains(&b.id)).collect()
+    pub(super) fn chosen(&self) -> Vec<&BlockStatus> {
+        let blocks = self.blocks.iter().zip(&self.checks);
+        blocks
+            .filter(|(_, check)| check.is_active())
+            .map(|(block, _)| block)
+            .collect()
     }
 
-    pub(super) fn update_controls(&self, announce_selection: bool) {
-        let selected = self.selected_ids.borrow();
-        let query = self.filter_query.borrow();
-        let summary = summarize_checklist_selection(&self.blocks, &selected, &query);
-        let label = summary.label();
-        self.selection_label.set_label(&label);
+    /// Shows how many blocks are chosen, and what the buttons can do.
+    pub(super) fn refresh(&self, announce: bool) {
+        let query = self.search.text();
+        let is_hidden = |b: &BlockStatus| !block_matches_search(&b.config, &query);
+        let (chosen, all) = (self.chosen(), self.blocks.len());
+        let mut text = format!("{} of {all} selected", chosen.len());
+        let hidden = chosen.iter().filter(|b| is_hidden(b)).count();
+        if hidden > 0 {
+            text += &format!(" ({hidden} hidden)");
+        }
+        self.summary.set_label(&text);
 
-        let can_select_all = summary.can_select_all();
-        let can_clear = summary.can_clear();
-        // Enable any button becoming sensitive first so the opposite button can
-        // fall back to it when disabled.
-        if can_select_all {
-            self.select_all_btn.set_sensitive(true);
+        let shown = self.blocks.iter().filter(|b| !is_hidden(b)).count();
+        let states = [
+            (&self.select_all, shown > chosen.len() - hidden),
+            (&self.clear, !chosen.is_empty()),
+        ];
+        // One that is turned off leaves the focus to the other.
+        for (button, _) in states.iter().filter(|(_, on)| *on) {
+            button.set_sensitive(true);
         }
-        if can_clear {
-            self.clear_sel_btn.set_sensitive(true);
+        let all = widgets![self.select_all, self.clear, self.search, self.list];
+        for (button, _) in states.iter().filter(|(_, on)| !on) {
+            set_sensitive_with_fallback(*button, false, &all);
         }
-        if !can_select_all {
-            set_sensitive_with_fallback(
-                &self.select_all_btn,
-                false,
-                &widgets![self.clear_sel_btn, self.filter_entry, self.checklist],
-            );
+        let is_new = self.said.replace(text.clone()) != text;
+        if is_new && announce {
+            let priority = gtk::AccessibleAnnouncementPriority::Medium;
+            announce_widget(&self.summary, &text, priority);
         }
-        if !can_clear {
-            set_sensitive_with_fallback(
-                &self.clear_sel_btn,
-                false,
-                &widgets![self.select_all_btn, self.filter_entry, self.checklist],
-            );
-        }
-
-        let mut last = self.last_announced_summary.borrow_mut();
-        if *last != label {
-            *last = label.clone();
-            drop(last);
-            if announce_selection {
-                announce_widget(
-                    &self.selection_label,
-                    &label,
-                    gtk::AccessibleAnnouncementPriority::Medium,
-                );
-            }
-        }
-    }
-
-    fn first_row(&self) -> Option<gtk::ListBoxRow> {
-        self.checklist.row_at_index(0)
     }
 }
 
 struct SessionDialog {
     ctx: Rc<Ctx>,
-    dialog: adw::Dialog,
-    blocks: Rc<Vec<BlockStatus>>,
-    checklist: SessionChecklist,
-    timer: TimerControls,
-    lock_row: adw::ActionRow,
+    checklist: Rc<Checklist>,
+    timer: Rc<Timer>,
+    lock: adw::ActionRow,
     lock_icon: gtk::Image,
-    go: gtk::Button,
-    debounce: DebounceTimer,
-    in_flight: Cell<bool>,
 }
 
 impl SessionDialog {
-    fn refresh(&self, announce_timer: bool, announce_selection: bool) {
-        let now = deepwork_core::now();
-        let selected_blocks = self.checklist.selected_blocks(&self.blocks);
-        let count = selected_blocks.len();
-        self.checklist.update_controls(announce_selection);
-        update_session_lock_row(&self.lock_row, &self.lock_icon, &selected_blocks);
-        let btn_label = if count == 0 {
-            "Start session".to_string()
+    fn refresh(&self, announce_timer: bool, announce_blocks: bool) {
+        self.checklist.refresh(announce_blocks);
+        let chosen = self.checklist.chosen();
+        let (title, text, is_locked) = describe_locks(&chosen);
+        self.lock.set_title(title);
+        self.lock.set_subtitle(&glib_escape(&text));
+        let icon = if is_locked {
+            "changes-prevent-symbolic"
         } else {
-            format!("Start {}", plural(count, "block", "blocks"))
+            "changes-allow-symbolic"
         };
-        self.go.set_label(&btn_label);
-
-        let valid = self.timer.update_preview(
-            &self.ctx,
-            &self.debounce,
-            PreviewOptions {
-                now,
-                min_after: None,
-                window_end: None,
-                announce: announce_timer,
-            },
-            |m| now + m as f64 * 60.0,
-        );
-        self.go
-            .set_sensitive(!self.in_flight.get() && count > 0 && valid);
-    }
-
-    fn finish_failed(&self, focus_guard: &AsyncFocusGuard) {
-        self.in_flight.set(false);
-        self.refresh(false, false);
-        focus_guard.restore();
-    }
-
-    fn submit_session_start(self: &Rc<Self>, btn: &gtk::Button) {
-        if self.in_flight.get() {
-            return;
-        }
-        let focus_guard = AsyncFocusGuard::capture(btn);
-        let current_blocks: Vec<BlockStatus> = self
-            .checklist
-            .selected_blocks(&self.blocks)
-            .into_iter()
-            .map(|b| self.ctx.store.block(&b.id).unwrap_or_else(|| b.clone()))
-            .collect();
-        if current_blocks.is_empty() {
-            return;
-        }
-        let now = deepwork_core::now();
-        let (minutes, pref_minutes) =
-            match self.timer.resolve_minutes(now, |chosen| chosen, None, true) {
-                Ok(pair) => pair,
-                Err(msg) => {
-                    if let Some(msg) = msg {
-                        self.timer.until().set_error(&msg);
-                        self.refresh(false, false);
-                        focus_guard.restore();
-                    }
-                    return;
-                }
-            };
-        self.in_flight.set(true);
-        btn.set_sensitive(false);
-        self.confirm_and_start_blocks(current_blocks, minutes, pref_minutes, focus_guard);
-    }
-
-    fn confirm_and_start_blocks(
-        self: &Rc<Self>,
-        current_blocks: Vec<BlockStatus>,
-        minutes: u32,
-        pref_minutes: Option<u32>,
-        focus_guard: AsyncFocusGuard,
-    ) {
-        let ids: Vec<String> = current_blocks.iter().map(|b| b.id.clone()).collect();
-        let names: Vec<String> = current_blocks
-            .iter()
-            .map(|b| b.config.name.clone())
-            .collect();
-        let run_start = with!([ctrl = self, focus_guard], move || {
-            let ids_done = ids.clone();
-            let names_done = names.clone();
-            let ctrl_done = ctrl.clone();
-            let focus_done = focus_guard.clone();
-            ctrl.ctx.act(
-                with!([ids], move |c| c.start_blocks(&ids, minutes)),
-                move |res| {
-                    if res.is_some() {
-                        ctrl_done.in_flight.set(false);
-                        if let Some(chosen) = pref_minutes
-                            && let Some(first_id) = ids_done.first()
-                        {
-                            crate::prefs::save_last_start(first_id, chosen);
-                        }
-                        ctrl_done.dialog.close();
-                        ctrl_done.toast_started(&ids_done, &names_done, minutes);
-                    } else {
-                        ctrl_done.finish_failed(&focus_done);
-                    }
-                },
-            );
+        self.lock_icon.set_icon_name(Some(icon));
+        self.timer.go.set_label(&match chosen.len() {
+            0 => "Start session".into(),
+            n => format!("Start {}", plural(n, "block", "blocks")),
         });
-
-        let refs: Vec<&BlockStatus> = current_blocks.iter().collect();
-        if refs.iter().any(|b| b.config.lock.is_strict()) {
-            confirm_strict_start_blocks(
-                &self.ctx,
-                &refs,
-                minutes,
-                false,
-                run_start,
-                with!([ctrl = self], move || {
-                    ctrl.finish_failed(&focus_guard);
-                }),
-            );
-        } else {
-            run_start();
-        }
+        self.timer
+            .refresh(&BlockStatus::default(), !chosen.is_empty(), announce_timer);
     }
 
-    fn toast_started(&self, ids: &[String], names: &[String], minutes: u32) {
-        let fallback_end = deepwork_core::now() + minutes as f64 * 60.0;
-        let end = ids
-            .iter()
-            .filter_map(|id| self.ctx.store.block(id)?.window_end)
-            .fold(0.0_f64, f64::max);
-        let until = format_time(if end > 0.0 { end } else { fallback_end });
-        if names.len() == 1 {
-            self.ctx
-                .toast(&format!("“{}” is on until {until}", names[0]));
-        } else {
-            self.ctx.toast(&format!(
-                "Started {} until {until}",
-                plural(names.len(), "block", "blocks")
-            ));
+    async fn submit(&self) -> Option<String> {
+        let (ctx, timer) = (&self.ctx, &self.timer);
+        let current = |b: &BlockStatus| ctx.store.block(&b.id).unwrap_or_else(|| b.clone());
+        let blocks: Vec<_> = self.checklist.chosen().into_iter().map(current).collect();
+        let first = blocks.first()?;
+        let minutes = timer.minutes(&BlockStatus::default()).ok()?;
+        let chosen = (timer.mode.get() == MODE_DURATION).then(|| timer.total.get());
+        let planned_end = deepwork_core::now() + f64::from(minutes) * 60.0;
+        if !confirm_start(ctx, &blocks, minutes, false).await {
+            return None;
         }
+        let ids: Vec<_> = blocks.iter().map(|b| b.id.clone()).collect();
+        ctx.act(with!([ids], move |c| c.start_blocks(&ids, minutes)))
+            .await?;
+        if let Some(chosen) = chosen {
+            prefs::save_last_start(&first.id, chosen);
+        }
+        let ends = ids.iter().filter_map(|id| ctx.store.block(id)?.window_end);
+        let until = format_time(ends.reduce(f64::max).unwrap_or(planned_end));
+        Some(match &blocks[..] {
+            [block] => format!("“{}” is on until {until}", block.config.name),
+            blocks => format!("Started {} blocks until {until}", blocks.len()),
+        })
     }
 }
 
-/// Start a focus session with one or more idle blocks sharing the same timer.
+/// Lets the user start one or more of these blocks, which aren't on.
 pub fn start_session(ctx: &Rc<Ctx>, blocks: &[BlockStatus]) {
     if blocks.is_empty() {
         return;
     }
-    let init_now = deepwork_core::now();
-    let blocks_rc = Rc::new(blocks.to_vec());
-    let content = dialog_box(16);
-
     let heading = a11y::heading_label("Choose blocks to start", 2, "title-4");
     heading.set_wrap(true);
+    let content = dialog_box(16);
     content.append(&heading);
-
-    let checklist = SessionChecklist::new(&blocks_rc, init_now);
-    checklist.append_to(&content);
-
-    let initial = crate::prefs::last_duration_minutes();
-    let timer = TimerControls::new(MODE_CHOICES, initial, init_now, None);
+    let checklist = Checklist::new(blocks, &content);
+    let go = big_button("Start session", "suggested-action");
+    let (none, minutes) = (BlockStatus::default(), prefs::last_duration_minutes());
+    let timer = Timer::new(ctx, MODE_CHOICES, minutes, &none, &go);
     timer.append_to(&content, None);
-
     let lock_icon = decorative_icon("changes-allow-symbolic");
-    let lock_row = adw::ActionRow::builder()
-        .title("No blocks selected")
-        .subtitle("Check one or more blocks above to start them together.")
-        .build();
-    lock_row.add_prefix(&lock_icon);
+    let lock = adw::ActionRow::new();
+    lock.add_prefix(&lock_icon);
     let lock_group = adw::PreferencesGroup::new();
-    lock_group.add(&lock_row);
+    lock_group.add(&lock);
     content.append(&lock_group);
 
-    let go = big_button("Start session", "suggested-action");
     let dialog = dialog_shell_with_footer("Start session", 480, &content, &widgets![go]);
-    let debounce = DebounceTimer::new(&dialog, DEBOUNCE);
-    {
-        let dialog = dialog.downgrade();
-        wire_search_escape(&checklist.filter_entry, move || {
-            if let Some(dialog) = dialog.upgrade() {
-                dialog.close();
-            }
-        });
-    }
-
-    let ctrl = Rc::new(SessionDialog {
+    dialog.set_default_widget(Some(&go));
+    let escape = dialog.downgrade();
+    wire_search_escape(&checklist.search, move || {
+        if let Some(dialog) = escape.upgrade() {
+            dialog.close();
+        }
+    });
+    let this = Rc::new(SessionDialog {
         ctx: ctx.clone(),
-        dialog: dialog.clone(),
-        blocks: blocks_rc,
         checklist,
         timer,
-        lock_row,
+        lock,
         lock_icon,
-        go,
-        debounce,
-        in_flight: Cell::new(false),
     });
-
-    let on_refresh: Rc<dyn Fn(bool)> =
-        Rc::new(with!([ctrl], move |announce| ctrl.refresh(announce, false)));
-    ctrl.checklist
-        .connect_selection(Rc::new(with!([ctrl], move || ctrl.refresh(false, true))));
-    ctrl.timer.connect_signals(Rc::new(|_| None), on_refresh);
-    ctrl.timer.set_total(initial, false);
-    ctrl.refresh(false, false);
-
-    ctrl.go
-        .connect_clicked(with!([ctrl], move |btn| ctrl.submit_session_start(btn)));
-
-    ctrl.timer.bind_activate(&ctrl.go);
-    dialog.set_default_widget(Some(&ctrl.go));
-    let first_row = ctrl.checklist.first_row();
-    present_dialog_with_focus(&dialog, &ctx.window, first_row.as_ref());
+    this.checklist
+        .connect(weak!([this], || this.refresh(false, true)));
+    this.timer
+        .connect(|| {}, weak!([this], || this.refresh(true, false)));
+    this.timer.modes.connect_changed(weak!([this], |mode| {
+        this.timer.mode.set(mode);
+        let now = Some(deepwork_core::now());
+        this.timer
+            .ask_for(mode == MODE_UNTIL, now, &BlockStatus::default());
+        this.refresh(true, false);
+    }));
+    this.refresh(false, false);
+    present_dialog_with_focus(
+        &dialog,
+        &ctx.window,
+        this.checklist.list.row_at_index(0).as_ref(),
+    );
+    spawn(async move {
+        let submit = async || this.submit().await;
+        this.timer
+            .run(&dialog, submit, || this.refresh(false, false))
+            .await;
+    });
 }

@@ -129,11 +129,11 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     ctx.when_narrow(&header, "title-widget", None::<gtk::Widget>);
     ctx.when_narrow(&switcher_bar, "reveal", true);
 
-    ctx.set_settings_tab(Rc::new(with!([stack], move |tab| {
+    ctx.settings_tab.set(with!([stack], move |tab| {
         if stack.child_by_name(tab).is_some() {
             stack.set_visible_child_name(tab);
         }
-    })));
+    }));
 
     let update = with!([ctx], move || {
         let Some(status) = ctx.store.status() else {

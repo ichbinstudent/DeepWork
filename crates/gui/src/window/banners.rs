@@ -1,5 +1,6 @@
 //! Version mismatch, state recovery, and browser policy banners displayed above the main window content.
 
+use crate::util::spawn;
 use gtk::AccessibleAnnouncementPriority;
 use std::rc::Rc;
 
@@ -184,7 +185,7 @@ impl ShellBanners {
             .use_markup(false)
             .build();
         recovery.connect_button_clicked(with!([ctx], move |_| {
-            ctx.act(|client| client.dismiss_state_recovery(), |_| {});
+            spawn(ctx.act(|client| client.dismiss_state_recovery()));
         }));
 
         let browser_policy = adw::Banner::builder()

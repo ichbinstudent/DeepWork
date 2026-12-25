@@ -64,14 +64,11 @@ impl ReadinessCard {
                 hide(&root, &page);
             }
         }));
-        let actions = adw::WrapBox::builder().child_spacing(6).line_spacing(6);
+        let actions = crate::util::wrap_box(6, 6);
         let actions = actions.valign(Align::Center).build();
         append!(actions; settings, dismiss);
 
-        let header = adw::WrapBox::builder()
-            .child_spacing(12)
-            .line_spacing(6)
-            .build();
+        let header = crate::util::wrap_box(12, 6).build();
         append!(header; text, actions);
         root.append(&header);
         a11y::label_container(&root, AccessibleRole::Group, &title);

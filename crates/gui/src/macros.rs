@@ -20,3 +20,21 @@ macro_rules! append {
 macro_rules! widgets {
     ($($widget:expr),+ $(,)?) => { [$($widget.upcast_ref::<gtk::Widget>()),+] };
 }
+
+/// A closure that does nothing any more once `ctrl` (an `Rc`) is gone:
+/// `weak!([ctrl], |button| ctrl.submit(button))`.
+macro_rules! weak {
+    ([$($rc:tt)*], || $body:expr $(,)?) => { weak!(@closure [$($rc)*] [] $body) };
+    ([$($rc:tt)*], |$($arg:tt $(: $type:ty)?),*| $body:expr $(,)?) => {
+        weak!(@closure [$($rc)*] [$($arg $(: $type)?),*] $body)
+    };
+    (@closure [$name:ident] $args:tt $body:expr) => { weak!(@closure [$name = $name] $args $body) };
+    (@closure [$name:ident = $from:expr] [$($args:tt)*] $body:expr) => {{
+        let weak = std::rc::Rc::downgrade(&$from);
+        move |$($args)*| {
+            if let Some($name) = weak.upgrade() {
+                $body;
+            }
+        }
+    }};
+}

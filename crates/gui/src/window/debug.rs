@@ -142,49 +142,27 @@ fn open_debug_target(ctx: &Rc<Ctx>) {
 
 fn open_debug_apps(ctx: &Rc<Ctx>) {
     let installed = crate::apps::installed();
-    let running = crate::apps::running(&installed);
-    log_debug_apps("installed", &installed);
-    log_debug_apps("running", &running);
-
-    let chosen: Rc<RefCell<Vec<String>>> = Default::default();
-    crate::dialogs::choose_app(
-        ctx,
-        &installed,
-        deepwork_core::model::AppMode::Block,
-        vec![],
-        vec![],
-        move |entry, active| toggle_debug_app_rules(&chosen, entry, active),
-    );
-}
-
-fn log_debug_apps(kind: &str, apps: &[crate::apps::AppEntry]) {
-    let list: Vec<String> = apps
-        .iter()
-        .map(|a| format!("{} [{}]", a.name, a.detail))
-        .collect();
-    eprintln!("{kind} apps ({}): {}", list.len(), list.join("; "));
-}
-
-fn toggle_debug_app_rules(
-    chosen: &RefCell<Vec<String>>,
-    entry: &crate::apps::AppEntry,
-    active: bool,
-) -> Result<Vec<String>, String> {
-    let mut list = chosen.borrow_mut();
-    if active {
-        add_missing_rules(&mut list, &entry.rules);
-    } else {
-        list.retain(|x| !entry.rules.iter().any(|r| x.eq_ignore_ascii_case(r)));
+    for (kind, apps) in [
+        ("installed", &installed),
+        ("running", &crate::apps::running(&installed)),
+    ] {
+        let list: Vec<_> = apps
+            .iter()
+            .map(|a| format!("{} [{}]", a.name, a.detail))
+            .collect();
+        eprintln!("{kind} apps ({}): {}", list.len(), list.join("; "));
     }
-    Ok(list.clone())
-}
-
-fn add_missing_rules(list: &mut Vec<String>, rules: &[String]) {
-    for rule in rules {
-        if !list.iter().any(|x| x.eq_ignore_ascii_case(rule)) {
-            list.push(rule.clone());
+    let chosen: RefCell<Vec<String>> = RefCell::default();
+    let toggle = move |rules: &[String], add| {
+        let mut chosen = chosen.borrow_mut();
+        chosen.retain(|rule| !rules.contains(rule));
+        if add {
+            chosen.extend_from_slice(rules);
         }
-    }
+        Ok(chosen.clone())
+    };
+    let mode = deepwork_core::model::AppMode::Block;
+    crate::dialogs::choose_app(ctx, &installed, None, mode, [&[], &[]], toggle);
 }
 
 fn schedule_debug_scroll(window: &adw::ApplicationWindow) {
@@ -362,6 +340,14 @@ fn snapshot_widget(target: &gtk::Widget, width: i32, height: i32) -> Option<gtk:
     let snap = gtk::Snapshot::new();
     paintable.snapshot(&snap, width as f64, height as f64);
     snap.to_node()
+}
+
+/// Saves a picture of `window` as a PNG file.
+pub fn save_shot(window: &gtk::Window, path: &Path) {
+    let node = snapshot_widget(window.upcast_ref(), window.width(), window.height());
+    if let (Some(node), Some(renderer)) = (node, window.renderer()) {
+        save_debug_shot(&renderer, &node, path);
+    }
 }
 
 fn save_debug_shot(renderer: &gtk::gsk::Renderer, node: &gtk::gsk::RenderNode, path: &Path) {

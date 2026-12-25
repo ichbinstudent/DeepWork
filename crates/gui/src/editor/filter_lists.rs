@@ -27,136 +27,80 @@ fn list_app_names_for(
         .collect()
 }
 
+/// The row of a list, without what's in it.
+fn list_row(ed: &Rc<Editor>, id: &str, name: &str, kind: &str, icon: &str) -> adw::ExpanderRow {
+    let row = adw::ExpanderRow::builder()
+        .title(glib::markup_escape_text(name))
+        .build();
+    set_row_key(&row, id);
+    row.add_prefix(&decorative_icon(icon));
+    let remove = icon_button_labeled(
+        "user-trash-symbolic",
+        "Remove list",
+        &format!("Remove {kind} list {name}"),
+    );
+    set_control_name(&remove, "remove");
+    let draft = ed.draft.borrow();
+    remove.set_sensitive(!draft.locked || !draft.original.lists.iter().any(|list| list == id));
+    remove.connect_clicked(with!([ed, id = id.to_string()], move |_| {
+        ed.draft
+            .borrow_mut()
+            .config
+            .lists
+            .retain(|list| *list != id);
+        render_lists(&ed);
+    }));
+    row.add_suffix(&remove);
+    row
+}
+
 pub(super) fn render_lists(ed: &Rc<Editor>) {
     let ids = ed.draft.borrow().config.lists.clone();
-    let custom_lists = ed.ctx.store.custom_lists();
-    ed.lists_group.set_title(&if ids.is_empty() {
-        "Filter lists".to_string()
-    } else {
-        format!("Filter lists ({})", ids.len())
+    ed.lists_group.set_title(&match ids.len() {
+        0 => "Filter lists".to_string(),
+        count => format!("Filter lists ({count})"),
     });
+    let add_details = |row: &adw::ExpanderRow, title: &str, items: String| {
+        if !items.is_empty() {
+            let items = glib::markup_escape_text(&items);
+            let details = adw::ActionRow::builder().title(title).subtitle(items);
+            row.add_row(&details.subtitle_selectable(true).build());
+        }
+    };
+    let custom_lists = ed.ctx.store.custom_lists();
     rebuild_listbox(&ed.lists, &widgets![ed.add_lists], |lists_box| {
         for id in &ids {
-            if let Some(l) = lists::get(id) {
-                let row = adw::ExpanderRow::builder()
-                    .title(glib::markup_escape_text(l.name).as_str())
-                    .subtitle(list_summary(l))
-                    .build();
-                set_row_key(&row, id);
-                row.add_prefix(&decorative_icon(l.icon));
-                let rm = icon_button_labeled(
-                    "user-trash-symbolic",
-                    "Remove list",
-                    &format!("Remove filter list {}", l.name),
-                );
-                set_control_name(&rm, "remove");
-                rm.set_sensitive(
-                    !ed.draft.borrow().locked || !ed.draft.borrow().original.lists.contains(id),
-                );
-                let (ed2, id2) = (ed.clone(), id.clone());
-                rm.connect_clicked(move |_| {
-                    ed2.draft.borrow_mut().config.lists.retain(|x| *x != id2);
-                    render_lists(&ed2);
-                });
-                row.add_suffix(&rm);
-                if !l.websites.is_empty() {
-                    let r = adw::ActionRow::builder()
-                        .title("Websites")
-                        .subtitle(l.websites.join(", "))
-                        .subtitle_selectable(true)
-                        .build();
-                    row.add_row(&r);
+            let row = if let Some(list) = lists::get(id) {
+                let row = list_row(ed, id, list.name, "filter", list.icon);
+                row.set_subtitle(&list_summary(list));
+                add_details(&row, "Websites", list.websites.join(", "));
+                let os = lists::TargetOs::current();
+                let apps = list_app_names_for(list, os, &ed.installed.borrow());
+                add_details(&row, "Applications", apps.join(", "));
+                row
+            } else if let Some(list) = custom_lists.iter().find(|list| list.id == *id) {
+                let row = list_row(ed, id, &list.name, "custom", "folder-documents-symbolic");
+                let count = plural(list.websites.len(), "website", "websites");
+                let subtitle = list
+                    .source_url
+                    .iter()
+                    .fold(count, |text, url| format!("{text} · {url}"));
+                row.set_subtitle(&glib::markup_escape_text(&subtitle));
+                let changed = Rc::new(weak!([ed], || render_lists(&ed)));
+                for button in dialogs::custom_list_buttons(&ed.ctx, list, changed) {
+                    row.add_suffix(&button);
                 }
-                let names =
-                    list_app_names_for(l, lists::TargetOs::current(), &ed.installed.borrow());
-                if !names.is_empty() {
-                    let r = adw::ActionRow::builder()
-                        .title("Applications")
-                        .subtitle(glib::markup_escape_text(&names.join(", ")).as_str())
-                        .subtitle_selectable(true)
-                        .build();
-                    row.add_row(&r);
+                let shown = list.websites.len().min(50);
+                let mut websites = list.websites[..shown].join(", ");
+                if list.websites.len() > shown {
+                    websites += &format!(" … (+{} more)", list.websites.len() - shown);
                 }
-                lists_box.append(&row);
-            } else if let Some(cl) = custom_lists.iter().find(|c| c.id == *id) {
-                let mut subtitle_parts = vec![plural(cl.websites.len(), "website", "websites")];
-                if let Some(url) = &cl.source_url {
-                    subtitle_parts.push(url.clone());
-                }
-                let row = adw::ExpanderRow::builder()
-                    .title(glib::markup_escape_text(&cl.name).as_str())
-                    .subtitle(glib::markup_escape_text(&subtitle_parts.join(" · ")).as_str())
-                    .build();
-                set_row_key(&row, id);
-                row.add_prefix(&decorative_icon("folder-documents-symbolic"));
-                if cl.source_url.is_some() {
-                    let refresh = dialogs::custom_list_refresh_button(
-                        &cl.name,
-                        ed.ctx.is_custom_list_refreshing(&cl.id),
-                    );
-                    refresh.connect_clicked(with!([ed, cl], move |_| {
-                        dialogs::refresh_custom_list(
-                            &ed.ctx,
-                            cl.clone(),
-                            with!([ed], move || {
-                                render_lists(&ed);
-                            }),
-                        );
-                    }));
-                    row.add_suffix(&refresh);
-                }
-                let edit = icon_button_labeled(
-                    "document-edit-symbolic",
-                    "Edit custom list",
-                    &format!("Edit custom list {}", cl.name),
-                );
-                edit.connect_clicked(with!([ed, cl], move |_| {
-                    dialogs::edit_custom_list(
-                        &ed.ctx,
-                        Some(cl.clone()),
-                        with!([ed], move |_| {
-                            render_lists(&ed);
-                        }),
-                    );
-                }));
-                row.add_suffix(&edit);
-                let rm = icon_button_labeled(
-                    "user-trash-symbolic",
-                    "Remove list",
-                    &format!("Remove custom list {}", cl.name),
-                );
-                set_control_name(&rm, "remove");
-                rm.set_sensitive(
-                    !ed.draft.borrow().locked || !ed.draft.borrow().original.lists.contains(id),
-                );
-                let (ed2, id2) = (ed.clone(), id.clone());
-                rm.connect_clicked(move |_| {
-                    ed2.draft.borrow_mut().config.lists.retain(|x| *x != id2);
-                    render_lists(&ed2);
-                });
-                row.add_suffix(&rm);
-                if !cl.websites.is_empty() {
-                    let preview_limit = 50;
-                    let mut preview = cl
-                        .websites
-                        .iter()
-                        .take(preview_limit)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    if cl.websites.len() > preview_limit {
-                        preview
-                            .push_str(&format!(" … (+{} more)", cl.websites.len() - preview_limit));
-                    }
-                    let r = adw::ActionRow::builder()
-                        .title("Websites")
-                        .subtitle(glib::markup_escape_text(&preview).as_str())
-                        .subtitle_selectable(true)
-                        .build();
-                    row.add_row(&r);
-                }
-                lists_box.append(&row);
-            }
+                add_details(&row, "Websites", websites);
+                row
+            } else {
+                continue;
+            };
+            lists_box.append(&row);
         }
     });
     update_exceptions_visibility(ed);

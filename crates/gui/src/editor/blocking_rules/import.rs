@@ -1,357 +1,150 @@
-//! Asynchronous website list file import for the block editor.
+//! Imports website lists from files.
 
 use std::rc::Rc;
 
 use adw::prelude::*;
-use deepwork_core::lists;
-use deepwork_core::model::{MAX_WEBSITES, WebsiteMode};
-use gtk::{gio, glib};
+use deepwork_core::english_list;
+use deepwork_core::lists::{ParsedDomainList, parse_website_import_bytes};
+use deepwork_core::model::{MAX_URL_PATTERNS, MAX_WEBSITES, WebsiteMode};
+use gtk::gio;
 
 use super::url_patterns::render_url_patterns;
 use super::websites::{render_exceptions, render_sites};
 use crate::editor::Editor;
 use crate::editor::draft::BlockDraft;
-use crate::util::{AsyncFocusGuard, ReadImportError, plural, read_file_bounded_async};
+use crate::util::{
+    AsyncFocusGuard, ReadError, file_dialog, log_and_format_file_read_error, plural, read_file,
+    spawn,
+};
 
-/// Maximum file size accepted by `Import…` (32 MiB) so accidentally picking
-/// a huge binary file cannot exhaust memory.
-const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
+/// The largest file. A huge one picked by mistake mustn't use up the memory.
+const MAX_BYTES: usize = 32 << 20;
 
-pub(super) async fn import_file_async(
-    file: gio::File,
-    max_bytes: usize,
-    cancellable: gio::Cancellable,
-) -> Result<lists::ParsedDomainList, ReadImportError> {
-    let bytes = read_file_bounded_async(&file, max_bytes, Some(&cancellable)).await?;
-    if cancellable.is_cancelled() {
-        return Err(ReadImportError::Cancelled);
-    }
-    let (tx, rx) = async_channel::bounded(1);
-    std::thread::spawn(move || {
-        let parsed = lists::parse_website_import_bytes(&bytes);
-        let _ = tx.send_blocking(parsed);
-    });
-    let Ok(parsed) = rx.recv().await else {
-        return Err(ReadImportError::Cancelled);
-    };
-    if cancellable.is_cancelled() {
-        return Err(ReadImportError::Cancelled);
-    }
-    Ok(parsed)
-}
-
-fn finish_import_guard(ed: &Editor, cancellable: &gio::Cancellable, focus_guard: &AsyncFocusGuard) {
-    let mut slot = ed.import_cancellable.borrow_mut();
-    if slot.as_ref() == Some(cancellable) {
-        *slot = None;
-    }
-    ed.importing.set(false);
-    ed.import_sites
-        .set_sensitive(ed.draft.borrow().can_add_sites());
-    focus_guard.restore_or_fallback(&widgets![ed.add_site, ed.sites_search]);
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IgnoredExceptionsReason {
-    AllowOnlyMode,
-    LockedBlock,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct ImportFeedback {
-    pub(crate) added_sites: usize,
-    pub(crate) sites_over_limit: usize,
-    pub(crate) added_exceptions: usize,
-    pub(crate) exceptions_over_limit: usize,
-    pub(crate) added_url_patterns: usize,
-    pub(crate) url_patterns_over_limit: usize,
-    pub(crate) added_url_pattern_exceptions: usize,
-    pub(crate) url_pattern_exceptions_over_limit: usize,
-    pub(crate) ignored_exceptions: usize,
-    pub(crate) ignored_exceptions_reason: Option<IgnoredExceptionsReason>,
-    pub(crate) ignored_window_titles: usize,
-    pub(crate) ignored_apps: usize,
-    pub(crate) ignored_usage_limits: usize,
-    pub(crate) skipped: usize,
-}
-
-#[cfg(test)]
-pub(crate) fn format_import_summary(added: usize, over_limit: usize, skipped: usize) -> String {
-    format_import_summary_with_exceptions(added, over_limit, 0, 0, skipped)
-}
-
-#[cfg(test)]
-pub(crate) fn format_import_summary_with_exceptions(
-    added_sites: usize,
-    sites_over_limit: usize,
-    added_exceptions: usize,
-    exceptions_over_limit: usize,
-    skipped: usize,
-) -> String {
-    format_import_feedback(ImportFeedback {
-        added_sites,
-        sites_over_limit,
-        added_exceptions,
-        exceptions_over_limit,
-        skipped,
-        ..ImportFeedback::default()
-    })
-}
-
-fn format_non_website_note(feedback: ImportFeedback) -> Option<String> {
-    let mut non_website = Vec::new();
-    if feedback.ignored_window_titles > 0 {
-        non_website.push(plural(
-            feedback.ignored_window_titles,
-            "window title",
-            "window titles",
-        ));
-    }
-    if feedback.ignored_apps > 0 {
-        non_website.push(plural(feedback.ignored_apps, "app", "apps"));
-    }
-    if feedback.ignored_usage_limits > 0 {
-        non_website.push(plural(
-            feedback.ignored_usage_limits,
-            "usage limit",
-            "usage limits",
-        ));
-    }
-    (!non_website.is_empty()).then(|| {
-        format!(
-            " {} can be imported via Settings backup import.",
-            deepwork_core::english_list(&non_website)
-        )
-    })
-}
-
-pub(crate) fn format_import_feedback(feedback: ImportFeedback) -> String {
-    let mut imported_parts = Vec::new();
-    let total_exceptions = feedback.added_exceptions + feedback.added_url_pattern_exceptions;
-    if feedback.added_sites > 0
-        || (feedback.added_url_patterns == 0 && total_exceptions == 0)
-        || total_exceptions > 0
-    {
-        imported_parts.push(plural(feedback.added_sites, "website", "websites"));
-    }
-    if feedback.added_url_patterns > 0 {
-        imported_parts.push(plural(
-            feedback.added_url_patterns,
-            "URL pattern",
-            "URL patterns",
-        ));
-    }
-    if total_exceptions > 0 {
-        imported_parts.push(plural(total_exceptions, "exception", "exceptions"));
-    }
-    let mut msg = format!("Imported {}", deepwork_core::english_list(&imported_parts));
-    let over_limit = feedback.sites_over_limit + feedback.exceptions_over_limit;
-    if over_limit > 0 {
-        msg.push_str(&format!(", {over_limit} over the limit of {MAX_WEBSITES}"));
-    }
-    let pattern_over_limit =
-        feedback.url_patterns_over_limit + feedback.url_pattern_exceptions_over_limit;
-    if pattern_over_limit > 0 {
-        msg.push_str(&format!(
-            ", {pattern_over_limit} URL patterns over the limit of {}",
-            deepwork_core::model::MAX_URL_PATTERNS
-        ));
-    }
-    if feedback.ignored_exceptions > 0 {
-        let count = plural(feedback.ignored_exceptions, "exception", "exceptions");
-        match feedback.ignored_exceptions_reason {
-            Some(IgnoredExceptionsReason::AllowOnlyMode) => {
-                msg.push_str(&format!(
-                    ", ignored {count} (allow-only mode does not use exceptions)"
-                ));
-            }
-            Some(IgnoredExceptionsReason::LockedBlock) => {
-                msg.push_str(&format!(
-                    ", ignored {count} (cannot add exceptions while locked)"
-                ));
-            }
-            None => {
-                msg.push_str(&format!(", ignored {count}"));
-            }
-        }
-    }
-    if feedback.skipped > 0 {
-        msg.push_str(&format!(
-            ", skipped {}",
-            plural(feedback.skipped, "line", "lines")
-        ));
-    }
-    if feedback.added_sites > 0 || feedback.added_url_patterns > 0 || total_exceptions > 0 {
-        msg.push_str(". Save to apply.");
-    } else {
-        msg.push('.');
-    }
-    if let Some(note) = format_non_website_note(feedback) {
-        msg.push_str(&note);
-    }
-    msg
-}
-
-fn build_import_file_dialog() -> gtk::FileDialog {
-    let lists_filter = gtk::FileFilter::new();
-    lists_filter.set_name(Some("Website lists, Cold Turkey (.ctb), and LeechBlock"));
-    lists_filter.add_mime_type("text/plain");
-    lists_filter.add_mime_type("application/json");
-    lists_filter.add_pattern("hosts*");
-    lists_filter.add_pattern("*.txt");
-    lists_filter.add_pattern("*.list");
-    lists_filter.add_pattern("*.ctb");
-    let all = gtk::FileFilter::new();
-    all.set_name(Some("All files"));
-    all.add_pattern("*");
-    let filters = gio::ListStore::new::<gtk::FileFilter>();
-    filters.append(&lists_filter);
-    filters.append(&all);
-    gtk::FileDialog::builder()
-        .title("Import Websites")
-        .modal(true)
-        .filters(&filters)
-        .build()
-}
-
-fn apply_imported_list(draft: &mut BlockDraft, parsed: lists::ParsedDomainList) -> ImportFeedback {
-    let (added_sites, sites_over_limit) = draft.import_unique_sites(parsed.domains);
-    let (added_url_patterns, url_patterns_over_limit) =
-        draft.import_unique_url_patterns(parsed.url_patterns);
-    let (
-        added_exceptions,
-        exceptions_over_limit,
-        mut ignored_exceptions,
-        mut ignored_exceptions_reason,
-    ) = if parsed.exceptions.is_empty() {
-        (0, 0, 0, None)
-    } else if draft.config.website_mode != WebsiteMode::Block {
-        (
-            0,
-            0,
-            parsed.exceptions.len(),
-            Some(IgnoredExceptionsReason::AllowOnlyMode),
-        )
-    } else if !draft.can_add_exceptions() {
-        (
-            0,
-            0,
-            parsed.exceptions.len(),
-            Some(IgnoredExceptionsReason::LockedBlock),
-        )
-    } else {
-        let (added, over) = draft.import_unique_exceptions(parsed.exceptions);
-        (added, over, 0, None)
-    };
-    let (added_url_pattern_exceptions, url_pattern_exceptions_over_limit) =
-        if parsed.url_pattern_exceptions.is_empty() {
-            (0, 0)
-        } else if !draft.can_add_url_pattern_exceptions() {
-            ignored_exceptions += parsed.url_pattern_exceptions.len();
-            if ignored_exceptions_reason.is_none() {
-                ignored_exceptions_reason = Some(IgnoredExceptionsReason::LockedBlock);
-            }
-            (0, 0)
-        } else {
-            draft.import_unique_url_pattern_exceptions(parsed.url_pattern_exceptions)
-        };
-    ImportFeedback {
-        added_sites,
-        sites_over_limit,
-        added_exceptions,
-        exceptions_over_limit,
-        added_url_patterns,
-        url_patterns_over_limit,
-        added_url_pattern_exceptions,
-        url_pattern_exceptions_over_limit,
-        ignored_exceptions,
-        ignored_exceptions_reason,
-        ignored_window_titles: parsed.ignored_window_titles,
-        ignored_apps: parsed.ignored_apps,
-        ignored_usage_limits: parsed.ignored_usage_limits,
-        skipped: parsed.skipped,
-    }
-}
-
-fn handle_import_result(
-    ed: &Rc<Editor>,
-    result: Result<lists::ParsedDomainList, ReadImportError>,
-    cancellable: &gio::Cancellable,
-    focus_guard: &AsyncFocusGuard,
-) {
-    match result {
-        Ok(parsed) => {
-            let feedback = apply_imported_list(&mut ed.draft.borrow_mut(), parsed);
-            render_sites(ed);
-            render_exceptions(ed);
-            render_url_patterns(ed);
-            ed.site_error.clear();
-            let msg = format_import_feedback(feedback);
-            ed.site_status.set(&msg);
-            finish_import_guard(ed, cancellable, focus_guard);
-        }
-        Err(ReadImportError::Cancelled) => {}
-        Err(ReadImportError::TooLarge(limit)) => {
-            finish_import_guard(ed, cancellable, focus_guard);
-            ed.site_status.clear();
-            ed.site_error.set_for(
-                &ed.import_sites,
-                &format!(
-                    "Couldn't read the file: file exceeds the {} MiB import limit",
-                    limit / (1024 * 1024)
-                ),
-            );
-        }
-        Err(ReadImportError::Io(e)) => {
-            finish_import_guard(ed, cancellable, focus_guard);
-            ed.site_status.clear();
-            ed.site_error.set_for(
-                &ed.import_sites,
-                &crate::util::log_and_format_file_read_error(&e),
-            );
-        }
-    }
-}
-
+/// Lets the user choose a file, and adds its websites to the block.
 pub(super) fn import_sites(ed: &Rc<Editor>) {
-    if ed.importing.get() || !ed.draft.borrow().can_add_sites() {
+    if ed.import.borrow().is_some() || !ed.draft.borrow().can_add_sites() {
         return;
     }
-    let dialog = build_import_file_dialog();
-    let focus_guard = AsyncFocusGuard::capture(&ed.import_sites);
     let cancellable = gio::Cancellable::new();
-    ed.importing.set(true);
-    ed.import_sites.set_sensitive(false);
-    *ed.import_cancellable.borrow_mut() = Some(cancellable.clone());
+    ed.import.replace(Some(cancellable.clone()));
+    spawn(gio::CancellableFuture::new(import(ed.clone()), cancellable));
+}
 
-    let ed_weak = Rc::downgrade(ed);
-    let sites_weak = ed.sites.downgrade();
-    dialog.open(
-        Some(&ed.ctx.window.clone()),
-        Some(&cancellable),
-        with!([cancellable_cb = cancellable], move |res| {
-            let Ok(file) = res else {
-                if !cancellable_cb.is_cancelled()
-                    && let Some(ed) = ed_weak.upgrade()
-                {
-                    finish_import_guard(&ed, &cancellable_cb, &focus_guard);
-                }
-                return;
-            };
-            let ed_weak = ed_weak.clone();
-            let sites_weak = sites_weak.clone();
-            let cancellable = cancellable_cb.clone();
-            let focus_guard = focus_guard.clone();
-            glib::spawn_future_local(async move {
-                let result = import_file_async(file, MAX_IMPORT_BYTES, cancellable.clone()).await;
-                if cancellable.is_cancelled() {
-                    return;
-                }
-                let (Some(ed), Some(_sites)) = (ed_weak.upgrade(), sites_weak.upgrade()) else {
-                    return;
-                };
-                handle_import_result(&ed, result, &cancellable, &focus_guard);
-            });
-        }),
-    );
+async fn import(ed: Rc<Editor>) {
+    let focus = AsyncFocusGuard::capture(&ed.import_sites);
+    ed.import_sites.set_sensitive(false);
+    let name = "Website lists, Cold Turkey (.ctb), and LeechBlock";
+    let kinds = [
+        "text/plain",
+        "application/json",
+        "hosts*",
+        "*.txt",
+        "*.list",
+        "*.ctb",
+    ];
+    let dialog = file_dialog("Import Websites", name, &kinds);
+    let result = match dialog.open_future(Some(&ed.ctx.window)).await {
+        Ok(file) => read(&file, MAX_BYTES).await.map(Some),
+        Err(_) => Ok(None),
+    };
+    if let Ok(Some(parsed)) = &result {
+        let done = add(&mut ed.draft.borrow_mut(), parsed.clone());
+        render_sites(&ed);
+        render_exceptions(&ed);
+        render_url_patterns(&ed);
+        ed.site_error.clear();
+        ed.site_status.set(&done);
+    }
+    ed.import.take();
+    let can_add = ed.draft.borrow().can_add_sites();
+    ed.import_sites.set_sensitive(can_add);
+    focus.restore_or_fallback(&widgets![ed.add_site, ed.sites_search]);
+    if let Err(why) = result {
+        ed.site_status.clear();
+        ed.site_error.set_for(&ed.import_sites, &why);
+    }
+}
+
+pub(super) async fn read(file: &gio::File, limit: usize) -> Result<ParsedDomainList, String> {
+    let bytes = read_file(file, limit).await.map_err(|e| match e {
+        ReadError::TooLarge(limit) => {
+            let limit = limit >> 20;
+            format!("Couldn't read the file: file exceeds the {limit} MiB import limit")
+        }
+        ReadError::Io(e) => log_and_format_file_read_error(&e),
+    })?;
+    let parsed = gio::spawn_blocking(move || parse_website_import_bytes(&bytes)).await;
+    parsed.map_err(|_| log_and_format_file_read_error(&"worker exited unexpectedly"))
+}
+
+/// Adds what's allowed to the block. Returns what to say about it.
+pub(super) fn add(draft: &mut BlockDraft, parsed: ParsedDomainList) -> String {
+    let locked = "cannot add exceptions while locked";
+    let unwanted = if draft.config.website_mode != WebsiteMode::Block {
+        Some("allow-only mode does not use exceptions")
+    } else {
+        (!draft.can_add_exceptions()).then_some(locked)
+    };
+    let sites = draft.import_unique_sites(parsed.domains);
+    let patterns = draft.import_unique_url_patterns(parsed.url_patterns);
+    let mut ignored = vec![];
+    let mut exceptions = (0, 0);
+    match unwanted {
+        None => exceptions = draft.import_unique_exceptions(parsed.exceptions),
+        Some(why) => ignored.push((parsed.exceptions.len(), why)),
+    }
+    let mut pattern_exceptions = (0, 0);
+    if draft.can_add_url_pattern_exceptions() {
+        pattern_exceptions =
+            draft.import_unique_url_pattern_exceptions(parsed.url_pattern_exceptions);
+    } else {
+        ignored.push((parsed.url_pattern_exceptions.len(), locked));
+    }
+    ignored.retain(|(count, _)| *count > 0);
+
+    let some = |n: usize, one: &str, many: &str| (n > 0).then(|| plural(n, one, many));
+    let list =
+        |parts: [Option<String>; 3]| english_list(&parts.into_iter().flatten().collect::<Vec<_>>());
+    let all_exceptions = exceptions.0 + pattern_exceptions.0;
+    let says_sites = sites.0 > 0 || patterns.0 == 0 || all_exceptions > 0;
+    let mut text = "Imported ".to_string();
+    text += &list([
+        says_sites.then(|| plural(sites.0, "website", "websites")),
+        some(patterns.0, "URL pattern", "URL patterns"),
+        some(all_exceptions, "exception", "exceptions"),
+    ]);
+    let (over, patterns_over) = (sites.1 + exceptions.1, patterns.1 + pattern_exceptions.1);
+    if over > 0 {
+        text += &format!(", {over} over the limit of {MAX_WEBSITES}");
+    }
+    if patterns_over > 0 {
+        text += &format!(", {patterns_over} URL patterns over the limit of {MAX_URL_PATTERNS}");
+    }
+    if let Some((_, why)) = ignored.first() {
+        let count = ignored.iter().map(|(count, _)| count).sum();
+        text += &format!(
+            ", ignored {} ({why})",
+            plural(count, "exception", "exceptions")
+        );
+    }
+    if let Some(lines) = some(parsed.skipped, "line", "lines") {
+        text += &format!(", skipped {lines}");
+    }
+    text += match sites.0 + patterns.0 + all_exceptions {
+        0 => ".",
+        _ => ". Save to apply.",
+    };
+    let others = list([
+        some(
+            parsed.ignored_window_titles,
+            "window title",
+            "window titles",
+        ),
+        some(parsed.ignored_apps, "app", "apps"),
+        some(parsed.ignored_usage_limits, "usage limit", "usage limits"),
+    ]);
+    if !others.is_empty() {
+        text += &format!(" {others} can be imported via Settings backup import.");
+    }
+    text
 }

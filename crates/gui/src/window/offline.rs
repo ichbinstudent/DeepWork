@@ -8,7 +8,7 @@ use deepwork_core::client::ClientError;
 
 use super::ctx::Ctx;
 use crate::block_actions::{OfflineCategory, classify_offline_error};
-use crate::util::{AsyncFocusGuard, vbox};
+use crate::util::{AsyncFocusGuard, spawn, vbox};
 
 #[cfg(not(windows))]
 pub(super) const START_SERVICE: &str = "sudo systemctl enable --now deepwork";
@@ -190,9 +190,7 @@ pub(super) fn offline_page(ctx: &Rc<Ctx>) -> OfflinePage {
             ctx.toast("Command copied to clipboard");
         }
     }));
-    let cmd_row = adw::WrapBox::builder()
-        .child_spacing(8)
-        .line_spacing(8)
+    let cmd_row = crate::util::wrap_box(8, 8)
         .align(0.5)
         .justify(adw::JustifyMode::Fill)
         .margin_bottom(12)
@@ -252,9 +250,8 @@ fn connect_retry_button(ctx: &Rc<Ctx>, retry: &gtk::Button, retry_status: &gtk::
     retry.connect_clicked(with!([ctx, retry_status], move |btn| {
         let focus_guard = AsyncFocusGuard::capture(btn);
         btn.set_sensitive(false);
-        let ctx = ctx.clone();
-        let store = ctx.store.clone();
-        store.refresh_then(with!([btn, retry_status], move || {
+        spawn(with!([ctx, btn, retry_status], async move {
+            let _ = ctx.store.refresh().await;
             handle_retry_result(&ctx, &btn, &retry_status, &focus_guard);
         }));
     }));

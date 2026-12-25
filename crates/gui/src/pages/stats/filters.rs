@@ -9,7 +9,9 @@ use deepwork_core::protocol::{FREEZE_SESSION_BLOCK_ID, SessionRecord, Stats, Sta
 
 use super::{DateRange, Filter};
 use crate::a11y;
-use crate::util::{FormError, hbox, set_visible_with_fallback, start_label, vbox, wrap_label};
+use crate::util::{
+    FormError, hbox, set_visible_with_fallback, start_label, text_button, vbox, wrap_label,
+};
 use crate::window::Ctx;
 
 /// The ranges to choose from, in days. "Custom range" comes after them.
@@ -79,10 +81,7 @@ impl FilterBar {
         let hint = wrap_label("Format: YYYY-MM-DD")
             .css_classes(["caption", "muted-text"])
             .build();
-        let fields = adw::WrapBox::builder()
-            .child_spacing(8)
-            .line_spacing(8)
-            .build();
+        let fields = crate::util::wrap_box(8, 8).build();
         let field = |title: &str, date: &String| {
             let label = start_label(title)
                 .css_classes(["caption", "muted-text"])
@@ -104,11 +103,8 @@ impl FilterBar {
             field("Start date", &recent[0]),
             field("End date", &recent[13]),
         );
-        let apply = gtk::Button::builder()
-            .label("Apply")
-            .valign(gtk::Align::End)
-            .css_classes(["suggested-action"])
-            .build();
+        let apply = text_button("Apply", &["suggested-action"]);
+        apply.set_valign(gtk::Align::End);
         fields.append(&apply);
         let custom_row = vbox(6).visible(false).build();
         append!(custom_row; fields, hint);

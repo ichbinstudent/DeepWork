@@ -1,188 +1,43 @@
-use deepwork_core::format_time;
-use deepwork_core::model::{LockKind, MAX_ONE_OFF_SESSIONS};
-use deepwork_core::protocol::BlockStatus;
+use deepwork_core::model::{BlockConfig, LockKind};
+use deepwork_core::testing::rows;
 
-use super::{QueuedSessionCancelMode, derive_cancel_mode, derive_queued_sessions_state};
-
-fn block_with_sessions(name: &str, sessions: Vec<[f64; 2]>) -> BlockStatus {
-    make!(
-        BlockStatus, id: "b1", config: make!(deepwork_core::model::BlockConfig, name: name),
-        upcoming_sessions: sessions,
-    )
-}
+use super::*;
 
 #[test]
-fn derive_queued_sessions_returns_none_when_empty() {
-    let b = block_with_sessions("Deep Work", vec![]);
-    assert_eq!(derive_queued_sessions_state(&b), None);
-}
-
-#[test]
-fn derive_queued_sessions_single_session_unlocked() {
-    let s1 = 1_800_000_000.0;
-    let e1 = s1 + 3600.0;
-    let b = block_with_sessions("Deep Work", vec![[s1, e1]]);
-
-    let state = derive_queued_sessions_state(&b).unwrap();
-    assert_eq!(state.count, 1);
-    assert_eq!(state.extra_count, 0);
-    assert_eq!(state.pill_label, format!("Starts {}", format_time(s1)));
-    assert_eq!(state.extra_badge, None);
-    assert_eq!(state.popover_heading, "Scheduled session");
-    assert_eq!(state.editor_heading, "Scheduled one-off sessions");
-    assert_eq!(state.cancel_mode, QueuedSessionCancelMode::Direct);
-    assert!(
-        state
-            .button_accessible_label
-            .contains("1 scheduled session")
-    );
-    assert!(state.button_accessible_label.contains("Deep Work"));
-    assert!(state.button_tooltip.contains("click to view or cancel"));
-
-    assert_eq!(state.items.len(), 1);
-    assert_eq!(state.items[0].start_ts, s1);
-    assert_eq!(state.items[0].end_ts, e1);
-    assert_eq!(state.items[0].start_label, format_time(s1));
-    assert_eq!(state.items[0].duration_label, "1h");
-    assert!(
-        state.items[0]
-            .cancel_accessible_label
-            .contains(&format_time(s1))
-    );
-    assert!(state.items[0].cancel_accessible_label.contains("Deep Work"));
-}
-
-#[test]
-fn derive_queued_sessions_multiple_sessions_on_active_block() {
-    let s1 = 1_800_000_000.0;
-    let s2 = s1 + 7200.0;
-    let s3 = s1 + 14_400.0;
-    let mut b = block_with_sessions(
-        "Writing",
-        vec![[s1, s1 + 1800.0], [s2, s2 + 5400.0], [s3, s3 + 3600.0]],
-    );
-    b.active = true;
-
-    let state = derive_queued_sessions_state(&b).unwrap();
-    assert_eq!(state.count, 3);
-    assert_eq!(state.extra_count, 2);
-    assert_eq!(state.pill_label, format!("Starts {}", format_time(s1)));
-    assert_eq!(state.extra_badge.as_deref(), Some("+2"));
-    assert_eq!(state.popover_heading, "Scheduled sessions (3)");
-    assert_eq!(state.editor_heading, "Scheduled one-off sessions (3)");
-    assert!(
-        state
-            .button_accessible_label
-            .contains("3 scheduled sessions")
-    );
-    assert_eq!(state.items.len(), 3);
-    assert_eq!(state.items[0].duration_label, "30m");
-    assert_eq!(state.items[1].duration_label, "1h 30m");
-    assert_eq!(state.items[2].duration_label, "1h");
-    assert_eq!(state.items[1].start_ts, s2);
-    assert_eq!(state.items[2].start_ts, s3);
-}
-
-#[test]
-fn derive_queued_sessions_handles_max_one_off_sessions() {
-    let base = 1_800_000_000.0;
-    let sessions: Vec<[f64; 2]> = (0..MAX_ONE_OFF_SESSIONS)
-        .map(|i| {
-            let s = base + (i as f64) * 3600.0;
-            [s, s + 1800.0]
-        })
-        .collect();
-    let b = block_with_sessions("Study", sessions);
-
-    let state = derive_queued_sessions_state(&b).unwrap();
-    assert_eq!(state.count, MAX_ONE_OFF_SESSIONS);
-    assert_eq!(state.extra_count, MAX_ONE_OFF_SESSIONS - 1);
-    assert_eq!(
-        state.extra_badge.as_deref(),
-        Some(format!("+{}", MAX_ONE_OFF_SESSIONS - 1).as_str())
-    );
-    assert_eq!(state.items.len(), MAX_ONE_OFF_SESSIONS);
-}
-
-#[test]
-fn derive_cancel_mode_distinguishes_unlocked_interactive_and_strict_locks() {
-    let s1 = 1_800_000_000.0;
-    let mut b = block_with_sessions("Focus", vec![[s1, s1 + 1800.0]]);
-
-    // Unlocked block allows direct cancellation even if session_locked is set.
-    b.session_locked = true;
-    assert_eq!(derive_cancel_mode(&b), QueuedSessionCancelMode::Direct);
-    b.session_locked = false;
-
-    // Interactive locks prompt for unlock.
-    for lock in [LockKind::Password, LockKind::Random, LockKind::Cooldown] {
-        b.config_mut().lock = lock;
-        b.settings_locked = true;
-        b.commitment_locked = false;
-        let mode = derive_cancel_mode(&b);
-        assert!(
-            matches!(mode, QueuedSessionCancelMode::UnlockRequired { .. }),
-            "{lock:?} {mode:?}"
+fn locks_limit_what_can_be_cancelled() {
+    // The lock, whether the settings are locked, and whether a session is about
+    // to start
+    for [lock, settings, committed, expected] in rows(
+        "None     | no  | no  | free
+         Strict   | no  | no  | free
+         Password | yes | no  | unlock: Block is locked — unlock required
+         Random   | yes | yes | unlock: Block is locked — unlock required
+         Cooldown | yes | no  | unlock: Block is locked — unlock required
+         Password | no  | yes | unlock: Committed — unlock required
+         Random   | no  | yes | unlock: Committed — unlock required
+         Cooldown | no  | yes | unlock: Committed — unlock required
+         Strict   | yes | yes | Locked: Strict lock is active
+         Strict   | no  | yes | Locked: Committed — strict blocks can't
+         Hardcore | yes | no  | Locked: Hardcore lock is active
+         Hardcore | no  | yes | Locked: Committed — hardcore blocks can't
+         Restart  | yes | no  | Locked: Unlocks after a restart
+         Restart  | no  | yes | Locked: Committed — unlocks after a restart
+         None     | yes | no  | Protected: Settings are protected
+         None     | no  | yes | Locked: Block is locked — scheduled sessions can't",
+    ) {
+        let lock: LockKind = serde_json::from_value(lock.to_lowercase().into()).unwrap();
+        let block = make!(
+            BlockStatus, config: make!(BlockConfig, lock: lock), session_locked: true,
+            settings_locked: settings == "yes", commitment_locked: committed == "yes",
+            protected: expected.starts_with("Protected"),
         );
-        let state = derive_queued_sessions_state(&b).unwrap();
-        assert!(
-            state.items[0]
-                .cancel_accessible_label
-                .starts_with("Unlock and cancel"),
-            "{}",
-            state.items[0].cancel_accessible_label
-        );
-
-        // Commitment-only lock mentions commitment.
-        b.settings_locked = false;
-        b.commitment_locked = true;
-        let mode = derive_cancel_mode(&b);
-        assert!(
-            matches!(
-                mode,
-                QueuedSessionCancelMode::UnlockRequired { ref explanation }
-                    if explanation.contains("Committed")
-            ),
-            "{lock:?} {mode:?}"
-        );
+        let cancelling = Cancelling::of(&block);
+        let kind = match cancelling {
+            Cancelling::Free => "free".to_string(),
+            Cancelling::Unlock(why) => format!("unlock: {why}"),
+            Cancelling::Locked(label, why) => format!("{label}: {why}"),
+        };
+        assert!(kind.starts_with(expected), "{lock:?}: {kind}");
+        assert_eq!(cancelling.explanation().is_some(), expected != "free");
     }
-
-    // Strict, Hardcore, and Restart locks show non-interactive locked indicator + explanation.
-    for lock in [LockKind::Strict, LockKind::Hardcore, LockKind::Restart] {
-        b.config_mut().lock = lock;
-        b.settings_locked = true;
-        b.commitment_locked = false;
-        let mode = derive_cancel_mode(&b);
-        assert!(
-            matches!(
-                mode,
-                QueuedSessionCancelMode::StrictLocked {
-                    indicator: "Locked",
-                    ..
-                }
-            ),
-            "{lock:?} {mode:?}"
-        );
-        let state = derive_queued_sessions_state(&b).unwrap();
-        assert!(
-            state.items[0]
-                .locked_accessible_label
-                .contains("Cannot cancel"),
-            "{}",
-            state.items[0].locked_accessible_label
-        );
-    }
-
-    // Protected settings with LockKind::None shows Protected indicator.
-    b.config_mut().lock = LockKind::None;
-    b.settings_locked = true;
-    b.commitment_locked = false;
-    b.protected = true;
-    assert!(matches!(
-        derive_cancel_mode(&b),
-        QueuedSessionCancelMode::StrictLocked {
-            indicator: "Protected",
-            ..
-        }
-    ));
 }

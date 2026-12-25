@@ -1,7 +1,8 @@
 use super::*;
+#[cfg(unix)]
 use crate::editor;
 use crate::util::tests::{assert_accessible_label, assert_accessible_value_text, enter, search};
-use deepwork_core::model::{MAX_WEBSITES, WebsiteMode};
+use deepwork_core::model::WebsiteMode;
 use gtk::{AccessibleRelation, AccessibleState};
 
 const ADD_SITE: &str = "Add website or URL path, e.g. reddit.com or youtube.com/shorts";
@@ -74,27 +75,6 @@ fn editor_push_focuses_name_and_pop_restores_focus_list_focus_gtk() {
         back();
         assert!(has_focus_within(&focus.button("Create Your First Block")));
     });
-}
-
-#[test]
-fn needs_hardcore_confirm_only_when_newly_selected() {
-    use LockKind::{Hardcore, None, Strict};
-    assert!(editor::needs_hardcore_confirm(Hardcore, None));
-    assert!(editor::needs_hardcore_confirm(Hardcore, Strict));
-    assert!(!editor::needs_hardcore_confirm(Hardcore, Hardcore));
-    assert!(!editor::needs_hardcore_confirm(Strict, None));
-}
-
-#[test]
-fn format_import_summary_includes_counts_and_save_reminder() {
-    assert_eq!(
-        editor::format_import_summary(1, 0, 0),
-        "Imported 1 website. Save to apply."
-    );
-    let many = format!(
-        "Imported 12 websites, 3 over the limit of {MAX_WEBSITES}, skipped 2 lines. Save to apply."
-    );
-    assert_eq!(editor::format_import_summary(12, 3, 2), many);
 }
 
 /// The part of an editor that adds hours to a schedule.
@@ -536,9 +516,8 @@ impl TestCtx {
     }
 
     fn discard(&self, response: &str) {
-        let alert = self.alert("Discard unsaved changes?");
-        alert.force_close();
-        alert.emit_by_name::<()>("response", &[&response]);
+        self.alert("Discard unsaved changes?").press(response);
+        wait_for(|| self.window.visible_dialog().is_none());
         pump_events();
     }
 }
@@ -567,12 +546,12 @@ fn single_editor_ctrl_n_reuses_clean_new_and_replaces_other_editors() {
         let name: adw::EntryRow = page.titled("Name");
         name.set_text("Social Edited");
         ctx.run("win.new-block");
-        ctx.discard("keep");
+        ctx.discard("Keep Editing");
         ctx.assert_editing(existing(), true);
         assert_eq!(ctx.page(), page);
         assert_eq!(name.text(), "Social Edited");
         ctx.run("win.new-block");
-        ctx.discard("discard");
+        ctx.discard("Discard Changes");
         ctx.assert_editing(EditorTarget::New, false);
         assert_eq!(ctx.page().title(), "New block");
         assert!(ctx.blocks_nav.pop());
@@ -608,11 +587,11 @@ fn single_editor_same_block_reuses_dirty_draft_and_different_block_guards() {
         still_there();
         leave();
         ctx.edit(&b2);
-        ctx.discard("keep");
+        ctx.discard("Keep Editing");
         still_there();
         leave();
         ctx.edit(&b2);
-        ctx.discard("discard");
+        ctx.discard("Discard Changes");
         ctx.assert_editing(target("blk-2"), false);
         assert_eq!(ctx.page().title(), "Social");
         leave();

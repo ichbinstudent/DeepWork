@@ -12,9 +12,9 @@ use deepwork_core::protocol::{MAX_SESSION_NOTE_CHARS, SessionRecord, SessionTrig
 use super::Filter;
 use crate::a11y;
 use crate::util::{
-    AsyncFocusGuard, Margins, boxed_list, focus_total, icon_button_labeled, list_rows, plural,
-    rebuild_listbox, row_key, set_control_name, set_row_key, set_visible_with_fallback, vbox,
-    wire_search_escape, wrap_label,
+    AsyncFocusGuard, Debounce, Margins, boxed_list, focus_total, icon_button_labeled, list_rows,
+    plural, rebuild_listbox, row_key, set_control_name, set_row_key, set_visible_with_fallback,
+    vbox, wire_search_escape, wrap_label,
 };
 use crate::window::Ctx;
 
@@ -77,7 +77,6 @@ struct State {
     loading: bool,
     /// What's typed into open note editors, by session ID.
     drafts: HashMap<String, String>,
-    search_timer: Option<glib::SourceId>,
 }
 
 type OnLoaded = Box<dyn Fn(&[SessionRecord])>;
@@ -90,6 +89,7 @@ pub(crate) struct History {
     empty: gtk::Label,
     more: gtk::Button,
     state: RefCell<State>,
+    searches: Debounce,
     on_loaded: OnLoaded,
 }
 
@@ -130,25 +130,17 @@ impl History {
             empty,
             more,
             state,
+            searches: Debounce::new(200),
             on_loaded,
         });
         history
             .search
             .connect_search_changed(with!([this = history], move |_| {
-                let wait = std::time::Duration::from_millis(200);
-                let timer = glib::timeout_add_local_once(
-                    wait,
-                    with!([this], move || {
-                        let mut state = this.state.borrow_mut();
-                        state.search_timer = None;
-                        state.filter.query = this.query();
-                        drop(state);
-                        this.load(vec![], PAGE_SIZE, true);
-                    }),
-                );
-                if let Some(last) = this.state.borrow_mut().search_timer.replace(timer) {
-                    last.remove();
-                }
+                let search = with!([this], move || {
+                    this.state.borrow_mut().filter.query = this.query();
+                    this.load(vec![], PAGE_SIZE, true);
+                });
+                this.searches.run(search);
             }));
         history
             .more
@@ -269,7 +261,7 @@ impl History {
         } else {
             &rec.block_name
         };
-        let wrap = || adw::WrapBox::builder().child_spacing(8).line_spacing(6);
+        let wrap = || crate::util::wrap_box(8, 6);
         let info = vbox(2).hexpand(true).build();
         let details = wrap_label(describe(rec))
             .css_classes(["caption", "muted-text"])
@@ -308,10 +300,8 @@ impl History {
             .hexpand(true)
             .build();
         a11y::set_label(&entry, &format!("Session note for {name}"));
-        let save = gtk::Button::builder()
-            .label("Save")
-            .css_classes(["suggested-action"])
-            .build();
+        let save = gtk::Button::with_label("Save");
+        save.add_css_class("suggested-action");
         let cancel = gtk::Button::with_label("Cancel");
         append!(editor; entry, save, cancel);
 
@@ -389,7 +379,7 @@ impl History {
                         let (row, edit) = this.row(&rec);
                         this.list.insert(&row, old.index());
                         this.list.remove(&old);
-                        focus.restore_to(&edit);
+                        focus.restore_or_fallback(&widgets![edit]);
                     }
                     this.ctx.announce("Session note saved.", Priority::Medium);
                 }

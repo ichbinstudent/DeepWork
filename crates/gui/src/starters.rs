@@ -12,7 +12,8 @@ use deepwork_core::protocol::Capabilities;
 use crate::a11y;
 use crate::editor;
 use crate::util::{
-    AsyncFocusGuard, dot, hbox, plural, set_visible_with_fallback, start_label, text_button, vbox,
+    AsyncFocusGuard, dot, hbox, plural, set_visible_with_fallback, spawn, start_label, text_button,
+    vbox,
 };
 use crate::window::Ctx;
 
@@ -144,16 +145,16 @@ fn starter_card(
     add.connect_clicked(with!([ctx, fallbacks], move |add| {
         let focus = AsyncFocusGuard::capture(add);
         add.set_sensitive(false);
-        ctx.act(
-            move |c| c.create_block(template.to_block_config(), None),
-            with!([ctx, add, fallbacks], move |added| {
-                add.set_sensitive(true);
-                if added.is_some() {
-                    ctx.toast(&format!("Added “{name}” block"));
-                }
-                focus.restore_or_fallback(&fallbacks.iter().collect::<Vec<_>>());
-            }),
-        );
+        spawn(with!([ctx, add, fallbacks], async move {
+            let added = ctx
+                .act(move |c| c.create_block(template.to_block_config(), None))
+                .await;
+            add.set_sensitive(true);
+            if added.is_some() {
+                ctx.toast(&format!("Added “{name}” block"));
+            }
+            focus.restore_or_fallback(&fallbacks.iter().collect::<Vec<_>>());
+        }));
     }));
     let customize = text_button("Customize", &[]);
     customize.set_tooltip_text(Some(&format!("Customize {name} before saving")));
@@ -161,7 +162,7 @@ fn starter_card(
     customize.connect_clicked(with!([ctx], move |_| {
         editor::open_draft(&ctx, template.to_block_config());
     }));
-    let actions = adw::WrapBox::builder().child_spacing(8).line_spacing(6);
+    let actions = crate::util::wrap_box(8, 6);
     let actions = actions.margin_top(6).build();
     append!(actions; add, customize);
 

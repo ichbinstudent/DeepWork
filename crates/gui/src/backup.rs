@@ -1,4 +1,4 @@
-//! Export and import dialogs for versioned JSON configuration backups.
+//! Exports and imports of configuration backups.
 
 use std::rc::Rc;
 
@@ -8,41 +8,13 @@ use deepwork_core::import::{
     decode_import_bytes, import_report_clauses,
 };
 use deepwork_core::protocol::{ExportBundle, ImportMode, ImportReport, MAX_IPC_FRAME};
-use gtk::{gio, glib};
+use gtk::gio;
 
-use crate::util::{ReadImportError, plural, read_file_bounded_async, write_file_bytes_async};
+use crate::dialogs::explain;
+use crate::util::{
+    ReadError, answer, file_dialog, file_name, plural, read_file, spawn, write_file,
+};
 use crate::window::Ctx;
-
-fn json_filters() -> gio::ListStore {
-    let json = gtk::FileFilter::new();
-    json.set_name(Some("JSON backups"));
-    json.add_mime_type("application/json");
-    json.add_pattern("*.json");
-    let all = gtk::FileFilter::new();
-    all.set_name(Some("All files"));
-    all.add_pattern("*");
-    let filters = gio::ListStore::new::<gtk::FileFilter>();
-    filters.append(&json);
-    filters.append(&all);
-    filters
-}
-
-fn import_filters() -> gio::ListStore {
-    let supported = gtk::FileFilter::new();
-    supported.set_name(Some("Backups & blocklists"));
-    supported.add_mime_type("application/json");
-    supported.add_mime_type("text/plain");
-    supported.add_pattern("*.json");
-    supported.add_pattern("*.ctb");
-    supported.add_pattern("*.txt");
-    let all = gtk::FileFilter::new();
-    all.set_name(Some("All files"));
-    all.add_pattern("*");
-    let filters = gio::ListStore::new::<gtk::FileFilter>();
-    filters.append(&supported);
-    filters.append(&all);
-    filters
-}
 
 fn format_report_toast(report: &ImportReport) -> String {
     let parts = import_report_clauses(report);
@@ -67,232 +39,123 @@ fn format_decode_error(err: &ImportDecodeError) -> String {
     }
 }
 
-#[derive(Debug)]
-enum BackupLoadError {
-    Cancelled,
-    Message(String),
-}
-
-async fn save_export_bundle_async(
-    file: &gio::File,
-    bundle: ExportBundle,
-) -> Result<String, String> {
-    let blocks_len = bundle.blocks.len();
-    let stats_days = bundle.stats.as_ref().map(|s| s.len());
-
-    let (tx, rx) = async_channel::bounded(1);
-    std::thread::spawn(move || {
-        let res = serde_json::to_vec_pretty(&bundle).map(|mut b| {
-            b.push(b'\n');
-            b
-        });
-        let _ = tx.send_blocking(res);
-    });
-    let bytes = match rx.recv().await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(e)) => return Err(format!("Couldn't format backup JSON: {e}")),
-        Err(_) => return Err("Couldn't format backup JSON: worker exited unexpectedly".into()),
-    };
-
-    if let Err(e) = write_file_bytes_async(file, bytes).await {
-        return Err(format!("Couldn't save backup: {e}"));
+/// Writes a backup. Returns what to say about it.
+async fn save(file: &gio::File, bundle: ExportBundle) -> Result<String, String> {
+    let mut what = plural(bundle.blocks.len(), "block", "blocks");
+    if let Some(stats) = &bundle.stats {
+        what += &format!(" and {} of statistics", plural(stats.len(), "day", "days"));
     }
-
-    let name = file
-        .basename()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "backup.json".into());
-    let blocks_str = plural(blocks_len, "block", "blocks");
-    let msg = if let Some(days) = stats_days {
-        format!(
-            "Exported {blocks_str} and {} of statistics to {name}",
-            plural(days, "day", "days")
-        )
-    } else {
-        format!("Exported {blocks_str} to {name}")
-    };
-    Ok(msg)
+    let json = gio::spawn_blocking(move || serde_json::to_string_pretty(&bundle)).await;
+    let json = json.map_err(|_| "Couldn't format backup JSON: worker exited unexpectedly")?;
+    let json = json.map_err(|e| format!("Couldn't format backup JSON: {e}"))?;
+    let written = write_file(file, (json + "\n").into()).await;
+    written.map_err(|e| format!("Couldn't save backup: {e}"))?;
+    Ok(format!("Exported {what} to {}", file_name(file)))
 }
 
-async fn load_import_file_async(
-    file: &gio::File,
-    max_bytes: usize,
-) -> Result<LoadedImport, BackupLoadError> {
-    let bytes = match read_file_bounded_async(file, max_bytes, gio::Cancellable::NONE).await {
-        Ok(bytes) => bytes,
-        Err(ReadImportError::Cancelled) => return Err(BackupLoadError::Cancelled),
-        Err(ReadImportError::TooLarge(limit)) => {
-            return Err(BackupLoadError::Message(format_decode_error(
-                &ImportDecodeError::TooLarge { max_bytes: limit },
-            )));
+async fn load(file: &gio::File) -> Result<LoadedImport, String> {
+    let bytes = read_file(file, MAX_IPC_FRAME).await.map_err(|e| match e {
+        ReadError::TooLarge(max_bytes) => {
+            format_decode_error(&ImportDecodeError::TooLarge { max_bytes })
         }
-        Err(ReadImportError::Io(e)) => {
-            return Err(BackupLoadError::Message(format!(
-                "Couldn't read backup file: {e}"
-            )));
-        }
-    };
+        ReadError::Io(e) => format!("Couldn't read backup file: {e}"),
+    })?;
+    let loaded = gio::spawn_blocking(move || decode_import_bytes(&bytes)).await;
+    let loaded = loaded.map_err(|_| "Couldn't read backup file: worker exited unexpectedly")?;
+    loaded.map_err(|e| format_decode_error(&e))
+}
 
-    let (tx, rx) = async_channel::bounded(1);
-    std::thread::spawn(move || {
-        let _ = tx.send_blocking(decode_import_bytes(&bytes));
-    });
-    match rx.recv().await {
-        Ok(Ok(loaded)) => Ok(loaded),
-        Ok(Err(err)) => Err(BackupLoadError::Message(format_decode_error(&err))),
-        Err(_) => Err(BackupLoadError::Cancelled),
+/// Lets the user choose a file, and saves the configuration to it, with all
+/// statistics if wanted.
+pub async fn export(ctx: Rc<Ctx>, include_stats: bool) {
+    let kinds = ["application/json", "*.json"];
+    let dialog = file_dialog("Export Configuration", "JSON backups", &kinds);
+    dialog.set_initial_name(Some("deepwork-backup.json"));
+    let Ok(file) = dialog.save_future(Some(&ctx.window)).await else {
+        return;
+    };
+    if let Some(bundle) = ctx.act(move |c| c.export_config(include_stats)).await {
+        match save(&file, bundle).await {
+            Ok(done) => ctx.toast(&done),
+            Err(why) => ctx.toast_error(&why),
+        }
     }
 }
 
-/// Prompt the user for a destination JSON file and export configuration (and
-/// optionally full statistics history) from the daemon.
-pub fn export_dialog(ctx: &Rc<Ctx>, include_stats: bool, default_name: &str) {
-    let dialog = gtk::FileDialog::builder()
-        .title("Export Configuration")
-        .modal(true)
-        .initial_name(default_name)
-        .filters(&json_filters())
-        .build();
-    dialog.save(
-        Some(&ctx.window.clone()),
-        gio::Cancellable::NONE,
-        with!([ctx], move |res| {
-            let Ok(file) = res else { return };
-            let ctx2 = ctx.clone();
-            ctx.act(
-                move |c| c.export_config(include_stats),
-                move |bundle| {
-                    let Some(bundle) = bundle else { return };
-                    let ctx3 = ctx2.clone();
-                    let file = file.clone();
-                    glib::spawn_future_local(async move {
-                        match save_export_bundle_async(&file, bundle).await {
-                            Ok(msg) => ctx3.toast(&msg),
-                            Err(err) => ctx3.toast_error(&err),
-                        }
-                    });
-                },
-            );
-        }),
-    );
-}
-
-/// Prompt the user for a JSON backup or third-party blocklist export (Cold
-/// Turkey `.ctb` or LeechBlock `LeechBlockOptions.txt`), confirm Merge vs
-/// Replace mode, and import it through the daemon.
-pub fn import_dialog(ctx: &Rc<Ctx>) {
-    let dialog = gtk::FileDialog::builder()
-        .title("Import Configuration")
-        .modal(true)
-        .filters(&import_filters())
-        .build();
-    dialog.open(
-        Some(&ctx.window.clone()),
-        gio::Cancellable::NONE,
-        with!([ctx], move |res| {
-            let Ok(file) = res else { return };
-            let ctx = ctx.clone();
-            glib::spawn_future_local(async move {
-                match load_import_file_async(&file, MAX_IPC_FRAME).await {
-                    Ok(loaded) => confirm_import(&ctx, loaded.bundle, loaded.competitor),
-                    Err(BackupLoadError::Cancelled) => {}
-                    Err(BackupLoadError::Message(msg)) => ctx.toast_error(&msg),
-                }
-            });
-        }),
-    );
-}
-
-fn format_competitor_confirm_body(blocks_len: usize, summary: &CompetitorSummary) -> String {
-    let blocks_str = plural(blocks_len, "block", "blocks");
-    let details = competitor_summary_clauses(summary, "website", "websites");
-    format!(
-        "Detected {} export: {blocks_str} ({}).\n\n\
-         Merge adds new blocks and updates matching ones while keeping existing blocks. \
-         Replace All removes existing blocks first (refused while any block is locked or frozen).",
-        summary.format.label(),
-        details.join(", ")
-    )
-}
-
-fn confirm_import(ctx: &Rc<Ctx>, bundle: ExportBundle, competitor: Option<CompetitorSummary>) {
-    let blocks_str = plural(bundle.blocks.len(), "block", "blocks");
-    let stats_days = bundle.stats.as_ref().map(|s| s.len()).unwrap_or(0);
-    let body = if let Some(summary) = competitor {
-        format_competitor_confirm_body(bundle.blocks.len(), &summary)
-    } else if stats_days > 0 {
-        format!(
-            "This backup contains {blocks_str}, global settings, and {} of statistics.\n\n\
-             Merge adds new blocks and updates matching ones while keeping existing blocks. \
-             Replace All removes existing blocks first (refused while any block is locked or frozen).",
-            plural(stats_days, "day", "days")
-        )
-    } else {
-        format!(
-            "This backup contains {blocks_str} and global settings.\n\n\
-             Merge adds new blocks and updates matching ones while keeping existing blocks. \
-             Replace All removes existing blocks first (refused while any block is locked or frozen)."
-        )
+/// Lets the user choose a backup or the export of another blocker, asks how to
+/// import it, and does so.
+pub async fn import(ctx: Rc<Ctx>) {
+    let kinds = ["application/json", "text/plain", "*.json", "*.ctb", "*.txt"];
+    let dialog = file_dialog("Import Configuration", "Backups & blocklists", &kinds);
+    let Ok(file) = dialog.open_future(Some(&ctx.window)).await else {
+        return;
     };
-
-    let dialog = adw::AlertDialog::new(Some("Import configuration?"), Some(&body));
-    dialog.add_response("cancel", "Cancel");
-    dialog.add_response("replace", "Replace All");
-    dialog.add_response("merge", "Merge");
+    let LoadedImport { bundle, competitor } = match load(&file).await {
+        Ok(loaded) => loaded,
+        Err(why) => return ctx.toast_error(&why),
+    };
+    let days = bundle.stats.as_ref().map_or(0, |stats| stats.len());
+    let days = (days > 0).then(|| plural(days, "day", "days"));
+    let content = describe(bundle.blocks.len(), days.as_deref(), competitor.as_ref());
+    let dialog = adw::AlertDialog::new(Some("Import configuration?"), Some(&content));
+    dialog.add_responses(&[
+        ("cancel", "Cancel"),
+        ("replace", "Replace All"),
+        ("merge", "Merge"),
+    ]);
     dialog.set_response_appearance("replace", adw::ResponseAppearance::Destructive);
     dialog.set_response_appearance("merge", adw::ResponseAppearance::Suggested);
     dialog.set_default_response(Some("merge"));
     dialog.set_close_response("cancel");
-
-    let stats_check = if stats_days > 0 {
-        let cb = gtk::CheckButton::builder()
-            .label(format!(
-                "Also import statistics ({})",
-                plural(stats_days, "day", "days")
-            ))
+    let stats = days.map(|days| {
+        let label = format!("Also import statistics ({days})");
+        gtk::CheckButton::builder()
+            .label(label)
             .active(true)
-            .build();
-        dialog.set_extra_child(Some(&cb));
-        Some(cb)
-    } else {
-        None
-    };
-
-    let ctx_cb = ctx.clone();
-    let bundle = Rc::new(std::cell::RefCell::new(Some(bundle)));
-    dialog.connect_response(None, move |_, resp| {
-        let mode = match resp {
-            "merge" => ImportMode::Merge,
-            "replace" => ImportMode::Replace,
-            _ => return,
-        };
-        let Some(bundle) = bundle.borrow_mut().take() else {
-            return;
-        };
-        let import_stats = stats_check.as_ref().is_some_and(|cb| cb.is_active());
-        let ctx2 = ctx_cb.clone();
-        ctx_cb.act(
-            move |c| c.import_config(bundle, mode, import_stats),
-            move |res| {
-                let Some(report) = res else { return };
-                if import_stats {
-                    gtk::glib::spawn_future_local(ctx2.store.refresh_stats());
-                }
-                ctx2.toast(&format_report_toast(&report));
-                if !report.warnings.is_empty() {
-                    let warn_dialog = adw::AlertDialog::new(
-                        Some("Import completed with warnings"),
-                        Some(&report.warnings.join("\n\n")),
-                    );
-                    warn_dialog.add_response("ok", "OK");
-                    warn_dialog.set_default_response(Some("ok"));
-                    warn_dialog.set_close_response("ok");
-                    warn_dialog.present(Some(&ctx2.window));
-                }
-            },
-        );
+            .build()
     });
-    dialog.present(Some(&ctx.window));
+    dialog.set_extra_child(stats.as_ref());
+    let mode = match answer(&dialog, &ctx.window, &[]).await.as_str() {
+        "merge" => ImportMode::Merge,
+        "replace" => ImportMode::Replace,
+        _ => return,
+    };
+    let with_stats = stats.is_some_and(|stats| stats.is_active());
+    let import = ctx.act(move |c| c.import_config(bundle, mode, with_stats));
+    let Some(report) = import.await else { return };
+    if with_stats {
+        spawn(ctx.store.refresh_stats());
+    }
+    ctx.toast(&format_report_toast(&report));
+    if !report.warnings.is_empty() {
+        explain(
+            &ctx,
+            "Import completed with warnings",
+            &report.warnings.join("\n\n"),
+        );
+    }
+}
+
+fn describe(blocks: usize, days: Option<&str>, competitor: Option<&CompetitorSummary>) -> String {
+    let blocks = plural(blocks, "block", "blocks");
+    let content = match (competitor, days) {
+        (Some(summary), _) => {
+            let details = competitor_summary_clauses(summary, "website", "websites").join(", ");
+            format!(
+                "Detected {} export: {blocks} ({details}).",
+                summary.format.label()
+            )
+        }
+        (_, Some(days)) => {
+            format!("This backup contains {blocks}, global settings, and {days} of statistics.")
+        }
+        _ => format!("This backup contains {blocks} and global settings."),
+    };
+    format!(
+        "{content}\n\n\
+         Merge adds new blocks and updates matching ones while keeping existing blocks. \
+         Replace All removes existing blocks first (refused while any block is locked or frozen)."
+    )
 }
 
 #[cfg(test)]

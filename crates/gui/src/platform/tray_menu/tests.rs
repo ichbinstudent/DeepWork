@@ -926,3 +926,15 @@ fn audio_mute_toggle_reflects_muted_state_online_and_offline() {
         .unwrap();
     assert_eq!(mute.toggle, Some(true));
 }
+
+#[test]
+fn locks_send_the_user_to_a_dialog() {
+    for lock in LockKind::ALL {
+        for (active, locked) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut block = block(active, locked);
+            block.config_mut().lock = lock;
+            assert_eq!(needs_confirmation(&block), locked || lock != LockKind::None);
+            assert_eq!(schedule_skip_needs_dialog(&block), active || locked);
+        }
+    }
+}

@@ -1,6 +1,7 @@
 use super::*;
 use crate::apps::{AppEntry, LazyIcon};
 use crate::dialogs;
+use crate::util::has_focus_within;
 use crate::util::tests::{assert_accessible_label, search};
 use deepwork_core::lists::LISTS;
 use deepwork_core::model::{AppMode, CustomList};
@@ -19,33 +20,27 @@ fn app(name: &str, rules: &[&str]) -> AppEntry {
 /// The rules that a dialog has chosen.
 type Rules = Rc<RefCell<Vec<String>>>;
 
-/// Choose apps to block. The rules in `locked` have to stay.
+/// Choose apps. The rules in `locked` have to stay.
 fn choose(
     ctx: &TestCtx,
     installed: &[AppEntry],
     running: &[AppEntry],
+    mode: AppMode,
     locked: &[&str],
 ) -> (adw::Dialog, Rules) {
     let locked: Vec<String> = locked.iter().map(|r| r.to_string()).collect();
-    let rules = Rc::new(RefCell::new(locked.clone()));
-    let toggle = with!([rules], move |app: &AppEntry, active| {
-        let mut rules = rules.borrow_mut();
-        rules.retain(|r| !app.rules.contains(r));
-        if active {
-            rules.extend(app.rules.clone());
+    let chosen = Rc::new(RefCell::new(locked.clone()));
+    let toggle = with!([chosen], move |rules: &[String], add| {
+        let mut chosen = chosen.borrow_mut();
+        chosen.retain(|r| !rules.contains(r));
+        if add {
+            chosen.extend_from_slice(rules);
         }
-        Ok(rules.clone())
+        Ok(chosen.clone())
     });
-    let dialog = dialogs::choose_app_with_lists(
-        ctx,
-        installed,
-        running,
-        AppMode::Block,
-        locked.clone(),
-        locked,
-        toggle,
-    );
-    (dialog, rules)
+    let start = [&locked[..], &locked];
+    let dialog = dialogs::choose_app(ctx, installed, Some(running), mode, start, toggle);
+    (dialog, chosen)
 }
 
 /// The lists of installed and running apps.
@@ -71,7 +66,7 @@ fn choose_app_shows_empty_placeholder_syncs_tabs_and_respects_locks() {
             app("Discord", &["discord"]),
             app("Steam", &["steam"]),
         ];
-        let (dialog, rules) = choose(&ctx, &apps, &apps[..2], &["steam"]);
+        let (dialog, rules) = choose(&ctx, &apps, &apps[..2], AppMode::Block, &["steam"]);
         let [installed, running] = tabs(&dialog);
         assert_locked(&installed, "Steam");
 
@@ -110,9 +105,9 @@ fn choose_app_toggle_error_displays_inline_banner_and_announces_high() {
         let ctx = test_ctx([]);
         ctx.open();
         let steam = [app("Steam", &["steam"])];
-        let full = |_: &AppEntry, _| Err("Maximum apps reached".into());
-        let dialog =
-            dialogs::choose_app_with_lists(&ctx, &steam, &[], AppMode::Block, vec![], vec![], full);
+        let full = |_: &[String], _| Err("Maximum apps reached".into());
+        let none = [&[][..], &[]];
+        let dialog = dialogs::choose_app(&ctx, &steam, Some(&[]), AppMode::Block, none, full);
         wait_for(|| dialog.is_mapped());
         let check = dialog.check("Steam");
         let error: gtk::Box = dialog.with_class("form-error");
@@ -144,7 +139,7 @@ fn choose_app_paginates_500_entries_defers_icons_and_preserves_sync() {
             }
         };
         let apps: Vec<_> = (0..500).map(app).collect();
-        let (dialog, rules) = choose(&ctx, &apps, &apps[..3], &["app-000"]);
+        let (dialog, rules) = choose(&ctx, &apps, &apps[..3], AppMode::Block, &["app-000"]);
         wait_for(|| dialog.is_mapped());
         let [installed, running] = tabs(&dialog);
         let count = || installed.all::<adw::ActionRow>().len();
@@ -180,11 +175,62 @@ fn choose_app_paginates_500_entries_defers_icons_and_preserves_sync() {
 
         // The search knows all of them.
         let entry: gtk::SearchEntry = dialog.only();
-        search(&entry, "App 499");
+        search(&entry, "aPP 499");
         assert_eq!(count(), 1);
         installed.check("App 499");
+        search(&entry, "app 1");
+        assert_eq!(count(), 50);
+        let more: adw::ButtonRow = installed.row("__more__").downcast().unwrap();
+        assert_eq!(more.title(), "Show 50 more (50 remaining)");
         search(&entry, "");
         assert_eq!(count(), 50);
+    });
+}
+
+#[test]
+fn more_apps_get_the_focus_and_are_announced() {
+    run_on_gtk_thread(|| {
+        let ctx = test_ctx([]);
+        ctx.open();
+        let app = |i| app(&format!("App {i:03}"), &[&format!("app-{i}")]);
+        let apps: Vec<_> = (0..105).map(app).collect();
+        for (mode, more, kind) in [
+            (AppMode::Block, "__more__", ""),
+            (AppMode::Allow, "__more_unavailable__", "unavailable "),
+        ] {
+            if mode == AppMode::Allow && !cfg!(target_os = "linux") {
+                continue;
+            }
+            let (dialog, _) = choose(&ctx, &apps, &[], mode, &[]);
+            wait_for(|| dialog.is_mapped());
+            let expander = dialog.find(|_: &adw::ExpanderRow| true);
+            if let Some(expander) = &expander {
+                expander.set_expanded(true);
+            }
+            wait_for(|| dialog.row(more).is_mapped());
+            // The next page also comes when the end of the list is in view.
+            let heard = capture_announcements(|| {
+                while let Some(more) = dialog.find_row(more) {
+                    more.grab_focus();
+                    more.emit_by_name::<()>("activated", &[]);
+                    pump_events();
+                }
+            });
+            let heard = heard.iter().filter(|a| a.message.starts_with("Loaded"));
+            let heard: Vec<_> = heard.map(|a| (&*a.message, a.priority)).collect();
+            let texts = [
+                "50 more # apps, showing 100 of 105",
+                "5 more # apps, showing all 105",
+            ]
+            .map(|text| format!("Loaded {}", text.replace("# ", kind)));
+            assert_eq!(heard, texts.each_ref().map(|t| (&**t, Priority::Medium)));
+            // The rows of apps that can't be allowed can't have the focus.
+            let focus = gtk::prelude::GtkWindowExt::focus(&ctx.window).unwrap();
+            let row = focus.ancestor(adw::PreferencesRow::static_type());
+            assert!(row.is_some() || focus.is::<adw::PreferencesRow>());
+            assert!(expander.is_none_or(|e| has_focus_within(&e)));
+            dialog.force_close();
+        }
     });
 }
 
@@ -207,15 +253,7 @@ fn choose_app_linux_allow_mode_partitions_incompatible_apps_and_auto_expands_on_
             app("Local Tool", &["local-tool"]),
             app("User Script", &["user-script"]),
         ];
-        let allowed = Rules::default();
-        let toggle = with!([allowed], move |app: &AppEntry, active: bool| {
-            assert!(active);
-            allowed.borrow_mut().push(app.allow_path.clone().unwrap());
-            Ok(allowed.borrow().clone())
-        });
-        let (fixed, chosen) = (vec![], vec![]);
-        let dialog =
-            dialogs::choose_app_with_lists(&ctx, &apps, &[], AppMode::Allow, fixed, chosen, toggle);
+        let (dialog, allowed) = choose(&ctx, &apps, &[], AppMode::Allow, &[]);
         wait_for(|| dialog.is_mapped());
         let [installed, _] = tabs(&dialog);
         let mut lists = installed.all::<gtk::ListBox>();
@@ -284,9 +322,7 @@ fn app_and_list_chooser_checkbuttons_expose_contextual_accessible_labels() {
             (AppMode::Block, "Block Firefox"),
             (AppMode::Allow, "Allow Firefox"),
         ] {
-            let toggle = |_: &AppEntry, _| Ok(vec![]);
-            let dialog =
-                dialogs::choose_app_with_lists(&ctx, &apps, &[], mode, vec![], vec![], toggle);
+            let (dialog, _) = choose(&ctx, &apps, &[], mode, &[]);
             wait_for(|| dialog.is_mapped());
             assert_accessible_label(&dialog.only::<gtk::CheckButton>(), label);
             dialog.force_close();
@@ -370,7 +406,9 @@ fn non_unlockable_locks_keep_blocking_explain_alert_dialog() {
                 scope = UnlockScope::Settings;
             }
             let ctx = test_ctx([b.clone()]);
-            dialogs::unlock_then(&ctx, &b, scope, Rc::new(|| {}));
+            crate::util::spawn(with!([ctx = *ctx], async move {
+                drop(dialogs::unlock_block(&ctx, &b, scope).await)
+            }));
             ctx.alert(heading);
         }
     });
@@ -625,30 +663,13 @@ mod service {
                     Response::ok(())
                 }),
             );
-            let stopped = Rc::new(Cell::new(false));
-            dialogs::confirm_action_with_cooldown(
-                &ctx,
-                block.id.clone(),
-                dialogs::CooldownDialogSpec {
-                    action: ExitCooldownAction::Stop,
-                    window_title: "Stop block".into(),
-                    heading: "Stop “Deep Focus”?".into(),
-                    description: "Cooldown test".into(),
-                    confirm_label: "Stop Block".into(),
-                    ready_detail: "Ready to stop.".into(),
-                    destructive: true,
-                    arm_on_open: true,
-                },
-                Arc::new(with!([id = block.id], move |c| c.stop_block(&id))),
-                with!([stopped], move || stopped.set(true)),
-            );
+            dialogs::confirm_stop(&ctx, &block);
             let restart = ctx.wait_for_dialog("Stop block").button("Restart Cooldown");
             restart.emit_clicked();
             wait_for(|| *refused.lock().unwrap() && restart.is_sensitive());
             assert!(restart.is_visible() && ctx.window.visible_dialog().is_some());
-            assert!(!stopped.get());
+            assert!(ctx.store.block(&block.id).unwrap().active);
             restart.emit_clicked();
-            wait_for(|| stopped.get());
             ctx.wait_for_no_dialog();
         });
     }

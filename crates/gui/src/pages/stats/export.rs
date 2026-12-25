@@ -6,12 +6,11 @@ use adw::prelude::*;
 use deepwork_core::client::{self, Client};
 use deepwork_core::model::{format_local_timestamp, today_key};
 use deepwork_core::protocol::{SessionRecord, Stats};
-use gtk::{gio, glib};
 
 use super::Filter;
 use crate::util::{
-    log_and_format_export_dialog_error, log_and_format_file_save_error,
-    log_and_format_json_serialize_error, present_alert_dialog_with_focus, write_file_bytes_async,
+    answer, file_dialog, file_name, log_and_format_export_dialog_error,
+    log_and_format_file_save_error, log_and_format_json_serialize_error, spawn, write_file,
 };
 use crate::window::Ctx;
 
@@ -143,21 +142,8 @@ impl Export {
 
     async fn save(self, ctx: Rc<Ctx>) {
         let [name, mime_type, pattern] = self.file_type();
-        let own = gtk::FileFilter::new();
-        own.set_name(Some(name));
-        own.add_mime_type(mime_type);
-        own.add_pattern(pattern);
-        let all = gtk::FileFilter::new();
-        all.set_name(Some("All files"));
-        all.add_pattern("*");
-        let filters = gio::ListStore::from_iter([own, all]);
-        let file_name = self.file_name();
-        let dialog = gtk::FileDialog::builder()
-            .title("Export Statistics")
-            .initial_name(&file_name)
-            .modal(true)
-            .filters(&filters)
-            .build();
+        let dialog = file_dialog("Export Statistics", name, &[mime_type, pattern]);
+        dialog.set_initial_name(Some(&self.file_name()));
         let file = match dialog.save_future(Some(&ctx.window)).await {
             Ok(file) => file,
             Err(e) if e.matches(gtk::DialogError::Dismissed) => return,
@@ -173,13 +159,10 @@ impl Export {
             Ok(Err(e)) => return ctx.toast_error(&log_and_format_json_serialize_error(&e)),
             Err(e) => return ctx.toast_failure(failure, &e),
         };
-        if let Err(e) = write_file_bytes_async(&file, text.into_bytes()).await {
-            return ctx.toast_error(&log_and_format_file_save_error(&e));
+        match write_file(&file, text.into()).await {
+            Ok(()) => ctx.toast(&format!("Exported statistics to {}", file_name(&file))),
+            Err(e) => ctx.toast_error(&log_and_format_file_save_error(&e)),
         }
-        let name = file
-            .basename()
-            .map_or(file_name, |name| name.to_string_lossy().into_owned());
-        ctx.toast(&format!("Exported statistics to {name}"));
     }
 }
 
@@ -214,18 +197,19 @@ pub(super) fn show_dialog(
         row
     });
     dialog.set_extra_child(Some(&group));
-    let respond = with!([ctx], move |response: &str| {
-        if response == "export" {
+    let answer = answer(&dialog, &ctx.window, &widgets![fallback]);
+    let ctx = ctx.clone();
+    spawn(async move {
+        if answer.await == "export" {
             let mut export = Export {
                 sessions: data.selected() == 1,
                 json: format.selected() == 1,
                 ..Default::default()
             };
             if scope.selected() == 0 {
-                (export.filter, export.dates) = (filter.clone(), Some(dates.clone()));
+                (export.filter, export.dates) = (filter, Some(dates));
             }
-            glib::spawn_future_local(export.save(ctx.clone()));
+            export.save(ctx).await;
         }
     });
-    present_alert_dialog_with_focus(&dialog, &ctx.window, &widgets![fallback], respond);
 }

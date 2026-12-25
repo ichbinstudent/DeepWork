@@ -10,7 +10,9 @@ use gtk::{Align, gio, glib};
 
 use crate::apps::{self, AppEntry};
 use crate::prefs::{self, HookSet};
-use crate::util::{FormError, FormStatus, has_focus_within, vbox, wire_search_escape};
+use crate::util::{
+    Debounce, FormError, FormStatus, has_focus_within, spawn, vbox, wire_search_escape,
+};
 use crate::window::{Ctx, EditorReturnTarget, EditorTarget};
 
 mod banner;
@@ -26,8 +28,6 @@ mod schedule;
 mod usage_limit;
 
 use banner::build_locked_banner;
-#[cfg(test)]
-pub(crate) use blocking_rules::format_import_summary;
 use blocking_rules::{
     PAGE_SIZE, build_app_group, build_url_pattern_group, build_website_group,
     build_window_title_group, render_apps,
@@ -38,8 +38,7 @@ use filter_lists::{build_lists_group, render_lists};
 use general::{build_block_page_group, build_general_group};
 use hooks::build_hooks_group;
 use lock::build_lock_group;
-pub(crate) use lock::needs_hardcore_confirm;
-use save::{build_actions_group, build_editor_page};
+use save::{Checked, build_actions_group, build_editor_page};
 use schedule::build_schedule_group;
 use usage_limit::{UsageLimitControls, build_usage_limit_group, refresh_usage_limit};
 
@@ -64,8 +63,8 @@ struct Editor {
     exceptions_search: gtk::SearchEntry,
     sites_limit: Cell<usize>,
     exceptions_limit: Cell<usize>,
-    sites_announce_debounce: RefCell<Option<glib::SourceId>>,
-    exceptions_announce_debounce: RefCell<Option<glib::SourceId>>,
+    /// What a search in the websites and in the exceptions found is announced.
+    announcements: [Debounce; 2],
     add_site: adw::EntryRow,
     import_sites: gtk::Button,
     add_exception: adw::EntryRow,
@@ -86,10 +85,9 @@ struct Editor {
     lists_group: adw::PreferencesGroup,
     add_lists: gtk::Button,
     installed: RefCell<Vec<AppEntry>>,
-    installed_index: RefCell<apps::AppRuleIndex>,
     discard_dialog_open: Cell<bool>,
-    importing: Cell<bool>,
-    import_cancellable: RefCell<Option<gio::Cancellable>>,
+    /// Cancels the import of a website list that is running.
+    import: RefCell<Option<gio::Cancellable>>,
     usage_limit: UsageLimitControls,
 }
 
@@ -224,8 +222,7 @@ impl Editor {
             exceptions_search,
             sites_limit: Cell::new(PAGE_SIZE),
             exceptions_limit: Cell::new(PAGE_SIZE),
-            sites_announce_debounce: RefCell::new(None),
-            exceptions_announce_debounce: RefCell::new(None),
+            announcements: [300, 300].map(Debounce::new),
             add_site,
             import_sites,
             add_exception,
@@ -259,11 +256,9 @@ impl Editor {
                         .build(),
                 )
                 .build(),
-            installed_index: RefCell::new(apps::AppRuleIndex::build(&initial_installed)),
             installed: RefCell::new(initial_installed),
             discard_dialog_open: Cell::new(false),
-            importing: Cell::new(false),
-            import_cancellable: RefCell::new(None),
+            import: RefCell::default(),
             usage_limit: UsageLimitControls::new(cfg, &ctx.store.capabilities()),
         });
         (ed, needs_app_scan)
@@ -293,25 +288,17 @@ impl Editor {
     }
 
     pub(super) fn set_installed(&self, installed: Vec<AppEntry>) {
-        let index = apps::AppRuleIndex::build(&installed);
-        *self.installed.borrow_mut() = installed;
-        *self.installed_index.borrow_mut() = index;
+        self.installed.replace(installed);
     }
 
     pub(super) fn cancel_import(&self) {
-        if let Some(cancellable) = self.import_cancellable.borrow_mut().take() {
+        if let Some(cancellable) = self.import.take() {
             cancellable.cancel();
         }
-        self.importing.set(false);
     }
 
     pub(super) fn cancel_search_announcements(&self) {
-        if let Some(id) = self.sites_announce_debounce.borrow_mut().take() {
-            id.remove();
-        }
-        if let Some(id) = self.exceptions_announce_debounce.borrow_mut().take() {
-            id.remove();
-        }
+        self.announcements.iter().for_each(Debounce::cancel);
     }
 
     pub(super) fn refresh_usage_limit(&self) {
@@ -400,18 +387,21 @@ fn replace_or_open(
         open_fn(ctx, Some(invoked_target));
         return;
     }
-    ctx.confirm_discard_editor(Rc::new(with!([ctx], move || {
+    spawn(with!([ctx], async move {
+        if !ctx.may_discard_edits().await {
+            return;
+        }
         // Clear return target before popping so `blocks_nav.connect_popped`
         // does not consume it mid-replacement.
         let prev_return_target = ctx.take_editor_return_target();
         ctx.blocks_nav.pop_to_tag("list");
         let return_target = if existing_is_some {
-            Some(invoked_target.clone())
+            Some(invoked_target)
         } else {
-            prev_return_target.or_else(|| Some(invoked_target.clone()))
+            prev_return_target.or(Some(invoked_target))
         };
         open_fn(&ctx, return_target);
-    })));
+    }));
 }
 
 pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
@@ -617,9 +607,11 @@ fn open_inner(ctx: &Rc<Ctx>, req: OpenRequest<'_>) {
         &page_box,
         &prefs,
         &name,
-        password_error,
-        has_password,
-        block_page,
+        Checked {
+            password_error,
+            has_password,
+            block_page,
+        },
     );
 
     let focus_editor: Rc<dyn Fn()> = Rc::new(with!([name], move || {

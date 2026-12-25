@@ -36,6 +36,13 @@ pub fn hbox(spacing: i32) -> BoxBuilder {
     gtk::Box::builder().spacing(spacing)
 }
 
+/// Starts a box whose widgets go to the next line when there's no more room.
+pub fn wrap_box(spacing: i32, line_spacing: i32) -> adw::builders::WrapBoxBuilder {
+    adw::WrapBox::builder()
+        .child_spacing(spacing)
+        .line_spacing(line_spacing)
+}
+
 /// Starts a label with its text at the start of the line, not in the middle.
 pub fn start_label(text: impl Into<glib::GString>) -> LabelBuilder {
     gtk::Label::builder().label(text).xalign(0.0)
@@ -160,6 +167,12 @@ pub fn wrapping_button(label: &str, classes: &[&str]) -> gtk::Button {
     button
 }
 
+pub fn set_sensitive<const N: usize>(widgets: [&gtk::Widget; N], sensitive: bool) {
+    for widget in widgets {
+        widget.set_sensitive(sensitive);
+    }
+}
+
 /// A list inside a frame, called `label` by screen readers, without selection.
 pub fn boxed_list(label: &str) -> gtk::ListBox {
     let list = gtk::ListBox::new();
@@ -247,17 +260,13 @@ impl WrappingActionRow {
             .build();
         header_box.append(&text_box);
 
-        let actions = adw::WrapBox::builder()
-            .child_spacing(6)
-            .line_spacing(6)
+        let actions = crate::util::wrap_box(6, 6)
             .align(1.0)
             .hexpand(true)
             .valign(Align::Center)
             .build();
 
-        let outer = adw::WrapBox::builder()
-            .child_spacing(12)
-            .line_spacing(8)
+        let outer = crate::util::wrap_box(12, 8)
             .margin_top(10)
             .margin_bottom(10)
             .margin_start(12)
@@ -314,9 +323,7 @@ pub struct WrapToggleGroup {
 
 impl WrapToggleGroup {
     pub fn new(choices: &[(u32, &str)]) -> Self {
-        let widget = adw::WrapBox::builder()
-            .child_spacing(6)
-            .line_spacing(6)
+        let widget = crate::util::wrap_box(6, 6)
             .align(0.5)
             .accessible_role(AccessibleRole::Group)
             .build();

@@ -1,140 +1,131 @@
-use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use deepwork_core::model::{AppMode, WebsiteMode};
+use deepwork_core::lists::parse_website_import_bytes;
+use deepwork_core::model::{AppMode, BlockConfig, WebsiteMode};
 use deepwork_core::protocol::Capabilities;
+use deepwork_core::testing::{rows, temp_dir};
 use gtk::gio::prelude::*;
 use gtk::{gio, glib};
 
+use super::import::{add, read};
 use super::{
-    IgnoredExceptionsReason, ImportFeedback, LINUX_ALLOW_TOGGLE_FALLBACK_ERROR, PAGE_SIZE,
-    ReadImportError, allow_only_subtitle, apps_group_description, filter_and_paginate,
-    format_count, format_domain_search_announcement, format_group_title, format_import_feedback,
-    format_import_summary_with_exceptions, format_show_more_announcement, format_show_more_label,
-    import_file_async, should_show_window_titles, website_group_description,
+    PAGE_SIZE, allow_only_subtitle, apps_group_description, filter_and_paginate, format_count,
+    format_domain_search_announcement, format_group_title, format_show_more_announcement,
+    format_show_more_label, should_show_window_titles, website_group_description,
     website_group_description_for_rules, window_title_group_description,
 };
-
-static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn temp_file_path(name: &str) -> PathBuf {
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "deepwork-import-test-{}-{n}-{name}",
-        std::process::id()
-    ))
-}
-
-fn block_on_isolated<F: std::future::Future>(fut: F) -> F::Output {
-    let ctx = glib::MainContext::new();
-    ctx.with_thread_default(|| ctx.block_on(fut)).unwrap()
-}
+use crate::editor::draft::BlockDraft;
+use crate::util::block_on;
 
 #[test]
-fn import_file_async_reads_and_parses_off_main_thread() {
-    let path = temp_file_path("hosts.txt");
-    fs::write(
-        &path,
+fn reads_lists_from_files() {
+    let dir = temp_dir();
+    let file = |name: &str, content: &str| {
+        std::fs::write(dir.join(name), content).unwrap();
+        gio::File::for_path(dir.join(name))
+    };
+    let hosts = file(
+        "hosts.txt",
         "# comment\n0.0.0.0 ads.example.com\n||tracker.example.org^\n+docs.example.org\n@@allowed.example.com\nnot a domain\n",
-    )
-    .unwrap();
-
-    let file = gio::File::for_path(&path);
-    let cancellable = gio::Cancellable::new();
-    let result = block_on_isolated(import_file_async(file, 1024 * 1024, cancellable));
-    let _ = fs::remove_file(&path);
-
-    let parsed = result.unwrap();
+    );
+    let parsed = block_on(read(&hosts, 1 << 20)).unwrap();
     assert_eq!(parsed.domains, ["ads.example.com", "tracker.example.org"]);
     assert_eq!(
         parsed.exceptions,
         ["docs.example.org", "allowed.example.com"]
     );
     assert_eq!(parsed.skipped, 1);
-}
-
-#[test]
-fn import_file_async_parses_cold_turkey_ctb_files() {
-    let path = temp_file_path("cold-turkey.ctb");
-    fs::write(
-        &path,
+    let cold_turkey = file(
+        "cold-turkey.ctb",
         r#"{"name":"Social","web":["reddit.com","@@docs.reddit.com","youtube.com/shorts","/regex/"],"windowTitles":["Discord"],"apps":["steam"]}"#,
-    )
-    .unwrap();
-
-    let file = gio::File::for_path(&path);
-    let cancellable = gio::Cancellable::new();
-    let result = block_on_isolated(import_file_async(file, 1024 * 1024, cancellable));
-    let _ = fs::remove_file(&path);
-
-    let parsed = result.unwrap();
+    );
+    let parsed = block_on(read(&cold_turkey, 1 << 20)).unwrap();
     assert_eq!(parsed.domains, ["reddit.com", "youtube.com/shorts"]);
     assert_eq!(parsed.exceptions, ["docs.reddit.com"]);
     assert_eq!(parsed.url_patterns, ["/regex/"]);
-    assert_eq!(parsed.skipped, 0);
-    assert_eq!(parsed.ignored_window_titles, 1);
-    assert_eq!(parsed.ignored_apps, 1);
+    let others = [
+        parsed.skipped,
+        parsed.ignored_window_titles,
+        parsed.ignored_apps,
+    ];
+    assert_eq!(others, [0, 1, 1]);
     assert_eq!(parsed.ignored_usage_limits, 0);
+
+    let large = file("large.txt", &"a".repeat((1 << 20) + 1));
+    let why = block_on(read(&large, 1 << 20)).unwrap_err();
+    assert_eq!(
+        why,
+        "Couldn't read the file: file exceeds the 1 MiB import limit"
+    );
+    let missing = gio::File::for_path(dir.join("missing.txt"));
+    let why = block_on(read(&missing, 1 << 20)).unwrap_err();
+    assert!(why.starts_with("Couldn't read that file."), "{why}");
 }
 
 #[test]
-fn format_import_summary_with_exceptions_includes_exception_and_skipped_counts() {
-    assert_eq!(
-        format_import_summary_with_exceptions(4, 0, 2, 0, 1),
-        "Imported 4 websites and 2 exceptions, skipped 1 line. Save to apply."
-    );
-    assert_eq!(
-        format_import_summary_with_exceptions(1, 0, 1, 0, 0),
-        "Imported 1 website and 1 exception. Save to apply."
-    );
+fn an_import_can_be_cancelled_while_it_reads() {
+    let dir = temp_dir();
+    let lines = (0..40_000).map(|i| format!("0.0.0.0 tracker-{i}.example.com\n"));
+    std::fs::write(dir.join("hosts"), lines.collect::<String>()).unwrap();
+    let file = gio::File::for_path(dir.join("hosts"));
+    let cancellable = gio::Cancellable::new();
+    let import = gio::CancellableFuture::new(read(&file, 32 << 20), cancellable.clone());
+    let result = block_on(async move {
+        glib::MainContext::ref_thread_default().invoke_local(move || cancellable.cancel());
+        import.await
+    });
+    assert!(result.is_err());
 }
 
 #[test]
-fn format_import_feedback_separates_ignored_exceptions_and_non_website_rules() {
-    let allow_mode = format_import_feedback(ImportFeedback {
-        added_sites: 3,
-        ignored_exceptions: 2,
-        ignored_exceptions_reason: Some(IgnoredExceptionsReason::AllowOnlyMode),
-        skipped: 1,
-        ..ImportFeedback::default()
-    });
-    assert_eq!(
-        allow_mode,
-        "Imported 3 websites, ignored 2 exceptions (allow-only mode does not use exceptions), skipped 1 line. Save to apply."
+fn says_what_was_imported() {
+    let table = rows::<3>(
+        "
+        # the block | the list | what's said
+        | a.com | Imported 1 website. Save to apply.
+        | a.com b.com c.com d.com @@docs.a.com @@docs.b.com ? | Imported 4 websites and 2 exceptions, skipped 1 line. Save to apply.
+        | a.com @@docs.a.com | Imported 1 website and 1 exception. Save to apply.
+        | /regex/ | Imported 1 URL pattern. Save to apply.
+        | ? | Imported 0 websites, skipped 1 line.
+        allows | a.com b.com c.com @@docs.a.com @@docs.b.com ? | Imported 3 websites, ignored 2 exceptions (allow-only mode does not use exceptions), skipped 1 line. Save to apply.
+        locked | a.com b.com @@docs.a.com | Imported 2 websites, ignored 1 exception (cannot add exceptions while locked). Save to apply.
+        ",
     );
+    for [block, list, text] in table {
+        let mode = if block == "allows" {
+            WebsiteMode::Allow
+        } else {
+            WebsiteMode::Block
+        };
+        let config = make!(BlockConfig, website_mode: mode);
+        let list = parse_website_import_bytes(list.replace(' ', "\n").as_bytes());
+        assert_eq!(
+            add(&mut BlockDraft::new(config, block == "locked"), list),
+            text
+        );
+    }
 
-    let locked = format_import_feedback(ImportFeedback {
-        added_sites: 2,
-        ignored_exceptions: 1,
-        ignored_exceptions_reason: Some(IgnoredExceptionsReason::LockedBlock),
-        ..ImportFeedback::default()
-    });
+    let mut list = parse_website_import_bytes(b"a.com\nb.com");
+    (
+        list.ignored_window_titles,
+        list.ignored_apps,
+        list.ignored_usage_limits,
+    ) = (1, 2, 1);
+    let mut draft = BlockDraft::new(BlockConfig::default(), false);
     assert_eq!(
-        locked,
-        "Imported 2 websites, ignored 1 exception (cannot add exceptions while locked). Save to apply."
-    );
-
-    let competitor_extras = format_import_feedback(ImportFeedback {
-        added_sites: 2,
-        ignored_window_titles: 1,
-        ignored_apps: 2,
-        ignored_usage_limits: 1,
-        ..ImportFeedback::default()
-    });
-    assert_eq!(
-        competitor_extras,
+        add(&mut draft, list),
         "Imported 2 websites. Save to apply. 1 window title, 2 apps, and 1 usage limit can be imported via Settings backup import."
     );
-
-    let apps_only = format_import_feedback(ImportFeedback {
-        added_sites: 0,
-        ignored_apps: 3,
-        ..ImportFeedback::default()
-    });
+    let mut list = parse_website_import_bytes(b"");
+    list.ignored_apps = 3;
     assert_eq!(
-        apps_only,
+        add(&mut draft, list),
         "Imported 0 websites. 3 apps can be imported via Settings backup import."
+    );
+
+    let sites = (0..20_001).map(|i| format!("site-{i}.com\n"));
+    let list = parse_website_import_bytes((sites.collect::<String>() + "?\n?").as_bytes());
+    assert_eq!(
+        add(&mut draft, list),
+        "Imported 19998 websites, 3 over the limit of 20000, skipped 2 lines. Save to apply."
     );
 }
 
@@ -152,74 +143,6 @@ fn format_show_more_announcement_handles_partial_and_complete_pages() {
         format_show_more_announcement(1, 1, "website exception", "website exceptions"),
         "Showing all 1 website exception"
     );
-}
-
-#[test]
-fn import_file_async_respects_pre_cancelled_cancellable() {
-    let path = temp_file_path("precancel.txt");
-    fs::write(&path, "0.0.0.0 example.com\n").unwrap();
-
-    let file = gio::File::for_path(&path);
-    let cancellable = gio::Cancellable::new();
-    cancellable.cancel();
-
-    let result = block_on_isolated(import_file_async(file, 1024 * 1024, cancellable));
-    let _ = fs::remove_file(&path);
-
-    assert!(matches!(result, Err(ReadImportError::Cancelled)));
-}
-
-#[test]
-fn import_file_async_cancels_in_flight_read() {
-    let path = temp_file_path("inflight.txt");
-    let mut body = String::new();
-    for i in 0..40_000 {
-        body.push_str(&format!("0.0.0.0 tracker-{i}.example.com\n"));
-    }
-    fs::write(&path, body).unwrap();
-
-    let file = gio::File::for_path(&path);
-    let cancellable = gio::Cancellable::new();
-    let cancel_trigger = cancellable.clone();
-
-    let ctx = glib::MainContext::new();
-    let result = ctx
-        .with_thread_default(|| {
-            // Cancel immediately on the first main-loop tick while async read / parse is in flight.
-            ctx.invoke_local(move || {
-                cancel_trigger.cancel();
-            });
-            ctx.block_on(import_file_async(file, 32 * 1024 * 1024, cancellable))
-        })
-        .unwrap();
-    let _ = fs::remove_file(&path);
-
-    assert!(matches!(result, Err(ReadImportError::Cancelled)));
-}
-
-#[test]
-fn import_file_async_enforces_size_limit() {
-    let path = temp_file_path("toolarge.txt");
-    fs::write(&path, vec![b'a'; 2048]).unwrap();
-
-    let file = gio::File::for_path(&path);
-    let cancellable = gio::Cancellable::new();
-    let result = block_on_isolated(import_file_async(file, 1024, cancellable));
-    let _ = fs::remove_file(&path);
-
-    assert!(matches!(result, Err(ReadImportError::TooLarge(1024))));
-}
-
-#[test]
-fn import_file_async_reports_io_error_for_missing_file() {
-    let path = temp_file_path("missing.txt");
-    let _ = fs::remove_file(&path);
-
-    let file = gio::File::for_path(&path);
-    let cancellable = gio::Cancellable::new();
-    let result = block_on_isolated(import_file_async(file, 1024 * 1024, cancellable));
-
-    assert!(matches!(result, Err(ReadImportError::Io(_))));
 }
 
 /// A platform where only browsers with policies can block all but some websites.
@@ -443,12 +366,15 @@ fn window_title_copy_explains_plain_substring_and_wildcards_and_visibility_hides
 fn linux_allow_apps_copy_uses_plain_language_without_sandbox_syntax_or_jargon() {
     let caps = Capabilities::all("Linux");
     let desc = apps_group_description(AppMode::Allow, &caps);
-    for text in [desc.as_str(), LINUX_ALLOW_TOGGLE_FALLBACK_ERROR] {
-        assert!(!text.contains("flatpak:<app-id>"));
-        assert!(!text.contains("snap:<pkg>_<app>"));
-        assert!(!text.to_ascii_lowercase().contains("root-owned"));
-        assert!(!text.to_ascii_lowercase().contains("symlink"));
-        assert!(!text.to_ascii_lowercase().contains("executable"));
+    let text = desc.to_ascii_lowercase();
+    for jargon in [
+        "flatpak:<app-id>",
+        "snap:<pkg>_<app>",
+        "root-owned",
+        "symlink",
+        "executable",
+    ] {
+        assert!(!text.contains(jargon));
     }
     #[cfg(target_os = "linux")]
     {

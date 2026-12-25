@@ -1,335 +1,185 @@
-//! Dedicated compact floating mini-timer window.
+//! A small floating window with the time left.
 //!
-//! On Windows, the realized window is pinned above normal windows via Win32
-//! `SetWindowPos` (`HWND_TOPMOST`). On Linux, always-on-top is best-effort
-//! because Wayland compositors restrict client-initiated pinning; the window
-//! still runs as a compact utility window registered with `adw::Application` so
-//! it keeps the app alive even on stock GNOME without AppIndicator.
+//! On Windows it stays above other windows. Linux desktops with Wayland don't
+//! let apps do that. It keeps the app running, also on GNOME, which has no tray
+//! icons.
 
 mod state;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use deepwork_core::client::ClientError;
-use gtk::{AccessibleAnnouncementPriority, Align, glib};
+use deepwork_core::client::{self, Client, ClientError};
+use gtk::{AccessibleAnnouncementPriority as Priority, Align, glib};
 
 use crate::a11y;
 use crate::announce::{Announcer, announce_widget};
-use crate::block_actions::UnlockActionState;
 use crate::dialogs;
+use crate::platform::Action;
 use crate::platform::tray_menu::needs_confirmation;
 use crate::prefs;
 use crate::store::Store;
 use crate::util::{
-    hbox, icon_button_labeled, set_control_name, start_label, text_button_labeled, vbox,
+    dot, hbox, icon_button_labeled, pill, remove_window_shadow, set_control_name, spawn,
+    start_label, text_button, vbox, wrap_box,
 };
+use state::{Button, State, View};
 
-pub use state::{
-    MiniTimerBreakControl, MiniTimerPhase, MiniTimerState, MiniTimerStopControl,
-    derive_mini_timer_state, mini_timer_announcement, should_auto_show,
-};
+const TITLE: &str = "DeepWork Mini Timer";
+const ANNOUNCE_KEY: &str = "mini_timer_phase";
 
-pub const MINI_TIMER_TITLE: &str = "DeepWork Mini Timer";
-const DEFAULT_WIDTH: i32 = 260;
-const MIN_WIDTH: i32 = 160;
-const QUICK_ADD_MINUTES: u32 = 15;
-const PHASE_ANNOUNCE_KEY: &str = "mini_timer_phase";
-
-/// App-level callbacks used by the mini-timer for dialog-gated or window actions.
-#[derive(Clone)]
 pub struct MiniTimerCallbacks {
-    pub on_restore: Rc<dyn Fn()>,
-    pub on_take_break: Rc<dyn Fn(String)>,
-    pub on_add_time_confirm: Rc<dyn Fn(String, u32)>,
-    pub on_stop: Rc<dyn Fn(String)>,
-    pub on_unlock: Rc<dyn Fn(String)>,
+    pub on_action: Rc<dyn Fn(Action)>,
     pub on_error: Rc<dyn Fn(&ClientError)>,
     pub on_closed: Rc<dyn Fn()>,
 }
 
-/// Compact floating mini-timer window registered alongside the main window.
 pub struct MiniTimer {
     window: adw::Window,
     store: Rc<Store>,
     dot: gtk::Box,
-    dot_color: RefCell<Option<String>>,
-    title_label: gtk::Label,
-    overflow_badge: gtk::Label,
-    phase_pill: gtk::Label,
-    phase_css: RefCell<&'static str>,
-    countdown_label: gtk::Label,
-    restore_btn: gtk::Button,
-    close_btn: gtk::Button,
-    break_btn: gtk::Button,
-    add_time_btn: gtk::Button,
-    stop_btn: gtk::Button,
-    current_state: RefCell<MiniTimerState>,
+    title: gtk::Label,
+    others: gtk::Label,
+    phase: gtk::Label,
+    countdown: gtk::Label,
+    break_button: gtk::Button,
+    add_button: gtk::Button,
+    stop_button: gtk::Button,
+    view: RefCell<View>,
     announcer: RefCell<Announcer>,
-    was_active: Cell<bool>,
+    on: MiniTimerCallbacks,
 }
 
 impl MiniTimer {
-    pub fn new(
-        app: &adw::Application,
-        store: Rc<Store>,
-        callbacks: MiniTimerCallbacks,
-    ) -> Rc<Self> {
+    pub fn new(app: &adw::Application, store: Rc<Store>, on: MiniTimerCallbacks) -> Rc<Self> {
         let window = adw::Window::builder()
             .application(app)
-            .title(MINI_TIMER_TITLE)
-            .default_width(DEFAULT_WIDTH)
+            .title(TITLE)
+            .default_width(260)
             .default_height(1)
             // Libadwaita windows are at least 360×200 otherwise.
-            .width_request(MIN_WIDTH)
+            .width_request(160)
             .height_request(1)
             .build();
-        crate::util::remove_window_shadow(&window);
         window.add_css_class("mini-timer-window");
+        remove_window_shadow(&window);
+        let button = |icon, name, text, class| {
+            let button = icon_button_labeled(icon, text, text);
+            button.add_css_class(class);
+            set_control_name(&button, name);
+            button
+        };
 
-        // Compact draggable titlebar with dot + title + phase pill on the left,
-        // and Restore + Close buttons on the right.
-        let dot = gtk::Box::builder()
-            .valign(Align::Center)
-            .halign(Align::Center)
-            .accessible_role(gtk::AccessibleRole::Presentation)
-            .visible(false)
-            .build();
-        dot.add_css_class("dot");
+        // The upper row moves the window. Large text wraps.
+        let dot = dot("");
+        dot.set_accessible_role(gtk::AccessibleRole::Presentation);
         a11y::hide_from_screen_reader(&dot);
-
-        let title_label = start_label("DeepWork")
+        let title = start_label("")
             .ellipsize(gtk::pango::EllipsizeMode::End)
-            .tooltip_text("DeepWork")
+            .css_classes(["mini-timer-title"])
             .build();
-        title_label.add_css_class("mini-timer-title");
-        a11y::set_label(&title_label, "DeepWork");
-
-        let overflow_badge = gtk::Label::builder()
-            .valign(Align::Center)
-            .visible(false)
-            .build();
-        overflow_badge.add_css_class("pill-label");
-        overflow_badge.add_css_class("mini-timer-overflow");
-        overflow_badge.add_css_class("numeric");
-
-        let phase_pill = gtk::Label::builder()
-            .label("Idle")
-            .valign(Align::Center)
-            .build();
-        phase_pill.add_css_class("pill-label");
-        phase_pill.add_css_class("mini-timer-pill");
-
-        let title_group = hbox(6).valign(Align::Center).build();
-        append!(title_group; dot, title_label, overflow_badge);
-
-        let title_box = adw::WrapBox::builder()
-            .child_spacing(6)
-            .line_spacing(4)
-            .hexpand(true)
-            .valign(Align::Center)
-            .build();
-        append!(title_box; title_group, phase_pill);
-
-        let restore_btn = icon_button_labeled(
-            "view-fullscreen-symbolic",
-            "Open DeepWork",
-            "Restore main window",
-        );
-        restore_btn.add_css_class("mini-timer-icon-btn");
-        restore_btn.set_valign(Align::Center);
-        set_control_name(&restore_btn, "mini-timer-restore");
-
-        let close_btn = icon_button_labeled(
+        let others = pill("", "numeric");
+        others.add_css_class("mini-timer-overflow");
+        let phase = pill("", "");
+        let heading = hbox(6).valign(Align::Center).build();
+        append!(heading; dot, title, others);
+        let heading_box = wrap_box(6, 4).hexpand(true).valign(Align::Center).build();
+        append!(heading_box; heading, phase);
+        let (small, open) = ("mini-timer-icon-btn", "view-fullscreen-symbolic");
+        let open = button(open, "mini-timer-restore", "Open DeepWork", small);
+        a11y::set_label(&open, "Restore main window");
+        let close = button(
             "window-close-symbolic",
+            "mini-timer-close",
             "Hide mini-timer",
-            "Hide mini-timer",
+            small,
         );
-        close_btn.add_css_class("mini-timer-icon-btn");
-        close_btn.set_valign(Align::Center);
-        set_control_name(&close_btn, "mini-timer-close");
-
-        let header_row = hbox(4)
+        let header = hbox(4)
             .margin_top(6)
             .margin_bottom(2)
             .margin_start(12)
-            .margin_end(6)
+            .margin_end(6);
+        let header = header.css_classes(["mini-timer-header"]).build();
+        append!(header; heading_box, open, close);
+
+        let countdown = start_label("").hexpand(true).valign(Align::Center);
+        let countdown = countdown
+            .css_classes(["mini-timer-clock", "numeric"])
             .build();
-        header_row.add_css_class("mini-timer-header");
-        append!(header_row; title_box, restore_btn, close_btn);
-
-        let header = gtk::WindowHandle::new();
-        header.set_child(Some(&header_row));
-
-        // Compact body: live countdown on the left, quick session controls on the right.
-        let countdown_label = start_label("Ready")
-            .hexpand(true)
-            .valign(Align::Center)
-            .build();
-        countdown_label.add_css_class("mini-timer-clock");
-        countdown_label.add_css_class("numeric");
-        a11y::set_labelled_by(
-            &countdown_label,
-            &[title_label.upcast_ref(), phase_pill.upcast_ref()],
-        );
-
-        let countdown_status = a11y::status_region(0, "Timer status");
-        countdown_status.set_valign(Align::Center);
-        countdown_status.append(&countdown_label);
-
-        let break_btn = icon_button_labeled("dw-coffee-symbolic", "Take a break", "Take a break");
-        break_btn.add_css_class("mini-timer-action");
-        break_btn.set_visible(false);
-        set_control_name(&break_btn, "mini-timer-break");
-
-        let add_time_btn =
-            text_button_labeled("+15m", &["flat", "mini-timer-action"], "Add 15 minutes");
-        add_time_btn.set_tooltip_text(Some("Add 15 minutes"));
-        add_time_btn.set_visible(false);
-        set_control_name(&add_time_btn, "mini-timer-add-time");
-
-        let stop_btn =
-            icon_button_labeled("media-playback-stop-symbolic", "Stop block", "Stop block");
-        stop_btn.add_css_class("mini-timer-action");
-        stop_btn.set_visible(false);
-        set_control_name(&stop_btn, "mini-timer-stop");
-
-        let controls = adw::WrapBox::builder()
-            .child_spacing(2)
-            .line_spacing(4)
+        a11y::set_labelled_by(&countdown, &[title.upcast_ref(), phase.upcast_ref()]);
+        let status = a11y::status_region(0, "Timer status");
+        status.set_valign(Align::Center);
+        status.append(&countdown);
+        let action = "mini-timer-action";
+        let break_button = button("", "mini-timer-break", "", action);
+        let add_button = text_button("+15m", &["flat", action]);
+        set_control_name(&add_button, "mini-timer-add-time");
+        let stop_button = button("", "mini-timer-stop", "", action);
+        let controls = wrap_box(2, 4)
             .align(1.0)
             .hexpand(true)
             .valign(Align::Center)
             .build();
-        append!(controls; break_btn, add_time_btn, stop_btn);
-
-        let body = adw::WrapBox::builder()
-            .child_spacing(8)
-            .line_spacing(6)
+        append!(controls; break_button, add_button, stop_button);
+        let body = wrap_box(8, 6)
             .margin_top(2)
             .margin_bottom(8)
             .margin_start(12)
-            .margin_end(8)
-            .build();
-        append!(body; countdown_status, controls);
-
+            .margin_end(8);
+        let body = body.build();
+        append!(body; status, controls);
         let root = vbox(0).build();
-        append!(root; header, body);
+        append!(root; gtk::WindowHandle::builder().child(&header).build(), body);
         window.set_content(Some(&root));
 
-        let initial_state =
-            derive_mini_timer_state(store.status().as_deref(), deepwork_core::now());
         let mini = Rc::new(Self {
             window,
             store: store.clone(),
             dot,
-            dot_color: RefCell::new(None),
-            title_label,
-            overflow_badge,
-            phase_pill,
-            phase_css: RefCell::new(""),
-            countdown_label,
-            restore_btn,
-            close_btn,
-            break_btn,
-            add_time_btn,
-            stop_btn,
-            current_state: RefCell::new(initial_state),
+            title,
+            others,
+            phase,
+            countdown,
+            break_button,
+            add_button,
+            stop_button,
+            view: RefCell::new(View::new(None, 0.0)),
             announcer: RefCell::new(Announcer::new()),
-            was_active: Cell::new(false),
+            on,
         });
-
-        mini.wire_signals(callbacks);
+        let press = |button: &gtk::Button, wanted: fn(&View) -> &Option<Button>| {
+            button.connect_clicked(weak!([mini], |button| {
+                let wanted = wanted(&mini.view.borrow()).clone();
+                if let Some(wanted) = wanted {
+                    mini.run(button, wanted.action);
+                }
+            }));
+        };
+        press(&mini.break_button, |view| &view.break_button);
+        press(&mini.add_button, |view| &view.add_button);
+        press(&mini.stop_button, |view| &view.stop_button);
+        open.connect_clicked(weak!([mini], |_| (mini.on.on_action)(Action::Open(Some(
+            "focus"
+        )))));
+        close.connect_clicked(weak!([mini], |_| mini.close()));
+        let close = weak!([mini], || mini.close());
+        mini.window.connect_close_request(move |_| {
+            close();
+            glib::Propagation::Stop
+        });
+        mini.window.connect_map(weak!([mini], |_| {
+            #[cfg(windows)]
+            keep_above();
+            mini.announce(&mini.view.borrow());
+        }));
         mini.refresh();
-
-        // Subscribe via Store::subscribe so the countdown keeps ticking every
-        // second even while the main window is hidden.
-        let weak = Rc::downgrade(&mini);
-        store.subscribe(move || {
-            if let Some(mini) = weak.upgrade() {
-                mini.on_store_update();
-            }
-        });
-
+        // The time also goes on while the main window is hidden.
+        store.subscribe(weak!([mini], || mini.on_store_update()));
         mini
     }
 
-    fn wire_signals(self: &Rc<Self>, callbacks: MiniTimerCallbacks) {
-        self.restore_btn
-            .connect_clicked(with!([on_restore = callbacks.on_restore], move |_| {
-                on_restore()
-            }));
-        {
-            let mini = Rc::downgrade(self);
-            self.close_btn
-                .connect_clicked(with!([on_closed = callbacks.on_closed], move |_| {
-                    if let Some(mini) = mini.upgrade() {
-                        mini.hide_by_user(&on_closed);
-                    }
-                }));
-        }
-        {
-            let mini = Rc::downgrade(self);
-            self.window.connect_close_request(with!(
-                [on_closed = callbacks.on_closed],
-                move |_| {
-                    if let Some(mini) = mini.upgrade() {
-                        mini.hide_by_user(&on_closed);
-                    }
-                    glib::Propagation::Stop
-                }
-            ));
-        }
-        {
-            let mini = Rc::downgrade(self);
-            self.break_btn.connect_clicked(with!(
-                [
-                    on_take_break = callbacks.on_take_break,
-                    on_error = callbacks.on_error
-                ],
-                move |btn| {
-                    let Some(mini) = mini.upgrade() else { return };
-                    mini.handle_break_click(btn, &on_take_break, &on_error);
-                }
-            ));
-        }
-        {
-            let mini = Rc::downgrade(self);
-            self.add_time_btn.connect_clicked(with!(
-                [
-                    on_add_time_confirm = callbacks.on_add_time_confirm,
-                    on_error = callbacks.on_error
-                ],
-                move |btn| {
-                    let Some(mini) = mini.upgrade() else { return };
-                    mini.handle_add_time_click(btn, &on_add_time_confirm, &on_error);
-                }
-            ));
-        }
-        {
-            let mini = Rc::downgrade(self);
-            self.stop_btn.connect_clicked(with!(
-                [on_stop = callbacks.on_stop, on_unlock = callbacks.on_unlock],
-                move |_| {
-                    let Some(mini) = mini.upgrade() else { return };
-                    mini.handle_stop_click(&on_stop, &on_unlock);
-                }
-            ));
-        }
-        {
-            let mini = Rc::downgrade(self);
-            self.window.connect_map(move |_| {
-                #[cfg(windows)]
-                pin_windows_topmost();
-                if let Some(mini) = mini.upgrade() {
-                    mini.sync_announcement(&mini.current_state.borrow());
-                }
-            });
-        }
-    }
-
-    /// Show the mini-timer window and persist `mini_timer_enabled = true`.
+    /// Shows the window. `persist` saves that as the user's choice.
     pub fn show(&self, persist: bool) {
         if persist {
             prefs::save_mini_timer_enabled(true);
@@ -337,16 +187,11 @@ impl MiniTimer {
         self.refresh();
         self.window.present();
         self.store.set_mini_timer_visible(true);
-        self.sync_announcement(&self.current_state.borrow());
+        self.announce(&self.view.borrow());
         #[cfg(windows)]
-        {
-            glib::idle_add_local_once(|| {
-                pin_windows_topmost();
-            });
-        }
+        glib::idle_add_local_once(keep_above);
     }
 
-    /// Hide the mini-timer window and optionally persist `mini_timer_enabled = false`.
     pub fn hide(&self, persist: bool) {
         if persist {
             prefs::save_mini_timer_enabled(false);
@@ -355,7 +200,6 @@ impl MiniTimer {
         self.store.set_mini_timer_visible(false);
     }
 
-    /// Toggle visibility from a user click (Focus header bar or tray menu).
     pub fn toggle(&self) {
         if self.is_visible() {
             self.hide(true);
@@ -364,343 +208,142 @@ impl MiniTimer {
         }
     }
 
-    /// Whether the mini-timer window is currently visible.
-    pub fn is_visible(&self) -> bool {
+    fn is_visible(&self) -> bool {
         self.window.get_visible()
     }
 
-    /// Access the underlying GTK/libadwaita window (used for tests and debug screenshots).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn window(&self) -> &adw::Window {
         &self.window
     }
 
-    fn hide_by_user(&self, on_closed: &Rc<dyn Fn()>) {
+    fn close(&self) {
         self.hide(true);
-        on_closed();
+        (self.on.on_closed)();
     }
 
     fn on_store_update(&self) {
-        let status = self.store.status();
-        let next = derive_mini_timer_state(status.as_deref(), deepwork_core::now());
-        let was_active = self.was_active.replace(next.is_active);
-        if should_auto_show(
-            prefs::load_mini_timer_auto_show(),
-            was_active,
-            next.is_active,
-        ) && !self.is_visible()
-        {
-            self.apply_state(next);
-            self.show(false);
-            return;
-        }
+        let was_active = self.view.borrow().is_active();
+        let view = View::new(self.store.status().as_deref(), deepwork_core::now());
         if self.is_visible() {
-            self.apply_state(next);
+            self.apply(view);
+        } else if view.is_active() && !was_active && prefs::load_mini_timer_auto_show() {
+            self.show(false);
         } else {
-            *self.current_state.borrow_mut() = next;
+            self.view.replace(view);
         }
     }
 
-    pub fn refresh(&self) {
-        let status = self.store.status();
-        let next = derive_mini_timer_state(status.as_deref(), deepwork_core::now());
-        self.was_active.set(next.is_active);
-        self.apply_state(next);
+    fn refresh(&self) {
+        self.apply(View::new(
+            self.store.status().as_deref(),
+            deepwork_core::now(),
+        ));
     }
 
-    fn apply_state(&self, state: MiniTimerState) {
-        self.title_label.set_label(&state.title);
-        self.title_label.set_tooltip_text(Some(&state.title));
-        a11y::set_label(&self.title_label, &state.title);
-        self.countdown_label.set_label(&state.countdown);
-
-        if let Some(ref color) = state.dot_color {
-            let mut prev = self.dot_color.borrow_mut();
-            if prev.as_deref() != Some(color.as_str()) {
-                if let Some(old) = prev.take() {
-                    self.dot.remove_css_class(&old);
-                }
-                self.dot.add_css_class(color);
-                *prev = Some(color.clone());
+    fn apply(&self, view: View) {
+        self.title.set_label(&view.title);
+        self.title.set_tooltip_text(Some(&view.title));
+        a11y::set_label(&self.title, &view.title);
+        self.countdown.set_label(&view.countdown);
+        self.dot
+            .set_css_classes(&["dot", view.color.as_deref().unwrap_or("")]);
+        self.dot.set_visible(view.color.is_some());
+        self.phase.set_label(&view.phase);
+        self.phase
+            .set_css_classes(&["pill-label", "mini-timer-pill", view.class]);
+        self.others.set_visible(!view.others.is_empty());
+        self.others.set_label(&format!("+{}", view.others.len()));
+        let others = match view.others.len() {
+            1 => "1 other active block:".to_string(),
+            n => format!("{n} other active blocks:"),
+        };
+        let others = format!("{others}\n{}", view.others.join("\n"));
+        self.others.set_tooltip_text(Some(&others));
+        a11y::set_label(&self.others, &others.replace('\n', "; "));
+        for (widget, button) in [
+            (&self.break_button, &view.break_button),
+            (&self.add_button, &view.add_button),
+            (&self.stop_button, &view.stop_button),
+        ] {
+            widget.set_visible(button.is_some());
+            let Some(button) = button else { continue };
+            match button.action {
+                Action::EndBreak(_) => widget.set_label("End"),
+                Action::AddTime(..) => {}
+                _ => widget.set_icon_name(button.icon),
             }
-            self.dot.set_visible(true);
-        } else {
-            self.dot.set_visible(false);
-        }
-
-        self.phase_pill.set_label(&state.phase_label);
-        {
-            let mut prev_css = self.phase_css.borrow_mut();
-            if *prev_css != state.phase_css_class {
-                if !prev_css.is_empty() {
-                    self.phase_pill.remove_css_class(&prev_css);
-                }
-                if !state.phase_css_class.is_empty() {
-                    self.phase_pill.add_css_class(state.phase_css_class);
-                }
-                *prev_css = state.phase_css_class;
+            widget.set_tooltip_text(Some(&button.tooltip));
+            a11y::set_label(widget, &button.name);
+            if matches!(button.action, Action::Stop(_)) {
+                widget.add_css_class("error");
+            } else {
+                widget.remove_css_class("error");
             }
         }
-
-        if state.overflow_count > 0 {
-            let badge_text = format!("+{}", state.overflow_count);
-            self.overflow_badge.set_label(&badge_text);
-            self.overflow_badge
-                .set_tooltip_text(state.overflow_tooltip.as_deref());
-            let a11y_text = state
-                .overflow_tooltip
-                .as_deref()
-                .map(|tip| tip.replace('\n', "; "))
-                .unwrap_or(badge_text);
-            a11y::set_label(&self.overflow_badge, &a11y_text);
-            self.overflow_badge.set_visible(true);
-        } else {
-            self.overflow_badge.set_visible(false);
-            self.overflow_badge.set_tooltip_text(None);
-        }
-
-        let is_multi = state.overflow_count > 0;
-        self.apply_break_control(&state.break_control, is_multi);
-        self.apply_add_time_control(&state);
-        self.apply_stop_control(&state.stop_control, is_multi);
-
-        self.sync_announcement(&state);
-        *self.current_state.borrow_mut() = state;
+        self.announce(&view);
+        self.view.replace(view);
     }
 
-    fn sync_announcement(&self, state: &MiniTimerState) {
-        let announcement = mini_timer_announcement(state);
+    /// Says what has changed, unless the main window is there to do that.
+    fn announce(&self, view: &View) {
+        let (text, is_urgent) = view.announcement();
+        let is_offline = view.state == State::Offline;
         if self.store.ui_visible() {
-            self.announcer
+            self.announcer.borrow_mut().record(ANNOUNCE_KEY, &text);
+        } else if self.is_visible()
+            && (self.window.is_mapped() || !is_offline)
+            && self
+                .announcer
                 .borrow_mut()
-                .record(PHASE_ANNOUNCE_KEY, &announcement.key);
-            return;
-        }
-        if !self.is_visible() {
-            return;
-        }
-        let announce_initial = state.phase == MiniTimerPhase::Offline;
-        if announce_initial && !self.window.is_mapped() {
-            return;
-        }
-        if self.announcer.borrow_mut().check_change(
-            PHASE_ANNOUNCE_KEY,
-            &announcement.key,
-            announce_initial,
-        ) {
-            let priority = if announcement.urgent {
-                AccessibleAnnouncementPriority::High
+                .check_change(ANNOUNCE_KEY, &text, is_offline)
+        {
+            let priority = if is_urgent {
+                Priority::High
             } else {
-                AccessibleAnnouncementPriority::Medium
+                Priority::Medium
             };
-            announce_widget(&self.window, &announcement.message, priority);
+            announce_widget(&self.window, &text, priority);
         }
     }
 
-    fn apply_break_control(&self, control: &MiniTimerBreakControl, is_multi: bool) {
-        match control {
-            MiniTimerBreakControl::None => {
-                self.break_btn.set_visible(false);
-            }
-            MiniTimerBreakControl::EndBreak { block_name, .. } => {
-                self.break_btn.set_icon_name("");
-                self.break_btn.set_label("End");
-                let tip = if is_multi {
-                    format!("End break for {block_name}")
-                } else {
-                    "End break".into()
+    fn run(&self, button: &gtk::Button, action: Action) {
+        match action {
+            Action::EndBreak(id) => self.request(button, move |c| c.end_break(&id)),
+            Action::AddTime(id, minutes) => {
+                let Some(block) = self.store.block(&id) else {
+                    return;
                 };
-                self.break_btn.set_tooltip_text(Some(&tip));
-                a11y::set_label(&self.break_btn, &format!("End break for {block_name}"));
-                self.break_btn.set_visible(true);
-            }
-            MiniTimerBreakControl::TakeBreak {
-                block_name,
-                tooltip,
-                ..
-            } => {
-                self.break_btn.set_icon_name("dw-coffee-symbolic");
-                self.break_btn.set_tooltip_text(Some(tooltip));
-                a11y::set_label(&self.break_btn, &format!("Take a break from {block_name}"));
-                self.break_btn.set_visible(true);
-            }
-            MiniTimerBreakControl::Cooldown {
-                block_name,
-                tooltip,
-                ..
-            } => {
-                self.break_btn.set_icon_name("dw-coffee-symbolic");
-                self.break_btn.set_tooltip_text(Some(tooltip));
-                a11y::set_label(&self.break_btn, &format!("Break cooldown for {block_name}"));
-                self.break_btn.set_visible(true);
-            }
-        }
-    }
-
-    fn apply_add_time_control(&self, state: &MiniTimerState) {
-        self.add_time_btn.set_visible(state.can_add_time);
-        if state.can_add_time {
-            let target_name = state.primary_block_name.as_deref().unwrap_or(&state.title);
-            let tip = if state.add_time_needs_confirm {
-                format!("Add 15 minutes to {target_name}…")
-            } else {
-                format!("Add 15 minutes to {target_name}")
-            };
-            self.add_time_btn.set_tooltip_text(Some(&tip));
-            a11y::set_label(
-                &self.add_time_btn,
-                &format!("Add 15 minutes to {target_name}"),
-            );
-        }
-    }
-
-    fn apply_stop_control(&self, control: &MiniTimerStopControl, is_multi: bool) {
-        match control {
-            MiniTimerStopControl::None => {
-                self.stop_btn.set_visible(false);
-            }
-            MiniTimerStopControl::Stop {
-                block_name,
-                undo_grace,
-                ..
-            } => {
-                self.stop_btn.set_icon_name("media-playback-stop-symbolic");
-                self.stop_btn.add_css_class("error");
-                let action = if *undo_grace {
-                    "Undo start"
-                } else {
-                    "Stop block"
-                };
-                let tip = if is_multi {
-                    if *undo_grace {
-                        format!("Undo start {block_name}")
-                    } else {
-                        format!("Stop {block_name}")
-                    }
-                } else {
-                    action.into()
-                };
-                self.stop_btn.set_tooltip_text(Some(&tip));
-                a11y::set_label(&self.stop_btn, &format!("{action} {block_name}"));
-                self.stop_btn.set_visible(true);
-            }
-            MiniTimerStopControl::Unlock {
-                block_name, state, ..
-            } => {
-                self.stop_btn.set_icon_name("changes-prevent-symbolic");
-                self.stop_btn.remove_css_class("error");
-                let action = match state {
-                    UnlockActionState::CooldownClaim => "Confirm unlock",
-                    UnlockActionState::CooldownPending => "Cooldown pending",
-                    UnlockActionState::Ready => "Unlock block",
-                };
-                let tip = if is_multi {
-                    match state {
-                        UnlockActionState::CooldownClaim => {
-                            format!("Confirm unlock for {block_name}")
-                        }
-                        UnlockActionState::CooldownPending => {
-                            format!("Cooldown pending for {block_name}")
-                        }
-                        UnlockActionState::Ready => format!("Unlock {block_name}"),
-                    }
-                } else {
-                    action.into()
-                };
-                self.stop_btn.set_tooltip_text(Some(&tip));
-                a11y::set_label(&self.stop_btn, &format!("{action} for {block_name}"));
-                self.stop_btn.set_visible(true);
-            }
-            MiniTimerStopControl::Locked { block_name, .. } => {
-                self.stop_btn.set_icon_name("changes-prevent-symbolic");
-                self.stop_btn.remove_css_class("error");
-                let tip = if is_multi {
-                    format!("{block_name} is locked")
-                } else {
-                    "Locked".into()
-                };
-                self.stop_btn.set_tooltip_text(Some(&tip));
-                a11y::set_label(&self.stop_btn, &format!("{block_name} is locked"));
-                self.stop_btn.set_visible(true);
-            }
-        }
-    }
-
-    fn handle_break_click(
-        &self,
-        btn: &gtk::Button,
-        on_take_break: &Rc<dyn Fn(String)>,
-        on_error: &Rc<dyn Fn(&ClientError)>,
-    ) {
-        let control = self.current_state.borrow().break_control.clone();
-        match control {
-            MiniTimerBreakControl::EndBreak { block_id, .. } => {
-                btn.set_sensitive(false);
-                let btn = btn.clone();
-                let on_error = on_error.clone();
-                self.store.run_and_refresh(
-                    move |c| c.end_break(&block_id),
-                    move |res| {
-                        btn.set_sensitive(true);
-                        if let Err(err) = res {
-                            on_error(&err);
-                        }
-                    },
-                );
-            }
-            MiniTimerBreakControl::TakeBreak { block_id, .. }
-            | MiniTimerBreakControl::Cooldown { block_id, .. } => {
-                on_take_break(block_id);
-            }
-            MiniTimerBreakControl::None => {}
-        }
-    }
-
-    fn handle_add_time_click(
-        &self,
-        btn: &gtk::Button,
-        on_add_time_confirm: &Rc<dyn Fn(String, u32)>,
-        on_error: &Rc<dyn Fn(&ClientError)>,
-    ) {
-        let Some(block_id) = self.current_state.borrow().primary_block_id.clone() else {
-            return;
-        };
-        let Some(block) = self.store.block(&block_id) else {
-            return;
-        };
-        if needs_confirmation(&block) {
-            on_add_time_confirm(block_id, QUICK_ADD_MINUTES);
-            return;
-        }
-        let minutes = dialogs::effective_minutes(&block, QUICK_ADD_MINUTES);
-        btn.set_sensitive(false);
-        let btn = btn.clone();
-        let on_error = on_error.clone();
-        self.store.run_and_refresh(
-            move |c| c.start_block(&block_id, minutes, None),
-            move |res| {
-                btn.set_sensitive(true);
-                if let Err(err) = res {
-                    on_error(&err);
+                if needs_confirmation(&block) {
+                    return (self.on.on_action)(Action::AddTime(id, minutes));
                 }
-            },
-        );
+                let minutes = dialogs::effective_minutes(&block, minutes);
+                self.request(button, move |c| c.start_block(&id, minutes, None));
+            }
+            action => (self.on.on_action)(action),
+        }
     }
 
-    fn handle_stop_click(&self, on_stop: &Rc<dyn Fn(String)>, on_unlock: &Rc<dyn Fn(String)>) {
-        let control = self.current_state.borrow().stop_control.clone();
-        match control {
-            MiniTimerStopControl::Stop { block_id, .. } => on_stop(block_id),
-            MiniTimerStopControl::Unlock { block_id, .. }
-            | MiniTimerStopControl::Locked { block_id, .. } => on_unlock(block_id),
-            MiniTimerStopControl::None => {}
-        }
+    /// Sends a request. `button` can be pressed again once it's answered.
+    fn request(
+        &self,
+        button: &gtk::Button,
+        op: impl FnOnce(&Client) -> client::Result<()> + Send + 'static,
+    ) {
+        button.set_sensitive(false);
+        let result = self.store.run(op);
+        spawn(with!([button, on_error = self.on.on_error], async move {
+            let result = result.await;
+            button.set_sensitive(true);
+            if let Err(e) = result {
+                on_error(&e);
+            }
+        }));
     }
 }
 
 #[cfg(windows)]
-fn pin_windows_topmost() {
-    let _ = crate::platform::windows::set_window_topmost_by_title(MINI_TIMER_TITLE, true);
+fn keep_above() {
+    let _ = crate::platform::windows::set_window_topmost_by_title(TITLE, true);
 }
 
 #[cfg(test)]

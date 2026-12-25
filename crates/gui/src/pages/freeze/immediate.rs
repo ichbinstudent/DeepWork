@@ -1,244 +1,153 @@
-//! Immediate-freeze controls, calendar popover handling, and confirmation dialog.
+//! Freezing the computer now, for some time or until a time.
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::model::MAX_FREEZE_MINUTES;
 use deepwork_core::until::{default_until_target, target_to_minutes};
-use deepwork_core::{format_duration, format_time};
+use deepwork_core::{format_duration, format_time, now};
+use gtk::{Align, Justification};
 
+use super::state::CHOICES;
 use crate::a11y;
+use crate::dialogs::confirm_freeze;
 use crate::util::{
-    AsyncFocusGuard, MODE_CHOICES, MODE_DURATION, MODE_UNTIL, ModeSwitch, UntilPicker,
-    WrapToggleGroup, set_visible_with_fallback,
+    AsyncFocusGuard, MODE_CHOICES, MODE_UNTIL, ModeSwitch, UntilPicker, WrapToggleGroup,
+    number_row, set_visible_with_fallback, spawn, text_button, vbox,
 };
 use crate::window::Ctx;
 
-use super::state::{CHOICES, ImmediateFreezeState};
-
-#[derive(Clone)]
 pub(super) struct ImmediateSection {
     pub(super) root: gtk::Box,
-    state: Rc<RefCell<ImmediateFreezeState>>,
-    mode_switch: ModeSwitch,
-    toggles: WrapToggleGroup,
-    custom: adw::SpinRow,
-    immediate_group: adw::PreferencesGroup,
-    until_preview: gtk::Label,
-    until: UntilPicker,
+    ctx: Rc<Ctx>,
+    is_until: Cell<bool>,
+    minutes: adw::SpinRow,
+    until: Rc<UntilPicker>,
+    preview: gtk::Label,
     go: gtk::Button,
 }
 
 impl ImmediateSection {
-    pub(super) fn new(ctx: &Rc<Ctx>) -> Self {
-        let init_now = deepwork_core::now();
-        let init_target = default_until_target(init_now, 30, None);
-        let state = Rc::new(RefCell::new(ImmediateFreezeState::new()));
-
-        let mode_switch = ModeSwitch::new("Freeze mode", MODE_CHOICES);
-
-        let toggles = WrapToggleGroup::new(CHOICES);
+    pub(super) fn new(ctx: &Rc<Ctx>) -> Rc<Self> {
+        let modes = ModeSwitch::new("Freeze mode", MODE_CHOICES);
+        let choices = WrapToggleGroup::new(CHOICES);
         a11y::set_label(
-            toggles.widget.upcast_ref::<gtk::Widget>(),
+            choices.widget.upcast_ref::<gtk::Widget>(),
             "Freeze duration presets",
         );
-        toggles.set_active(Some(30));
-
-        let custom = crate::util::number_row(1.0, f64::from(MAX_FREEZE_MINUTES), 5.0);
-        custom.set_title("Minutes");
-        custom.set_value(30.0);
-        let immediate_group = adw::PreferencesGroup::new();
-        immediate_group.add(&custom);
-
-        let until_preview = gtk::Label::builder()
+        let minutes = number_row(1.0, f64::from(MAX_FREEZE_MINUTES), 5.0);
+        minutes.set_title("Minutes");
+        let group = adw::PreferencesGroup::new();
+        group.add(&minutes);
+        let now = now();
+        let until = default_until_target(now, 30, None);
+        let until = UntilPicker::new("Freeze until date", "", now, until);
+        let preview = gtk::Label::builder()
             .css_classes(["muted-text"])
             .wrap(true)
-            .justify(gtk::Justification::Center)
+            .justify(Justification::Center)
             .build();
-        let until = UntilPicker::new(
-            "Freeze until date",
-            Some(until_preview.upcast_ref()),
-            init_now,
-            init_target,
-        );
+        until.widget.prepend(&preview);
+        let go = text_button("", &["pill", "destructive-action"]);
+        go.set_halign(Align::Center);
+        let root = vbox(14).build();
+        append!(root; modes.widget, choices.widget, group, until.widget, go);
 
-        let go = gtk::Button::builder()
-            .label("Freeze for 30 min")
-            .halign(gtk::Align::Center)
-            .build();
-        go.add_css_class("pill");
-        go.add_css_class("destructive-action");
-
-        let root = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(14)
-            .build();
-        append!(root; mode_switch.widget, toggles.widget, immediate_group, until.widget(), go);
-
-        let section = Self {
+        let (ctx, is_until) = (ctx.clone(), Cell::new(false));
+        let section = Rc::new(Self {
             root,
-            state,
-            mode_switch,
-            toggles,
-            custom,
-            immediate_group,
-            until_preview,
+            ctx,
+            is_until,
+            minutes,
             until,
+            preview,
             go,
-        };
-        section.connect_signals(ctx);
+        });
+        let widgets = (choices.widget.clone(), group);
+        modes.connect_changed(weak!([section], |mode| {
+            let is_until = mode == MODE_UNTIL;
+            section.is_until.set(is_until);
+            widgets.0.set_visible(!is_until);
+            widgets.1.set_visible(!is_until);
+            section.until.widget.set_visible(is_until);
+            if is_until {
+                let minutes = section.minutes.value() as u32;
+                section.until.suggest(deepwork_core::now(), minutes, None);
+            }
+            section.refresh();
+        }));
+        choices.connect_changed(with!([minutes = section.minutes], move |chosen| {
+            minutes.set_value(chosen.into());
+        }));
+        section
+            .minutes
+            .connect_value_notify(weak!([section], |row| {
+                section.refresh();
+                choices.set_active(Some(row.value() as u32));
+            }));
+        section
+            .until
+            .connect_changed(weak!([section], || section.refresh()));
+        section
+            .go
+            .connect_clicked(weak!([section], |_| spawn(section.freeze())));
+        section.minutes.set_value(30.0);
         section
     }
 
-    pub(super) fn update(&self, freeze_supported: bool, frozen: bool, fallbacks: &[&gtk::Widget]) {
-        self.root.set_sensitive(freeze_supported);
+    pub(super) fn update(&self, is_available: bool, frozen: bool, fallbacks: &[&gtk::Widget]) {
+        self.root.set_sensitive(is_available);
         set_visible_with_fallback(&self.root, !frozen, fallbacks);
     }
 
+    fn chosen_minutes(&self, now: f64) -> Result<u32, String> {
+        if !self.is_until.get() {
+            return Ok(self.minutes.value() as u32);
+        }
+        let end = self.until.target().resolve()?;
+        target_to_minutes(end, now, MAX_FREEZE_MINUTES, None, "12 hours")
+    }
+
     fn refresh(&self) {
-        let (mode, minutes) = {
-            let st = self.state.borrow();
-            (st.mode, st.minutes)
-        };
-        if mode == MODE_DURATION {
-            self.until.clear_error();
-            self.go.set_label(&format!(
-                "Freeze for {}",
-                format_duration(minutes as f64 * 60.0)
-            ));
-            self.go
-                .set_sensitive((1..=MAX_FREEZE_MINUTES).contains(&minutes));
-            return;
-        }
-        let now = deepwork_core::now();
-        let target = self.until.target();
+        let now = now();
+        let minutes = self.chosen_minutes(now);
         self.until.sync_date_label(now);
-        let resolved = target
-            .resolve()
-            .and_then(|ts| target_to_minutes(ts, now, MAX_FREEZE_MINUTES, None, "12 hours"));
-        match resolved {
-            Ok(m) => {
-                self.until.clear_error();
-                let until = format_time(now + m as f64 * 60.0);
-                let dur = format_duration(m as f64 * 60.0);
-                self.until_preview
-                    .set_label(&format!("Until {until} ({dur})"));
-                self.go.set_label(&format!("Freeze until {until}"));
-                self.go.set_sensitive(true);
-            }
-            Err(msg) => {
-                self.until.set_error(&msg);
-                self.until_preview.set_label("");
-                self.go.set_label("Freeze");
-                self.go.set_sensitive(false);
-            }
-        }
-    }
-
-    fn set_minutes(&self, m: u32) {
-        self.state.borrow_mut().minutes = m;
-        self.refresh();
-    }
-
-    fn on_mode_changed(&self, next_mode: u32) {
-        let minutes = {
-            let mut st = self.state.borrow_mut();
-            st.mode = next_mode;
-            st.minutes
-        };
-        let is_until = next_mode == MODE_UNTIL;
-        self.toggles.widget.set_visible(!is_until);
-        self.immediate_group.set_visible(!is_until);
-        self.until.set_visible(is_until);
-        if is_until {
-            self.until
-                .reset_if_unpinned(deepwork_core::now(), minutes, None);
-        }
-        self.refresh();
-    }
-
-    fn resolve_freeze_minutes(&self, mode: u32, minutes: u32, now: f64) -> Result<u32, String> {
-        if mode == MODE_DURATION {
-            return Ok(minutes);
-        }
         self.until
-            .target()
-            .resolve()
-            .and_then(|ts| target_to_minutes(ts, now, MAX_FREEZE_MINUTES, None, "12 hours"))
+            .error
+            .show(minutes.as_ref().err().map(String::as_str));
+        self.go.set_sensitive(minutes.is_ok());
+        let (preview, label) = match minutes {
+            Err(_) => (String::new(), "Freeze".to_string()),
+            Ok(minutes) => {
+                let seconds = f64::from(minutes) * 60.0;
+                let (until, duration) = (format_time(now + seconds), format_duration(seconds));
+                let end = if self.is_until.get() { "until" } else { "for" };
+                let amount = if self.is_until.get() {
+                    &until
+                } else {
+                    &duration
+                };
+                (
+                    format!("Until {until} ({duration})"),
+                    format!("Freeze {end} {amount}"),
+                )
+            }
+        };
+        self.preview.set_label(&preview);
+        self.go.set_label(&label);
     }
 
-    fn on_go_clicked(&self, ctx: &Rc<Ctx>, btn: &gtk::Button) {
-        let focus_guard = AsyncFocusGuard::capture(btn);
-        let now = deepwork_core::now();
-        let (mode, minutes) = {
-            let st = self.state.borrow();
-            (st.mode, st.minutes)
-        };
-        let resolved_minutes = match self.resolve_freeze_minutes(mode, minutes, now) {
-            Ok(m) => m,
-            Err(msg) => {
-                self.until.set_error(&msg);
-                self.refresh();
-                focus_guard.restore();
+    async fn freeze(self: Rc<Self>) {
+        let focus = AsyncFocusGuard::capture(&self.go);
+        if let Ok(minutes) = self.chosen_minutes(now()) {
+            if !confirm_freeze(&self.ctx, minutes, self.is_until.get()).await {
                 return;
             }
-        };
-        self.present_confirm_dialog(ctx, mode, resolved_minutes, now, focus_guard);
-    }
-
-    fn present_confirm_dialog(
-        &self,
-        ctx: &Rc<Ctx>,
-        mode: u32,
-        minutes: u32,
-        now: f64,
-        focus_guard: AsyncFocusGuard,
-    ) {
-        let section_done = self.clone();
-        crate::dialogs::confirm_freeze_with_hooks(
-            ctx,
-            minutes,
-            now,
-            mode == MODE_UNTIL,
-            with!([section_start = self], move || {
-                section_start.go.set_sensitive(false);
-            }),
-            move || {
-                section_done.refresh();
-                focus_guard.restore();
-            },
-        );
-    }
-
-    fn connect_signals(&self, ctx: &Rc<Ctx>) {
-        let s = self.clone();
-        self.mode_switch.connect_changed(move |next_mode| {
-            s.on_mode_changed(next_mode);
-        });
-
-        let s = self.clone();
-        self.toggles.connect_changed(move |m| {
-            s.custom.set_value(m as f64);
-            s.set_minutes(m);
-        });
-
-        let s = self.clone();
-        self.custom.connect_value_notify(move |c| {
-            let m = c.value() as u32;
-            s.set_minutes(m);
-            let matched = CHOICES.iter().find(|(x, _)| *x == m).map(|(x, _)| *x);
-            s.toggles.set_active(matched);
-        });
-
-        let s = self.clone();
-        self.until.connect_changed(move || {
-            s.refresh();
-        });
-
-        let (s, ctx) = (self.clone(), ctx.clone());
-        self.go.connect_clicked(move |btn| {
-            s.on_go_clicked(&ctx, btn);
-        });
+            self.go.set_sensitive(false);
+            self.ctx.act(move |c| c.freeze(minutes)).await;
+        }
+        self.refresh();
+        focus.restore();
     }
 }

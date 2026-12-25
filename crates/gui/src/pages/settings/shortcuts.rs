@@ -656,11 +656,7 @@ fn build_recorder_dialog(current_accel: &str) -> RecorderDialogWidgets {
     let feedback = FormError::new(&recorder_target);
     content.append(feedback.widget());
 
-    let actions = adw::WrapBox::builder()
-        .child_spacing(12)
-        .line_spacing(8)
-        .align(0.5)
-        .build();
+    let actions = crate::util::wrap_box(12, 8).align(0.5).build();
     let reset_btn = gtk::Button::with_label("Reset to Default");
     let cancel_btn = gtk::Button::with_label("Cancel");
     append!(actions; reset_btn, cancel_btn);

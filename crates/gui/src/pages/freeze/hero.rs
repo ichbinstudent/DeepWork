@@ -1,22 +1,19 @@
-//! Hero section and active-freeze announcements for the Freeze page.
-
-use gtk::{AccessibleAnnouncementPriority, Align, Justification};
-use std::rc::Rc;
+//! What the Freeze page says at its top.
 
 use adw::prelude::*;
 use deepwork_core::protocol::Capabilities;
 use deepwork_core::{format_clock, format_time};
-
-use crate::a11y;
-use crate::util::decorative_icon;
-use crate::window::Ctx;
+use gtk::{AccessibleAnnouncementPriority as Priority, Align, Justification};
 
 use super::state::DESCRIPTION;
+use crate::a11y;
+use crate::util::{decorative_icon, vbox};
+use crate::window::Ctx;
 
 pub(super) struct HeroSection {
     pub(super) root: gtk::Box,
     title: gtk::Label,
-    desc: gtk::Label,
+    description: gtk::Label,
     countdown: gtk::Label,
 }
 
@@ -26,69 +23,44 @@ impl HeroSection {
         icon.set_pixel_size(64);
         icon.set_halign(Align::Center);
         let title = a11y::heading_label("Freeze", 1, "title-1");
-        title.set_wrap(true);
-        title.set_justify(Justification::Center);
-        title.set_halign(Align::Center);
-        let desc = gtk::Label::builder()
-            .label(DESCRIPTION)
-            .wrap(true)
-            .justify(Justification::Center)
-            .css_classes(["muted-text"])
-            .halign(Align::Center)
-            .build();
-        let countdown = gtk::Label::builder()
-            .css_classes(["duration-big"])
-            .wrap(true)
-            .justify(Justification::Center)
-            .halign(Align::Center)
-            .visible(false)
-            .build();
-
-        let root = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(10)
-            .margin_top(12)
-            .margin_bottom(6)
-            .build();
-        append!(root; icon, title, desc, countdown);
-
+        let label = |class| gtk::Label::builder().css_classes([class]).build();
+        let (description, countdown) = (label("muted-text"), label("duration-big"));
+        countdown.set_visible(false);
+        let root = vbox(10).margin_top(12).margin_bottom(6).build();
+        root.append(&icon);
+        for label in [&title, &description, &countdown] {
+            label.set_wrap(true);
+            label.set_justify(Justification::Center);
+            label.set_halign(Align::Center);
+            root.append(label);
+        }
         Self {
             root,
             title,
-            desc,
+            description,
             countdown,
         }
     }
 
-    pub(super) fn update(&self, ctx: &Rc<Ctx>, caps: &Capabilities, frozen_until: f64, now: f64) {
-        let frozen = frozen_until > now;
-        self.desc.set_label(&if caps.freeze {
+    pub(super) fn update(&self, ctx: &Ctx, caps: &Capabilities, frozen_until: f64, now: f64) {
+        self.description.set_label(&if caps.freeze {
             DESCRIPTION.to_string()
         } else {
             format!("Freeze isn't available on {} yet.", caps.os)
         });
-        self.countdown.set_visible(frozen);
-
-        if frozen {
-            let until = format_time(frozen_until);
-            self.title.set_label(&format!("Frozen until {until}"));
+        let is_frozen = frozen_until > now;
+        self.countdown.set_visible(is_frozen);
+        let (title, state, news) = if is_frozen {
             self.countdown.set_label(&format_clock(frozen_until - now));
-            ctx.announce_change(
-                "freeze_state",
-                &format!("frozen:{until}"),
-                Some(&format!(
-                    "Frozen until {until}. Your computer stays locked."
-                )),
-                AccessibleAnnouncementPriority::Medium,
-            );
+            let until = format_time(frozen_until);
+            let title = format!("Frozen until {until}");
+            let news = format!("{title}. Your computer stays locked.");
+            (title, format!("frozen:{until}"), news)
         } else {
-            self.title.set_label("Freeze");
-            ctx.announce_change(
-                "freeze_state",
-                "not_frozen",
-                Some("Freeze ended."),
-                AccessibleAnnouncementPriority::Medium,
-            );
-        }
+            ("Freeze".into(), "not_frozen".into(), "Freeze ended.".into())
+        };
+        self.title.set_label(&title);
+        // The Focus page says the same.
+        ctx.announce_change("freeze_state", &state, Some(&news), Priority::Medium);
     }
 }

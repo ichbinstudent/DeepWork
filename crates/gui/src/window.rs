@@ -7,7 +7,7 @@ mod navigation;
 mod offline;
 pub mod size;
 
-use crate::util::vbox;
+use crate::util::{spawn, vbox};
 use gtk::AccessibleAnnouncementPriority;
 use gtk::glib::Propagation;
 use std::cell::{Cell, RefCell};
@@ -26,10 +26,8 @@ use crate::hotkeys::HotkeyController;
 use crate::pages;
 use crate::store::Store;
 
-#[cfg(test)]
-pub(crate) use ctx::CustomListRefreshGuard;
-pub use ctx::{ConfirmDiscardFn, Ctx, DiscardAction, EditorReturnTarget, EditorTarget};
-pub use debug::debug_run;
+pub use ctx::{Ctx, EditorReturnTarget, EditorTarget};
+pub use debug::{debug_run, save_shot};
 
 #[cfg(test)]
 use banners::{browser_policy_banner, state_recovery_banner, version_mismatch_banner};
@@ -271,10 +269,12 @@ fn connect_close_request(ctx: &Rc<Ctx>, keep_running: Rc<Cell<bool>>) {
         } else if allow_close.get() {
             Propagation::Proceed
         } else if ctx.has_unsaved_editor_changes() {
-            ctx.confirm_discard_editor(Rc::new(with!([w, allow_close], move || {
-                allow_close.set(true);
-                w.close();
-            })));
+            spawn(with!([ctx, w, allow_close], async move {
+                if ctx.may_discard_edits().await {
+                    allow_close.set(true);
+                    w.close();
+                }
+            }));
             Propagation::Stop
         } else {
             Propagation::Proceed

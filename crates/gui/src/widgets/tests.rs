@@ -1,129 +1,89 @@
-use super::{CalloutRect, CalloutState, bridge_corridor, clamp_callout_rect, is_unmodified_escape};
+use super::*;
 use crate::hooks::HOOK_EVENTS;
 use crate::prefs::HookSet;
 use crate::util::tests::{Find, assert_accessible_label, run_on_gtk_thread};
-use adw::prelude::*;
-use gdk::{Key, ModifierType};
-use gtk::gdk;
 use std::rc::Rc;
 
-#[test]
-fn callout_rect_contains_points_including_edges() {
-    let rect = CalloutRect::new(10.0, 20.0, 100.0, 24.0);
-    assert!(rect.contains(10.0, 20.0));
-    assert!(rect.contains(110.0, 44.0));
-    assert!(rect.contains(60.0, 32.0));
-    assert!(!rect.contains(9.9, 32.0));
-    assert!(!rect.contains(110.1, 32.0));
-    assert!(!rect.contains(60.0, 19.9));
-    assert!(!rect.contains(60.0, 44.1));
+/// An item, a callout 6 px above it, and one below.
+fn item() -> [Rect; 3] {
+    let callout = |y| Rect::new(50.0, y, 112.0, 24.0);
+    [
+        Rect::new(100.0, 60.0, 12.0, 26.0),
+        callout(30.0),
+        callout(92.0),
+    ]
 }
 
 #[test]
-fn bridge_corridor_spans_gap_above_and_below_trigger() {
-    // Callout 6px above trigger cell
-    let trigger = CalloutRect::new(100.0, 60.0, 12.0, 26.0);
-    let callout_above = CalloutRect::new(50.0, 30.0, 112.0, 24.0);
-    let bridge = bridge_corridor(trigger, callout_above).unwrap();
-    assert_eq!(bridge.y, 54.0);
-    assert_eq!(bridge.h, 6.0);
-    // Corridor is narrow around the trigger and clamped within the callout bounds
-    assert!(bridge.x >= callout_above.x);
-    assert!(bridge.right() <= callout_above.right());
-    assert!(bridge.contains(106.0, 57.0));
-    assert!(!bridge.contains(55.0, 57.0));
-
-    // Callout 6px below trigger cell
-    let callout_below = CalloutRect::new(50.0, 92.0, 112.0, 24.0);
-    let bridge_below = bridge_corridor(trigger, callout_below).unwrap();
-    assert_eq!(bridge_below.y, 86.0);
-    assert_eq!(bridge_below.h, 6.0);
-    assert!(bridge_below.contains(106.0, 89.0));
-    assert!(!bridge_below.contains(55.0, 89.0));
-
-    // Overlapping callout needs no bridge
-    let overlapping = CalloutRect::new(50.0, 50.0, 112.0, 24.0);
-    assert_eq!(bridge_corridor(trigger, overlapping), None);
+fn rectangles_contain_their_edges() {
+    let rect = Rect::new(10.0, 20.0, 100.0, 24.0);
+    for (x, y, expected) in [
+        (10.0, 20.0, true),
+        (110.0, 44.0, true),
+        (60.0, 32.0, true),
+        (9.9, 32.0, false),
+        (110.1, 32.0, false),
+        (60.0, 19.9, false),
+        (60.0, 44.1, false),
+    ] {
+        assert_eq!(rect.contains(x, y), expected, "{x}, {y}");
+    }
 }
 
 #[test]
-fn callout_state_retains_pointer_in_rect_and_bridge() {
-    let mut state: CalloutState<usize> = CalloutState::default();
-    assert!(!state.is_visible());
-    assert!(!state.contains_pointer(105.0, 40.0));
-
-    let trigger = CalloutRect::new(100.0, 60.0, 16.0, 40.0);
-    let rect = CalloutRect::new(50.0, 30.0, 116.0, 24.0);
-    state.set_visible(3, rect, trigger);
-
-    assert!(state.is_visible());
-    assert_eq!(state.active(), Some(3));
-    // Inside callout pill
-    assert!(state.contains_pointer(70.0, 40.0));
-    // Inside 6px bridge corridor between trigger and callout
-    assert!(state.contains_pointer(108.0, 57.0));
-    // Outside both callout and bridge (e.g. adjacent column in the gap)
-    assert!(!state.contains_pointer(55.0, 57.0));
-    // Below callout (on trigger itself is handled by widget hit-testing)
-    assert!(!state.contains_pointer(108.0, 75.0));
+fn the_pointer_can_move_from_an_item_to_its_callout() {
+    let [item, above, below] = item();
+    for (callout, y) in [(above, 54.0), (below, 86.0)] {
+        let bridge = bridge(item, callout).unwrap();
+        assert_eq!((bridge.y, bridge.h), (y, 6.0));
+        assert!(bridge.x >= callout.x && bridge.right() <= callout.right());
+        assert!(bridge.contains(106.0, y + 3.0));
+        // The neighbors of the item stay reachable.
+        assert!(!bridge.contains(55.0, y + 3.0));
+        let mut state = CalloutState::default();
+        assert!(!state.contains(106.0, y + 3.0));
+        state.set_visible(3, callout, item);
+        assert!(state.contains(106.0, y + 3.0));
+        assert!(state.contains(70.0, callout.y + 10.0));
+        assert!(!state.contains(55.0, y + 3.0));
+        // The item itself is up to the widget.
+        assert!(!state.contains(106.0, 70.0));
+    }
+    // There is no gap to an overlapping callout.
+    assert_eq!(bridge(item, Rect { y: 50.0, ..above }), None);
 }
 
 #[test]
-fn callout_state_escape_dismisses_and_resets_on_target_change() {
-    let mut state: CalloutState<(usize, usize)> = CalloutState::default();
-    let cell_a = (2, 18);
-    let cell_b = (2, 19);
-    let trigger = CalloutRect::new(100.0, 60.0, 12.0, 26.0);
-    let rect = CalloutRect::new(50.0, 30.0, 112.0, 24.0);
-
-    // Dismissing when hidden is a no-op returning false.
+fn a_dismissed_callout_stays_hidden_until_the_target_changes() {
+    let [item, callout, _] = item();
+    let mut state = CalloutState::default();
+    // There is nothing to dismiss, so Escape does what it usually does.
     assert!(!state.dismiss());
-
-    // Show callout for cell_a.
-    assert!(state.should_show(cell_a));
-    state.set_visible(cell_a, rect, trigger);
-    assert!(state.is_visible());
-
-    // First Escape dismisses the callout and suppresses re-showing for cell_a.
-    assert!(state.dismiss());
-    assert!(!state.is_visible());
-    assert!(!state.contains_pointer(70.0, 40.0));
-    assert!(!state.should_show(cell_a));
-
-    // Second Escape returns false so callers can let Escape propagate.
-    assert!(!state.dismiss());
-
-    // Moving to a different target resets dismissal.
-    state.on_target_changed(Some(cell_b));
-    assert!(state.should_show(cell_b));
-    assert!(state.should_show(cell_a));
-
-    // Dismissing again and leaving (None) also resets dismissal.
-    state.set_visible(cell_b, rect, trigger);
-    assert!(state.dismiss());
-    assert!(!state.should_show(cell_b));
-    state.on_target_changed(None);
-    assert!(state.should_show(cell_b));
+    for next in [Some("b"), None] {
+        assert!(state.should_show("a"));
+        state.set_visible("a", callout, item);
+        assert!(state.dismiss());
+        assert!(!state.contains(70.0, 40.0) && !state.should_show("a"));
+        assert!(!state.dismiss());
+        state.change_to(Some("a"));
+        assert!(!state.should_show("a"));
+        state.change_to(next);
+    }
 }
 
 #[test]
-fn unmodified_escape_ignores_modified_shortcuts() {
-    assert!(is_unmodified_escape(Key::Escape, ModifierType::empty()));
-    assert!(is_unmodified_escape(Key::Escape, ModifierType::LOCK_MASK));
-    assert!(!is_unmodified_escape(Key::Escape, ModifierType::SHIFT_MASK));
-    assert!(!is_unmodified_escape(
-        Key::Escape,
-        ModifierType::CONTROL_MASK
-    ));
-    assert!(!is_unmodified_escape(Key::Escape, ModifierType::ALT_MASK));
-    assert!(!is_unmodified_escape(Key::Escape, ModifierType::SUPER_MASK));
-    assert!(!is_unmodified_escape(Key::Return, ModifierType::empty()));
-}
-
-#[test]
-fn clamp_callout_rect_respects_bounds() {
-    let (x, y) = clamp_callout_rect(42.0, -10.0, 12.0, 140.0, 24.0, 40.0, 200.0, 2.0, 180.0);
-    assert_eq!((x, y), (40.0, 12.0));
+fn callouts_stay_within_the_visible_part() {
+    let within = Rect::new(40.0, 2.0, 160.0, 178.0);
+    let place = |x, y| {
+        let trigger = Rect::new(x, y, 0.0, 10.0);
+        let callout = place_callout((140.0, 24.0), trigger, 12.0, within);
+        assert_eq!((callout.w, callout.h), (140.0, 24.0));
+        (callout.x, callout.y)
+    };
+    assert_eq!(place(120.0, 80.0), (50.0, 50.0));
+    // Near the left and the top edge, and near the right one.
+    assert_eq!(place(42.0, 20.0), (40.0, 12.0));
+    assert_eq!(place(198.0, 80.0), (60.0, 50.0));
 }
 
 #[test]

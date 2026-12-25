@@ -1,486 +1,306 @@
-use std::cell::{Cell, RefCell};
+//! Choosing filter lists, and the user's own lists of websites.
+
+use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use adw::prelude::*;
-use deepwork_core::client::ClientError;
+use deepwork_core::client::{self, Client};
 use deepwork_core::lists::{
-    FilterList, LISTS, RemoteListFetch, fetch_remote_domain_list, parse_domain_list,
-    validate_remote_list_url,
+    LISTS, RemoteListFetch, fetch_remote_domain_list, parse_domain_list, validate_remote_list_url,
 };
 use deepwork_core::model::{CustomList, MAX_WEBSITES};
 use deepwork_core::protocol::{BlockStatus, ErrorCode, ExitCooldownAction};
-use gtk::{Align, SelectionMode, glib};
+use gtk::{Align, gio};
 
-use super::confirm::{CooldownDialogSpec, confirm_blocks_action_with_cooldown};
-use super::{dialog_shell, explain};
+use super::timed::{Question, cooldown};
+use super::{dialog_shell, explain, presses};
 use crate::a11y;
 use crate::util::{
-    AsyncFocusGuard, FormError, FormStatus, decorative_icon, glib_escape, hbox,
-    icon_button_labeled, plural, present_alert_dialog_with_focus, present_dialog_with_focus,
-    rebuild_listbox, set_control_name, set_row_key, vbox,
+    AsyncFocusGuard, FormError, FormStatus, answer, ask, boxed_list, decorative_icon, glib_escape,
+    hbox, icon_button_labeled, plural, present_dialog_with_focus, rebuild_listbox,
+    set_control_name, set_row_key, spawn, text_button, text_px, vbox, wrap_label,
 };
 use crate::window::Ctx;
 
-pub(super) struct TruncatedDomains {
-    pub(super) domains: Vec<String>,
-    pub(super) truncated: usize,
-}
+const FETCHING: &str = "Fetching remote list…";
 
-pub(super) fn truncate_fetched_domains(mut domains: Vec<String>) -> TruncatedDomains {
-    let total = domains.len();
-    let truncated = total.saturating_sub(MAX_WEBSITES);
-    if total > MAX_WEBSITES {
+/// Domains from the web: as many as a list can have, how many bytes were read,
+/// and what was left out, such as ", 2 lines skipped".
+pub(super) fn prepare_fetched(fetched: RemoteListFetch) -> (Vec<String>, usize, String) {
+    let mut domains = fetched.domains;
+    let mut left_out = String::new();
+    let over = domains.len().saturating_sub(MAX_WEBSITES);
+    if over > 0 {
         domains.truncate(MAX_WEBSITES);
+        left_out = format!(", {over} over limit of {MAX_WEBSITES}");
     }
-    TruncatedDomains { domains, truncated }
-}
-
-pub(super) struct FetchedPreview {
-    pub(super) domains: Vec<String>,
-    pub(super) summary: String,
-}
-
-pub(super) fn format_fetch_preview_summary(
-    kept: usize,
-    bytes_read: usize,
-    truncated: usize,
-    skipped: usize,
-) -> String {
-    let mut summary = format!(
-        "Fetched {} ({bytes_read} bytes)",
-        plural(kept, "website", "websites"),
-    );
-    if truncated > 0 {
-        summary.push_str(&format!(", {truncated} over limit of {MAX_WEBSITES}"));
+    if fetched.skipped > 0 {
+        left_out += &format!(", {} skipped", plural(fetched.skipped, "line", "lines"));
     }
-    if skipped > 0 {
-        summary.push_str(&format!(", {skipped} lines skipped"));
-    }
-    summary
+    (domains, fetched.bytes_read, left_out)
 }
 
-pub(super) fn prepare_fetched_preview(fetched: RemoteListFetch) -> FetchedPreview {
-    let TruncatedDomains { domains, truncated } = truncate_fetched_domains(fetched.domains);
-    let summary = format_fetch_preview_summary(
-        domains.len(),
-        fetched.bytes_read,
-        truncated,
-        fetched.skipped,
-    );
-    FetchedPreview { domains, summary }
-}
-
-fn spawn_remote_list_fetch(
-    url: String,
-    on_done: impl FnOnce(Option<Result<RemoteListFetch, String>>) + 'static,
-) {
-    let (tx, rx) = async_channel::bounded(1);
-    std::thread::spawn(move || {
-        let res = fetch_remote_domain_list(&url);
-        let _ = tx.send_blocking(res);
-    });
-    glib::spawn_future_local(async move {
-        on_done(rx.recv().await.ok());
-    });
+async fn fetch(url: String) -> Result<(Vec<String>, usize, String), String> {
+    let fetched = gio::spawn_blocking(move || fetch_remote_domain_list(&url)).await;
+    fetched
+        .unwrap_or_else(|_| Err("Fetch cancelled".into()))
+        .map(prepare_fetched)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CustomListFormField {
+pub(super) enum Field {
     Name,
     Url,
     Websites,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct CustomListFormError {
-    pub(super) field: CustomListFormField,
-    pub(super) message: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct ValidatedCustomList {
-    pub(super) list: CustomList,
-    pub(super) skipped: usize,
-}
-
-pub(super) fn validate_custom_list_form(
-    existing_id: Option<&str>,
-    raw_name: &str,
-    raw_url: &str,
-    raw_websites: &str,
-    last_refreshed: Option<f64>,
-) -> Result<ValidatedCustomList, CustomListFormError> {
-    let name = raw_name.trim().to_string();
+/// The list as it was entered, and how many lines have no website.
+pub(super) fn validate_custom_list(
+    name: &str,
+    url: &str,
+    websites: &str,
+) -> Result<(CustomList, usize), (Field, String)> {
+    let (name, url) = (name.trim().to_string(), url.trim());
     if name.is_empty() {
-        return Err(CustomListFormError {
-            field: CustomListFormField::Name,
-            message: "Enter a name for the custom list".into(),
-        });
+        return Err((Field::Name, "Enter a name for the custom list".into()));
     }
-    let trimmed_url = raw_url.trim();
-    let source_url = if trimmed_url.is_empty() {
-        None
-    } else {
-        match validate_remote_list_url(trimmed_url) {
-            Ok(parsed) => Some(parsed.normalized),
-            Err(message) => {
-                return Err(CustomListFormError {
-                    field: CustomListFormField::Url,
-                    message,
-                });
-            }
+    let source_url = match url {
+        "" => None,
+        url => Some(
+            validate_remote_list_url(url)
+                .map_err(|e| (Field::Url, e))?
+                .normalized,
+        ),
+    };
+    let (websites, skipped) = parse_domain_list(websites);
+    if websites.len() > MAX_WEBSITES {
+        let message = format!(
+            "A custom list can hold at most {MAX_WEBSITES} websites (currently {})",
+            websites.len()
+        );
+        return Err((Field::Websites, message));
+    }
+    Ok((
+        make!(CustomList, name: name, websites: websites, source_url: source_url),
+        skipped,
+    ))
+}
+
+/// The chosen lists after this one was chosen or not, in the order in which
+/// they are shown. Lists that are gone are left out.
+pub(super) fn toggle_list(
+    chosen: &[String],
+    list: &str,
+    active: bool,
+    custom: &[CustomList],
+) -> Vec<String> {
+    let all = LISTS
+        .iter()
+        .map(|l| l.id)
+        .chain(custom.iter().map(|l| l.id.as_str()));
+    let is_chosen = |id: &str| {
+        if id == list {
+            active
+        } else {
+            chosen.iter().any(|c| c == id)
         }
     };
-    let (websites, skipped) = parse_domain_list(raw_websites);
-    if websites.len() > MAX_WEBSITES {
-        return Err(CustomListFormError {
-            field: CustomListFormField::Websites,
-            message: format!(
-                "A custom list can hold at most {MAX_WEBSITES} websites (currently {})",
-                websites.len()
-            ),
-        });
-    }
-    Ok(ValidatedCustomList {
-        list: CustomList {
-            id: existing_id.unwrap_or_default().to_string(),
-            name,
-            websites,
-            source_url,
-            last_refreshed,
-        },
-        skipped,
-    })
+    all.filter(|id| is_chosen(id)).map(String::from).collect()
 }
 
-pub(super) fn toggle_selected_list(
-    selected: &[String],
-    list_id: &str,
-    active: bool,
-    custom_lists: &[CustomList],
-) -> Vec<String> {
-    let mut set = selected.to_vec();
-    set.retain(|x| x != list_id);
-    if active {
-        set.push(list_id.to_string());
-    }
-    order_selected_lists(&set, custom_lists)
-}
-
-pub(super) fn format_refresh_toast(
-    name: &str,
-    kept: usize,
-    truncated: usize,
-    skipped: usize,
-) -> String {
-    let mut details = vec![plural(kept, "website", "websites")];
-    if truncated > 0 {
-        details.push(format!("{truncated} over limit of {MAX_WEBSITES}"));
-    }
-    if skipped > 0 {
-        details.push(format!("{} skipped", plural(skipped, "line", "lines")));
-    }
-    format!("Refreshed “{name}” ({})", details.join(", "))
-}
-
-pub(super) fn format_save_custom_list_toast(created: bool, name: &str, skipped: usize) -> String {
-    let action = if created { "Created" } else { "Saved" };
-    if skipped == 0 {
-        format!("{action} “{name}”")
-    } else {
-        format!(
-            "{action} “{name}” ({} skipped)",
-            plural(skipped, "line", "lines")
-        )
-    }
-}
-
-pub(super) fn count_referencing_blocks(blocks: &[BlockStatus], list_id: &str) -> usize {
+/// Which blocks with this list count down to a change now.
+pub(super) fn armed_blocks(blocks: &[BlockStatus], list: &str) -> Vec<String> {
+    let is_armed = |b: &&BlockStatus| {
+        b.config.lists.iter().any(|id| id == list)
+            && b.exit_cooldown_until > 0.0
+            && b.exit_cooldown_action
+                .is_none_or(|a| a == ExitCooldownAction::Update)
+    };
     blocks
         .iter()
-        .filter(|b| b.config.lists.iter().any(|id| id == list_id))
-        .count()
-}
-
-pub(super) fn armed_cooldown_block_ids_for_list(
-    blocks: &[BlockStatus],
-    list_id: &str,
-) -> Vec<String> {
-    blocks
-        .iter()
-        .filter(|b| {
-            b.config.lists.iter().any(|id| id == list_id)
-                && b.exit_cooldown_until > 0.0
-                && b.exit_cooldown_action
-                    .is_none_or(|a| a == ExitCooldownAction::Update)
-        })
+        .filter(is_armed)
         .map(|b| b.id.clone())
         .collect()
 }
 
-pub(super) fn delete_custom_list_confirmation(
-    name: &str,
-    affected_blocks: usize,
-) -> (String, String) {
-    let heading = format!("Delete “{name}”?");
-    let body = if affected_blocks == 0 {
-        "This permanently deletes the custom list. This can't be undone.".to_string()
-    } else {
-        format!(
-            "This permanently deletes the custom list and removes it from {}. This can't be undone.",
-            plural(affected_blocks, "block", "blocks")
-        )
+/// Saves `list` in place of the custom list `id`, or deletes that, and says
+/// `done`. That may need a cooldown, and with a locked block only new websites
+/// can be added. Returns whether anything was changed.
+async fn change(
+    ctx: &Rc<Ctx>,
+    question: Question,
+    done: &str,
+    id: &str,
+    list: Option<CustomList>,
+) -> client::Result<bool> {
+    let id = id.to_string();
+    let op = with!([id, list], move |c: &Client| match &list {
+        Some(list) => c.update_custom_list(&id, list.clone(), false),
+        None => c.delete_custom_list(&id),
+    });
+    let Err(e) = ctx.store.run(op.clone()).await else {
+        ctx.toast(done);
+        return Ok(true);
     };
-    (heading, body)
+    match (e.code(), list) {
+        (Some(ErrorCode::Cooldown), _) => {
+            let status = ctx.store.status();
+            let blocks = status.map_or(vec![], |s| armed_blocks(&s.blocks, &id));
+            if blocks.is_empty() {
+                return Err(e);
+            }
+            let is_done = cooldown(ctx, blocks, question, op).await;
+            if is_done {
+                ctx.toast(done);
+            }
+            Ok(is_done)
+        }
+        (Some(ErrorCode::Locked), Some(list)) => {
+            let text =
+                format!("{e}\n\nYou can keep all existing websites and add only the new ones.");
+            let dialog = adw::AlertDialog::new(Some("Attached block is locked"), Some(&text));
+            dialog.add_responses(&[("cancel", "Cancel"), ("merge", "Add New Sites Only")]);
+            dialog.set_response_appearance("merge", adw::ResponseAppearance::Suggested);
+            dialog.set_default_response(Some("merge"));
+            dialog.set_close_response("cancel");
+            if answer(&dialog, &ctx.window, &[]).await != "merge" {
+                return Ok(false);
+            }
+            let done = format!("Merged new websites into “{}”", list.name);
+            ctx.store
+                .run(move |c| c.update_custom_list(&id, list, true))
+                .await?;
+            ctx.toast(&done);
+            Ok(true)
+        }
+        _ => Err(e),
+    }
 }
 
-/// Build the refresh button for a custom list row, showing a disabled spinner
-/// while an HTTPS refresh is in flight.
-pub fn custom_list_refresh_button(list_name: &str, refreshing: bool) -> gtk::Button {
-    if refreshing {
-        let spinner = adw::Spinner::builder()
-            .width_request(16)
-            .height_request(16)
-            .halign(Align::Center)
-            .valign(Align::Center)
-            .build();
-        let btn = gtk::Button::builder()
-            .child(&spinner)
+/// Asks before a change to a list that takes websites away from a running block.
+fn question(
+    title: &'static str,
+    heading: String,
+    text: &str,
+    confirm: &'static str,
+    ready: &'static str,
+) -> Question {
+    Question {
+        action: Some(ExitCooldownAction::Update),
+        title,
+        heading,
+        text: text.into(),
+        confirm,
+        ready,
+        harmless: true,
+        ask_now: false,
+    }
+}
+
+/// Buttons in the row of a custom list to refresh and edit it. `changed` runs
+/// when the row has to be built again.
+pub fn custom_list_buttons(
+    ctx: &Rc<Ctx>,
+    list: &CustomList,
+    changed: Rc<dyn Fn()>,
+) -> Vec<gtk::Button> {
+    let name = &list.name;
+    let edit = icon_button_labeled(
+        "document-edit-symbolic",
+        "Edit list",
+        &format!("Edit custom list {name}"),
+    );
+    set_control_name(&edit, "edit");
+    edit.connect_clicked(with!([ctx, list, changed], move |_| {
+        spawn(with!([ctx, list, changed], async move {
+            if edit_custom_list(&ctx, Some(list)).await.is_some() {
+                changed();
+            }
+        }));
+    }));
+    if list.source_url.is_none() {
+        return vec![edit];
+    }
+    let refresh = if ctx.refreshing_lists.borrow().contains(&list.id) {
+        let spinner = adw::Spinner::builder().width_request(16).height_request(16);
+        let button = gtk::Button::builder()
+            .child(&spinner.halign(Align::Center).valign(Align::Center).build())
             .tooltip_text("Refreshing from URL…")
             .sensitive(false)
             .valign(Align::Center)
+            .css_classes(["flat"])
             .build();
-        btn.add_css_class("flat");
-        crate::a11y::set_label(&btn, &format!("Refreshing custom list {list_name}"));
-        btn
+        a11y::set_label(&button, &format!("Refreshing custom list {name}"));
+        button
     } else {
         icon_button_labeled(
             "view-refresh-symbolic",
             "Refresh from URL",
-            &format!("Refresh custom list {list_name}"),
+            &format!("Refresh custom list {name}"),
         )
-    }
-}
-
-fn custom_list_subtitle(cl: &CustomList) -> String {
-    let mut parts = vec![plural(cl.websites.len(), "website", "websites")];
-    if let Some(url) = &cl.source_url {
-        parts.push(url.clone());
-    }
-    if let Some(ts) = cl.last_refreshed {
-        parts.push(format!("Refreshed {}", deepwork_core::format_time(ts)));
-    }
-    parts.join(" · ")
-}
-
-fn order_selected_lists(set: &[String], custom_lists: &[CustomList]) -> Vec<String> {
-    let mut ordered: Vec<String> = LISTS
-        .iter()
-        .filter(|l| set.iter().any(|s| s == l.id))
-        .map(|l| l.id.to_string())
-        .collect();
-    for cl in custom_lists {
-        if set.iter().any(|s| s == &cl.id) {
-            ordered.push(cl.id.clone());
-        }
-    }
-    ordered
-}
-
-fn confirm_locked_merge(
-    ctx: &Rc<Ctx>,
-    list_id: String,
-    updated: CustomList,
-    reason: String,
-    on_saved: Rc<dyn Fn()>,
-    on_settled: Rc<dyn Fn()>,
-) {
-    let d = adw::AlertDialog::new(
-        Some("Attached block is locked"),
-        Some(&format!(
-            "{reason}\n\nYou can keep all existing websites and add only the new ones."
-        )),
-    );
-    d.add_response("cancel", "Cancel");
-    d.add_response("merge", "Add New Sites Only");
-    d.set_response_appearance("merge", adw::ResponseAppearance::Suggested);
-    d.set_default_response(Some("merge"));
-    d.set_close_response("cancel");
-    present_alert_dialog_with_focus(
-        &d,
-        &ctx.window,
-        &[],
-        with!([ctx], move |resp| {
-            if resp != "merge" {
-                on_settled();
-                return;
-            }
-            let list = updated.clone();
-            let name = list.name.clone();
-            let ctx3 = ctx.clone();
-            let on_saved2 = on_saved.clone();
-            let on_settled2 = on_settled.clone();
-            ctx.store.run_and_refresh(
-                with!([id = list_id], move |c| c
-                    .update_custom_list(&id, list, true)),
-                move |res| match res {
-                    Ok(()) => {
-                        on_settled2();
-                        ctx3.toast(&format!("Merged new websites into “{name}”"));
-                        on_saved2();
-                    }
-                    Err(e) => {
-                        on_settled2();
-                        explain(&ctx3, "Couldn't update custom list", &e.to_string());
-                    }
-                },
-            );
-        }),
-    );
-}
-
-/// Fetch a custom list's HTTPS source URL off the GTK main thread via
-/// `async-channel`, push the refreshed domains to the daemon, and offer an
-/// additive merge if a locked block refuses domain removal.
-pub fn refresh_custom_list(ctx: &Rc<Ctx>, list: CustomList, on_done: impl Fn() + 'static) {
-    let Some(url) = list.source_url.clone() else {
-        ctx.toast("This custom list has no source URL to refresh");
-        return;
     };
-    if !ctx.begin_custom_list_refresh(&list.id) {
-        return;
-    }
-    let ctx2 = ctx.clone();
-    let on_done: Rc<dyn Fn()> = Rc::new(on_done);
-    on_done();
-    let finish: Rc<dyn Fn()> = Rc::new(with!([ctx, id_f = list.id, on_done], move || {
-        ctx.finish_custom_list_refresh(&id_f);
-        on_done();
-    }));
-    spawn_remote_list_fetch(url.clone(), move |res| {
-        let Some(res) = res else {
-            finish();
-            return;
-        };
-        match res {
-            Ok(fetched) => {
-                let TruncatedDomains { domains, truncated } =
-                    truncate_fetched_domains(fetched.domains);
-                let count = domains.len();
-                let skipped = fetched.skipped;
-                let updated = CustomList {
-                    id: list.id.clone(),
-                    name: list.name.clone(),
-                    websites: domains,
-                    source_url: Some(url),
-                    last_refreshed: Some(deepwork_core::now()),
-                };
-                let name = list.name.clone();
-                let ctx3 = ctx2.clone();
-                let finish2 = finish.clone();
-                let on_done2 = on_done.clone();
-                ctx2.store.run_and_refresh(
-                    with!([id = list.id, updated], move |c| c
-                        .update_custom_list(&id, updated, false)),
-                    move |rpc_res| match rpc_res {
-                        Ok(()) => {
-                            finish2();
-                            ctx3.toast(&format_refresh_toast(&name, count, truncated, skipped));
-                        }
-                        Err(ClientError::Refused {
-                            code: Some(ErrorCode::Cooldown),
-                            message,
-                        }) => {
-                            finish2();
-                            let block_ids = ctx3.store.status().map_or_else(Vec::new, |s| {
-                                armed_cooldown_block_ids_for_list(&s.blocks, &list.id)
-                            });
-                            if block_ids.is_empty() {
-                                explain(&ctx3, "Cooldown required", &message);
-                            } else {
-                                let ctx_done = ctx3.clone();
-                                let name_done = name.clone();
-                                let on_done3 = on_done2.clone();
-                                confirm_blocks_action_with_cooldown(
-                                    &ctx3,
-                                    block_ids,
-                                    CooldownDialogSpec {
-                                        action: ExitCooldownAction::Update,
-                                        window_title: "Refresh custom list".into(),
-                                        heading: format!("Refresh “{name}”?"),
-                                        description:
-                                            "Refreshing this custom list removes websites \
-                                                      from an active block, which requires a short \
-                                                      cooldown to help you stick with your focus \
-                                                      session. You can cancel at any time to keep \
-                                                      your current list."
-                                                .into(),
-                                        confirm_label: "Refresh List".into(),
-                                        ready_detail: "You can now refresh the custom list, or \
-                                                       keep your current websites."
-                                            .into(),
-                                        destructive: false,
-                                        arm_on_open: false,
-                                    },
-                                    Arc::new(with!([id_op = list.id, updated], move |c| {
-                                        c.update_custom_list(&id_op, updated.clone(), false)
-                                    })),
-                                    move || {
-                                        ctx_done.toast(&format_refresh_toast(
-                                            &name_done, count, truncated, skipped,
-                                        ));
-                                        on_done3();
-                                    },
-                                );
-                            }
-                        }
-                        Err(ClientError::Refused {
-                            code: Some(ErrorCode::Locked),
-                            message,
-                        }) => {
-                            confirm_locked_merge(
-                                &ctx3,
-                                list.id.clone(),
-                                updated,
-                                message,
-                                Rc::new(|| {}),
-                                finish2,
-                            );
-                        }
-                        Err(e) => {
-                            finish2();
-                            explain(&ctx3, "Couldn't refresh custom list", &e.to_string());
-                        }
-                    },
-                );
-            }
-            Err(e) => {
-                finish();
-                explain(&ctx2, "Couldn't fetch remote list", &e);
-            }
+    set_control_name(&refresh, "refresh");
+    refresh.connect_clicked(with!([ctx, list], move |_| {
+        if ctx.refreshing_lists.borrow_mut().insert(list.id.clone()) {
+            changed();
+            spawn(with!([ctx, list, changed], async move {
+                refresh_custom_list(&ctx, &list).await;
+                ctx.refreshing_lists.borrow_mut().remove(&list.id);
+                changed();
+            }));
         }
-    });
+    }));
+    vec![refresh, edit]
 }
 
-pub(super) fn build_website_editor(
-    initial_text: &str,
-) -> (gtk::Label, gtk::TextView, gtk::ScrolledWindow) {
-    let buffer = gtk::TextBuffer::new(None);
-    if !initial_text.is_empty() {
-        buffer.set_text(initial_text);
-    }
-
-    let sites_heading = crate::a11y::heading_label(
-        "Websites (one per line, or paste hosts / adblock rules)",
-        2,
-        "heading",
+/// Gets the websites of a list from the web again.
+async fn refresh_custom_list(ctx: &Rc<Ctx>, list: &CustomList) {
+    let (websites, _, left_out) = match fetch(list.source_url.clone().unwrap_or_default()).await {
+        Ok(fetched) => fetched,
+        Err(e) => return explain(ctx, "Couldn't fetch remote list", &e),
+    };
+    let name = &list.name;
+    let question = question(
+        "Refresh custom list",
+        format!("Refresh “{name}”?"),
+        "Refreshing this custom list removes websites from an active block, which requires a short cooldown to help you stick with your focus session. You can cancel at any time to keep your current list.",
+        "Refresh List",
+        "You can now refresh the custom list, or keep your current websites.",
     );
-    sites_heading.set_xalign(0.0);
-    sites_heading.set_wrap(true);
+    let count = plural(websites.len(), "website", "websites");
+    let done = format!("Refreshed “{name}” ({count}{left_out})");
+    let last_refreshed = Some(deepwork_core::now());
+    let new = CustomList {
+        websites,
+        last_refreshed,
+        ..list.clone()
+    };
+    if let Err(e) = change(ctx, question, &done, &list.id, Some(new)).await {
+        explain(ctx, "Couldn't refresh custom list", &e.to_string());
+    }
+}
 
-    let text_view = gtk::TextView::builder()
-        .buffer(&buffer)
+/// Lets the user edit a custom list, or create one, also with the websites of a
+/// list on the web. Returns its id if it was saved.
+pub async fn edit_custom_list(ctx: &Rc<Ctx>, existing: Option<CustomList>) -> Option<String> {
+    let is_new = existing.is_none();
+    let old = existing.unwrap_or_default();
+    let [name, url] = [
+        ("List name", old.name.as_str()),
+        (
+            "HTTPS address of a list (optional)",
+            old.source_url.as_deref().unwrap_or(""),
+        ),
+    ]
+    .map(|(title, text)| adw::EntryRow::builder().title(title).text(text).build());
+    let fetch_btn = text_button("Fetch", &["flat"]);
+    url.add_suffix(&fetch_btn);
+
+    let heading = "Websites (one per line, or paste hosts / adblock rules)";
+    let heading = a11y::heading_label(heading, 2, "heading");
+    heading.set_xalign(0.0);
+    heading.set_wrap(true);
+    let websites = gtk::TextView::builder()
         .accepts_tab(false)
         .monospace(true)
         .wrap_mode(gtk::WrapMode::WordChar)
@@ -489,313 +309,48 @@ pub(super) fn build_website_editor(
         .left_margin(8)
         .right_margin(8)
         .build();
-    crate::a11y::set_labelled_by(&text_view, &[sites_heading.upcast_ref()]);
-
-    let text_scroller = gtk::ScrolledWindow::builder()
-        .child(&text_view)
+    a11y::set_labelled_by(&websites, &[heading.upcast_ref()]);
+    let buffer = websites.buffer();
+    buffer.set_text(&old.websites.join("\n"));
+    let scroller = gtk::ScrolledWindow::builder()
+        .child(&websites)
         .min_content_height(220)
         .vexpand(true)
         .overflow(gtk::Overflow::Hidden)
         .css_classes(["card"])
         .build();
 
-    (sites_heading, text_view, text_scroller)
-}
-
-#[derive(Clone)]
-pub(super) struct CustomListFeedback {
-    pub(super) name_error: FormError,
-    pub(super) url_error: FormError,
-    pub(super) websites_error: FormError,
-    pub(super) save_error: FormError,
-    pub(super) fetch_status: FormStatus,
-}
-
-impl CustomListFeedback {
-    pub(super) fn new(
-        name_entry: &adw::EntryRow,
-        url_entry: &adw::EntryRow,
-        text_view: &gtk::TextView,
-    ) -> Self {
-        let name_error = FormError::new(name_entry);
-        name_error.clear_on_changed(name_entry);
-        let url_error = FormError::new(url_entry);
-        url_error.clear_on_changed(url_entry);
-        let websites_error = FormError::new(text_view);
-        text_view
-            .buffer()
-            .connect_changed(with!([websites_error], move |_| {
-                websites_error.clear();
-            }));
-        let save_error = FormError::unbound();
-        let fetch_status = FormStatus::new();
-        fetch_status.set_dismiss_focus_fallback(url_entry);
-        Self {
-            name_error,
-            url_error,
-            websites_error,
-            save_error,
-            fetch_status,
+    let errors = [
+        FormError::new(&name),
+        FormError::new(&url),
+        FormError::new(&websites),
+    ];
+    let [name_error, url_error, websites_error] = &errors;
+    name_error.clear_on_changed(&name);
+    url_error.clear_on_changed(&url);
+    buffer.connect_changed(with!([websites_error], move |_| websites_error.clear()));
+    let save_error = FormError::unbound();
+    let status = FormStatus::new();
+    status.set_dismiss_focus_fallback(&url);
+    let say = |message: &str| {
+        status.set(message);
+        if !status.widget().is_mapped() {
+            ctx.announce(message, gtk::AccessibleAnnouncementPriority::Medium);
         }
-    }
+    };
 
-    pub(super) fn clear_all(&self) {
-        self.name_error.clear();
-        self.url_error.clear();
-        self.websites_error.clear();
-        self.save_error.clear();
-        self.fetch_status.clear();
-    }
-}
-
-fn set_fetch_status(ctx: &Ctx, status: &FormStatus, message: &str) {
-    status.set(message);
-    if !status.widget().is_mapped() {
-        ctx.announce(message, gtk::AccessibleAnnouncementPriority::Medium);
-    }
-}
-
-struct CustomListSubmitCtx {
-    ctx: Rc<Ctx>,
-    dialog: adw::Dialog,
-    save_error: FormError,
-    save_btn: gtk::Button,
-    on_saved: Rc<dyn Fn(String)>,
-}
-
-fn connect_fetch_url_button(
-    ctx: &Rc<Ctx>,
-    fetch_btn: &gtk::Button,
-    url_entry: &adw::EntryRow,
-    buffer: &gtk::TextBuffer,
-    feedback: &CustomListFeedback,
-    last_refreshed: &Rc<RefCell<Option<f64>>>,
-) {
-    let fetching = Rc::new(Cell::new(false));
-    fetch_btn.connect_clicked(with!(
-        [ctx, url_entry, buffer, feedback, last_refreshed, fetch_btn],
-        move |_| {
-            if fetching.get() {
-                return;
-            }
-            feedback.clear_all();
-            let raw_url = url_entry.text().to_string();
-            if let Err(e) = validate_remote_list_url(&raw_url) {
-                feedback.url_error.set(&e);
-                url_entry.grab_focus();
-                return;
-            }
-            fetching.set(true);
-            let focus_guard = AsyncFocusGuard::capture(&fetch_btn);
-            fetch_btn.set_sensitive(false);
-            set_fetch_status(&ctx, &feedback.fetch_status, "Fetching remote list…");
-
-            spawn_remote_list_fetch(
-                raw_url,
-                with!(
-                    [fetching, fetch_btn, buffer, feedback, ctx, last_refreshed],
-                    move |res| {
-                        fetching.set(false);
-                        fetch_btn.set_sensitive(true);
-                        focus_guard.restore();
-                        match res {
-                            Some(Ok(fetched)) => {
-                                let preview = prepare_fetched_preview(fetched);
-                                buffer.set_text(&preview.domains.join("\n"));
-                                *last_refreshed.borrow_mut() = Some(deepwork_core::now());
-                                feedback.url_error.clear();
-                                set_fetch_status(&ctx, &feedback.fetch_status, &preview.summary);
-                            }
-                            Some(Err(e)) => {
-                                feedback.fetch_status.clear();
-                                feedback.url_error.set(&e);
-                            }
-                            None => {
-                                feedback.fetch_status.clear();
-                                feedback.url_error.set("Fetch cancelled");
-                            }
-                        }
-                    }
-                ),
-            );
-        }
-    ));
-}
-
-fn submit_custom_list(
-    submit: CustomListSubmitCtx,
-    existing_id: Option<String>,
-    validated: ValidatedCustomList,
-) {
-    let ValidatedCustomList { list, skipped } = validated;
-    let name = list.name.clone();
-    let focus_guard = AsyncFocusGuard::capture(&submit.save_btn);
-    submit.save_btn.set_sensitive(false);
-    let ctx2 = submit.ctx.clone();
-    let dialog2 = submit.dialog;
-    let save_error2 = submit.save_error;
-    let save_btn2 = submit.save_btn;
-    let on_saved2 = submit.on_saved;
-
-    if let Some(id) = existing_id {
-        let list_for_merge = list.clone();
-        submit.ctx.store.run_and_refresh(
-            with!([id], move |c| c.update_custom_list(&id, list, false)),
-            move |res| {
-                save_btn2.set_sensitive(true);
-                match res {
-                    Ok(()) => {
-                        dialog2.close();
-                        ctx2.toast(&format_save_custom_list_toast(false, &name, skipped));
-                        on_saved2(id);
-                    }
-                    Err(ClientError::Refused {
-                        code: Some(ErrorCode::Cooldown),
-                        message,
-                    }) => {
-                        let block_ids = ctx2.store.status().map_or_else(Vec::new, |s| {
-                            armed_cooldown_block_ids_for_list(&s.blocks, &id)
-                        });
-                        if block_ids.is_empty() {
-                            save_error2.set(&message);
-                            focus_guard.restore();
-                        } else {
-                            let id_done = id.clone();
-                            let dialog3 = dialog2.clone();
-                            let ctx_done = ctx2.clone();
-                            let name_done = name.clone();
-                            confirm_blocks_action_with_cooldown(
-                                &ctx2,
-                                block_ids,
-                                CooldownDialogSpec {
-                                    action: ExitCooldownAction::Update,
-                                    window_title: "Save custom list".into(),
-                                    heading: format!("Save changes to “{name}”?"),
-                                    description: "Removing websites from a custom list used by an \
-                                                  active block requires a short cooldown to help \
-                                                  you stick with your focus session. You can \
-                                                  cancel at any time to keep your current list."
-                                        .into(),
-                                    confirm_label: "Save List".into(),
-                                    ready_detail: "You can now save the custom list changes, or \
-                                                   keep your current websites."
-                                        .into(),
-                                    destructive: false,
-                                    arm_on_open: false,
-                                },
-                                Arc::new(with!([id, list_op = list_for_merge], move |c| {
-                                    c.update_custom_list(&id, list_op.clone(), false)
-                                })),
-                                move || {
-                                    dialog3.close();
-                                    ctx_done.toast(&format_save_custom_list_toast(
-                                        false, &name_done, skipped,
-                                    ));
-                                    on_saved2(id_done.clone());
-                                },
-                            );
-                        }
-                    }
-                    Err(ClientError::Refused {
-                        code: Some(ErrorCode::Locked),
-                        message,
-                    }) => {
-                        confirm_locked_merge(
-                            &ctx2,
-                            id.clone(),
-                            list_for_merge,
-                            message,
-                            Rc::new(with!([id, dialog3 = dialog2], move || {
-                                dialog3.close();
-                                on_saved2(id.clone());
-                            })),
-                            Rc::new(|| {}),
-                        );
-                    }
-                    Err(e) => {
-                        save_error2.set(&e.to_string());
-                        focus_guard.restore();
-                    }
-                }
-            },
-        );
+    let group = adw::PreferencesGroup::new();
+    group.add(&name);
+    group.add(&name_error.list_row());
+    group.add(&url);
+    group.add(&url_error.list_row());
+    let (title, label) = if is_new {
+        ("New custom list", "Create List")
     } else {
-        submit.ctx.store.run_and_refresh(
-            move |c| c.create_custom_list(list),
-            move |res| {
-                save_btn2.set_sensitive(true);
-                match res {
-                    Ok(new_id) => {
-                        dialog2.close();
-                        ctx2.toast(&format_save_custom_list_toast(true, &name, skipped));
-                        on_saved2(new_id);
-                    }
-                    Err(e) => {
-                        save_error2.set(&e.to_string());
-                        focus_guard.restore();
-                    }
-                }
-            },
-        );
-    }
-}
-
-/// Create or edit a reusable custom website list, with optional client-side
-/// HTTPS URL fetch and preview off the GTK main thread.
-pub fn edit_custom_list(
-    ctx: &Rc<Ctx>,
-    existing: Option<CustomList>,
-    on_saved: impl Fn(String) + 'static,
-) {
-    let is_new = existing.is_none();
-    let existing_id = existing.as_ref().map(|l| l.id.clone());
-    let last_refreshed = Rc::new(RefCell::new(
-        existing.as_ref().and_then(|l| l.last_refreshed),
-    ));
-    let on_saved: Rc<dyn Fn(String)> = Rc::new(on_saved);
-
-    let name_entry = adw::EntryRow::builder()
-        .title("List name")
-        .text(existing.as_ref().map_or("", |l| l.name.as_str()))
-        .build();
-    let url_entry = adw::EntryRow::builder()
-        .title("HTTPS address of a list (optional)")
-        .text(
-            existing
-                .as_ref()
-                .and_then(|l| l.source_url.as_deref())
-                .unwrap_or(""),
-        )
-        .build();
-
-    let fetch_btn = gtk::Button::builder()
-        .label("Fetch")
-        .valign(Align::Center)
-        .css_classes(["flat"])
-        .build();
-    url_entry.add_suffix(&fetch_btn);
-
-    let initial_websites = existing
-        .as_ref()
-        .map(|cl| cl.websites.join("\n"))
-        .unwrap_or_default();
-    let (sites_heading, text_view, text_scroller) = build_website_editor(&initial_websites);
-    let buffer = text_view.buffer();
-
-    let feedback = CustomListFeedback::new(&name_entry, &url_entry, &text_view);
-
-    let meta_group = adw::PreferencesGroup::new();
-    meta_group.add(&name_entry);
-    meta_group.add(&feedback.name_error.list_row());
-    meta_group.add(&url_entry);
-    meta_group.add(&feedback.url_error.list_row());
-
-    let save_btn = gtk::Button::builder()
-        .label(if is_new { "Create List" } else { "Save List" })
-        .halign(Align::End)
-        .css_classes(["suggested-action", "pill"])
-        .build();
-
+        ("Edit custom list", "Save List")
+    };
+    let save = text_button(label, &["suggested-action", "pill"]);
+    save.set_halign(Align::End);
     let content = vbox(12)
         .margin_top(12)
         .margin_bottom(24)
@@ -803,360 +358,227 @@ pub fn edit_custom_list(
         .margin_end(16)
         .build();
     append!(
-        content; meta_group, feedback.fetch_status.widget(), sites_heading, text_scroller,
-            feedback.websites_error.widget(), feedback.save_error.widget(), save_btn
+        content; group, status.widget(), heading, scroller, websites_error.widget(),
+            save_error.widget(), save
     );
+    let dialog = dialog_shell(title, 560, &content);
+    dialog.set_content_height(text_px(560));
+    let pressed = presses(&dialog, &[&fetch_btn, &save]);
+    present_dialog_with_focus(&dialog, &ctx.window, Some(&name));
 
-    let dialog = dialog_shell(
-        if is_new {
-            "New custom list"
-        } else {
-            "Edit custom list"
-        },
-        560,
-        &content,
-    );
-    dialog.set_content_height(crate::util::text_px(560));
-
-    connect_fetch_url_button(
-        ctx,
-        &fetch_btn,
-        &url_entry,
-        &buffer,
-        &feedback,
-        &last_refreshed,
-    );
-
-    save_btn.connect_clicked(with!(
-        [
-            ctx,
-            dialog,
-            name_entry,
-            url_entry,
-            text_view,
-            buffer,
-            feedback,
-            last_refreshed,
-            save_btn
-        ],
-        move |_| {
-            feedback.clear_all();
-            let (start, end) = buffer.bounds();
-            let raw_text = buffer.text(&start, &end, false);
-            let validated = match validate_custom_list_form(
-                existing_id.as_deref(),
-                &name_entry.text(),
-                &url_entry.text(),
-                &raw_text,
-                *last_refreshed.borrow(),
-            ) {
-                Ok(validated) => validated,
-                Err(err) => {
-                    match err.field {
-                        CustomListFormField::Name => {
-                            feedback.name_error.set(&err.message);
-                            name_entry.grab_focus();
-                        }
-                        CustomListFormField::Url => {
-                            feedback.url_error.set(&err.message);
-                            url_entry.grab_focus();
-                        }
-                        CustomListFormField::Websites => {
-                            feedback.websites_error.set(&err.message);
-                            text_view.grab_focus();
-                        }
-                    }
-                    return;
+    let mut last_refreshed = old.last_refreshed;
+    while let Ok(button) = pressed.recv().await {
+        errors.iter().for_each(FormError::clear);
+        save_error.clear();
+        status.clear();
+        let focus = AsyncFocusGuard::capture(&button);
+        let enable = |on| {
+            fetch_btn.set_sensitive(on);
+            save.set_sensitive(on);
+        };
+        if button == fetch_btn {
+            let address = url.text().to_string();
+            if let Err(e) = validate_remote_list_url(&address) {
+                url_error.set(&e);
+                url.grab_focus();
+                continue;
+            }
+            enable(false);
+            say(FETCHING);
+            let fetched = fetch(address).await;
+            enable(true);
+            focus.restore();
+            match fetched {
+                Ok((domains, bytes, left_out)) => {
+                    buffer.set_text(&domains.join("\n"));
+                    last_refreshed = Some(deepwork_core::now());
+                    let count = plural(domains.len(), "website", "websites");
+                    say(&format!("Fetched {count} ({bytes} bytes){left_out}"));
                 }
-            };
-            submit_custom_list(
-                CustomListSubmitCtx {
-                    ctx: ctx.clone(),
-                    dialog: dialog.clone(),
-                    save_error: feedback.save_error.clone(),
-                    save_btn: save_btn.clone(),
-                    on_saved: on_saved.clone(),
-                },
-                existing_id.clone(),
-                validated,
-            );
+                Err(e) => {
+                    status.clear();
+                    url_error.set(&e);
+                }
+            }
+            continue;
         }
-    ));
-
-    present_dialog_with_focus(&dialog, &ctx.window, Some(&name_entry));
+        let (start, end) = buffer.bounds();
+        let text = buffer.text(&start, &end, false);
+        let (list, skipped) = match validate_custom_list(&name.text(), &url.text(), &text) {
+            Ok(valid) => valid,
+            Err((field, message)) => {
+                errors[field as usize].set(&message);
+                widgets![name, url, websites][field as usize].grab_focus();
+                continue;
+            }
+        };
+        let mut done = format!(
+            "{} “{}”",
+            if is_new { "Created" } else { "Saved" },
+            list.name
+        );
+        if skipped > 0 {
+            done += &format!(" ({} skipped)", plural(skipped, "line", "lines"));
+        }
+        enable(false);
+        let list = CustomList {
+            id: old.id.clone(),
+            last_refreshed,
+            ..list
+        };
+        let result = if is_new {
+            let result = ctx.store.run(move |c| c.create_custom_list(list)).await;
+            result.inspect(|_| ctx.toast(&done)).map(Some)
+        } else {
+            let question = question(
+                "Save custom list",
+                format!("Save changes to “{}”?", list.name),
+                "Removing websites from a custom list used by an active block requires a short cooldown to help you stick with your focus session. You can cancel at any time to keep your current list.",
+                "Save List",
+                "You can now save the custom list changes, or keep your current websites.",
+            );
+            let changed = change(ctx, question, &done, &old.id, Some(list)).await;
+            changed.map(|changed| changed.then(|| old.id.clone()))
+        };
+        enable(true);
+        match result {
+            Ok(Some(id)) => {
+                dialog.close();
+                return Some(id);
+            }
+            Ok(None) => {}
+            Err(e) => save_error.set(&e.to_string()),
+        }
+        focus.restore();
+    }
+    None
 }
 
-pub(super) fn build_choose_lists_headings() -> (gtk::Label, gtk::Label) {
-    let custom_heading = crate::a11y::heading_label("Custom lists", 2, "heading");
-    custom_heading.set_xalign(0.0);
-    custom_heading.set_hexpand(true);
-
-    let builtin_heading = crate::a11y::heading_label("Built-in lists", 2, "heading");
-    builtin_heading.set_xalign(0.0);
-    builtin_heading.set_margin_top(6);
-
-    (custom_heading, builtin_heading)
-}
-
-pub(super) fn build_empty_custom_lists_row() -> adw::ActionRow {
-    adw::ActionRow::builder()
-        .title("No custom lists yet")
-        .subtitle("Create a reusable list or subscribe to an HTTPS domain list URL.")
-        .activatable(false)
-        .selectable(false)
-        .focusable(false)
-        .build()
-}
-
-#[derive(Clone)]
-struct ListPickerState {
+struct Picker {
     ctx: Rc<Ctx>,
-    chosen: Rc<RefCell<Vec<String>>>,
-    fixed: Rc<Vec<String>>,
-    on_change: Rc<dyn Fn(Vec<String>)>,
-    custom_box: glib::WeakRef<gtk::ListBox>,
-    new_custom_btn: glib::WeakRef<gtk::Button>,
-    builtin_list: glib::WeakRef<gtk::ListBox>,
+    chosen: RefCell<Vec<String>>,
+    /// These can't be unchecked, because the block is locked.
+    fixed: Vec<String>,
+    on_change: Box<dyn Fn(Vec<String>)>,
+    custom: gtk::ListBox,
+    new: gtk::Button,
+    builtin: gtk::ListBox,
 }
 
-impl ListPickerState {
-    fn is_selected(&self, list_id: &str) -> bool {
-        self.chosen.borrow().iter().any(|c| c == list_id)
-    }
-
-    fn is_fixed(&self, list_id: &str) -> bool {
-        self.fixed.iter().any(|f| f == list_id)
-    }
-
-    fn set_list_selected(&self, list_id: &str, active: bool) {
-        let ordered = toggle_selected_list(
+impl Picker {
+    fn select(&self, id: &str, active: bool) {
+        let chosen = toggle_list(
             &self.chosen.borrow(),
-            list_id,
+            id,
             active,
             &self.ctx.store.custom_lists(),
         );
-        *self.chosen.borrow_mut() = ordered.clone();
-        (self.on_change)(ordered);
+        self.chosen.replace(chosen.clone());
+        (self.on_change)(chosen);
     }
 
-    fn remove_deleted_list(&self, list_id: &str) {
-        self.chosen.borrow_mut().retain(|x| x != list_id);
-        (self.on_change)(self.chosen.borrow().clone());
-    }
-
-    fn rebuild_custom_rows(&self) {
-        let Some(custom_box) = self.custom_box.upgrade() else {
-            return;
-        };
-        let new_custom_btn = self.new_custom_btn.upgrade();
-        let builtin_list = self.builtin_list.upgrade();
-        let mut fallbacks: Vec<&gtk::Widget> = Vec::with_capacity(2);
-        if let Some(btn) = new_custom_btn.as_ref() {
-            fallbacks.push(btn.upcast_ref());
-        }
-        if let Some(list) = builtin_list.as_ref() {
-            fallbacks.push(list.upcast_ref());
-        }
-        let custom_lists = self.ctx.store.custom_lists();
-        rebuild_listbox(&custom_box, &fallbacks, |list| {
-            if custom_lists.is_empty() {
-                list.append(&build_empty_custom_lists_row());
-                return;
-            }
-            for cl in &custom_lists {
-                list.append(&self.build_custom_row(cl));
-            }
-        });
-    }
-
-    fn build_custom_row(&self, cl: &CustomList) -> adw::ActionRow {
+    /// The row of a list, with `buttons` and a box to check.
+    fn row(
+        self: &Rc<Self>,
+        id: &str,
+        kind: &str,
+        [name, subtitle, icon]: [&str; 3],
+        buttons: &[gtk::Button],
+    ) -> adw::ActionRow {
         let row = adw::ActionRow::builder()
-            .title(glib_escape(&cl.name))
-            .subtitle(glib_escape(&custom_list_subtitle(cl)))
+            .title(glib_escape(name))
+            .subtitle(glib_escape(subtitle))
             .activatable(true)
             .build();
-        set_row_key(&row, &cl.id);
-        row.add_prefix(&decorative_icon("folder-documents-symbolic"));
-
-        if cl.source_url.is_some() {
-            let refresh_btn =
-                custom_list_refresh_button(&cl.name, self.ctx.is_custom_list_refreshing(&cl.id));
-            set_control_name(&refresh_btn, "refresh");
-            refresh_btn.connect_clicked(with!([state = self, cl], move |_| {
-                refresh_custom_list(
-                    &state.ctx,
-                    cl.clone(),
-                    with!([state], move || {
-                        state.rebuild_custom_rows();
-                    }),
-                );
-            }));
-            row.add_suffix(&refresh_btn);
-        }
-
-        let edit_btn = icon_button_labeled(
-            "document-edit-symbolic",
-            "Edit list",
-            &format!("Edit custom list {}", cl.name),
-        );
-        set_control_name(&edit_btn, "edit");
-        edit_btn.connect_clicked(with!([state = self, cl], move |_| {
-            edit_custom_list(
-                &state.ctx,
-                Some(cl.clone()),
-                with!([state], move |_| {
-                    state.rebuild_custom_rows();
-                }),
-            );
-        }));
-        row.add_suffix(&edit_btn);
-
-        let is_fixed = self.is_fixed(&cl.id);
-        let del_btn = icon_button_labeled(
-            "user-trash-symbolic",
-            "Delete list",
-            &format!("Delete custom list {}", cl.name),
-        );
-        set_control_name(&del_btn, "delete");
-        del_btn.set_sensitive(!is_fixed);
-        del_btn.connect_clicked(with!(
-            [state = self, id_d = cl.id, name_d = cl.name],
-            move |_| {
-                state.confirm_delete_custom_list(id_d.clone(), name_d.clone());
-            }
-        ));
-        row.add_suffix(&del_btn);
-
+        set_row_key(&row, id);
+        row.add_prefix(&decorative_icon(icon));
+        buttons.iter().for_each(|b| row.add_suffix(b));
+        let is_chosen = self.chosen.borrow().iter().any(|c| c == id);
         let check = gtk::CheckButton::builder()
-            .active(self.is_selected(&cl.id))
+            .active(is_chosen)
             .valign(Align::Center)
             .build();
         set_control_name(&check, "toggle");
-        if is_fixed {
+        if self.fixed.iter().any(|f| f == id) {
             check.set_sensitive(false);
             row.set_tooltip_text(Some("The block is locked, so this list can't be removed"));
         }
         row.add_suffix(&check);
         row.set_activatable_widget(Some(&check));
-        a11y::set_label(&check, &format!("Select custom list {}", cl.name));
-
-        check.connect_toggled(with!([state = self, id_t = cl.id], move |c| {
-            state.set_list_selected(&id_t, c.is_active());
-        }));
+        a11y::set_label(&check, &format!("Select {kind} list {name}"));
+        let id = id.to_string();
+        check.connect_toggled(weak!([this = self], |check| this.select(&id, check.is_active())));
         row
     }
 
-    fn confirm_delete_custom_list(&self, list_id: String, list_name: String) {
-        let affected_blocks = self
-            .ctx
-            .store
-            .status()
-            .map_or(0, |s| count_referencing_blocks(&s.blocks, &list_id));
-        let (heading, body) = delete_custom_list_confirmation(&list_name, affected_blocks);
-        let d = adw::AlertDialog::new(Some(&heading), Some(&body));
-        d.add_response("cancel", "Cancel");
-        d.add_response("delete", "Delete List");
-        d.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
-        d.set_default_response(Some("cancel"));
-        d.set_close_response("cancel");
-        present_alert_dialog_with_focus(
-            &d,
-            &self.ctx.window,
-            &[],
-            with!([state = self], move |resp| {
-                if resp == "delete" {
-                    state.delete_custom_list_rpc(list_id.clone(), list_name.clone());
-                }
-            }),
-        );
-    }
-
-    fn delete_custom_list_rpc(&self, list_id: String, list_name: String) {
-        let state = self.clone();
-        self.ctx.store.run_and_refresh(
-            with!([id_rpc = list_id], move |c| c.delete_custom_list(&id_rpc)),
-            move |res| match res {
-                Ok(()) => {
-                    state.remove_deleted_list(&list_id);
-                    state.ctx.toast(&format!("Deleted “{list_name}”"));
-                    state.rebuild_custom_rows();
-                }
-                Err(ClientError::Refused {
-                    code: Some(ErrorCode::Cooldown),
-                    message,
-                }) => {
-                    let block_ids = state.ctx.store.status().map_or_else(Vec::new, |s| {
-                        armed_cooldown_block_ids_for_list(&s.blocks, &list_id)
-                    });
-                    if block_ids.is_empty() {
-                        explain(&state.ctx, "Cooldown required", &message);
-                    } else {
-                        let id_done = list_id.clone();
-                        let name_done = list_name.clone();
-                        let state_done = state.clone();
-                        confirm_blocks_action_with_cooldown(
-                            &state.ctx,
-                            block_ids,
-                            CooldownDialogSpec {
-                                action: ExitCooldownAction::Update,
-                                window_title: "Delete custom list".into(),
-                                heading: format!("Delete “{list_name}”?"),
-                                description: "Deleting a custom list used by an active block \
-                                              requires a short cooldown to help you stick with \
-                                              your focus session. You can cancel at any time to \
-                                              keep blocking its websites."
-                                    .into(),
-                                confirm_label: "Delete List".into(),
-                                ready_detail: "You can now delete the custom list, or keep \
-                                               blocking its websites."
-                                    .into(),
-                                destructive: true,
-                                arm_on_open: false,
-                            },
-                            Arc::new(
-                                with!([id_op = list_id], move |c| c.delete_custom_list(&id_op))
-                            ),
-                            move || {
-                                state_done.remove_deleted_list(&id_done);
-                                state_done.ctx.toast(&format!("Deleted “{name_done}”"));
-                                state_done.rebuild_custom_rows();
-                            },
-                        );
-                    }
-                }
-                Err(e) => explain(&state.ctx, "Couldn't delete custom list", &e.to_string()),
-            },
-        );
-    }
-
-    fn build_builtin_row(&self, list: &'static FilterList) -> adw::ActionRow {
-        let row = adw::ActionRow::builder()
-            .title(glib_escape(list.name))
-            .subtitle(glib_escape(&format!(
-                "{} · {}",
-                list.description,
-                crate::util::list_summary(list)
-            )))
-            .activatable(true)
-            .build();
-        row.add_prefix(&decorative_icon(list.icon));
-        let check = gtk::CheckButton::builder()
-            .active(self.is_selected(list.id))
-            .valign(Align::Center)
-            .build();
-        if self.is_fixed(list.id) {
-            check.set_sensitive(false);
-            row.set_tooltip_text(Some("The block is locked, so this list can't be removed"));
-        }
-        row.add_suffix(&check);
-        row.set_activatable_widget(Some(&check));
-        a11y::set_label(&check, &format!("Select filter list {}", list.name));
-        let state = self.clone();
-        let id = list.id;
-        check.connect_toggled(move |c| {
-            state.set_list_selected(id, c.is_active());
+    fn show_custom_lists(self: &Rc<Self>) {
+        let custom = self.ctx.store.custom_lists();
+        rebuild_listbox(&self.custom, &widgets![self.new, self.builtin], |rows| {
+            if custom.is_empty() {
+                let row = adw::ActionRow::builder()
+                    .title("No custom lists yet")
+                    .subtitle("Create a reusable list or subscribe to an HTTPS domain list URL.")
+                    .activatable(false)
+                    .selectable(false)
+                    .focusable(false);
+                rows.append(&row.build());
+            }
+            for list in custom.iter() {
+                let mut about = vec![plural(list.websites.len(), "website", "websites")];
+                about.extend(list.source_url.clone());
+                let refreshed = list.last_refreshed.map(deepwork_core::format_time);
+                about.extend(refreshed.map(|time| format!("Refreshed {time}")));
+                let changed = Rc::new(weak!([this = self], || this.show_custom_lists()));
+                let mut buttons = custom_list_buttons(&self.ctx, list, changed);
+                let delete = icon_button_labeled(
+                    "user-trash-symbolic",
+                    "Delete list",
+                    &format!("Delete custom list {}", list.name),
+                );
+                set_control_name(&delete, "delete");
+                delete.set_sensitive(!self.fixed.contains(&list.id));
+                delete.connect_clicked(with!(
+                    [list],
+                    weak!([this = self], |_| spawn(this.delete(list.clone())))
+                ));
+                buttons.push(delete);
+                let texts = [&list.name, &about.join(" · "), "folder-documents-symbolic"];
+                rows.append(&self.row(&list.id, "custom", texts, &buttons));
+            }
         });
-        row
+    }
+
+    async fn delete(self: Rc<Self>, list: CustomList) {
+        let (ctx, id, name) = (&self.ctx, &list.id, &list.name);
+        let status = ctx.store.status();
+        let blocks = status.iter().flat_map(|s| &s.blocks);
+        let from = match blocks.filter(|b| b.config.lists.contains(id)).count() {
+            0 => String::new(),
+            blocks => format!(" and removes it from {}", plural(blocks, "block", "blocks")),
+        };
+        let text = format!("This permanently deletes the custom list{from}. This can't be undone.");
+        let heading = format!("Delete “{name}”?");
+        if !ask(&ctx.window, &heading, &text, ["Cancel", "Delete List"], &[]).await {
+            return;
+        }
+        let question = Question {
+            harmless: false,
+            ..question(
+                "Delete custom list",
+                heading,
+                "Deleting a custom list used by an active block requires a short cooldown to help you stick with your focus session. You can cancel at any time to keep blocking its websites.",
+                "Delete List",
+                "You can now delete the custom list, or keep blocking its websites.",
+            )
+        };
+        match change(ctx, question, &format!("Deleted “{name}”"), id, None).await {
+            Ok(true) => {
+                self.select(id, false);
+                self.show_custom_lists();
+            }
+            Ok(false) => {}
+            Err(e) => explain(ctx, "Couldn't delete custom list", &e.to_string()),
+        }
     }
 }
 
@@ -1164,88 +586,71 @@ impl ListPickerState {
 /// can't be unchecked (the block is locked).
 pub fn choose_lists(
     ctx: &Rc<Ctx>,
-    selected: Vec<String>,
+    chosen: Vec<String>,
     fixed: Vec<String>,
     on_change: impl Fn(Vec<String>) + 'static,
 ) {
-    let custom_box = gtk::ListBox::builder()
-        .selection_mode(SelectionMode::None)
-        .valign(Align::Start)
-        .build();
-    custom_box.add_css_class("boxed-list");
-    a11y::set_label(&custom_box, "Custom lists");
-
-    let new_custom_btn = gtk::Button::builder()
-        .child(
-            &adw::ButtonContent::builder()
-                .label("New custom list")
-                .icon_name("list-add-symbolic")
-                .build(),
-        )
-        .css_classes(["flat"])
-        .build();
-
-    let builtin_list = gtk::ListBox::builder()
-        .selection_mode(SelectionMode::None)
-        .valign(Align::Start)
-        .build();
-    builtin_list.add_css_class("boxed-list");
-    a11y::set_label(&builtin_list, "Built-in lists");
-
-    let state = ListPickerState {
+    let new = adw::ButtonContent::builder()
+        .label("New custom list")
+        .icon_name("list-add-symbolic");
+    let picker = Rc::new(Picker {
         ctx: ctx.clone(),
-        chosen: Rc::new(RefCell::new(selected)),
-        fixed: Rc::new(fixed),
-        on_change: Rc::new(on_change),
-        custom_box: custom_box.downgrade(),
-        new_custom_btn: new_custom_btn.downgrade(),
-        builtin_list: builtin_list.downgrade(),
-    };
-    state.rebuild_custom_rows();
-
-    new_custom_btn.connect_clicked(with!([state], move |_| {
-        edit_custom_list(
-            &state.ctx,
-            None,
-            with!([state], move |new_id| {
-                state.set_list_selected(&new_id, true);
-                state.rebuild_custom_rows();
-            }),
-        );
+        chosen: RefCell::new(chosen),
+        fixed,
+        on_change: Box::new(on_change),
+        custom: boxed_list("Custom lists"),
+        new: gtk::Button::builder()
+            .child(&new.build())
+            .css_classes(["flat"])
+            .build(),
+        builtin: boxed_list("Built-in lists"),
+    });
+    let Picker {
+        custom,
+        new,
+        builtin,
+        ..
+    } = &*picker;
+    new.connect_clicked(weak!([picker], |_| {
+        spawn(async move {
+            if let Some(id) = edit_custom_list(&picker.ctx, None).await {
+                picker.select(&id, true);
+                picker.show_custom_lists();
+            }
+        })
     }));
-
-    let (custom_heading, builtin_heading) = build_choose_lists_headings();
-
-    let custom_header = hbox(8).build();
-    append!(custom_header; custom_heading, new_custom_btn);
-
+    picker.show_custom_lists();
     for list in LISTS {
-        builtin_list.append(&state.build_builtin_row(list));
+        let about = format!("{} · {}", list.description, crate::util::list_summary(list));
+        builtin.append(&picker.row(list.id, "filter", [list.name, &about, list.icon], &[]));
     }
 
+    let [custom_heading, builtin_heading] = ["Custom lists", "Built-in lists"].map(|text| {
+        let heading = a11y::heading_label(text, 2, "heading");
+        heading.set_xalign(0.0);
+        heading
+    });
+    custom_heading.set_hexpand(true);
+    builtin_heading.set_margin_top(6);
+    let header = hbox(8).build();
+    append!(header; custom_heading, new);
+    let text = "Everything in a list is blocked along with the block's own websites and apps. Custom lists are shared across blocks and can be refreshed from an HTTPS URL.";
+    let text = wrap_label(text).css_classes(["muted-text"]).build();
     let content = vbox(12)
         .margin_top(6)
         .margin_bottom(24)
         .margin_start(12)
         .margin_end(12)
         .build();
-    append!(
-        content; gtk::Label::builder()
-            .label("Everything in a list is blocked along with the block's own websites and apps. Custom lists are shared across blocks and can be refreshed from an HTTPS URL.")
-            .wrap(true)
-            .xalign(0.0)
-            .css_classes(["muted-text"])
-            .build(), custom_header, custom_box, builtin_heading, builtin_list
-    );
-
-    let clamp = adw::Clamp::builder().child(&content).build();
+    append!(content; text, header, custom, builtin_heading, builtin);
     let scroller = gtk::ScrolledWindow::builder()
-        .child(&clamp)
+        .child(&adw::Clamp::builder().child(&content).build())
         .vexpand(true)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .build();
     let dialog = dialog_shell("Filter lists", 580, &scroller);
-    dialog.set_content_height(crate::util::text_px(680));
-    let first_row = builtin_list.row_at_index(0);
-    present_dialog_with_focus(&dialog, &ctx.window, first_row.as_ref());
+    dialog.set_content_height(text_px(680));
+    present_dialog_with_focus(&dialog, &ctx.window, builtin.row_at_index(0).as_ref());
+    // The rows don't keep it.
+    dialog.connect_closed(move |_| drop(picker.clone()));
 }

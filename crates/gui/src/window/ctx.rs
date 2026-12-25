@@ -3,6 +3,7 @@
 use gtk::AccessibleAnnouncementPriority;
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::pin::Pin;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -16,9 +17,8 @@ use crate::hotkeys::HotkeyController;
 use crate::store::Store;
 
 pub(super) type GoTo = Box<dyn Fn(&str)>;
-type SettingsTabFn = Rc<dyn Fn(&str)>;
-pub type DiscardAction = Rc<dyn Fn()>;
-pub type ConfirmDiscardFn = Rc<dyn Fn(DiscardAction)>;
+/// Asks whether changes may be lost.
+type MayDiscard = Rc<dyn Fn() -> Pin<Box<dyn Future<Output = bool>>>>;
 
 /// Focus target captured before pushing the block editor so popping restores
 /// keyboard focus cleanly to the originating list row or trigger control.
@@ -46,7 +46,7 @@ struct ActiveEditor {
 struct EditorGuard {
     page: adw::NavigationPage,
     is_dirty: Rc<dyn Fn() -> bool>,
-    confirm_discard: ConfirmDiscardFn,
+    may_discard: MayDiscard,
 }
 
 struct NavState {
@@ -70,30 +70,34 @@ struct EditorState {
     active: RefCell<Option<ActiveEditor>>,
 }
 
-/// Tracks custom list IDs with an in-flight URL refresh.
-#[derive(Default)]
-pub(crate) struct CustomListRefreshGuard {
-    active: RefCell<HashSet<String>>,
-}
-
-impl CustomListRefreshGuard {
-    pub(crate) fn begin(&self, id: &str) -> bool {
-        self.active.borrow_mut().insert(id.to_string())
-    }
-
-    pub(crate) fn finish(&self, id: &str) -> bool {
-        self.active.borrow_mut().remove(id)
-    }
-
-    pub(crate) fn is_refreshing(&self, id: &str) -> bool {
-        self.active.borrow().contains(id)
-    }
-}
-
 /// A toast showing `msg` as is. Toasts read markup by default, which would
 /// blank messages naming a block like "R&D".
 pub(crate) fn plain_toast(msg: &str) -> adw::Toast {
     adw::Toast::builder().title(msg).use_markup(false).build()
+}
+
+/// Something that a page does when others ask for it.
+pub struct Hook<T: ?Sized>(RefCell<Option<Handler<T>>>);
+
+type Handler<T> = Rc<dyn Fn(&T)>;
+
+impl<T: ?Sized> Hook<T> {
+    pub fn set(&self, handler: impl Fn(&T) + 'static) {
+        self.0.replace(Some(Rc::new(handler)));
+    }
+
+    pub fn call(&self, with: &T) {
+        let handler = self.0.borrow().clone();
+        if let Some(handler) = handler {
+            handler(with);
+        }
+    }
+}
+
+impl<T: ?Sized> Default for Hook<T> {
+    fn default() -> Self {
+        Self(RefCell::default())
+    }
 }
 
 /// Everything pages need to talk to each other.
@@ -113,11 +117,14 @@ pub struct Ctx {
     nav: NavState,
     editor: EditorState,
     announcer: RefCell<Announcer>,
-    refreshing_custom_lists: CustomListRefreshGuard,
-    skip_next_freeze: RefCell<Option<Rc<dyn Fn()>>>,
-    resume_freeze_schedule: RefCell<Option<Rc<dyn Fn()>>>,
-    toggle_mini_timer: RefCell<Option<Rc<dyn Fn()>>>,
-    settings_tab: RefCell<Option<SettingsTabFn>>,
+    /// The custom lists that are being fetched from the web.
+    pub refreshing_lists: RefCell<HashSet<String>>,
+    /// Asks on the "Freeze" page whether to skip the next freeze.
+    pub skip_next_freeze: Hook<()>,
+    /// Restores a skipped freeze there. Asks if that locks the screen now.
+    pub resume_freeze_schedule: Hook<()>,
+    /// Shows a tab of the "Settings" page.
+    pub settings_tab: Hook<str>,
 }
 
 impl Ctx {
@@ -146,18 +153,14 @@ impl Ctx {
             nav: NavState::new(initial_page),
             editor: EditorState::default(),
             announcer: RefCell::new(Announcer::new()),
-            refreshing_custom_lists: CustomListRefreshGuard::default(),
-            skip_next_freeze: RefCell::new(None),
-            resume_freeze_schedule: RefCell::new(None),
-            toggle_mini_timer: RefCell::new(None),
-            settings_tab: RefCell::new(None),
+            refreshing_lists: RefCell::default(),
+            skip_next_freeze: Hook::default(),
+            resume_freeze_schedule: Hook::default(),
+            settings_tab: Hook::default(),
         });
-        let ctx_pop = Rc::downgrade(&ctx);
-        ctx.blocks_nav.connect_popped(move |nav, popped| {
-            if let Some(ctx) = ctx_pop.upgrade() {
-                ctx.on_blocks_nav_popped(nav, popped);
-            }
-        });
+        let popped = weak!([ctx], |nav: &_, page: &_| ctx
+            .on_blocks_nav_popped(nav, page));
+        ctx.blocks_nav.connect_popped(popped);
         ctx
     }
 
@@ -317,23 +320,13 @@ impl Ctx {
         }
     }
 
-    /// Run a daemon request on the background worker, refresh state, show any
-    /// error as a toast, and run `on_done` on the GTK main thread.
+    /// Runs `op` like [`Store::run`]. An error is shown in a toast.
     pub fn act<T: Send + 'static>(
         self: &Rc<Self>,
         op: impl FnOnce(&client::Client) -> client::Result<T> + Send + 'static,
-        on_done: impl FnOnce(Option<T>) + 'static,
-    ) {
-        self.store.run_and_refresh(
-            op,
-            with!([ctx = self], move |r| match r {
-                Ok(v) => on_done(Some(v)),
-                Err(e) => {
-                    ctx.toast_failure("", &e);
-                    on_done(None);
-                }
-            }),
-        );
+    ) -> impl Future<Output = Option<T>> + 'static {
+        let (result, ctx) = (self.store.run(op), self.clone());
+        async move { result.await.inspect_err(|e| ctx.toast_failure("", e)).ok() }
     }
 
     /// Switch to a sidebar page by name.
@@ -428,115 +421,39 @@ impl Ctx {
         &self,
         page: &adw::NavigationPage,
         is_dirty: Rc<dyn Fn() -> bool>,
-        confirm_discard: ConfirmDiscardFn,
+        may_discard: MayDiscard,
     ) {
         let mut guards = self.editor.guards.borrow_mut();
         guards.retain(|g| g.page != *page);
         guards.push(EditorGuard {
             page: page.clone(),
             is_dirty,
-            confirm_discard,
+            may_discard,
         });
     }
 
     /// Returns true if any open editor page currently has unsaved changes.
     pub fn has_unsaved_editor_changes(&self) -> bool {
-        let guards: Vec<_> = self
-            .editor
-            .guards
-            .borrow()
-            .iter()
-            .map(|g| g.is_dirty.clone())
-            .collect();
-        guards.into_iter().any(|is_dirty| is_dirty())
+        self.editor.guards.borrow().iter().any(|g| (g.is_dirty)())
     }
 
-    /// If an open editor has unsaved changes, prompt to confirm discarding them
-    /// before invoking `on_discard`; otherwise run `on_discard` immediately.
-    pub fn confirm_discard_editor(&self, on_discard: DiscardAction) {
-        let confirm = {
+    /// Asks before changes in an open editor are lost. Returns whether they may
+    /// be, or there are none.
+    pub async fn may_discard_edits(&self) -> bool {
+        let unsaved = || {
             let guards = self.editor.guards.borrow();
-            guards
-                .iter()
-                .rev()
-                .find(|g| (g.is_dirty)())
-                .map(|g| g.confirm_discard.clone())
+            let unsaved = guards.iter().rev().find(|g| (g.is_dirty)());
+            unsaved.map(|g| g.may_discard.clone())
         };
-        if let Some(confirm) = confirm {
-            confirm(on_discard);
-        } else {
-            on_discard();
+        match unsaved() {
+            Some(may_discard) => may_discard().await,
+            None => true,
         }
-    }
-
-    /// Mark custom list `id` as refreshing; returns `false` if already in flight.
-    pub fn begin_custom_list_refresh(&self, id: &str) -> bool {
-        self.refreshing_custom_lists.begin(id)
-    }
-
-    /// Clear the in-flight refresh mark for custom list `id`.
-    pub fn finish_custom_list_refresh(&self, id: &str) {
-        self.refreshing_custom_lists.finish(id);
-    }
-
-    /// Returns `true` while custom list `id` has an in-flight URL refresh.
-    pub fn is_custom_list_refreshing(&self, id: &str) -> bool {
-        self.refreshing_custom_lists.is_refreshing(id)
-    }
-
-    /// Register the Freeze page callback that opens the skip-next-freeze
-    /// confirmation dialog and handles cooldown display.
-    pub fn set_skip_next_freeze(&self, handler: Rc<dyn Fn()>) {
-        *self.skip_next_freeze.borrow_mut() = Some(handler);
-    }
-
-    /// Invoke the Freeze page skip-next-freeze confirmation and cooldown flow.
-    pub fn skip_next_freeze(&self) {
-        let handler = self.skip_next_freeze.borrow().clone();
-        if let Some(f) = handler {
-            f();
-        }
-    }
-
-    /// Register the Freeze page callback that handles restoring a skipped freeze
-    /// (with confirmation if restoring locks the screen immediately).
-    pub fn set_resume_freeze_schedule(&self, handler: Rc<dyn Fn()>) {
-        *self.resume_freeze_schedule.borrow_mut() = Some(handler);
-    }
-
-    /// Invoke the Freeze page restore-scheduled-freeze flow.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn resume_freeze_schedule(&self) {
-        let handler = self.resume_freeze_schedule.borrow().clone();
-        if let Some(f) = handler {
-            f();
-        }
-    }
-
-    /// Register the app-level callback that toggles the floating mini-timer window.
-    pub fn set_toggle_mini_timer(&self, handler: Rc<dyn Fn()>) {
-        *self.toggle_mini_timer.borrow_mut() = Some(handler);
-    }
-
-    /// Toggle the floating mini-timer window.
-    pub fn toggle_mini_timer(&self) {
-        let handler = self.toggle_mini_timer.borrow().clone();
-        if let Some(f) = handler {
-            f();
-        }
-    }
-
-    /// Register the Settings page callback that selects a category tab by name.
-    pub fn set_settings_tab(&self, handler: Rc<dyn Fn(&str)>) {
-        *self.settings_tab.borrow_mut() = Some(handler);
     }
 
     /// Switch to the Settings page and open a specific category tab by name.
     pub fn go_settings_tab(&self, tab: &str) {
         self.go("settings");
-        let handler = self.settings_tab.borrow().clone();
-        if let Some(f) = handler {
-            f(tab);
-        }
+        self.settings_tab.call(tab);
     }
 }

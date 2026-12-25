@@ -11,6 +11,28 @@ use deepwork_core::protocol::{BlockStatus, UnlockScope};
 use super::{Editor, PreservedDraft, open_with_draft_and_return};
 use crate::block_actions::is_unlockable_lock;
 use crate::dialogs;
+use crate::util::spawn;
+
+/// Unlocks the settings, and opens the editor again as it is then, with the
+/// edits that weren't saved.
+async fn unlock(ed: Rc<Editor>, block: BlockStatus) {
+    let ctx = &ed.ctx;
+    let Some(block) = dialogs::unlock_block(ctx, &block, UnlockScope::Settings).await else {
+        return;
+    };
+    let preserved = PreservedDraft {
+        config: ed.draft.borrow().config.clone(),
+        hooks: ed.hooks.borrow().clone(),
+        add_site: ed.add_site.text().to_string(),
+        add_exception: ed.add_exception.text().to_string(),
+        add_app: ed.add_app.text().to_string(),
+        add_window_title: ed.add_window_title.text().to_string(),
+        password: ed.password.text().to_string(),
+    };
+    let return_target = ctx.take_editor_return_target();
+    ctx.blocks_nav.pop();
+    open_with_draft_and_return(ctx, Some(&block), Some(preserved), return_target, None);
+}
 
 pub(super) fn build_locked_banner(
     ed: &Rc<Editor>,
@@ -49,9 +71,7 @@ pub(super) fn build_locked_banner(
         _ => format!("This block is locked. {locked_hint}"),
     };
 
-    let bar = adw::WrapBox::builder()
-        .child_spacing(12)
-        .line_spacing(8)
+    let bar = crate::util::wrap_box(12, 8)
         .hexpand(true)
         .css_classes(["locked-banner-bar"])
         .build();
@@ -70,35 +90,10 @@ pub(super) fn build_locked_banner(
             .label("Unlock…")
             .valign(Align::Center)
             .build();
-        let (ctx, b, ed_unlock) = (ed.ctx.clone(), b.clone(), ed.clone());
-        btn.connect_clicked(move |_| {
-            // Reopen the editor so it reflects the unlocked state while keeping
-            // unsaved edits.
-            let reopen: Rc<dyn Fn()> =
-                Rc::new(with!([ctx, id = b.id, ed2 = ed_unlock], move || {
-                    let preserved = PreservedDraft {
-                        config: ed2.draft.borrow().config.clone(),
-                        hooks: ed2.hooks.borrow().clone(),
-                        add_site: ed2.add_site.text().to_string(),
-                        add_exception: ed2.add_exception.text().to_string(),
-                        add_app: ed2.add_app.text().to_string(),
-                        add_window_title: ed2.add_window_title.text().to_string(),
-                        password: ed2.password.text().to_string(),
-                    };
-                    let return_target = ctx.take_editor_return_target();
-                    ctx.blocks_nav.pop();
-                    if let Some(fresh) = ctx.store.block(&id) {
-                        open_with_draft_and_return(
-                            &ctx,
-                            Some(&fresh),
-                            Some(preserved),
-                            return_target,
-                            None,
-                        );
-                    }
-                }));
-            dialogs::unlock_then(&ctx, &b, UnlockScope::Settings, reopen);
-        });
+        btn.connect_clicked(with!([ed, b], move |_| spawn(unlock(
+            ed.clone(),
+            b.clone()
+        ))));
         bar.append(&btn);
     }
 

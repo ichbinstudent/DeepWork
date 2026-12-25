@@ -119,8 +119,9 @@ pub fn format_time(ts: f64) -> String {
 
 pub const DAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
-fn hm(m: u32) -> String {
-    format!("{:02}:{:02}", m / 60, m % 60)
+/// A minute of the day as "09:05"; the end of the day is "24:00".
+pub fn format_hm(minutes: u32) -> String {
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
 /// Human summary of a weekly schedule, e.g. "Weekdays 09:00–17:00" or
@@ -223,7 +224,7 @@ fn day_times(times: &[[u32; 2]]) -> String {
         .iter()
         .map(|[start, end]| {
             let end = if *end > 1440 { end - 1440 } else { *end };
-            format!("{}–{}", hm(*start), hm(end))
+            format!("{}–{}", format_hm(*start), format_hm(end))
         })
         .collect::<Vec<_>>()
         .join(", ")

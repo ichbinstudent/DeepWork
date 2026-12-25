@@ -2,7 +2,6 @@
 
 use gdk::{Key, ModifierType};
 use glib::Propagation;
-use std::cell::Cell;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -16,9 +15,7 @@ use gtk::{Align, gdk, glib};
 
 use super::{Editor, group};
 use crate::a11y;
-use crate::util::{
-    FormError, decorative_icon, hbox, present_alert_dialog_with_focus, text_button, vbox,
-};
+use crate::util::{FormError, ask, decorative_icon, hbox, text_button, vbox};
 
 /// Returns true when saving should prompt for Hardcore confirmation.
 pub(crate) fn needs_hardcore_confirm(lock: LockKind, original_lock: LockKind) -> bool {
@@ -26,39 +23,26 @@ pub(crate) fn needs_hardcore_confirm(lock: LockKind, original_lock: LockKind) ->
 }
 
 /// Hardcore takes administrator rights away, so make sure that's wanted before saving.
-pub(super) fn confirm_hardcore(ed: &Rc<Editor>, on_confirm: impl FnOnce() + 'static) {
-    let name = ed.draft.borrow().config.name.clone();
+pub(super) async fn confirm_hardcore(ed: &Editor) -> bool {
     let mut body = format!(
-        "While “{name}” runs, nobody on this computer gets administrator rights:\n\n\
+        "While “{}” runs, nobody on this computer gets administrator rights:\n\n\
          • sudo, su, pkexec and run0 are refused, and admin passwords stop working\n\
          • software can't be installed, updated or removed\n\
          • the clock can't be changed\n\
          • VPN apps, Tor and web proxies are blocked\n\n\
          There is no way to end it early, not even by restarting. If something needs \
-         administrator rights, it has to wait until the block is over."
+         administrator rights, it has to wait until the block is over.",
+        ed.draft.borrow().config.name
     );
     let groups = crate::util::root_equivalent_groups();
     if !groups.is_empty() {
-        body.push_str(&format!(
-            "\n\nYou're in the {} group, which can still get administrator rights. Leave it \
-             if you want no way around the block.",
+        body += &format!(
+            "\n\nYou're in the {} group, which can still get administrator rights. Leave it if you want no way around the block.",
             groups.join(" and ")
-        ));
+        );
     }
-    let d = adw::AlertDialog::new(Some("Use hardcore mode?"), Some(&body));
-    d.add_response("cancel", "Cancel");
-    d.add_response("hardcore", "Use Hardcore");
-    d.set_response_appearance("hardcore", adw::ResponseAppearance::Destructive);
-    d.set_default_response(Some("cancel"));
-    d.set_close_response("cancel");
-    let on_confirm = Cell::new(Some(on_confirm));
-    present_alert_dialog_with_focus(&d, &ed.ctx.window, &[], move |r| {
-        if r == "hardcore"
-            && let Some(confirm) = on_confirm.take()
-        {
-            confirm();
-        }
-    });
+    let answers = ["Cancel", "Use Hardcore"];
+    ask(&ed.ctx.window, "Use hardcore mode?", &body, answers, &[]).await
 }
 
 fn end_of_day(date: &glib::DateTime) -> f64 {

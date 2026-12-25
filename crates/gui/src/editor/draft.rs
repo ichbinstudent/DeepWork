@@ -6,7 +6,7 @@ use deepwork_core::lists;
 use deepwork_core::model::{
     AppMode, BlockConfig, MAX_URL_PATTERNS, MAX_WEBSITES, MAX_WINDOW_TITLES, WebsiteMode,
     is_path_or_wildcard_rule, normalize_app_rule, normalize_schedule, normalize_url_pattern_rule,
-    normalize_website_rule, normalize_window_title, split_schedule_ranges,
+    normalize_website_rule, normalize_window_title, split_schedule_ranges, subtract_schedule,
     website_rule_has_wildcard, website_rule_host,
 };
 
@@ -31,24 +31,6 @@ pub(super) fn per_day_schedule_ranges(ranges: &[[u32; 2]]) -> Vec<(usize, u32, u
         }
     }
     out
-}
-
-/// Subtract `remove` from `ranges` and return the normalized result.
-pub(super) fn subtract_range(ranges: &[[u32; 2]], remove: [u32; 2]) -> Vec<[u32; 2]> {
-    let mut out = Vec::new();
-    for r in normalize_schedule(ranges) {
-        if r[1] <= remove[0] || r[0] >= remove[1] {
-            out.push(r);
-        } else {
-            if r[0] < remove[0] {
-                out.push([r[0], remove[0]]);
-            }
-            if r[1] > remove[1] {
-                out.push([remove[1], r[1]]);
-            }
-        }
-    }
-    normalize_schedule(&out)
 }
 
 fn for_each_host_suffix(host: &str, mut f: impl FnMut(&str)) {
@@ -262,7 +244,7 @@ impl BlockDraft {
     }
 
     pub(super) fn remove_schedule_range(&mut self, range: [u32; 2]) -> Vec<[u32; 2]> {
-        let reduced = subtract_range(&self.config.schedule, range);
+        let reduced = subtract_schedule(&self.config.schedule, &[range]);
         self.set_schedule(reduced)
     }
 

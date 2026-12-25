@@ -1,3 +1,4 @@
+use gtk::glib;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -61,7 +62,7 @@ fn only_the_last_size_of_a_resize_is_saved() {
         }
         assert!(saves.borrow().is_empty());
 
-        let end = Instant::now() + SAVE_DELAY + Duration::from_millis(300);
+        let end = Instant::now() + Duration::from_millis(SAVE_DELAY + 300);
         while Instant::now() < end {
             glib::MainContext::default().iteration(false);
             std::thread::sleep(Duration::from_millis(5));

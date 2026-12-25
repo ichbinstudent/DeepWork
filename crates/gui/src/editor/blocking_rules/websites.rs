@@ -1,7 +1,6 @@
 //! Website and website exception controls for the block editor.
 
 use std::rc::Rc;
-use std::time::Duration;
 
 use adw::prelude::*;
 use deepwork_core::model::{WebsiteMode, is_path_or_wildcard_rule};
@@ -13,12 +12,11 @@ use super::platform_label;
 use crate::a11y;
 use crate::editor::Editor;
 use crate::util::{
-    decorative_icon, focus_listbox, has_focus_within, icon_button_labeled, pill, plural,
-    present_alert_dialog_with_focus, rebuild_listbox, set_control_name, set_row_key,
+    ask, decorative_icon, focus_listbox, has_focus_within, icon_button_labeled, pill, plural,
+    rebuild_listbox, set_control_name, set_row_key, spawn,
 };
 
 pub(crate) const PAGE_SIZE: usize = 100;
-const SEARCH_ANNOUNCE_DEBOUNCE: Duration = Duration::from_millis(300);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct DomainPage<'a> {
@@ -208,13 +206,6 @@ impl DomainListKind {
         }
     }
 
-    fn debounce(self, ed: &Editor) -> &std::cell::RefCell<Option<glib::SourceId>> {
-        match self {
-            Self::Sites => &ed.sites_announce_debounce,
-            Self::Exceptions => &ed.exceptions_announce_debounce,
-        }
-    }
-
     fn error(self, ed: &Editor) -> &crate::util::FormError {
         match self {
             Self::Sites => &ed.site_error,
@@ -224,7 +215,6 @@ impl DomainListKind {
 }
 
 fn announce_domain_search_results(ed: &Editor, kind: DomainListKind) {
-    kind.debounce(ed).borrow_mut().take();
     let query = kind.search(ed).text();
     let (matched, total, filtering, singular, plural_noun) = {
         let draft = ed.draft.borrow();
@@ -260,16 +250,7 @@ fn announce_domain_search_results(ed: &Editor, kind: DomainListKind) {
 }
 
 fn schedule_domain_announce(ed: &Rc<Editor>, kind: DomainListKind) {
-    if let Some(id) = kind.debounce(ed).borrow_mut().take() {
-        id.remove();
-    }
-    let ed_weak = Rc::downgrade(ed);
-    let id = glib::timeout_add_local_once(SEARCH_ANNOUNCE_DEBOUNCE, move || {
-        if let Some(ed) = ed_weak.upgrade() {
-            announce_domain_search_results(&ed, kind);
-        }
-    });
-    *kind.debounce(ed).borrow_mut() = Some(id);
+    ed.announcements[kind as usize].run(weak!([ed], || announce_domain_search_results(&ed, kind)));
 }
 
 const RESTART_FIREFOX: &str = "Restart Firefox if it's already open.";
@@ -547,30 +528,22 @@ fn build_show_more_row(
     more
 }
 
-fn confirm_remove_all_websites(ed: &Rc<Editor>) {
-    let count = ed.draft.borrow().config.websites.len();
-    let d = adw::AlertDialog::new(
-        Some("Remove all websites?"),
-        Some(&format!(
-            "This will remove {} from this block. You can still cancel by leaving \
-             the editor without saving.",
-            plural(count, "website", "websites")
-        )),
+async fn remove_all_websites(ed: Rc<Editor>) {
+    let count = plural(
+        ed.draft.borrow().config.websites.len(),
+        "website",
+        "websites",
     );
-    d.add_response("cancel", "Cancel");
-    d.add_response("remove", "Remove All");
-    d.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
-    d.set_default_response(Some("cancel"));
-    d.set_close_response("cancel");
-    let ed2 = ed.clone();
+    let text = format!(
+        "This will remove {count} from this block. You can still cancel by leaving the editor without saving."
+    );
+    let (heading, answers) = ("Remove all websites?", ["Cancel", "Remove All"]);
     let fallbacks = widgets![ed.add_site, ed.sites_search];
-    present_alert_dialog_with_focus(&d, &ed.ctx.window, &fallbacks, move |r| {
-        if r == "remove" {
-            ed2.draft.borrow_mut().clear_sites();
-            ed2.sites_limit.set(PAGE_SIZE);
-            render_sites(&ed2);
-        }
-    });
+    if ask(&ed.ctx.window, heading, &text, answers, &fallbacks).await {
+        ed.draft.borrow_mut().clear_sites();
+        ed.sites_limit.set(PAGE_SIZE);
+        render_sites(&ed);
+    }
 }
 
 fn build_remove_all_row(ed: &Rc<Editor>) -> adw::ButtonRow {
@@ -580,7 +553,7 @@ fn build_remove_all_row(ed: &Rc<Editor>) -> adw::ButtonRow {
         .build();
     set_row_key(&clear, "__clear__");
     clear.add_css_class("destructive-action");
-    clear.connect_activated(with!([ed], move |_| confirm_remove_all_websites(&ed)));
+    clear.connect_activated(with!([ed], move |_| spawn(remove_all_websites(ed.clone()))));
     clear
 }
 
@@ -664,7 +637,7 @@ pub(super) fn render_sites(ed: &Rc<Editor>) {
     ed.add_site.set_title(add_title);
     ed.add_site.set_sensitive(can_add);
     ed.import_sites
-        .set_sensitive(can_add && !ed.importing.get());
+        .set_sensitive(can_add && ed.import.borrow().is_none());
     ed.sites_search.set_placeholder_text(Some(search_label));
     a11y::set_label(&ed.sites_search, search_label);
     render_domain_list(

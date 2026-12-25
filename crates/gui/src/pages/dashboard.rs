@@ -11,24 +11,22 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use deepwork_core::format_duration;
 use deepwork_core::model::{LockKind, today_key};
 use deepwork_core::protocol::{BlockStatus, Status};
+use deepwork_core::{format_duration, format_time};
 use gtk::AccessibleAnnouncementPriority::Medium;
 use gtk::pango::WrapMode;
 use gtk::{Align, Orientation, gio};
 
 use crate::block_actions::{BreakAction, StopAction, UnlockActionState, break_action, stop_action};
-use crate::queued_sessions::{
-    QueuedSessionCancelMode, QueuedSessionsViewState, derive_queued_sessions_state,
-};
+use crate::queued_sessions::Cancelling;
 use crate::starters::StarterSection;
 use crate::util::{
     AsyncFocusGuard, Margins, WrappingActionRow, badge, boxed_list, decorative_icon,
     decorative_lock_icon, dot, hbox, icon_button, icon_button_labeled, idle_block_summary,
-    live_line, pill, rebuild_listbox, row_key, set_control_name, set_row_key,
-    set_visible_with_fallback, start_label, text_button_labeled, usage_quota_label, vbox,
-    wrap_label, wrapping_button,
+    live_line, on_click, pill, plural, rebuild_listbox, row_key, set_control_name, set_row_key,
+    set_visible_with_fallback, short_duration, spawn, start_label, text_button_labeled,
+    usage_quota_label, vbox, wrap_label, wrapping_button,
 };
 use crate::widgets::ring::{COMPACT_MAX_DIAMETER, Ring, RingMode};
 use crate::window::Ctx;
@@ -72,13 +70,11 @@ fn break_button(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> Option<gtk::Button>
             button.connect_clicked(with!([ctx, id = b.id], move |button| {
                 let focus = AsyncFocusGuard::capture(button);
                 button.set_sensitive(false);
-                ctx.act(
-                    with!([id], move |c| c.end_break(&id)),
-                    with!([button], move |_| {
-                        button.set_sensitive(true);
-                        focus.restore();
-                    }),
-                );
+                spawn(with!([ctx, id, button], async move {
+                    ctx.act(move |c| c.end_break(&id)).await;
+                    button.set_sensitive(true);
+                    focus.restore();
+                }));
             }));
             Some(button)
         }
@@ -195,63 +191,65 @@ fn append_schedule_controls(row: &WrappingActionRow, ctx: &Rc<Ctx>, b: &BlockSta
 
 const QUEUED_SESSIONS_POPOVER_MAX_HEIGHT: i32 = 260;
 
-fn build_queued_sessions_menu_button(
-    state: &QueuedSessionsViewState,
-    on_cancel: impl Fn(f64, &gtk::MenuButton) + 'static,
-) -> gtk::MenuButton {
+/// A button for the planned sessions, if there are any. It calls `cancel` with
+/// itself and the start of one.
+fn queued_sessions_button(
+    b: &BlockStatus,
+    cancel: impl Fn(f64, &gtk::MenuButton) + 'static,
+) -> Option<gtk::MenuButton> {
+    let (count, name) = (b.upcoming_sessions.len(), &b.config.name);
+    let start = format_time(b.upcoming_sessions.first()?[0]);
+    let cancelling = Cancelling::of(b);
+    let sessions = plural(count, "scheduled session", "scheduled sessions");
+    let then = match cancelling {
+        Cancelling::Free => "click to view or cancel",
+        Cancelling::Unlock(_) => "unlock required to cancel",
+        Cancelling::Locked(_, why) => why,
+    };
+    let (next, heading) = match count {
+        1 => ("", "Scheduled session".to_string()),
+        _ => ("next ", format!("Scheduled sessions ({count})")),
+    };
     let pills = hbox(4).valign(Align::Center).build();
-    for text in [&state.pill_label].into_iter().chain(&state.extra_badge) {
-        pills.append(&pill(text, "break"));
+    pills.append(&pill(&format!("Starts {start}"), "break"));
+    if count > 1 {
+        pills.append(&pill(&format!("+{}", count - 1), "break"));
     }
     let button = gtk::MenuButton::builder()
         .child(&pills)
-        .tooltip_text(&state.button_tooltip);
-    let button = button.valign(Align::Center).build();
+        .tooltip_text(format!("{sessions} — {then}"))
+        .valign(Align::Center)
+        .build();
     button.add_css_class("flat");
-    a11y::set_label(&button, &state.button_accessible_label);
+    a11y::set_label(
+        &button,
+        &format!("{sessions} for {name}, {next}starting at {start}"),
+    );
     set_control_name(&button, "queued-sessions");
 
     let content = vbox(8).margins(10, 12).build();
-    content.append(
-        &start_label(&state.popover_heading)
-            .css_classes(["heading"])
-            .build(),
-    );
+    content.append(&start_label(heading).css_classes(["heading"]).build());
     let muted = ["caption", "muted-text"];
-    if let Some(explanation) = state.cancel_mode.explanation() {
+    if let Some(explanation) = cancelling.explanation() {
         let notice = wrap_label(explanation)
             .max_width_chars(34)
             .css_classes(muted);
         content.append(&notice.build());
     }
     let list = vbox(6).build();
-    let on_cancel = Rc::new(on_cancel);
-    for item in &state.items {
+    let cancel = Rc::new(cancel);
+    for &[start, end] in &b.upcoming_sessions {
         let text = vbox(1).hexpand(true).valign(Align::Center).build();
-        text.append(&start_label(&item.start_label).build());
-        text.append(&start_label(&item.duration_label).css_classes(muted).build());
+        let duration = short_duration((end - start).max(0.0));
+        text.append(&start_label(format_time(start)).build());
+        text.append(&start_label(duration).css_classes(muted).build());
+        let menu = button.downgrade();
+        let cancel = with!([cancel], move |_: &_| if let Some(menu) = menu.upgrade() {
+            close_menu(&menu);
+            cancel(start, &menu);
+        });
         let row = hbox(12).valign(Align::Center).build();
-        row.append(&text);
-        if let QueuedSessionCancelMode::StrictLocked {
-            indicator,
-            explanation,
-        } = &state.cancel_mode
-        {
-            let locked = pill(indicator, "locked");
-            locked.set_tooltip_text(Some(explanation));
-            a11y::set_label(&locked, &item.locked_accessible_label);
-            row.append(&locked);
-        } else {
-            let cancel = text_button_labeled("Cancel", &["flat"], &item.cancel_accessible_label);
-            let (start_ts, menu) = (item.start_ts, button.downgrade());
-            cancel.connect_clicked(with!([on_cancel], move |_| {
-                if let Some(menu) = menu.upgrade() {
-                    close_menu(&menu);
-                    on_cancel(start_ts, &menu);
-                }
-            }));
-            row.append(&cancel);
-        }
+        append!(row; text, cancelling.control(name, start, cancel));
         list.append(&row);
     }
     let scroller = gtk::ScrolledWindow::builder()
@@ -263,19 +261,18 @@ fn build_queued_sessions_menu_button(
         .build();
     content.append(&scroller);
     button.set_popover(Some(&gtk::Popover::builder().child(&content).build()));
-    button
+    Some(button)
 }
 
 fn append_queued_sessions_control(row: &WrappingActionRow, ctx: &Rc<Ctx>, b: &BlockStatus) {
-    let Some(state) = derive_queued_sessions_state(b) else {
-        return;
-    };
-    let cancel = with!([ctx, id = b.id], move |start_ts, menu: &gtk::MenuButton| {
+    let cancel = with!([ctx, id = b.id], move |start, menu: &gtk::MenuButton| {
         if let Some(block) = ctx.store.block(&id) {
-            dialogs::cancel_scheduled_session(&ctx, &block, start_ts, menu);
+            dialogs::cancel_scheduled_session(&ctx, &block, start, menu);
         }
     });
-    row.add_action(&build_queued_sessions_menu_button(&state, cancel));
+    if let Some(button) = queued_sessions_button(b, cancel) {
+        row.add_action(&button);
+    }
 }
 
 fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> WrappingActionRow {
@@ -330,7 +327,7 @@ struct Hero {
     root: gtk::Box,
     title: gtk::Label,
     subtitle: gtk::Label,
-    ring: Ring,
+    ring: Rc<Ring>,
 }
 
 impl Hero {
@@ -523,7 +520,7 @@ fn build_mini_timer_button(ctx: &Rc<Ctx>) -> gtk::ToggleButton {
     let syncing = Rc::new(Cell::new(false));
     button.connect_toggled(with!([ctx, syncing], move |_| {
         if !syncing.get() {
-            ctx.toggle_mini_timer();
+            let _ = WidgetExt::activate_action(&ctx.window, "app.toggle-mini-timer", None);
         }
     }));
     ctx.store
@@ -551,8 +548,8 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let create = wrapping_button("Create Your First Block", &["pill", "suggested-action"]);
     create.connect_clicked(with!([ctx], move |_| editor::open(&ctx, None)));
     let import = wrapping_button("Import from Cold Turkey, LeechBlock, or backup", &["pill"]);
-    import.connect_clicked(with!([ctx], move |_| backup::import_dialog(&ctx)));
-    let create_actions = adw::WrapBox::builder().child_spacing(10).line_spacing(8);
+    on_click(&import, with!([ctx], move || backup::import(ctx.clone())));
+    let create_actions = crate::util::wrap_box(10, 8);
     let create_actions = create_actions.margin_top(14).build();
     append!(create_actions; create, import);
 

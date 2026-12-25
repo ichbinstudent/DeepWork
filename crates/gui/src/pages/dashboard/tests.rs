@@ -747,10 +747,7 @@ fn menus_in_rows_keep_keyboard_focus_when_the_rows_are_rebuilt() {
         assert_menu_keeps_focus("dw-ctrl:queued-sessions", |id| {
             let sessions = [[NOW, NOW + 1800.0], [NOW + 7200.0, NOW + 9000.0]];
             let block = make!(BlockStatus, ..named(id), active: true, upcoming_sessions: sessions);
-            build_queued_sessions_menu_button(
-                &derive_queued_sessions_state(&block).unwrap(),
-                |_, _| {},
-            )
+            queued_sessions_button(&block, |_, _| {}).unwrap()
         });
     });
 }
@@ -796,27 +793,105 @@ fn a_search_without_matches_is_announced_once() {
 #[test]
 fn queued_sessions_can_be_cancelled_unless_the_block_is_locked() {
     run_on_gtk_thread(|| {
-        let second = NOW + 7200.0;
-        let sessions = [[NOW, NOW + 1800.0], [second, second + 3600.0]];
-        let mut block =
-            make!(BlockStatus, ..named("Work"), active: true, upcoming_sessions: sessions);
-        let cancelled = Rc::new(RefCell::new(Vec::new()));
+        let (second, third) = (NOW + 7200.0, NOW + 86_400.0);
+        let sessions = [
+            [NOW, NOW + 1800.0],
+            [second, second + 5400.0],
+            [third, third + 60.0],
+        ];
+        let block = |count: usize, lock, settings, committed| {
+            make!(
+                BlockStatus, ..named("Work"), config: make!(BlockConfig, name: "Work", lock: lock),
+                active: true, settings_locked: settings, commitment_locked: committed,
+                upcoming_sessions: sessions[..count].to_vec(),
+            )
+        };
+        let cancelled = Rc::new(RefCell::new(vec![]));
         let menu = |block: &_| {
             let cancel = with!([cancelled], move |start, _: &_| cancelled
                 .borrow_mut()
                 .push(start));
-            build_queued_sessions_menu_button(&derive_queued_sessions_state(block).unwrap(), cancel)
+            let button = queued_sessions_button(block, cancel)?;
+            let content = button.popover().unwrap().child().unwrap();
+            Some((button, content))
         };
-        let button = menu(&block);
-        let content = button.popover().unwrap().child().unwrap();
-        assert!(content.only::<gtk::ScrolledWindow>().max_content_height() > 0);
-        let buttons = content.all::<gtk::Button>();
-        assert_eq!(buttons.len(), 2);
-        buttons[1].emit_clicked();
-        assert_eq!(*cancelled.borrow(), [second]);
-
-        (block.config_mut().lock, block.settings_locked) = (LockKind::Strict, true);
-        let content = menu(&block).popover().unwrap().child().unwrap();
-        assert!(content.all::<gtk::Button>().is_empty());
+        assert!(menu(&block(0, LockKind::None, false, false)).is_none());
+        let start = |at| format!("Starts {}", format_time(at));
+        for (count, lock, settings, committed, tooltip, heading, notice, action) in [
+            (
+                1,
+                LockKind::None,
+                false,
+                false,
+                "1 scheduled session — click to view or cancel",
+                "Scheduled session",
+                "",
+                "Cancel",
+            ),
+            (
+                3,
+                LockKind::None,
+                false,
+                false,
+                "3 scheduled sessions — click to view or cancel",
+                "Scheduled sessions (3)",
+                "",
+                "Cancel",
+            ),
+            (
+                2,
+                LockKind::Password,
+                true,
+                false,
+                "2 scheduled sessions — unlock required to cancel",
+                "Scheduled sessions (2)",
+                "unlock required",
+                "Unlock and cancel",
+            ),
+            (
+                2,
+                LockKind::Strict,
+                true,
+                false,
+                "2 scheduled sessions — Strict lock is active",
+                "Scheduled sessions (2)",
+                "Strict lock is active",
+                "",
+            ),
+        ] {
+            let (button, content) = menu(&block(count, lock, settings, committed)).unwrap();
+            assert!(
+                button.tooltip_text().unwrap().starts_with(tooltip),
+                "{:?}",
+                button.tooltip_text()
+            );
+            assert!(button.says(&start(NOW)) && content.says(heading));
+            assert_eq!(button.says(&format!("+{}", count - 1)), count > 1);
+            let text = tooltip.split(" — ").next().unwrap();
+            let next = if count > 1 { "next " } else { "" };
+            let name = format!("{text} for Work, {next}starting at {}", format_time(NOW));
+            assert_accessible_label(&button, &name);
+            assert!(content.has(|l: &gtk::Label| l.label().contains(notice)));
+            assert!(content.only::<gtk::ScrolledWindow>().max_content_height() > 0);
+            for (at, duration) in [(NOW, "30m"), (second, "1h 30m"), (third, "1m")]
+                .iter()
+                .take(count)
+            {
+                assert!(content.says(&format_time(*at)) && content.says(duration));
+            }
+            let buttons = content.all::<gtk::Button>();
+            if action.is_empty() {
+                assert!(buttons.is_empty());
+                continue;
+            }
+            assert_eq!(buttons.len(), count);
+            let label = format!(
+                "{action} scheduled session starting at {} for Work",
+                format_time(NOW)
+            );
+            assert_accessible_label(&buttons[0], &label);
+            buttons[count - 1].emit_clicked();
+            assert_eq!(cancelled.take(), [sessions[count - 1][0]]);
+        }
     });
 }

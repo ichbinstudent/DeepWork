@@ -127,7 +127,7 @@ impl Day {
         Bar {
             date: format!("{}, {date}", self.name()),
             label: if self.is_today { self.name() } else { date },
-            value: self.stats.focus_seconds / 3600.0,
+            hours: self.stats.focus_seconds / 3600.0,
             highlight: self.is_today,
         }
     }

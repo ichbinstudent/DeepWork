@@ -68,7 +68,7 @@ fn lists_every_day_of_the_range() {
                 .enumerate()
                 .all(|(i, bar)| bar.highlight == (i == 13))
         );
-        assert_eq!(bars[13].value, days[13].stats.focus_seconds / 3600.0);
+        assert_eq!(bars[13].hours, days[13].stats.focus_seconds / 3600.0);
         assert_eq!(
             bars.iter().map(|b| &b.label).collect::<BTreeSet<_>>().len(),
             14

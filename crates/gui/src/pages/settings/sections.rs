@@ -9,7 +9,9 @@ use deepwork_core::diagnostics::{
 use gtk::{gio, glib};
 
 use crate::backup;
-use crate::util::{AsyncFocusGuard, action_button_row, decorative_icon, has_focus_within};
+use crate::util::{
+    AsyncFocusGuard, action_button_row, decorative_icon, has_focus_within, on_click,
+};
 use crate::window::Ctx;
 
 use super::display::LIMITS;
@@ -35,12 +37,10 @@ pub(super) fn backup_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
         &[],
         "Export configuration",
     );
-    {
-        let (ctx, include_stats) = (ctx.clone(), include_stats.clone());
-        export_btn.connect_clicked(move |_| {
-            backup::export_dialog(&ctx, include_stats.is_active(), "deepwork-backup.json");
-        });
-    }
+    let export = with!([ctx, include_stats], move || {
+        backup::export(ctx.clone(), include_stats.is_active())
+    });
+    on_click(&export_btn, export);
     let (import_row, import_btn) = action_button_row(
         "Import configuration",
         "Import a DeepWork JSON backup, Cold Turkey .ctb export, or LeechBlock .txt file",
@@ -48,7 +48,10 @@ pub(super) fn backup_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
         &[],
         "Import configuration",
     );
-    import_btn.connect_clicked(with!([ctx], move |_| backup::import_dialog(&ctx)));
+    on_click(
+        &import_btn,
+        with!([ctx], move || backup::import(ctx.clone())),
+    );
     backup_group.add(&include_stats);
     backup_group.add(&export_row);
     backup_group.add(&import_row);

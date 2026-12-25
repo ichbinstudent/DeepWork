@@ -4,12 +4,13 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
+use deepwork_core::client::Client;
 use deepwork_core::format_time;
 use deepwork_core::model::LockKind;
 use deepwork_core::protocol::{BlockStatus, Status};
 
 use crate::util::{
-    AsyncFocusGuard, set_control_name, set_visible_with_fallback, text_button_labeled,
+    AsyncFocusGuard, set_control_name, set_visible_with_fallback, spawn, text_button_labeled,
 };
 use crate::window::Ctx;
 use crate::{dialogs, prefs};
@@ -68,20 +69,20 @@ impl QuickStart {
                 let focus = AsyncFocusGuard::capture(button);
                 this.in_flight.set(true);
                 button.set_sensitive(false);
-                ctx.act(
-                    with!([id = block.id], move |c| c.start_block(&id, minutes, None)),
-                    with!([ctx, page, in_flight = this.in_flight], move |started| {
-                        in_flight.set(false);
-                        page.quick_start.set_sensitive(true);
-                        if started.is_some() {
-                            prefs::save_last_start(&block.id, minutes);
-                            let end = ctx.store.block(&block.id).and_then(|b| b.window_end);
-                            let until = end.map(format_time).unwrap_or_default();
-                            ctx.toast(&format!("“{}” is on until {until}", block.config.name));
-                        }
-                        focus.restore_or_fallback(&page.all());
-                    }),
-                );
+                spawn(with!([ctx, page, in_flight = this.in_flight], async move {
+                    let start = with!([id = block.id], move |c: &Client| c
+                        .start_block(&id, minutes, None));
+                    let started = ctx.act(start).await;
+                    in_flight.set(false);
+                    page.quick_start.set_sensitive(true);
+                    if started.is_some() {
+                        prefs::save_last_start(&block.id, minutes);
+                        let end = ctx.store.block(&block.id).and_then(|b| b.window_end);
+                        let until = end.map(format_time).unwrap_or_default();
+                        ctx.toast(&format!("“{}” is on until {until}", block.config.name));
+                    }
+                    focus.restore_or_fallback(&page.all());
+                }));
             }));
     }
 

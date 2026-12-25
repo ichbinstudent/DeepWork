@@ -1,201 +1,119 @@
-use super::super::tests::run_on_gtk_thread;
 use super::*;
-use gtk::{AccessibleAnnouncementPriority, AccessibleRole};
+use crate::announce::capture_announcements;
+use crate::util::tests::{Find, pump_events, run_on_gtk_thread};
+use gtk::AccessibleAnnouncementPriority as Priority;
 
 #[test]
-fn form_error_lifecycle_and_delegates() {
+fn errors_mark_the_field_and_the_control_in_it() {
     run_on_gtk_thread(|| {
-        // 1. adw::EntryRow resolves internal gtk::Text delegate and auto-clears on edit.
-        let entry_row = adw::EntryRow::builder().title("Website").build();
-        let entry_err = FormError::new(&entry_row);
-        assert!(!entry_err.widget().is_visible());
-        assert!(!entry_row.has_css_class("error"));
-
-        let entry_targets = accessibility_targets(entry_row.upcast_ref());
-        assert!(entry_targets.len() >= 2);
-        assert!(entry_targets.iter().any(|w| w.is::<gtk::Text>()));
-
-        entry_err.clear_on_changed(&entry_row);
-        entry_err.set("Not a valid website");
-        assert!(entry_err.widget().is_visible());
-        assert!(entry_err.is_showing("Not a valid website"));
-        assert!(entry_row.has_css_class("error"));
-
-        // Verify icon prefix and label text inside the inline error container.
-        let icon = entry_err
-            .widget()
-            .first_child()
-            .and_then(|w| w.downcast::<gtk::Image>().ok())
-            .unwrap();
-        assert_eq!(icon.icon_name().as_deref(), Some("dialog-error-symbolic"));
-        assert_eq!(icon.accessible_role(), AccessibleRole::Presentation);
-
-        let label = icon
-            .next_sibling()
-            .and_then(|w| w.downcast::<gtk::Label>().ok())
-            .unwrap();
-        assert_eq!(label.label(), "Not a valid website");
-
-        // Editing the text automatically clears the error.
-        entry_row.set_text("example.com");
-        assert!(!entry_err.widget().is_visible());
-        assert!(!entry_row.has_css_class("error"));
-        assert_eq!(label.label(), "");
-
-        // 2. adw::PasswordEntryRow resolves internal gtk::Text delegate.
-        let pw_row = adw::PasswordEntryRow::builder().title("Password").build();
-        let pw_targets = accessibility_targets(pw_row.upcast_ref());
-        assert!(pw_targets.iter().any(|w| w.is::<gtk::Text>()));
-        let pw_err = FormError::new(&pw_row);
-        pw_err.set("Wrong password");
-        assert!(pw_row.has_css_class("error"));
-        assert!(pw_err.is_showing("Wrong password"));
-        pw_err.clear();
-        assert!(!pw_row.has_css_class("error"));
-        assert!(!pw_err.widget().is_visible());
-
-        // 3. gtk::Entry resolves internal gtk::Text delegate.
-        let entry = gtk::Entry::new();
-        let gtk_entry_targets = accessibility_targets(entry.upcast_ref());
-        assert!(gtk_entry_targets.iter().any(|w| w.is::<gtk::Text>()));
-
-        // 4. FormError::unbound + set_for switches targets cleanly across adw::SwitchRow controls.
-        let doh = adw::SwitchRow::builder()
+        let entry = adw::EntryRow::builder().title("Website").build();
+        let password = adw::PasswordEntryRow::builder().title("Password").build();
+        let switch = adw::SwitchRow::builder()
             .title("Block encrypted DNS")
             .build();
-        let filter = adw::SwitchRow::builder()
-            .title("Filter all web traffic")
-            .build();
-        let switch_targets = accessibility_targets(doh.upcast_ref());
-        assert!(switch_targets.iter().any(|w| w.is::<gtk::Switch>()));
-
-        let group_err = FormError::unbound();
-        group_err.set_for(&doh, "A locked block prevents changing this setting");
-        assert!(doh.has_css_class("error"));
-        assert!(!filter.has_css_class("error"));
-        assert!(group_err.is_showing("A locked block prevents changing this setting"));
-
-        group_err.set_for(&filter, "Refused by service");
-        assert!(!doh.has_css_class("error"));
-        assert!(filter.has_css_class("error"));
-        assert!(group_err.is_showing("Refused by service"));
-
-        group_err.clear();
-        assert!(!filter.has_css_class("error"));
-        assert!(!group_err.widget().is_visible());
-
-        // 5. gtk::Calendar target works directly.
-        let cal = gtk::Calendar::new();
-        let cal_err = FormError::new(&cal);
-        cal_err.set("Pick a date in the future");
-        assert!(cal.has_css_class("error"));
-        assert!(cal_err.is_showing("Pick a date in the future"));
-        cal_err.clear();
-        assert!(!cal.has_css_class("error"));
-        assert!(!cal_err.widget().is_visible());
+        let (text, button) = (gtk::Text::static_type(), gtk::Switch::static_type());
+        for (field, inner) in [
+            (entry.upcast_ref::<gtk::Widget>(), Some(text)),
+            (password.upcast_ref(), Some(text)),
+            (gtk::Entry::new().upcast_ref(), Some(text)),
+            (switch.upcast_ref(), Some(button)),
+            (gtk::Calendar::new().upcast_ref(), None),
+        ] {
+            let targets = accessibility_targets(field);
+            assert!(inner.is_none_or(|inner| targets.iter().any(|w| w.type_().is_a(inner))));
+            let error = FormError::new(field);
+            let check = |shown: bool| {
+                assert_eq!(error.is_showing("Not valid"), shown);
+                assert_eq!(field.has_css_class("error"), shown);
+                for target in &targets {
+                    let invalid = gtk::AccessibleState::Invalid;
+                    assert_eq!(gtk::test_accessible_has_state(target, invalid), shown);
+                    assert_eq!(target.relates(gtk::AccessibleRelation::ErrorMessage), shown);
+                }
+            };
+            let icon: gtk::Image = error.widget().only();
+            assert_eq!(icon.icon_name().as_deref(), Some("dialog-error-symbolic"));
+            assert_eq!(icon.accessible_role(), AccessibleRole::Presentation);
+            check(false);
+            error.set("Not valid");
+            check(true);
+            error.clear();
+            check(false);
+            if let Some(editable) = field.downcast_ref::<gtk::Editable>() {
+                error.clear_on_changed(editable);
+                error.set("Not valid");
+                editable.set_text("example.com");
+                check(false);
+            }
+        }
     });
 }
 
 #[test]
-fn form_status_lifecycle_and_dismiss() {
+fn an_error_can_move_to_another_field() {
+    run_on_gtk_thread(|| {
+        let [dns, filter] = ["Block encrypted DNS", "Filter all web traffic"]
+            .map(|title| adw::SwitchRow::builder().title(title).build());
+        let error = FormError::unbound();
+        let row = error.list_row();
+        assert!(!error.is_bound() && !row.is_visible());
+        error.set_for(&dns, "Locked");
+        assert!(dns.has_css_class("error") && !filter.has_css_class("error"));
+        error.set_for(&filter, "Refused by service");
+        assert!(!dns.has_css_class("error") && filter.has_css_class("error"));
+        assert!(error.is_showing("Refused by service") && row.is_visible());
+        error.clear();
+        assert!(!filter.has_css_class("error") && !row.is_visible());
+    });
+}
+
+#[test]
+fn a_status_message_can_be_dismissed() {
     run_on_gtk_thread(|| {
         let status = FormStatus::new();
-        assert!(!status.widget().is_visible());
-        assert!(status.widget().has_css_class("form-status"));
+        assert!(!status.widget().is_visible() && status.widget().has_css_class("form-status"));
         assert_eq!(status.widget().accessible_role(), AccessibleRole::Status);
-
-        status.set("Imported 3 websites, skipped 1 line. Save to apply.");
-        assert!(status.widget().is_visible());
-        assert!(status.is_showing("Imported 3 websites, skipped 1 line. Save to apply."));
-
-        let icon = status
-            .widget()
-            .first_child()
-            .and_then(|w| w.downcast::<gtk::Image>().ok())
-            .unwrap();
+        let icon = &status.widget().all::<gtk::Image>()[0];
         assert_eq!(
             icon.icon_name().as_deref(),
             Some("dialog-information-symbolic")
         );
         assert_eq!(icon.accessible_role(), AccessibleRole::Presentation);
-
-        let label = icon
-            .next_sibling()
-            .and_then(|w| w.downcast::<gtk::Label>().ok())
-            .unwrap();
-        assert_eq!(
-            label.label(),
-            "Imported 3 websites, skipped 1 line. Save to apply."
-        );
-
-        let dismiss = label
-            .next_sibling()
-            .and_then(|w| w.downcast::<gtk::Button>().ok())
-            .unwrap();
+        status.set("Imported 3 websites. Save to apply.");
+        assert!(status.is_showing("Imported 3 websites. Save to apply."));
+        let dismiss: gtk::Button = status.widget().only();
         assert_eq!(dismiss.tooltip_text().as_deref(), Some("Dismiss"));
-
         dismiss.emit_clicked();
-        assert!(!status.widget().is_visible());
-        assert_eq!(label.label(), "");
-        assert!(!status.is_showing("Imported 3 websites, skipped 1 line. Save to apply."));
-
-        let win = gtk::Window::builder().child(status.widget()).build();
-        win.present();
-        let ctx = gtk::glib::MainContext::default();
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
-        let recorded = crate::announce::capture_announcements(|| {
-            status.set("Saved 2 websites");
-        });
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(
-            recorded[0].widget,
-            status.widget().clone().upcast::<gtk::Widget>()
-        );
-        assert_eq!(recorded[0].message, "Saved 2 websites");
-        assert_eq!(recorded[0].priority, AccessibleAnnouncementPriority::Medium);
-        win.close();
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
+        assert!(!status.widget().is_visible() && status.widget().says(""));
     });
 }
 
 #[test]
-fn unbound_form_error_announces_high_priority_on_mapped_container() {
+fn announces_messages_that_are_shown() {
     run_on_gtk_thread(|| {
-        let err = FormError::unbound();
-
-        // Unmapped container emits no announcement.
-        let unmapped = crate::announce::capture_announcements(|| {
-            err.set("Schedule invalid");
-        });
-        assert!(unmapped.is_empty());
-        err.clear();
-
-        // Mapped container emits a High priority announcement on its container widget.
-        let win = gtk::Window::builder().child(err.widget()).build();
-        win.present();
-        let ctx = gtk::glib::MainContext::default();
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
-
-        let mapped = crate::announce::capture_announcements(|| {
-            err.set("Couldn't reach the DeepWork service");
-        });
-        assert_eq!(mapped.len(), 1);
-        assert_eq!(
-            mapped[0].widget,
-            err.widget().clone().upcast::<gtk::Widget>()
+        let (status, error) = (FormStatus::new(), FormError::unbound());
+        assert!(capture_announcements(|| error.set("Schedule invalid")).is_empty());
+        error.clear();
+        type Set = Box<dyn Fn(&str)>;
+        let (set_status, set_error): (Set, Set) = (
+            Box::new(with!([status], move |text| status.set(text))),
+            Box::new(with!([error], move |text| error.set(text))),
         );
-        assert_eq!(mapped[0].message, "Couldn't reach the DeepWork service");
-        assert_eq!(mapped[0].priority, AccessibleAnnouncementPriority::High);
-
-        win.close();
-        while ctx.pending() {
-            ctx.iteration(false);
+        for (widget, set, priority) in [
+            (status.widget(), set_status, Priority::Medium),
+            (error.widget(), set_error, Priority::High),
+        ] {
+            let window = gtk::Window::builder().child(widget).build();
+            window.present();
+            pump_events();
+            let heard = capture_announcements(|| set("Saved 2 websites"));
+            assert_eq!(heard.len(), 1);
+            assert_eq!(heard[0].widget, *widget.upcast_ref::<gtk::Widget>());
+            assert_eq!(
+                (heard[0].message.as_str(), heard[0].priority),
+                ("Saved 2 websites", priority)
+            );
+            window.destroy();
         }
     });
 }

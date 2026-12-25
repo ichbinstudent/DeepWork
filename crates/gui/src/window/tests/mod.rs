@@ -43,7 +43,7 @@ pub(crate) fn running(id: &str, name: &str) -> BlockStatus {
     )
 }
 
-fn status(config_version: u64, blocks: impl Into<Vec<BlockStatus>>) -> Status {
+pub(crate) fn status(config_version: u64, blocks: impl Into<Vec<BlockStatus>>) -> Status {
     make!(
         Status, version: deepwork_core::VERSION, now: deepwork_core::now(), blocks: blocks.into(),
         capabilities: Capabilities::all("Linux"), config_version: config_version,
@@ -84,7 +84,7 @@ impl Drop for TestCtx {
     }
 }
 
-fn ctx_with(store: Rc<Store>, status: Status) -> TestCtx {
+pub(crate) fn ctx_with(store: Rc<Store>, status: Status) -> TestCtx {
     store.set_ui_visible(true);
     store.set_status(Ok(status), false);
     TestCtx(build(&test_app(), store, Rc::new(Cell::new(false))))
