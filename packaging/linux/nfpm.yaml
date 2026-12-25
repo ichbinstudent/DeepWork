@@ -58,6 +58,33 @@ contents:
   - src: ${STAGE}/bin/deepworkctl
     dst: /usr/bin/deepworkctl
     file_info: { mode: 0755 }
+  # The browser extension, and what lets browsers start its connection to the
+  # service (staged by install-extension.sh).
+  - src: ${STAGE}/extension/usr/lib/deepwork
+    dst: /usr/lib/deepwork
+    type: tree
+  - src: ${STAGE}/extension/usr/share/deepwork
+    dst: /usr/share/deepwork
+    type: tree
+  # Debian packages may not have files in /etc/opt, so postinst.sh adds these.
+  - src: /usr/lib/deepwork/native-host-chromium.json
+    dst: /etc/opt/chrome/native-messaging-hosts/io.github.ichbinstudent.deepwork.json
+    type: symlink
+    packager: rpm
+  - src: /usr/lib/deepwork/native-host-chromium.json
+    dst: /etc/chromium/native-messaging-hosts/io.github.ichbinstudent.deepwork.json
+    type: symlink
+  - src: /usr/lib/deepwork/native-host-chromium.json
+    dst: /etc/opt/edge/native-messaging-hosts/io.github.ichbinstudent.deepwork.json
+    type: symlink
+    packager: rpm
+  - src: /usr/lib/deepwork/native-host-firefox.json
+    dst: /usr/lib/mozilla/native-messaging-hosts/io.github.ichbinstudent.deepwork.json
+    type: symlink
+  - src: /usr/lib/deepwork/native-host-firefox.json
+    dst: /usr/lib64/mozilla/native-messaging-hosts/io.github.ichbinstudent.deepwork.json
+    type: symlink
+    packager: rpm
   - src: ${STAGE}/deepwork.service
     dst: /usr/lib/systemd/system/deepwork.service
   - src: data/io.github.ichbinstudent.DeepWork.desktop
@@ -94,6 +121,15 @@ contents:
     type: doc
     packager: rpm
   # RPM only removes folders that belong to a package.
+  - dst: /etc/opt/chrome/native-messaging-hosts
+    type: dir
+    packager: rpm
+  - dst: /etc/chromium/native-messaging-hosts
+    type: dir
+    packager: rpm
+  - dst: /etc/opt/edge/native-messaging-hosts
+    type: dir
+    packager: rpm
   - dst: /usr/share/licenses/deepwork
     type: dir
     packager: rpm

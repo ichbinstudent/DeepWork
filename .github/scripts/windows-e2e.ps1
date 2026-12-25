@@ -306,8 +306,11 @@ $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 Check ((Get-Content "$data\config.json" -Raw) -match [regex]::Escape($me)) 'the installing user may control DeepWork (full SID)'
 Check (Test-Path (Join-Path $dir 'LICENSE')) 'license installed'
 foreach ($file in 'manifest.json', 'block.html', 'popup.html', 'tokens.css', 'src\background.js') {
-    Check (Test-Path (Join-Path $dir "browser-extension\$file")) "browser extension installed: $file"
+    foreach ($folder in 'browser-extension', 'browser-extension-firefox') {
+        Check (Test-Path (Join-Path $dir "$folder\$file")) "browser extension installed: $folder\$file"
+    }
 }
+Check ((Get-Content (Join-Path $dir 'browser-extension-firefox\manifest.json') -Raw) -match '"gecko"') "Firefox's extension has its own manifest"
 $nativeHostKeys = 'Google\Chrome', 'Chromium', 'Microsoft\Edge', 'Mozilla' | ForEach-Object { "HKLM:\Software\$_\NativeMessagingHosts\io.github.ichbinstudent.deepwork" }
 foreach ($key in $nativeHostKeys) {
     $file = (Get-ItemProperty $key -ErrorAction SilentlyContinue).'(default)'

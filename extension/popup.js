@@ -1,4 +1,5 @@
 import { formatPopupStatusAnnouncement } from "./src/countdown.js";
+import { describeProblem } from "./src/problem.js";
 import { hasRuntimeMessaging, sendRuntimeMessage } from "./src/messaging.js";
 
 const badgeEl = document.getElementById("status-badge");
@@ -21,8 +22,7 @@ function render(status) {
     activeEl.textContent = "Unavailable";
     ruleCountEl.textContent = "0";
     fallbackRowEl.hidden = true;
-    hintEl.textContent =
-      "DeepWork isn't answering. Make sure it is installed and its service is running.";
+    hintEl.textContent = describeProblem(status?.lastError);
     announce(formatPopupStatusAnnouncement(status));
     return;
   }

@@ -16,6 +16,16 @@ elif ! tr -d ' \n' 2>/dev/null </etc/deepwork/config.json | grep -q '"allowed_us
     echo "  deepwork-daemon --allow-user <uid> && systemctl restart deepwork" >&2
 fi
 
+# Let Chrome and Edge connect the browser extension to the service. The Debian
+# package can't have files in /etc/opt; postrm.sh removes these.
+for dir in /etc/opt/chrome /etc/opt/edge; do
+    link=$dir/native-messaging-hosts/io.github.ichbinstudent.deepwork.json
+    if [ ! -e "$link" ]; then
+        mkdir -p "${link%/*}"
+        ln -sf /usr/lib/deepwork/native-host-chromium.json "$link"
+    fi
+done
+
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
     systemctl enable deepwork.service >/dev/null 2>&1 || true

@@ -126,6 +126,7 @@ fn open_debug_target(ctx: &Rc<Ctx>) {
         (Ok("lists"), Some(b)) => {
             crate::dialogs::choose_lists(ctx, b.config.lists.clone(), vec![], |_| {})
         }
+        (Ok("extension"), _) => crate::dialogs::extension_setup(ctx),
         (Ok("limits"), _) => crate::dialogs::blocking_limits(Some(&ctx.window)),
         (Ok("shortcuts"), _) => {
             let prefs = crate::prefs::load_global_shortcut();

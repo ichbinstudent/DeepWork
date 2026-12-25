@@ -33,7 +33,8 @@ mkdir -p "$work/$name/bin" "$work/$name/assets"
 cp "$bin/deepwork" "$bin/deepwork-daemon" "$bin/deepworkctl" "$work/$name/bin/"
 cp -R data "$work/$name/"
 cp assets/icon.svg "$work/$name/assets/"
-cp -R packaging/linux/man "$work/$name/"
+cp -R packaging/linux/man packaging/linux/install-extension.sh extension "$work/$name/"
+rm -r "$work/$name/extension/tests"
 cp install.sh uninstall.sh README.md LICENSE "$work/THIRD-PARTY-NOTICES.txt" "$work/$name/"
 tar -C "$work" -czf "$out/$name.tar.gz" "$name"
 
@@ -48,6 +49,7 @@ mkdir -p "$stage/bin"
 cp "$bin/deepwork" "$bin/deepwork-daemon" "$bin/deepworkctl" "$stage/bin/"
 sed "s|@BINDIR@|/usr/bin|" data/deepwork.service >"$stage/deepwork.service"
 cp "$work/THIRD-PARTY-NOTICES.txt" "$stage/"
+packaging/linux/install-extension.sh /usr "$stage/extension"
 cat >"$stage/copyright" <<COPYRIGHT
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: DeepWork

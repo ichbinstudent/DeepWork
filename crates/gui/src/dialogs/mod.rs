@@ -2,6 +2,7 @@
 
 mod apps;
 mod confirm;
+mod extension;
 mod limits;
 mod lists;
 mod preferred_width;
@@ -21,6 +22,7 @@ use crate::window::Ctx;
 
 pub use apps::choose_app;
 pub use confirm::{confirm_freeze, confirm_stop};
+pub use extension::extension_setup;
 pub use limits::blocking_limits;
 pub use lists::{choose_lists, custom_list_buttons};
 pub use schedule_pause::{

@@ -51,6 +51,8 @@ and the service refuses it.
   covered by the URL blocklist.
 - A Firefox that was already open when a block starts can still open a site it visited just before for
   up to five minutes, unless the DeepWork extension is connected.
+- Firefox removes the DeepWork extension when it's closed, until Mozilla has signed it. Until then it has
+  to be added again after each start.
 - A page that is already open loses its connection when a block starts, but its tab stays open
   (it shows the site's own "offline" state until it is reloaded).
 - Schedules follow the computer's time zone (on Windows any user may change it). Changing it
@@ -80,6 +82,8 @@ and the service refuses it.
 - Hardcore mode removes administrator rights through sudo, doas, polkit and the root password.
   Other ways to become root (a root shell left open, `su` with another password, physical access)
   aren't covered.
+- The DeepWork extension may not be able to connect in browsers installed as a Flatpak or Snap (Ubuntu's
+  Firefox is a Snap), because they are kept apart from the rest of the system.
 - The floating mini-timer runs as a compact utility window. Always-on-top pinning is best-effort on
   Linux because Wayland compositors restrict client-initiated always-on-top positioning; under X11
   or Wayland you can use your window manager's "Always on Top" window action if needed.
