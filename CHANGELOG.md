@@ -84,6 +84,9 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
 - **Browsers that already run on Windows** only noticed after up to 15 minutes that a block started
   or ended, unless the hosts file covered it. Blocks that allow only some websites did nothing in them
   until then. They now follow within a second.
+- **Freeze did nothing on Windows** where a policy or a tuning tool had turned off locking the computer.
+  It now leads to the sign-in screen there, as *Switch user* does.
+- **Tiny text on Windows on ARM**: The app ignored display scaling between 125 % and 175 %.
 - **First window with larger text**: With display scaling of 150 % on Windows, or large text on Linux,
   the app opened too small for its sidebar. Its first size now goes by the text and the screen.
 - ***Until restart* lock on Windows**: It relied on a counter that Windows doesn't document, and would

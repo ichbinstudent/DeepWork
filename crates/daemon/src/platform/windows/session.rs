@@ -15,14 +15,15 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, KEY_WRITE, REG_DWORD,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, KEY_WRITE, REG_DWORD,
     REG_OPTION_NON_VOLATILE, REG_OPTION_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTS_CONNECTSTATE_CLASS, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
-    WTS_SESSIONSTATE_LOCK, WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSINFOEXW,
-    WTSQuerySessionInformationW, WTSQueryUserToken, WTSSessionInfoEx,
+    ProcessIdToSessionId, WTS_CONNECTSTATE_CLASS, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
+    WTS_SESSION_INFOW, WTS_SESSIONSTATE_LOCK, WTSActive, WTSDisconnectSession,
+    WTSEnumerateSessionsW, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
+    WTSQueryUserToken, WTSSessionInfoEx,
 };
 use windows_sys::Win32::System::Shutdown::LockWorkStation;
 use windows_sys::Win32::System::Threading::{
@@ -35,6 +36,8 @@ pub const LOCK_SCREEN: &str = "--lock-screen";
 
 const PREFETCH_KEY: &str =
     r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters";
+const POLICIES_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+const NO_LOCK_VALUE: &str = "DisableLockWorkstation";
 const VOLATILE_PARENT_KEY: &str = r"SOFTWARE\DeepWork";
 const VOLATILE_SUBKEY: &str = "Volatile";
 const BOOT_ID_VALUE: &str = "BootId";
@@ -71,12 +74,16 @@ pub(crate) fn format_volatile_boot_id(token: &str) -> String {
 }
 
 fn read_registry_boot_id() -> Option<u32> {
-    let subkey = wide(PREFETCH_KEY);
+    read_registry_dword(HKEY_LOCAL_MACHINE, PREFETCH_KEY, BOOT_ID_VALUE)
+}
+
+pub(crate) fn read_registry_dword(root: HKEY, subkey: &str, value_name: &str) -> Option<u32> {
+    let subkey = wide(subkey);
     let mut key: HKEY = null_mut();
     // SAFETY: valid NUL-terminated path and out pointer.
     let open = unsafe {
         RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
+            root,
             subkey.as_ptr(),
             0,
             KEY_READ | KEY_WOW64_64KEY,
@@ -88,7 +95,7 @@ fn read_registry_boot_id() -> Option<u32> {
     }
     let _guard = RegKey(key);
 
-    let value = wide(BOOT_ID_VALUE);
+    let value = wide(value_name);
     let mut ty: u32 = 0;
     let mut data = [0u8; 4];
     let mut len: u32 = data.len() as u32;
@@ -246,10 +253,34 @@ pub fn lock_screen_command() {
 }
 
 fn lock_workstation() -> Result<(), String> {
+    if locking_is_off() {
+        return leave_session();
+    }
     // SAFETY: `LockWorkStation` takes no arguments and locks the caller's interactive desktop.
     if unsafe { LockWorkStation() } == 0 {
         return Err(format!(
             "LockWorkStation failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a policy ("Remove Lock Computer") turns off locking for this user.
+/// `LockWorkStation` then does nothing, and still says it worked.
+fn locking_is_off() -> bool {
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+        .into_iter()
+        .any(|root| read_registry_dword(root, POLICIES_KEY, NO_LOCK_VALUE).is_some_and(|v| v != 0))
+}
+
+/// Go to the sign-in screen as *Switch user* does: programs keep running,
+/// and signing in leads back to them.
+fn leave_session() -> Result<(), String> {
+    // SAFETY: disconnects the caller's own session; no pointers involved.
+    if unsafe { WTSDisconnectSession(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, 0) } == 0 {
+        return Err(format!(
+            "a policy turns off locking, and WTSDisconnectSession failed: {}",
             std::io::Error::last_os_error()
         ));
     }
