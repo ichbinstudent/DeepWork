@@ -1,6 +1,9 @@
-# go on after the install
+# go on after the install (2)
 . ./w.sh
-k esc; sleep 1; s b0
-rm -f result; k meta_l-r; sleep 2; t "taskkill /f /im deepwork.exe"; k ret
-for i in $(seq 60); do [ -f result ] && break; sleep 1; done; cat result
-s b1
+rm -f result; for i in $(seq 40); do [ -f result ] && break; k ret; sleep 2; [ $i = 6 ] && s c$i; done; cat result
+s d1
+r 60 <<'P'
+Get-Service deepwork* | Format-Table Name, Status, StartType
+Get-Process deepwork*, *setup* | Format-Table Name, Id
+Get-Content "$env:ProgramData\DeepWork\*.log" -Tail 20
+P
