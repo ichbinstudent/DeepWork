@@ -143,10 +143,7 @@ impl NavShell {
             .min_sidebar_width(200.0)
             .max_sidebar_width(260.0)
             .build();
-        ctx.narrow
-            .add_setter(&split, "collapsed", Some(&true.to_value()));
-        ctx.compact
-            .add_setter(&split, "collapsed", Some(&true.to_value()));
+        ctx.when_narrow(&split, "collapsed", true);
 
         let nav = Self {
             split,

@@ -163,6 +163,7 @@ pub(crate) fn run_on_gtk_thread(f: impl FnOnce() + Send + 'static) {
                 } else {
                     Ok(())
                 };
+                deepwork_core::testing::start_clock();
                 let _ = done.send(res);
             }
         });

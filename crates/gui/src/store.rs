@@ -11,7 +11,7 @@ use gtk::glib;
 
 use deepwork_core::client::{self, Client, ClientError};
 use deepwork_core::model::CustomList;
-use deepwork_core::protocol::{BlockStatus, Event, SessionHistoryPage, Stats, Status};
+use deepwork_core::protocol::{BlockStatus, Event, Stats, Status};
 
 type WorkerJob = Box<dyn FnOnce(&Client) + Send + 'static>;
 
@@ -444,105 +444,30 @@ impl Store {
         }
     }
 
-    pub fn refresh_stats(self: &Rc<Self>) {
-        self.refresh_stats_then(|_| {});
-    }
-
-    pub fn fetch_stats_filtered(
-        self: &Rc<Self>,
-        days: u32,
-        start_date: Option<String>,
-        end_date: Option<String>,
-        block_id: Option<String>,
-        on_done: impl FnOnce(Result<Stats, ClientError>) + 'static,
-    ) {
+    /// Runs `op` on the background worker.
+    pub fn call<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&Client) -> client::Result<T> + Send + 'static,
+    ) -> impl Future<Output = client::Result<T>> + 'static {
         let (tx, rx) = async_channel::bounded(1);
         let _ = self.worker.send_blocking(Box::new(move |client| {
-            let _ = tx.send_blocking(client.stats_filtered(days, start_date, end_date, block_id));
+            let _ = tx.send_blocking(op(client));
         }));
-        glib::spawn_future_local(async move {
-            if let Ok(stats) = rx.recv().await {
-                on_done(stats);
-            }
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn fetch_session_history(
-        self: &Rc<Self>,
-        limit: u32,
-        offset: u32,
-        block_id: Option<String>,
-        start_date: Option<String>,
-        end_date: Option<String>,
-        query: Option<String>,
-        on_done: impl FnOnce(Result<SessionHistoryPage, ClientError>) + 'static,
-    ) {
-        let (tx, rx) = async_channel::bounded(1);
-        let _ = self.worker.send_blocking(Box::new(move |client| {
-            let _ = tx.send_blocking(client.session_history(
-                start_date,
-                end_date,
-                block_id,
-                query,
-                offset as usize,
-                limit as usize,
-            ));
-        }));
-        glib::spawn_future_local(async move {
-            if let Ok(page) = rx.recv().await {
-                on_done(page);
-            }
-        });
-    }
-
-    pub fn update_session_note(
-        self: &Rc<Self>,
-        id: String,
-        note: String,
-        on_done: impl FnOnce(Result<(), ClientError>) + 'static,
-    ) {
-        let (tx, rx) = async_channel::bounded(1);
-        let _ = self.worker.send_blocking(Box::new(move |client| {
-            let _ = tx.send_blocking(client.update_session_note(&id, &note).map(|_| ()));
-        }));
-        glib::spawn_future_local(async move {
-            if let Ok(res) = rx.recv().await {
-                on_done(res);
-            }
-        });
-    }
-
-    pub fn refresh_stats_then(self: &Rc<Self>, on_done: impl FnOnce(client::Result<()>) + 'static) {
-        let (tx, rx) = async_channel::bounded(1);
-        if self
-            .worker
-            .send_blocking(Box::new(move |client| {
-                let stats = client.stats(400);
-                let _ = tx.send_blocking(stats);
-            }))
-            .is_err()
-        {
-            on_done(Err(ClientError::Unavailable(
-                "background worker stopped".into(),
-            )));
-            return;
+        async move {
+            let stopped = |_| Err(ClientError::Unavailable("background worker stopped".into()));
+            rx.recv().await.unwrap_or_else(stopped)
         }
-        let store = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            match rx.recv().await {
-                Ok(Ok(s)) => {
-                    if let Some(store) = store.upgrade() {
-                        store.set_stats(s);
-                    }
-                    on_done(Ok(()));
-                }
-                Ok(Err(e)) => on_done(Err(e)),
-                Err(_) => on_done(Err(ClientError::Unavailable(
-                    "statistics refresh cancelled".into(),
-                ))),
+    }
+
+    pub fn refresh_stats(self: &Rc<Self>) -> impl Future<Output = client::Result<()>> + 'static {
+        let (stats, store) = (self.call(|client| client.stats(400)), Rc::downgrade(self));
+        async move {
+            let stats = stats.await?;
+            if let Some(store) = store.upgrade() {
+                store.set_stats(stats);
             }
-        });
+            Ok(())
+        }
     }
 }
 

@@ -221,6 +221,24 @@ impl Ctx {
         self.show_toast(msg, AccessibleAnnouncementPriority::High);
     }
 
+    /// Say what failed, and why.
+    pub fn toast_failure(&self, what: &str, err: &client::ClientError) {
+        let why = crate::util::log_and_format_client_error(err);
+        self.toast_error(format!("{what} {why}").trim_start());
+    }
+
+    /// Set a property of `object` as long as the window is narrow.
+    pub fn when_narrow(
+        &self,
+        object: &impl IsA<gtk::glib::Object>,
+        name: &str,
+        value: impl ToValue,
+    ) {
+        for width in [&self.narrow, &self.compact] {
+            width.add_setter(object, name, Some(&value.to_value()));
+        }
+    }
+
     /// Announce a status message immediately to assistive technologies without
     /// moving keyboard focus.
     pub fn announce(&self, message: &str, priority: AccessibleAnnouncementPriority) {
@@ -311,7 +329,7 @@ impl Ctx {
             with!([ctx = self], move |r| match r {
                 Ok(v) => on_done(Some(v)),
                 Err(e) => {
-                    ctx.toast_error(&crate::util::log_and_format_client_error(&e));
+                    ctx.toast_failure("", &e);
                     on_done(None);
                 }
             }),

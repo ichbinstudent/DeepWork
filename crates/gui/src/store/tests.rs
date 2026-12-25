@@ -274,7 +274,7 @@ mod unix_tests {
     }
 
     fn refresh_stats(ctx: &glib::MainContext, store: &Rc<Store>) -> client::Result<()> {
-        wait_for(ctx, |done| store.refresh_stats_then(done))
+        ctx.block_on(store.refresh_stats())
     }
 
     #[test]

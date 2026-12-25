@@ -276,7 +276,7 @@ fn confirm_import(ctx: &Rc<Ctx>, bundle: ExportBundle, competitor: Option<Compet
             move |res| {
                 let Some(report) = res else { return };
                 if import_stats {
-                    ctx2.store.refresh_stats();
+                    gtk::glib::spawn_future_local(ctx2.store.refresh_stats());
                 }
                 ctx2.toast(&format_report_toast(&report));
                 if !report.warnings.is_empty() {

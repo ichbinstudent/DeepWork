@@ -6,7 +6,7 @@ use crate::dialogs::{
     UnlockCooldownPhase, describe_exit_cooldown, describe_undo_grace, describe_unlock_cooldown,
     format_grace_remaining,
 };
-use crate::util::tests::{assert_accessible_label, run_on_gtk_thread};
+use crate::util::tests::{Find, assert_accessible_label, run_on_gtk_thread};
 use crate::util::{hbox, vbox};
 use deepwork_core::model::{BlockConfig, COOLDOWN_CLAIM_WINDOW, EXIT_COOLDOWN_GRACE, LockKind};
 use deepwork_core::protocol::{BlockStatus, UnlockScope};
@@ -22,53 +22,34 @@ fn semantic_widget_helpers_expose_expected_roles() {
         assert_eq!(heading.label().as_str(), "Focus time, last 14 days");
         assert!(heading.has_css_class("heading"));
 
-        // stat_tile
-        let (tile, value) = stat_tile("FOCUSED TODAY");
-        assert_eq!(tile.accessible_role(), AccessibleRole::Group);
-        assert!(tile.has_css_class("stat-tile"));
-        assert!(value.has_css_class("stat-value"));
-        assert!(value.wraps());
-        assert_eq!(value.wrap_mode(), WrapMode::WordChar);
-        let first = tile.first_child().and_downcast::<gtk::Label>().unwrap();
-        assert_eq!(first.label().as_str(), "FOCUSED TODAY");
-        assert!(first.has_css_class("stat-label"));
-        assert!(first.wraps());
-        assert_eq!(first.wrap_mode(), WrapMode::WordChar);
-
-        // stat_tile_with_subtitle
-        let (sub_tile, sub_value) = stat_tile_with_subtitle("DAY STREAK", "10m+ daily focus");
-        assert_eq!(sub_tile.accessible_role(), AccessibleRole::Group);
-        assert!(sub_tile.has_css_class("stat-tile"));
-        assert!(sub_value.has_css_class("stat-value"));
-        let last = sub_tile.last_child().and_downcast::<gtk::Label>().unwrap();
-        assert_eq!(last.label().as_str(), "10m+ daily focus");
-        assert!(last.has_css_class("caption"));
-        assert!(last.has_css_class("muted-text"));
-        assert_eq!(last.wrap_mode(), WrapMode::WordChar);
-
-        // stat_tile_with_dynamic_subtitle
-        let (dyn_tile, dyn_value, dyn_sub) =
-            stat_tile_with_dynamic_subtitle("WEBSITES BLOCKED (7D)");
-        assert_eq!(dyn_tile.accessible_role(), AccessibleRole::Group);
-        assert!(dyn_tile.has_css_class("stat-tile"));
-        assert!(dyn_value.has_css_class("stat-value"));
-        assert!(dyn_sub.has_css_class("caption"));
-        assert!(dyn_sub.has_css_class("muted-text"));
-        assert!(!dyn_sub.get_visible());
-        set_stat_tile_subtitle(
-            &dyn_tile,
-            &dyn_value,
-            &dyn_sub,
-            Some("Counting requires Filter all web traffic"),
-        );
-        assert!(dyn_sub.get_visible());
-        assert_eq!(
-            dyn_sub.label().as_str(),
-            "Counting requires Filter all web traffic"
-        );
-        set_stat_tile_subtitle(&dyn_tile, &dyn_value, &dyn_sub, None);
-        assert!(!dyn_sub.get_visible());
-        assert_eq!(dyn_sub.label().as_str(), "");
+        let tile = StatTile::new("WEBSITES BLOCKED (7D)");
+        assert_eq!(tile.widget.accessible_role(), AccessibleRole::Group);
+        assert_eq!(tile.title.label(), "WEBSITES BLOCKED (7D)");
+        for (part, class) in [
+            (tile.widget.upcast_ref::<gtk::Widget>(), "stat-tile"),
+            (tile.title.upcast_ref(), "stat-label"),
+            (tile.value.upcast_ref(), "stat-value"),
+            (tile.subtitle.upcast_ref(), "caption"),
+            (tile.subtitle.upcast_ref(), "muted-text"),
+        ] {
+            assert!(part.has_css_class(class), "{class}");
+        }
+        for label in [&tile.title, &tile.value, &tile.subtitle] {
+            assert!(label.wraps());
+            assert_eq!(label.wrap_mode(), WrapMode::WordChar);
+        }
+        for text in [None, Some("10m+ daily focus"), None] {
+            tile.set_subtitle(text);
+            assert_eq!(tile.subtitle.get_visible(), text.is_some());
+            assert_eq!(tile.subtitle.label(), text.unwrap_or_default());
+            for part in widgets![tile.widget, tile.value] {
+                assert!(part.relates(gtk::AccessibleRelation::LabelledBy));
+                assert_eq!(
+                    part.relates(gtk::AccessibleRelation::DescribedBy),
+                    text.is_some()
+                );
+            }
+        }
 
         // label_container
         let card = vbox(12).build();

@@ -4,7 +4,6 @@ use std::f64::consts::PI;
 
 use adw::prelude::*;
 use gtk::accessible::{Property, Relation, State};
-use gtk::pango::WrapMode;
 use gtk::{AccessibleRole, Orientation, cairo, gdk};
 
 use crate::theme::{FOCUS_RING_ALPHA, FOCUS_RING_WIDTH};
@@ -143,84 +142,49 @@ pub fn heading_label(text: &str, level: i32, css_class: &str) -> gtk::Label {
     label
 }
 
-/// Build a statistics summary tile (`.stat-tile`) with `AccessibleRole::Group`
-/// and `LabelledBy` relations linking both the tile container and its live
-/// value label to the metric label.
-pub fn stat_tile(label: &str) -> (gtk::Box, gtk::Label) {
-    stat_tile_impl(label, None)
+/// A tile with a figure of the statistics, which screen readers read together
+/// with its title and the text below it.
+pub struct StatTile {
+    pub widget: gtk::Box,
+    pub title: gtk::Label,
+    pub value: gtk::Label,
+    pub subtitle: gtk::Label,
 }
 
-/// Build a statistics summary tile with a concise explanatory subtitle linked
-/// via `AccessibleRelation::DescribedBy`.
-#[cfg(test)]
-pub fn stat_tile_with_subtitle(label: &str, subtitle: &str) -> (gtk::Box, gtk::Label) {
-    stat_tile_impl(label, Some(subtitle))
-}
-
-/// Build a statistics summary tile with a dynamic subtitle label whose text and
-/// visibility can be updated via [`set_stat_tile_subtitle`] while keeping
-/// `AccessibleRelation::DescribedBy` in sync.
-pub fn stat_tile_with_dynamic_subtitle(label: &str) -> (gtk::Box, gtk::Label, gtk::Label) {
-    let (container, value) = stat_tile_impl(label, Some(""));
-    let subtitle = container
-        .last_child()
-        .and_downcast::<gtk::Label>()
-        .expect("stat tile subtitle child");
-    set_stat_tile_subtitle(&container, &value, &subtitle, None);
-    (container, value, subtitle)
-}
-
-/// Update a dynamic statistics tile subtitle and its `DescribedBy` accessibility
-/// relations. Passing `None` hides the subtitle and clears `DescribedBy`.
-pub fn set_stat_tile_subtitle(
-    container: &gtk::Box,
-    value: &gtk::Label,
-    subtitle: &gtk::Label,
-    text: Option<&str>,
-) {
-    match text {
-        Some(text) if !text.is_empty() => {
-            subtitle.set_label(text);
-            subtitle.set_visible(true);
-            set_described_by(container, &[subtitle.upcast_ref()]);
-            set_described_by(value, &[subtitle.upcast_ref()]);
-        }
-        _ => {
-            subtitle.set_label("");
-            subtitle.set_visible(false);
-            container.reset_relation(gtk::AccessibleRelation::DescribedBy);
-            value.reset_relation(gtk::AccessibleRelation::DescribedBy);
-        }
-    }
-}
-
-fn stat_tile_impl(label: &str, subtitle: Option<&str>) -> (gtk::Box, gtk::Label) {
-    let container = vbox(4).accessible_role(AccessibleRole::Group).build();
-    container.add_css_class("stat-tile");
-
-    let label_widget = wrap_label(label).css_classes(["stat-label"]).build();
-    let value = gtk::Label::builder()
-        .xalign(0.0)
-        .wrap(true)
-        .wrap_mode(WrapMode::WordChar)
-        .css_classes(["stat-value"])
-        .build();
-
-    container.update_relation(&[Relation::LabelledBy(&[label_widget.upcast_ref()])]);
-    value.update_relation(&[Relation::LabelledBy(&[label_widget.upcast_ref()])]);
-
-    append!(container; label_widget, value);
-
-    if let Some(sub) = subtitle {
-        let sub_widget = wrap_label(sub)
-            .css_classes(["caption", "muted-text"])
+impl StatTile {
+    pub fn new(title: &str) -> Self {
+        let widget = vbox(4)
+            .accessible_role(AccessibleRole::Group)
+            .css_classes(["stat-tile"])
             .build();
-        container.update_relation(&[Relation::DescribedBy(&[sub_widget.upcast_ref()])]);
-        value.update_relation(&[Relation::DescribedBy(&[sub_widget.upcast_ref()])]);
-        container.append(&sub_widget);
+        let title = wrap_label(title).css_classes(["stat-label"]).build();
+        let value = wrap_label("").css_classes(["stat-value"]).build();
+        let subtitle = wrap_label("")
+            .css_classes(["caption", "muted-text"])
+            .visible(false)
+            .build();
+        for part in widgets![widget, value] {
+            set_labelled_by(part, &[title.upcast_ref()]);
+        }
+        append!(widget; title, value, subtitle);
+        Self {
+            widget,
+            title,
+            value,
+            subtitle,
+        }
     }
 
-    (container, value)
+    pub fn set_subtitle(&self, text: Option<&str>) {
+        self.subtitle.set_label(text.unwrap_or_default());
+        self.subtitle.set_visible(text.is_some());
+        for part in widgets![self.widget, self.value] {
+            match text {
+                Some(_) => set_described_by(part, &[self.subtitle.upcast_ref()]),
+                None => part.reset_relation(gtk::AccessibleRelation::DescribedBy),
+            }
+        }
+    }
 }
 
 /// Set an accessible `role` on `container` and link it to `heading` via

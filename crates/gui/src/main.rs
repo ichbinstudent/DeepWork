@@ -888,7 +888,7 @@ fn configure_accelerators(gapp: &adw::Application) {
 fn start_background_services(gapp: &adw::Application, app: &Rc<App>) {
     let store = app.store.clone();
     store.refresh();
-    store.refresh_stats();
+    gtk::glib::spawn_future_local(store.refresh_stats());
 
     // Top-bar / system-tray indicator.
     let (a1, a2) = (Rc::downgrade(app), Rc::downgrade(app));

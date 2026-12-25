@@ -1,6 +1,5 @@
 mod dialogs;
 mod editor;
-mod stats;
 
 use super::*;
 use crate::announce::capture_announcements;
@@ -98,7 +97,7 @@ pub(crate) fn test_ctx(blocks: impl Into<Vec<BlockStatus>>) -> TestCtx {
 /// An open window and a service with `block`, which anyone can unlock. It
 /// answers other requests with `answer`.
 #[cfg(unix)]
-fn with_service(
+pub(crate) fn with_service(
     block: &BlockStatus,
     mut answer: impl FnMut(&mut BlockStatus, Request) -> Response + Send + 'static,
 ) -> (MockDaemon, TestCtx) {
@@ -808,7 +807,7 @@ fn narrow_action_rows_use_wrap_box_for_reflow() {
     });
 }
 
-fn assert_fits(row: &adw::WrapBox) {
+pub(crate) fn assert_fits(row: &adw::WrapBox) {
     let (min, ..) = row.measure(gtk::Orientation::Horizontal, -1);
     assert!(min <= 320, "{min}");
 }

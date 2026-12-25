@@ -20,6 +20,12 @@ pub fn stop_clock(ts: f64) {
     pin_zone(fixed_zone(0));
 }
 
+/// Lets it run again.
+pub fn start_clock() {
+    CLOCK.set(None);
+    crate::model::PINNED_ZONE.set(None);
+}
+
 pub(crate) fn stopped_clock() -> Option<f64> {
     CLOCK.get()
 }

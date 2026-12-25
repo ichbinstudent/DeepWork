@@ -346,13 +346,7 @@ impl Hero {
         let info = vbox(6).valign(Align::Center).hexpand(true).build();
         append!(info; title, subtitle, create_actions, page.quick_start);
         append!(root; ring.widget, info);
-        for width in [&ctx.narrow, &ctx.compact] {
-            width.add_setter(
-                &root,
-                "orientation",
-                Some(&Orientation::Vertical.to_value()),
-            );
-        }
+        ctx.when_narrow(&root, "orientation", Orientation::Vertical);
         ctx.compact.connect_apply(with!([ring], move |_| {
             ring.set_max_diameter(Some(COMPACT_MAX_DIAMETER));
         }));

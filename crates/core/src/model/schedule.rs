@@ -74,7 +74,7 @@ pub fn system_zone() -> TimeZone {
 }
 
 thread_local! {
-    pub(super) static PINNED_ZONE: RefCell<Option<TimeZone>> = const { RefCell::new(None) };
+    pub(crate) static PINNED_ZONE: RefCell<Option<TimeZone>> = const { RefCell::new(None) };
 }
 
 /// Make this thread use `zone` for schedules and dates from now on. The
@@ -132,10 +132,21 @@ pub fn enumerate_date_range(
     Ok(days.map(|day| day.to_string()).collect())
 }
 
-/// Weekday (0: Monday) of a `"YYYY-MM-DD"` key.
-pub fn weekday_index_for_date_key(date_key: &str) -> Option<usize> {
-    let date: Date = date_key.parse().ok()?;
-    Some(date.weekday().to_monday_zero_offset() as usize)
+/// The dates (`"YYYY-MM-DD"`) of the last `count` days, up to that of `ts`.
+pub fn last_days(count: i64, ts: f64) -> Vec<String> {
+    let today = local_time(ts).unwrap_or_else(ZonedDateTime::now).date();
+    let days = (0..count)
+        .rev()
+        .map(|n| today.saturating_sub(n.days()).to_string());
+    days.collect()
+}
+
+/// A `"YYYY-MM-DD"` key written with `strftime`.
+pub fn format_date_key(date_key: &str, fmt: &str) -> String {
+    match date_key.parse::<Date>() {
+        Ok(date) => date.strftime(fmt).to_string(),
+        Err(_) => date_key.into(),
+    }
 }
 
 /// Whether `date_key` is a calendar date written as `"YYYY-MM-DD"`.

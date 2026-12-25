@@ -126,14 +126,8 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .reveal(false)
         .build();
 
-    for bp in [&ctx.narrow, &ctx.compact] {
-        bp.add_setter(
-            &header,
-            "title-widget",
-            Some(&None::<gtk::Widget>.to_value()),
-        );
-        bp.add_setter(&switcher_bar, "reveal", Some(&true.to_value()));
-    }
+    ctx.when_narrow(&header, "title-widget", None::<gtk::Widget>);
+    ctx.when_narrow(&switcher_bar, "reveal", true);
 
     ctx.set_settings_tab(Rc::new(with!([stack], move |tab| {
         if stack.child_by_name(tab).is_some() {
