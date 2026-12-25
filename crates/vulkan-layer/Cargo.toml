@@ -1,6 +1,6 @@
 [package]
 name = "deepwork-vulkan-layer"
-description = "Keeps DeepWork's windows from flickering while they are resized on Windows on ARM"
+description = "Keeps DeepWork's windows from flickering while they are resized, and its helper windows out of Alt+Tab, on Windows on ARM"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

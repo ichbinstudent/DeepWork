@@ -18,6 +18,10 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 - **Adding a URL pattern closed the app**: The app crashed when a URL pattern or an exception to one
   was added in the block editor, and changes to the block that weren't saved yet were lost.
 - **URL patterns that aren't added yet** stay in their fields when a block is unlocked in the editor.
+### Fixed
+
+- **Ghost windows in Alt+Tab on Windows on ARM**: After closing the window to the tray, Alt+Tab still
+  showed it and its menus as windows without a name.
 
 ## [0.5.0] - 2026-12-25
 
