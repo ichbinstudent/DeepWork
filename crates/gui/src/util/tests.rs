@@ -89,6 +89,50 @@ pub(crate) trait Find: IsA<gtk::Widget> {
         found.unwrap_or_else(|| panic!("no group {prefix:?}"))
     }
 
+    /// The only widget of a type, or the first one.
+    #[track_caller]
+    fn only<W: IsA<gtk::Widget>>(&self) -> W {
+        self.get(|_| true)
+    }
+
+    #[track_caller]
+    fn with_class<W: IsA<gtk::Widget>>(&self, class: &str) -> W {
+        self.get(|w: &W| w.has_css_class(class))
+    }
+
+    fn says(&self, text: &str) -> bool {
+        self.has(|l: &gtk::Label| l.label() == text)
+    }
+
+    #[track_caller]
+    fn press(&self, label: &str) {
+        self.button(label).emit_clicked();
+    }
+
+    /// Press the button that removes the row with this key.
+    #[track_caller]
+    fn remove_row(&self, key: &str) {
+        self.row(key)
+            .control::<gtk::Button>("remove")
+            .emit_clicked();
+    }
+
+    /// The keys of all rows.
+    fn keys(&self) -> Vec<String> {
+        self.all().iter().filter_map(row_key).collect()
+    }
+
+    /// The box to tick in the row with this title.
+    #[track_caller]
+    fn check(&self, title: &str) -> gtk::CheckButton {
+        let row: adw::ActionRow = self.titled(title);
+        row.activatable_widget().and_downcast().unwrap()
+    }
+
+    fn relates(&self, relation: gtk::AccessibleRelation) -> bool {
+        gtk::test_accessible_has_relation(self.upcast_ref::<gtk::Widget>(), relation)
+    }
+
     #[track_caller]
     fn stack_page(&self, name: &str) -> gtk::Widget {
         let stacks = self.all::<gtk::Stack>();
@@ -278,4 +322,31 @@ pub(crate) fn assert_accessible_value_text(widget: &impl IsA<gtk::Widget>, expec
 pub(crate) fn pump_events() {
     let ctx = gtk::glib::MainContext::default();
     while ctx.iteration(false) {}
+}
+
+/// Work on the main loop until `done`.
+#[track_caller]
+pub(crate) fn wait_for(done: impl Fn() -> bool) {
+    let start = std::time::Instant::now();
+    while !done() {
+        assert!(start.elapsed().as_secs() < 5, "waited in vain");
+        pump_events();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// Type into a row for new entries and confirm.
+pub(crate) fn enter(row: &adw::EntryRow, text: &str) {
+    row.set_text(text);
+    row.emit_by_name::<()>("apply", &[]);
+}
+
+pub(crate) fn search(entry: &gtk::SearchEntry, text: &str) {
+    entry.set_text(text);
+    entry.emit_by_name::<()>("search-changed", &[]);
+}
+
+pub(crate) fn activate(row: &gtk::ListBoxRow) {
+    let list = row.parent().and_downcast::<gtk::ListBox>().unwrap();
+    list.emit_by_name::<()>("row-activated", &[row]);
 }
