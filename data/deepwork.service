@@ -11,7 +11,7 @@ RuntimeDirectory=deepwork
 StateDirectory=deepwork
 StateDirectoryMode=0700
 # Never leave web traffic redirected to a filter that isn't running.
-ExecStopPost=-/usr/bin/env nft delete table inet deepwork
+ExecStopPost=-/bin/sh -c 'for t in deepwork deepwork_cut deepwork_names; do nft delete table inet $$t 2>/dev/null; done'
 
 [Install]
 WantedBy=multi-user.target

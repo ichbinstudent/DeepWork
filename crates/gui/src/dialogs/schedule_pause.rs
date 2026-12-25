@@ -359,10 +359,10 @@ fn open_pause_dialog(ctx: &Rc<Ctx>, block: &BlockStatus) {
     content.append(&cal);
 
     let time_group = adw::PreferencesGroup::new();
-    let hour_row = adw::SpinRow::with_range(0.0, 23.0, 1.0);
+    let hour_row = crate::util::number_row(0.0, 23.0, 1.0);
     hour_row.set_title("Resume hour (24h)");
     hour_row.set_value(init_hour);
-    let min_row = adw::SpinRow::with_range(0.0, 59.0, 5.0);
+    let min_row = crate::util::number_row(0.0, 59.0, 5.0);
     min_row.set_title("Resume minute");
     min_row.set_value(init_min);
     time_group.add(&hour_row);

@@ -5,6 +5,7 @@ mod confirm;
 mod exit_cooldown;
 mod limits;
 mod lists;
+mod preferred_width;
 mod schedule_pause;
 mod shortcuts;
 mod start;
@@ -20,7 +21,7 @@ use std::time::Duration;
 
 use adw::prelude::*;
 
-use crate::util::present_alert_dialog_with_focus;
+use crate::util::{present_alert_dialog_with_focus, text_px};
 use crate::window::Ctx;
 
 pub use apps::choose_app;
@@ -54,22 +55,29 @@ pub(crate) use unlock_cooldown::{
 
 pub(super) const DEBOUNCE: Duration = Duration::from_millis(300);
 
+/// A dialog with a header bar around `content`.
+///
+/// `width` is for normal text and grows with the system's text size. Plain
+/// content is made scrollable, and the dialog keeps following its height as it
+/// changes. A `gtk::ScrolledWindow` is used as it is, with a fixed size.
 pub(super) fn dialog_shell(
     title: &str,
     width: i32,
     content: &impl IsA<gtk::Widget>,
 ) -> adw::Dialog {
+    let width = text_px(width);
     let tv = adw::ToolbarView::new();
     tv.add_top_bar(&adw::HeaderBar::new());
-    if content
+    let has_own_scroller = content
         .upcast_ref::<gtk::Widget>()
-        .is::<gtk::ScrolledWindow>()
-    {
+        .is::<gtk::ScrolledWindow>();
+    if has_own_scroller {
         tv.set_content(Some(content));
     } else {
         let scroller = gtk::ScrolledWindow::builder()
-            .child(content)
+            .child(&preferred_width::with_preferred_width(content, width))
             .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_width(true)
             .propagate_natural_height(true)
             .build();
         tv.set_content(Some(&scroller));
@@ -77,8 +85,34 @@ pub(super) fn dialog_shell(
     adw::Dialog::builder()
         .title(title)
         .content_width(width)
+        .follows_content_size(!has_own_scroller)
         .child(&tv)
         .build()
+}
+
+/// A [`dialog_shell`] whose `footer` (the main action) stays in view while the
+/// content scrolls.
+pub(super) fn dialog_shell_with_footer(
+    title: &str,
+    width: i32,
+    content: &impl IsA<gtk::Widget>,
+    footer: &[&gtk::Widget],
+) -> adw::Dialog {
+    let bar = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .margin_top(6)
+        .margin_bottom(14)
+        .margin_start(24)
+        .margin_end(24)
+        .build();
+    for widget in footer {
+        bar.append(*widget);
+    }
+    let dialog = dialog_shell(title, width, content);
+    if let Some(tv) = dialog.child().and_downcast::<adw::ToolbarView>() {
+        tv.add_bottom_bar(&bar);
+    }
+    dialog
 }
 
 pub(super) fn vbox(spacing: i32) -> gtk::Box {

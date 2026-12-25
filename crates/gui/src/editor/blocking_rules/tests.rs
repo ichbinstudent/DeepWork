@@ -128,7 +128,7 @@ fn format_import_feedback_separates_ignored_exceptions_and_non_website_rules() {
     });
     assert_eq!(
         competitor_extras,
-        "Imported 2 websites. Save to apply. 1 window title, 2 apps, and 1 daily limit can be imported via Settings backup import."
+        "Imported 2 websites. Save to apply. 1 window title, 2 apps, and 1 usage limit can be imported via Settings backup import."
     );
 
     let apps_only = format_import_feedback(ImportFeedback {
@@ -226,53 +226,50 @@ fn import_file_async_reports_io_error_for_missing_file() {
     assert!(matches!(result, Err(ReadImportError::Io(_))));
 }
 
-#[test]
-fn windows_allowlist_copy_warns_about_unmanaged_browsers_and_firefox_restart() {
-    let caps = Capabilities {
-        os: "Windows".into(),
+/// A platform where only browsers with policies can block all but some websites.
+fn browser_only_caps(os: &str, chromium: bool, firefox: bool) -> Capabilities {
+    Capabilities {
+        os: os.into(),
         websites: true,
         website_allowlist: true,
         website_allowlist_network: false,
         browser_policies: true,
-        chromium_policies: true,
-        firefox_policies: true,
+        chromium_policies: chromium,
+        firefox_policies: firefox,
         https_filter: false,
         ..Default::default()
-    };
-    let desc = website_group_description(WebsiteMode::Allow, &caps);
-    let sub = allow_only_subtitle(&caps);
-
-    assert!(desc.contains("Chrome, Edge, Brave, Chromium, and Firefox"));
-    assert!(desc.contains("unmanaged browsers"));
-    assert!(desc.contains("Restart already-open Firefox windows"));
-    assert!(sub.contains("Windows"));
-    assert!(sub.contains("unmanaged browsers"));
-    assert!(sub.contains("Firefox"));
+    }
 }
 
 #[test]
-fn macos_allowlist_copy_states_firefox_only_and_warns_about_chromium_safari_and_restart() {
-    let caps = Capabilities {
-        os: "macOS".into(),
-        websites: true,
-        website_allowlist: true,
-        website_allowlist_network: false,
-        browser_policies: true,
-        chromium_policies: false,
-        firefox_policies: true,
-        https_filter: false,
-        ..Default::default()
-    };
-    let desc = website_group_description(WebsiteMode::Allow, &caps);
-    let sub = allow_only_subtitle(&caps);
-
-    assert!(desc.contains("Firefox only"));
-    assert!(desc.contains("Chrome, Edge, Brave, Safari"));
-    assert!(desc.contains("unmanaged browsers"));
-    assert!(desc.contains("Restart already-open Firefox windows"));
-    assert!(sub.contains("Firefox only on macOS"));
-    assert!(sub.contains("Chrome, Safari"));
-    assert!(sub.contains("restart"));
+fn allowlist_copy_names_the_browsers_it_works_in() {
+    // A service that is older than the app doesn't report the browsers, so the last one is general.
+    for (chromium, firefox, browsers) in [
+        (true, true, "Chrome, Edge, Brave, Chromium, and Firefox"),
+        (true, false, "Chrome, Edge, Brave, and Chromium"),
+        (false, true, "Firefox"),
+        (false, false, "supported browsers"),
+    ] {
+        let caps = browser_only_caps("Windows", chromium, firefox);
+        let desc = website_group_description(WebsiteMode::Allow, &caps);
+        assert!(
+            desc.contains(&format!("blocked in {browsers} while")),
+            "{desc}"
+        );
+        assert!(
+            desc.contains("Other browsers and apps aren't filtered."),
+            "{desc}"
+        );
+        assert_eq!(
+            desc.contains("Restart Firefox if it's already open."),
+            firefox || !chromium,
+            "{desc}"
+        );
+        assert_eq!(
+            allow_only_subtitle(&caps),
+            format!("Works only in {browsers}")
+        );
+    }
 }
 
 #[test]
@@ -281,54 +278,45 @@ fn linux_full_allowlist_copy_reports_full_network_coverage() {
     let desc = website_group_description(WebsiteMode::Allow, &caps);
     let sub = allow_only_subtitle(&caps);
 
-    assert!(!desc.contains("unmanaged browsers"));
-    assert!(!desc.contains("Restart already-open Firefox"));
+    assert!(!desc.contains("Other browsers"));
+    assert!(!desc.contains("Restart Firefox"));
     assert_eq!(sub, "Only the websites on the list may be reached");
-}
-
-#[test]
-fn legacy_daemon_allowlist_copy_falls_back_gracefully() {
-    let caps = Capabilities {
-        os: "Windows".into(),
-        websites: true,
-        website_allowlist: true,
-        browser_policies: true,
-        https_filter: false,
-        ..Default::default()
-    };
-    let desc = website_group_description(WebsiteMode::Allow, &caps);
-    let sub = allow_only_subtitle(&caps);
-
-    assert!(desc.contains("supported browsers"));
-    assert!(desc.contains("unmanaged browsers"));
-    assert!(desc.contains("Restart already-open Firefox windows"));
-    assert!(sub.contains("unmanaged browsers"));
-    assert!(sub.contains("restart"));
 }
 
 #[test]
 fn browser_scoped_rules_description_discloses_supported_browsers() {
     let linux = Capabilities::all("Linux");
-    let plain = website_group_description_for_rules(WebsiteMode::Block, &linux, false);
-    assert!(!plain.contains("unmanaged browsers"));
-
-    let with_paths = website_group_description_for_rules(WebsiteMode::Block, &linux, true);
-    assert!(with_paths.contains("Chrome, Edge, Brave, Chromium, and Firefox"));
-    assert!(with_paths.contains("unmanaged browsers"));
-    assert!(with_paths.contains("Restart already-open Firefox windows"));
-
-    let macos = Capabilities {
-        os: "macOS".into(),
-        websites: true,
-        browser_policies: true,
-        chromium_policies: false,
-        firefox_policies: true,
+    let plain = "Blocked in every browser. Subdomains are included.";
+    assert_eq!(
+        website_group_description_for_rules(WebsiteMode::Block, &linux, false),
+        plain
+    );
+    assert_eq!(
+        website_group_description_for_rules(WebsiteMode::Block, &linux, true),
+        format!(
+            "{plain} Entries with a path or * work only in Chrome, Edge, Brave, Chromium, and \
+             Firefox. Restart Firefox if it's already open."
+        )
+    );
+    assert_eq!(
+        website_group_description_for_rules(
+            WebsiteMode::Block,
+            &browser_only_caps("macOS", false, true),
+            true
+        ),
+        format!(
+            "{plain} Entries with a path or * work only in Firefox. Restart Firefox if it's \
+             already open."
+        )
+    );
+    let none = Capabilities {
+        os: "BSD".into(),
         ..Default::default()
     };
-    let macos_desc = website_group_description_for_rules(WebsiteMode::Block, &macos, true);
-    assert!(macos_desc.contains("Firefox only on macOS"));
-    assert!(macos_desc.contains("Chrome, Edge, Brave, Safari"));
-    assert!(macos_desc.contains("Restart already-open Firefox windows"));
+    assert_eq!(
+        website_group_description_for_rules(WebsiteMode::Block, &none, true),
+        format!("{plain} Entries with a path or * don't work on BSD.")
+    );
 }
 
 #[test]

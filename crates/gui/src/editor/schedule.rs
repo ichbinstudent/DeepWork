@@ -162,6 +162,7 @@ fn make_time_spin(
         .update_policy(gtk::SpinButtonUpdatePolicy::IfValid)
         .width_chars(5)
         .build();
+    crate::util::ignore_wheel(&spin);
     let state = Rc::new(RefCell::new(TimeSpinState::new(initial)));
     {
         let state = state.clone();
@@ -322,7 +323,7 @@ impl ScheduleView {
 }
 
 fn build_ranges_list() -> gtk::ListBox {
-    let ranges_list = boxed_list();
+    let ranges_list = boxed_list("Scheduled times");
     ranges_list.set_placeholder(Some(
         &gtk::Label::builder()
             .label("No scheduled times yet. Add a range above or select slots in the grid.")
@@ -372,7 +373,7 @@ fn render_schedule_ranges(view: &ScheduleView) {
                 let rm = icon_button("user-trash-symbolic", tooltip);
                 set_control_name(&rm, "remove");
                 let rm_label = format!("Remove {} {time_str}", FULL_DAY_NAMES[day_idx]);
-                rm.update_property(&[gtk::accessible::Property::Label(&rm_label)]);
+                a11y::set_label(&rm, &rm_label);
                 rm.set_sensitive(lock_state != RangeLockState::Locked);
                 let view_rm = view.clone();
                 rm.connect_clicked(move |_| {
@@ -483,7 +484,7 @@ fn build_day_toggles(schedule_error: &FormError) -> (adw::WrapBox, Vec<gtk::Togg
             .active(idx < 5)
             .build();
         btn.add_css_class("schedule-day-btn");
-        btn.update_property(&[gtk::accessible::Property::Label(FULL_DAY_NAMES[idx])]);
+        a11y::set_label(&btn, FULL_DAY_NAMES[idx]);
         let err = schedule_error.clone();
         btn.connect_toggled(move |_| err.clear());
         day_box.append(&btn);
@@ -606,7 +607,7 @@ fn build_time_input_row(
         .valign(gtk::Align::Center)
         .build();
     let format_hint = gtk::Label::builder()
-        .label("Use 24-hour HH:MM format (00:00 to 23:59 start, 00:01 to 24:00 end)")
+        .label("Use 24-hour times such as 09:00 or 17:30. 24:00 ends at midnight.")
         .xalign(0.0)
         .wrap(true)
         .css_classes(["caption", "muted-text"])
@@ -675,23 +676,25 @@ fn wire_schedule_toggle(
     range_builder: &gtk::Box,
     schedule_error: &FormError,
 ) {
-    let initially_enabled = view.sched_switch.is_active();
-    grid_card.set_sensitive(initially_enabled);
-    range_builder.set_sensitive(initially_enabled);
-    view.ranges_list.set_sensitive(initially_enabled);
+    // The times only matter while the schedule is on.
+    let times: [gtk::Widget; 3] = [
+        grid_card.clone().upcast(),
+        range_builder.clone().upcast(),
+        view.ranges_list.clone().upcast(),
+    ];
+    for widget in &times {
+        widget.set_visible(view.sched_switch.is_active());
+    }
 
     let ed = view.ed.clone();
-    let card = grid_card.clone();
-    let builder = range_builder.clone();
-    let list = view.ranges_list.clone();
     let schedule_error = schedule_error.clone();
     let hint = sched_hint.clone();
     view.sched_switch.connect_active_notify(move |s| {
         let active = s.is_active();
         ed.draft.borrow_mut().config.schedule_enabled = active;
-        card.set_sensitive(active);
-        builder.set_sensitive(active);
-        list.set_sensitive(active);
+        for widget in &times {
+            widget.set_visible(active);
+        }
         if !active {
             schedule_error.clear();
         }
@@ -704,11 +707,7 @@ pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, a
         let draft = ed.draft.borrow();
         (draft.config.clone(), draft.original.clone(), draft.locked)
     };
-    let sched_group = group(
-        "Schedule",
-        "Turn the block on automatically. Drag, click, or use arrow keys and Space on the grid, \
-         or add time ranges below.",
-    );
+    let sched_group = group("Schedule", "Turn the block on automatically at set times.");
     let sched_switch = adw::SwitchRow::builder()
         .title("Block on a schedule")
         .subtitle(schedule_subtitle(
@@ -765,6 +764,14 @@ pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, a
         .build();
     grid_card.add_css_class("schedule-card");
     grid_card.append(&view.grid.widget);
+    grid_card.append(
+        &gtk::Label::builder()
+            .label("Click or drag to select times, or use the arrow keys and Space.")
+            .wrap(true)
+            .justify(gtk::Justification::Center)
+            .css_classes(["caption", "muted-text"])
+            .build(),
+    );
     grid_card.append(&build_preset_row(&view));
     sched_group.add(&grid_card);
 
@@ -810,7 +817,7 @@ fn compute_pause_row_display(block: &BlockStatus, now: f64) -> PauseRowDisplay {
     let skip_a11y_label = format!("Skip next scheduled window for {}", block.config.name);
     let resume_a11y_label = format!("Resume schedule for {}", block.config.name);
     if let Some(paused_text) = schedule_paused_pill_text(block, now) {
-        let subtitle = match block.next_sched_start {
+        let subtitle = match block.next_weekly_start {
             Some(next) => format!("Next window: {}", format_time(next)),
             None => "Resumes automatically".to_string(),
         };
@@ -853,7 +860,7 @@ fn compute_pause_row_display(block: &BlockStatus, now: f64) -> PauseRowDisplay {
             resume_a11y_label,
         }
     } else {
-        let subtitle = match block.next_sched_start {
+        let subtitle = match block.next_weekly_start {
             Some(next) => format!("Next scheduled window: {}", format_time(next)),
             None => {
                 "Pause until a date or skip the next occurrence without turning the schedule off."
@@ -1078,7 +1085,7 @@ fn build_queued_sessions_section(
         .visible(false)
         .css_classes(["caption", "muted-text"])
         .build();
-    let list = boxed_list();
+    let list = boxed_list("Upcoming sessions");
 
     section.append(&heading);
     section.append(&notice);

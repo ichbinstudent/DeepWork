@@ -127,6 +127,12 @@ pub(super) fn browser_policy_banner(bp: &BrowserPolicyStatus) -> Option<BrowserP
             alert_state: "browser_policy:firefox_restart_required".to_string(),
             priority: gtk::AccessibleAnnouncementPriority::High,
         })
+    } else if bp.firefox_restart_to_unblock {
+        Some(BrowserPolicyBanner {
+            title: "Restart Firefox to open the websites that were blocked.".to_string(),
+            alert_state: "browser_policy:firefox_restart_to_unblock".to_string(),
+            priority: gtk::AccessibleAnnouncementPriority::Medium,
+        })
     } else if has_truncation {
         Some(BrowserPolicyBanner {
             title: "Some domains exceed the 1,000-entry browser policy limit.".to_string(),

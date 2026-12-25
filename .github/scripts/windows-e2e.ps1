@@ -45,6 +45,20 @@ function Blocklist {
     $p = Get-ItemProperty $key
     @($p.PSObject.Properties | Where-Object { $_.Name -match '^\d+$' } | ForEach-Object Value)
 }
+# Names whose lookups Windows refuses because of DeepWork.
+function HiddenNames {
+    $table = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig'
+    Get-ChildItem $table -ErrorAction SilentlyContinue |
+        Where-Object PSChildName -like '{DEE9B10C-*' | ForEach-Object { $_.GetValue('Name') }
+}
+# Whether Windows finds DNS records that the hosts file doesn't cover.
+function FindsRecord([string]$name) {
+    [bool](Resolve-DnsName $name -Type TXT -DnsOnly -ErrorAction SilentlyContinue)
+}
+function CanConnect([string]$ip) {
+    $client = New-Object System.Net.Sockets.TcpClient
+    try { $client.ConnectAsync($ip, 443).Wait(3000) } catch { $false } finally { $client.Dispose() }
+}
 function Ctl {
     $ErrorActionPreference = 'Continue'
     $out = & $ctl @args 2>&1 | Out-String
@@ -281,11 +295,17 @@ Check ((& $ctl --version) -match [regex]::Escape($version)) 'deepworkctl --versi
 foreach ($exe in 'deepwork.exe', 'deepwork-daemon.exe', 'deepworkctl.exe') {
     $info = (Get-Item (Join-Path $dir $exe)).VersionInfo
     Check ($info.ProductVersion -eq $version -and $info.ProductName -eq 'DeepWork') "$exe has version information"
+    # Two would mean that Windows may go by the compiler's.
+    $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes((Join-Path $dir $exe)))
+    $manifests = [regex]::Matches($text, '(?s)<assembly\s[^>]*urn:schemas-microsoft-com:asm\.v1.*?</assembly>')
+    Check ($manifests.Count -eq 1 -and $manifests[0].Value -match 'longPathAware') "$exe has our manifest and no other ($($manifests.Count))"
 }
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 Check ((Get-Content "$data\config.json" -Raw) -match [regex]::Escape($me)) 'the installing user may control DeepWork (full SID)'
 Check (Test-Path (Join-Path $dir 'LICENSE')) 'license installed'
-Check (Test-Path (Join-Path $dir 'browser-extension\manifest.json')) 'browser extension installed'
+foreach ($file in 'manifest.json', 'block.html', 'popup.html', 'tokens.css', 'src\background.js') {
+    Check (Test-Path (Join-Path $dir "browser-extension\$file")) "browser extension installed: $file"
+}
 $nativeHostKeys = 'Google\Chrome', 'Chromium', 'Microsoft\Edge', 'Mozilla' | ForEach-Object { "HKLM:\Software\$_\NativeMessagingHosts\io.github.ichbinstudent.deepwork" }
 foreach ($key in $nativeHostKeys) {
     $file = (Get-ItemProperty $key -ErrorAction SilentlyContinue).'(default)'
@@ -362,6 +382,8 @@ $agedStart = Get-Date
 
 $out = Ctl status
 Check ($out -match 'No blocks yet') 'status answers'
+$online = (FindsRecord 'example.com') -and (CanConnect '1.1.1.1')
+Write-Host "DNS and 1.1.1.1 can be reached: $online"
 $out = Ctl add Test --lock none list:gambling example.com
 Check ($out -match 'deepworkctl start Test') 'add suggests the name'
 Ctl start Test 5 | Out-Null
@@ -370,6 +392,12 @@ Wait-Until {
 } 15 | Out-Null
 Check ((Get-Content $hosts -Raw) -match '0\.0\.0\.0\s+example\.com') 'hosts file blocks example.com'
 Check ((Blocklist) -contains 'example.com') 'Chrome blocklist has example.com'
+Check ((HiddenNames) -contains 'www.example.com') 'lookups around the hosts file are refused'
+if ($online) {
+    Check (Wait-Until { -not (FindsRecord 'example.com') } 10) 'DNS records of example.com are not found'
+    Check (Wait-Until { FindsRecord 'example.org' } 10) 'other DNS records are found'
+}
+Check (-not (CanConnect '1.1.1.1') -and -not (CanConnect '9.9.9.9')) 'encrypted DNS servers cannot be reached'
 Check ((Get-ItemProperty $chrome).DnsOverHttpsMode -eq 'off') "Chrome's secure DNS is off"
 Check ((Get-Acl $data).Owner -match 'Administrators|S-1-5-32-544') 'data folder belongs to administrators'
 Check ((Get-Content "$data\deepwork.log" -Raw) -match 'service started') 'the service writes a readable log'
@@ -430,10 +458,10 @@ $appsExit = Start-BlockExit 'Apps'
 $testExit = Start-BlockExit 'Test'
 
 # The app, from the installed copy (MSYS2 isn't on the PATH here, so the
-# bundle must be complete). Render all three pages in one launch.
+# bundle must be complete). Render every page in one launch.
 $shots = Join-Path $env:RUNNER_TEMP 'shots'
 New-Item -ItemType Directory -Force $shots | Out-Null
-$pages = @('focus', 'blocks', 'settings')
+$pages = @('focus', 'freeze', 'stats', 'settings')
 foreach ($page in $pages) {
     Remove-Item (Join-Path $shots "$page.png") -Force -ErrorAction SilentlyContinue
 }
@@ -558,6 +586,11 @@ Wait-Until {
 } 10 | Out-Null
 Check (-not ((Get-Content $hosts -Raw) -match 'example\.com')) 'hosts file is clean again'
 Check (-not ((Blocklist) -contains 'example.com')) 'Chrome blocklist is clean again'
+Check (-not (HiddenNames)) 'no lookups are refused any more'
+if ($online) {
+    Check (Wait-Until { FindsRecord 'example.com' } 10) 'DNS records of example.com are found again'
+    Check (Wait-Until { CanConnect '1.1.1.1' } 10) 'encrypted DNS servers can be reached again'
+}
 if (-not $chromeBefore) { Check (-not (Test-Path $chrome)) "Chrome's policy key is gone" }
 
 # Updating keeps blocks and a running lock. Use a random lock so it locks
@@ -565,7 +598,18 @@ if (-not $chromeBefore) { Check (-not (Test-Path $chrome)) "Chrome's policy key 
 Ctl add Locked --lock random example.org | Out-Null
 Ctl start Locked 5 | Out-Null
 Wait-Until { (Get-Content $hosts -Raw) -match '0\.0\.0\.0\s+example\.org' } 10 | Out-Null
+# The app has turned notifications off for the block. The installer asks it to
+# quit, which turns them on again.
+$settings = Join-Path $env:LOCALAPPDATA 'deepwork\settings.json'
+New-Item -ItemType Directory -Force (Split-Path $settings) | Out-Null
+Set-Content -Encoding ascii $settings '{"dnd":{"enabled":true}}'
+$toastKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings'
+function Toasts { (Get-ItemProperty $toastKey -ErrorAction SilentlyContinue).NOC_GLOBAL_SETTING_TOASTS_ENABLED }
+$p = Start-Process (Join-Path $dir 'deepwork.exe') -ArgumentList '--background' -PassThru
+Check (Wait-Until { (Toasts) -eq 0 } 30) 'the app turns notifications off during a block'
 Check ((Install $Setup 'update') -eq 0) 'installing again (update) succeeds'
+Check $p.HasExited 'the installer closes the app'
+Check ((Toasts) -eq 1) 'notifications are back on after the update'
 Check (ServiceUp) 'the service runs after the update'
 $ErrorActionPreference = 'Continue'; & $ctl locked; $locked = $LASTEXITCODE -eq 0; $ErrorActionPreference = 'Stop'
 Check $locked 'the block is still locked after the update'
@@ -603,6 +647,8 @@ Remove-Item "$data\state\state.json" -ErrorAction SilentlyContinue
 Remove-Item "$data\state\state.json.bak" -ErrorAction SilentlyContinue
 Start-Service DeepWork
 Check (ServiceUp) 'the service runs without the lock'
+# The uninstaller starts a stopped service to ask it about locks.
+Check (Stop-DeepWork) 'the service stops again'
 Uninstall @('/PURGE=1') | Out-Null
 Check (-not (Test-Path $ctl)) 'programs removed'
 Check (-not (Test-Path $data)) 'data removed (/PURGE=1)'
@@ -652,5 +698,6 @@ if (-not $hostsClean) {
     }
 }
 Check (-not ((Get-Content $hosts -Raw) -match 'example\.(com|org)')) 'hosts file clean'
+Check (-not (HiddenNames)) 'name lookup rules removed'
 Check (-not ([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' -contains $dir)) 'PATH cleaned'
 Write-Host 'All Windows end-to-end checks passed.' -ForegroundColor Green

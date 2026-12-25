@@ -82,6 +82,9 @@ pub fn platform(opts: &Options) -> Platform {
 trait SocketCutter: Send + 'static {
     fn list_established(&self) -> Result<String, String>;
     fn kill_chunk(&self, filter: &str);
+    /// Ends open HTTP/3 connections, which `ss` can't close.
+    fn refuse_http3(&self, ips: &HashSet<IpAddr>, uid_min: u32);
+    fn allow_http3(&self);
 }
 
 struct SystemSocketCutter;
@@ -106,9 +109,19 @@ impl SocketCutter for SystemSocketCutter {
     fn kill_chunk(&self, filter: &str) {
         spawn_quiet("ss", &["-K", "-tn", "state", "established", filter]);
     }
+
+    fn refuse_http3(&self, ips: &HashSet<IpAddr>, uid_min: u32) {
+        // Without nftables, only TCP connections are cut.
+        let _ = netfilter::refuse_http3(ips, uid_min);
+    }
+
+    fn allow_http3(&self) {
+        netfilter::allow_http3();
+    }
 }
 
 struct CutState {
+    /// Addresses to cut next. Empty: no website is blocked any more.
     pending: Option<HashSet<IpAddr>>,
     busy: bool,
     shutdown: bool,
@@ -162,10 +175,14 @@ impl CutWorker {
         if state.shutdown {
             return;
         }
-        state
-            .pending
-            .get_or_insert_default()
-            .extend(ips.iter().map(IpAddr::to_canonical));
+        if ips.is_empty() {
+            state.pending = Some(HashSet::new());
+        } else {
+            state
+                .pending
+                .get_or_insert_default()
+                .extend(ips.iter().map(IpAddr::to_canonical));
+        }
         drop(state);
         self.shared.1.notify_all();
     }
@@ -199,11 +216,16 @@ fn cut_worker_loop(
     cutter: Box<dyn SocketCutter>,
 ) {
     let (lock, cvar) = &*shared;
+    let mut http3_refused = false;
     loop {
         let ips = {
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if state.shutdown {
+                    drop(state);
+                    if http3_refused {
+                        cutter.allow_http3();
+                    }
                     return;
                 }
                 if let Some(ips) = state.pending.take() {
@@ -214,20 +236,26 @@ fn cut_worker_loop(
             }
         };
 
-        match cutter.list_established() {
-            Ok(listing) => {
-                for chunk in web_connections(&listing, &ips, uid_min).chunks(16) {
-                    let filter = chunk
-                        .iter()
-                        .map(|(local, peer)| format!("( src {local} dst {peer} )"))
-                        .collect::<Vec<_>>()
-                        .join(" or ");
-                    cutter.kill_chunk(&filter);
+        if !ips.is_empty() {
+            cutter.refuse_http3(&ips, uid_min);
+            http3_refused = true;
+            match cutter.list_established() {
+                Ok(listing) => {
+                    for chunk in web_connections(&listing, &ips, uid_min).chunks(16) {
+                        let filter = chunk
+                            .iter()
+                            .map(|(local, peer)| format!("( src {local} dst {peer} )"))
+                            .collect::<Vec<_>>()
+                            .join(" or ");
+                        cutter.kill_chunk(&filter);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("deepwork: connection cut scan failed: {e}");
                 }
             }
-            Err(e) => {
-                eprintln!("deepwork: connection cut scan failed: {e}");
-            }
+        } else if std::mem::take(&mut http3_refused) {
+            cutter.allow_http3();
         }
 
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -505,9 +533,6 @@ impl System for LinuxSystem {
     }
 
     fn cut_connections(&self, ips: &[IpAddr]) {
-        if ips.is_empty() {
-            return;
-        }
         if let Some(worker) = &self.cut_worker {
             worker.enqueue(ips);
         }

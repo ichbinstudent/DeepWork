@@ -16,6 +16,7 @@ use crate::commands::{
     cmd_start, cmd_status, cmd_stop, cmd_unlock, cmd_usage,
 };
 use crate::custom_lists::cmd_list;
+use crate::parse::is_help_flag;
 
 pub(crate) const USAGE: &str = "usage: deepworkctl <command>
 
@@ -56,6 +57,7 @@ pub(crate) const USAGE: &str = "usage: deepworkctl <command>
                          set recurring freeze windows (e.g. mon-fri:23:00-07:00)
   freeze clear [--yes]   clear and disable the recurring freeze schedule
   freeze skip [--yes]    skip the next upcoming scheduled freeze window
+  freeze resume [--yes]  restore a skipped scheduled freeze window
   locked                 exit 0 if locked/frozen, 1 if unlocked, 2 on error
   lists                  show built-in and custom filter lists
   list create <name> [--url <https-url>] [--file <path>] [<domain>...]
@@ -143,6 +145,7 @@ fn main() {
 fn run(client: &Client, argv: &[&str]) -> Result<(), CliExit> {
     match argv {
         [] => cmd_status(client, &[]),
+        [_, rest @ ..] if rest.iter().any(|arg| is_help_flag(arg)) => cmd_usage(argv),
         ["status", rest @ ..] => cmd_status(client, rest),
         ["diagnostics"] | ["doctor"] => cmd_diagnostics(client),
         ["events", rest @ ..] => cmd_events(client, rest),

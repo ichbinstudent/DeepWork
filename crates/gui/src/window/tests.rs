@@ -41,6 +41,7 @@ fn make_status(config_version: u64, blocks: Vec<BlockStatus>) -> Status {
         frozen_until: 0.0,
         freeze_skip_until: 0.0,
         freeze_exit_cooldown_until: 0.0,
+        freeze_guard: Default::default(),
         blocks,
         settings: Default::default(),
         net: NetStatus::default(),
@@ -129,6 +130,31 @@ pub(crate) fn build_test_ctx(blocks: Vec<BlockStatus>) -> (adw::Application, Rc<
     store.set_status(Ok(make_status(1, blocks)), false);
     let ctx = build(&app, store.clone(), Rc::new(Cell::new(false)));
     (app, store, ctx)
+}
+
+#[test]
+fn controls_are_exposed_to_assistive_technologies() {
+    run_on_gtk_thread(|| {
+        let idle = make_block("blk-idle", "Social", false, false);
+        let running = make_block("blk-running", "Deep Focus", true, false);
+        let (_app, _store, ctx) = build_test_ctx(vec![idle.clone(), running.clone()]);
+        let check = || crate::util::tests::assert_controls_exposed(ctx.window.upcast_ref());
+        for page in ["focus", "freeze", "stats", "settings"] {
+            ctx.go(page);
+            check();
+        }
+        ctx.go("focus");
+        crate::dialogs::start(&ctx, &idle, None);
+        check();
+        crate::dialogs::start_session(&ctx, std::slice::from_ref(&idle));
+        check();
+        crate::dialogs::confirm_stop(&ctx, &running);
+        check();
+        crate::dialogs::choose_lists(&ctx, vec![], vec![], |_| {});
+        check();
+        crate::editor::open(&ctx, Some(&idle));
+        check();
+    });
 }
 
 #[test]
@@ -1004,7 +1030,7 @@ fn editor_schedule_spinbutton_a11y_and_pause_label() {
                 spins.push(spin.clone());
             }
             if let Some(lbl) = w.downcast_ref::<gtk::Label>()
-                && lbl.label().contains("24-hour HH:MM")
+                && lbl.label().contains("24-hour times")
             {
                 format_hint = Some(lbl.clone());
             }
@@ -1015,7 +1041,7 @@ fn editor_schedule_spinbutton_a11y_and_pause_label() {
         assert_eq!(spins.len(), 2);
         let start_spin = &spins[0];
         let end_spin = &spins[1];
-        let format_hint = format_hint.expect("visible 24-hour HH:MM format hint label");
+        let format_hint = format_hint.expect("visible 24-hour time hint label");
         assert!(format_hint.get_visible());
 
         crate::util::tests::assert_accessible_value_text(start_spin, "09:00");
@@ -2235,8 +2261,8 @@ fn choose_app_shows_empty_placeholder_syncs_tabs_and_respects_locks() {
         // Clearing search restores empty-list placeholder text.
         search.set_text("");
         search.emit_by_name::<()>("search-changed", &[]);
-        assert_eq!(installed_ph.label().as_str(), "Nothing here");
-        assert_eq!(running_ph.label().as_str(), "Nothing here");
+        assert_eq!(installed_ph.label().as_str(), "No installed apps found");
+        assert_eq!(running_ph.label().as_str(), "No running apps found");
 
         dialog.close();
     });
@@ -2446,6 +2472,15 @@ fn browser_policy_banner_prioritizes_warnings_and_hides_when_clean() {
     let b = browser_policy_banner(&bp).expect("restart banner");
     assert!(b.title.contains("Restart Firefox"));
     assert_eq!(b.priority, gtk::AccessibleAnnouncementPriority::High);
+
+    // The block is over, but Firefox still has it.
+    let over = BrowserPolicyStatus {
+        firefox_restart_to_unblock: true,
+        ..Default::default()
+    };
+    let b = browser_policy_banner(&over).expect("unblock banner");
+    assert!(b.title.contains("Restart Firefox to open"));
+    assert_eq!(b.priority, gtk::AccessibleAnnouncementPriority::Medium);
 
     // Clear restart -> domain truncation takes priority.
     bp.firefox_restart_required = false;
@@ -4044,7 +4079,7 @@ fn editor_choose_app_refreshes_usage_limit_controls_incrementally() {
         fn usage_limit_widgets(
             root: &gtk::Widget,
         ) -> (adw::SwitchRow, adw::SpinRow, adw::ComboRow, adw::ActionRow) {
-            let usage_group = find_preferences_group_by_title_prefix(root, "Daily usage limit")
+            let usage_group = find_preferences_group_by_title_prefix(root, "Usage limit")
                 .expect("Daily usage limit group");
             let mut usage_switch = None;
             let mut usage_minutes = None;
@@ -4053,12 +4088,12 @@ fn editor_choose_app_refreshes_usage_limit_controls_incrementally() {
             walk_widgets(usage_group.upcast_ref(), &mut |w| {
                 if usage_switch.is_none()
                     && let Some(sw) = w.downcast_ref::<adw::SwitchRow>()
-                    && sw.title() == "Daily usage limit"
+                    && sw.title() == "Block after a usage limit"
                 {
                     usage_switch = Some(sw.clone());
                 } else if usage_minutes.is_none()
                     && let Some(sp) = w.downcast_ref::<adw::SpinRow>()
-                    && sp.title() == "Daily limit (minutes)"
+                    && sp.title() == "Allowed time (minutes)"
                 {
                     usage_minutes = Some(sp.clone());
                 } else if usage_period.is_none()
@@ -4076,8 +4111,8 @@ fn editor_choose_app_refreshes_usage_limit_controls_incrementally() {
                 }
             });
             (
-                usage_switch.expect("Daily usage limit switch"),
-                usage_minutes.expect("Daily limit (minutes) spinner"),
+                usage_switch.expect("usage limit switch"),
+                usage_minutes.expect("allowed time spinner"),
                 usage_period.expect("Reset period selector"),
                 usage_notice.expect("usage notice row"),
             )
@@ -4158,10 +4193,7 @@ fn editor_choose_app_refreshes_usage_limit_controls_incrementally() {
         assert!(!usage_switch.is_sensitive());
         assert!(!usage_switch.is_active());
         assert!(is_visible(usage_notice.upcast_ref()));
-        assert_eq!(
-            usage_notice.title().as_str(),
-            "Add a rule to track daily usage"
-        );
+        assert_eq!(usage_notice.title().as_str(), "Add a rule to track usage");
 
         let dialog = open_choose_apps_dialog(&ctx, &apps_group);
         let discord_check = find_app_check(&dialog, "Discord");
@@ -4183,10 +4215,7 @@ fn editor_choose_app_refreshes_usage_limit_controls_incrementally() {
         assert!(!is_visible(usage_minutes.upcast_ref()));
         assert!(!is_visible(usage_period.upcast_ref()));
         assert!(is_visible(usage_notice.upcast_ref()));
-        assert_eq!(
-            usage_notice.title().as_str(),
-            "Add a rule to track daily usage"
-        );
+        assert_eq!(usage_notice.title().as_str(), "Add a rule to track usage");
 
         dialog.force_close();
         ctx.blocks_nav.pop();
@@ -4226,10 +4255,7 @@ fn editor_choose_app_refreshes_usage_limit_controls_incrementally() {
         assert!(usage_switch.is_sensitive());
         assert!(is_visible(usage_minutes.upcast_ref()));
         assert!(is_visible(usage_notice.upcast_ref()));
-        assert_eq!(
-            usage_notice.title().as_str(),
-            "Add a rule to track daily usage"
-        );
+        assert_eq!(usage_notice.title().as_str(), "Add a rule to track usage");
 
         dialog.force_close();
         ctx.blocks_nav.pop();
@@ -4385,7 +4411,7 @@ fn stats_page_stats_version_bump_updates_summary_tiles() {
         stats_v2.insert(
             today,
             DayStats {
-                focus_seconds: 3600.0, // 1h 00m
+                focus_seconds: 3600.0, // 1h
                 ..Default::default()
             },
         );
@@ -4395,8 +4421,8 @@ fn stats_page_stats_version_bump_updates_summary_tiles() {
             "stats_version should increment when focus_seconds changes"
         );
         assert!(
-            has_label("1h 00m"),
-            "expected summary tile to update to 1h 00m after stats_version bump"
+            has_label("1h"),
+            "expected summary tile to update to 1h after stats_version bump"
         );
     });
 }
@@ -4825,7 +4851,7 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
             .expect("Schedule group present");
         let usage_idx = titles
             .iter()
-            .position(|t| t == "Daily usage limit")
+            .position(|t| t == "Usage limit")
             .expect("Daily usage limit group present");
         let breaks_idx = titles
             .iter()
@@ -4866,15 +4892,16 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
         collect_widgets_by_type(usage_group.upcast_ref(), &mut usage_switches);
         let usage_switch = usage_switches
             .into_iter()
-            .find(|s| s.title() == "Daily usage limit")
-            .expect("Daily usage limit switch exists");
+            .find(|s| s.title() == "Block after a usage limit")
+            .expect("usage limit switch exists");
         let mut usage_rows: Vec<adw::ActionRow> = Vec::new();
         collect_widgets_by_type(usage_group.upcast_ref(), &mut usage_rows);
         let usage_notice = usage_rows
             .into_iter()
             .find(|r| {
                 r.upcast_ref::<gtk::Widget>() != usage_switch.upcast_ref::<gtk::Widget>()
-                    && r.title() != "Daily limit (minutes)"
+                    && !r.is::<adw::SpinRow>()
+                    && !r.is::<adw::ComboRow>()
             })
             .expect("usage notice row exists");
 
@@ -4914,19 +4941,20 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
                 .is_some_and(|s| s.contains("window title"))
         );
 
-        // 5. Add bare domain -> switch immediately enabled, mixed notice shown.
+        // 5. Add bare domain -> switch immediately enabled, mixed notice shown once it's on.
         add_site.set_text("reddit.com");
         add_site.emit_by_name::<()>("apply", &[]);
         assert!(usage_switch.is_sensitive());
-        assert!(is_visible(usage_notice.upcast_ref()));
-        assert!(usage_notice.subtitle().is_some_and(|s| {
-            s.contains("Whole websites count toward the daily limit")
-                && s.contains("activate only after the limit is reached")
-        }));
-
-        // Enable toggle, then remove bare domain -> toggle automatically turns off and disables.
+        assert!(!is_visible(usage_notice.upcast_ref()));
         usage_switch.set_active(true);
         assert!(usage_switch.is_active());
+        assert!(is_visible(usage_notice.upcast_ref()));
+        assert!(usage_notice.subtitle().is_some_and(|s| {
+            s.contains("Whole websites count toward the limit")
+                && s.contains("blocked only once the limit is reached")
+        }));
+
+        // Remove bare domain -> toggle automatically turns off and disables.
         let reddit_row = find_row_by_key(root, "reddit.com").expect("reddit.com row exists");
         find_remove_button_in_row(&reddit_row)
             .expect("remove button exists")
@@ -4940,10 +4968,11 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
         add_app.set_text("discord");
         add_app.emit_by_name::<()>("apply", &[]);
         assert!(usage_switch.is_sensitive());
+        usage_switch.set_active(true);
         assert!(
             usage_notice
                 .subtitle()
-                .is_some_and(|s| s.contains("Apps count toward the daily limit"))
+                .is_some_and(|s| s.contains("Apps count toward the limit"))
         );
         ctx.blocks_nav.pop();
 
@@ -4960,7 +4989,7 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
         let page = ctx.blocks_nav.visible_page().expect("legacy editor page");
         let root = page.upcast_ref::<gtk::Widget>();
         let usage_group =
-            find_preferences_group_by_title_prefix(root, "Daily usage limit").expect("usage group");
+            find_preferences_group_by_title_prefix(root, "Usage limit").expect("usage group");
         let mut usage_switches: Vec<adw::SwitchRow> = Vec::new();
         collect_widgets_by_type(usage_group.upcast_ref(), &mut usage_switches);
         let legacy_switch = &usage_switches[0];
@@ -4975,7 +5004,7 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
         let page = ctx.blocks_nav.visible_page().expect("locked editor page");
         let root = page.upcast_ref::<gtk::Widget>();
         let usage_group =
-            find_preferences_group_by_title_prefix(root, "Daily usage limit").expect("usage group");
+            find_preferences_group_by_title_prefix(root, "Usage limit").expect("usage group");
         let mut usage_switches: Vec<adw::SwitchRow> = Vec::new();
         collect_widgets_by_type(usage_group.upcast_ref(), &mut usage_switches);
         assert!(usage_switches[0].is_active());

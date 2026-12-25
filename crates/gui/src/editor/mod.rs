@@ -4,13 +4,13 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use deepwork_core::model::BlockConfig;
+use deepwork_core::model::{BlockConfig, least_used_color};
 use deepwork_core::protocol::BlockStatus;
 use gtk::{gio, glib};
 
 use crate::apps::{self, AppEntry};
 use crate::prefs::{self, HookSet};
-use crate::util::{FormError, FormStatus, has_focus_within};
+use crate::util::{FormError, FormStatus, has_focus_within, wire_search_escape};
 use crate::window::{Ctx, EditorReturnTarget, EditorTarget};
 
 mod banner;
@@ -118,12 +118,14 @@ impl Editor {
             .hexpand(true)
             .margin_top(12)
             .build();
+        wire_search_escape(&sites_search, || {});
+        wire_search_escape(&exceptions_search, || {});
         let add_exception = adw::EntryRow::builder()
             .title("Add exception or path, e.g. youtube.com/@mitocw")
             .show_apply_button(true)
             .build();
         let add_url_pattern = adw::EntryRow::builder()
-            .title("Add regex or keyword wildcard, e.g. /reddit\\.com\\/r\\/news/ or *gambling*")
+            .title("Add pattern, e.g. /reddit\\.com\\/r\\/news/ or *gambling*")
             .show_apply_button(true)
             .build();
         let add_url_pattern_exception = adw::EntryRow::builder()
@@ -150,6 +152,7 @@ impl Editor {
             password.set_text(&p.password);
         }
         let import_sites = gtk::Button::builder()
+            .valign(gtk::Align::Center)
             .child(
                 &adw::ButtonContent::builder()
                     .label("Import…")
@@ -190,13 +193,13 @@ impl Editor {
             draft: RefCell::new(BlockDraft::from_baseline(original, cfg.clone(), locked)),
             original_hooks,
             hooks: RefCell::new(initial_hooks),
-            sites: boxed_list(),
-            exceptions: boxed_list(),
-            url_patterns: boxed_list(),
-            url_pattern_exceptions: boxed_list(),
-            apps: boxed_list(),
-            window_titles: boxed_list(),
-            lists: boxed_list(),
+            sites: boxed_list("Blocked websites"),
+            exceptions: boxed_list("Website exceptions"),
+            url_patterns: boxed_list("URL patterns"),
+            url_pattern_exceptions: boxed_list("URL pattern exceptions"),
+            apps: boxed_list("Applications"),
+            window_titles: boxed_list("Window titles"),
+            lists: boxed_list("Filter lists"),
             lists_group: group(
                 "Filter lists",
                 "Ready-made collections of websites and apps, kept up to date with DeepWork.",
@@ -207,14 +210,13 @@ impl Editor {
             ),
             exceptions_group: group(
                 "Website exceptions",
-                "Domains or URL paths excluded from this block's websites and filter lists. \
-                 Subdomains are included; path exceptions apply in supported browsers only, and \
-                 hardcore blocks still block VPNs.",
+                "Left open even if a list or website above would block them. Subdomains are \
+                 included.",
             ),
             url_patterns_group: group(
                 "URL patterns (extension)",
-                "Regex (/pattern/) and host-keyword wildcard (*keyword*) URL rules enforced by \
-                 the companion browser extension. Exceptions override matching URL patterns.",
+                "Block addresses that match a regular expression (/pattern/), and websites with a \
+                 keyword in their name (*keyword*). Needs the DeepWork browser extension.",
             ),
             apps_group: group("Applications", ""),
             window_titles_group: group("Window titles", ""),
@@ -240,6 +242,7 @@ impl Editor {
             app_error,
             window_title_error,
             choose_app: gtk::Button::builder()
+                .valign(gtk::Align::Center)
                 .child(
                     &adw::ButtonContent::builder()
                         .label("Choose apps")
@@ -248,10 +251,11 @@ impl Editor {
                 )
                 .build(),
             add_lists: gtk::Button::builder()
+                .valign(gtk::Align::Center)
                 .child(
                     &adw::ButtonContent::builder()
                         .label("Add lists")
-                        .icon_name("view-list-symbolic")
+                        .icon_name("dw-list-symbolic")
                         .build(),
                 )
                 .build(),
@@ -333,11 +337,14 @@ fn group(title: &str, description: &str) -> adw::PreferencesGroup {
     g
 }
 
-fn boxed_list() -> gtk::ListBox {
+/// `name` is for screen readers.
+fn boxed_list(name: &str) -> gtk::ListBox {
     let l = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
+        .overflow(gtk::Overflow::Hidden)
         .margin_top(12)
         .build();
+    crate::a11y::set_label(&l, name);
     l.add_css_class("boxed-list");
     l
 }
@@ -500,7 +507,16 @@ fn open_with_draft_and_return(
     return_target: Option<EditorReturnTarget>,
     pending_apps: Option<async_channel::Receiver<apps::InstalledSnapshot>>,
 ) {
-    let original = existing.map(|b| b.config.clone()).unwrap_or_default();
+    let original = existing.map_or_else(
+        || BlockConfig {
+            color: ctx.store.status().map_or_else(
+                || BlockConfig::default().color,
+                |s| least_used_color(s.blocks.iter().map(|b| b.config.color.as_str())).into(),
+            ),
+            ..BlockConfig::default()
+        },
+        |b| b.config.clone(),
+    );
     let target = existing
         .map(|b| EditorTarget::Block(b.id.clone()))
         .unwrap_or(EditorTarget::New);
@@ -566,19 +582,16 @@ fn open_inner(ctx: &Rc<Ctx>, req: OpenRequest<'_>) {
     let (general, name) = build_general_group(&ed, &cfg);
     prefs.add(&general);
 
-    let block_page = build_block_page_group(&ed, &cfg);
-    prefs.add(&block_page.group);
-
     build_lists_group(&ed);
     prefs.add(&ed.lists_group);
 
     build_website_group(&ed, &caps);
     prefs.add(&ed.sites_group);
     prefs.add(&ed.exceptions_group);
-    build_url_pattern_group(&ed);
-    prefs.add(&ed.url_patterns_group);
     build_app_group(&ed, &caps);
     prefs.add(&ed.apps_group);
+    build_url_pattern_group(&ed);
+    prefs.add(&ed.url_patterns_group);
     build_window_title_group(&ed, &caps);
     prefs.add(&ed.window_titles_group);
 
@@ -591,6 +604,9 @@ fn open_inner(ctx: &Rc<Ctx>, req: OpenRequest<'_>) {
     prefs.add(&lock_group);
 
     prefs.add(&build_breaks_group(&ed));
+
+    let block_page = build_block_page_group(&ed, &cfg);
+    prefs.add(&block_page.group);
     prefs.add(&build_hooks_group(&ed));
 
     if existing.is_some() {

@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
+use deepwork_core::lists::TargetOs;
 use deepwork_core::model::{BlockConfig, LockKind};
 use deepwork_core::protocol::Capabilities;
 
@@ -76,7 +77,7 @@ impl StarterTemplate {
             0
         };
         let apps = if caps.apps {
-            cfg.effective_apps().len()
+            cfg.counted_apps(TargetOs::current()).len()
         } else {
             0
         };
@@ -238,6 +239,7 @@ impl StarterSection {
             .max_children_per_line(2)
             .column_spacing(12)
             .row_spacing(12)
+            .css_classes(["starters"])
             .build();
         ctx.narrow
             .add_setter(&flow, "min-children-per-line", Some(&1u32.to_value()));

@@ -22,6 +22,10 @@ pub(crate) const MAX_SESSION_HISTORY_DAYS: f64 = 400.0;
 /// Upper bound on sessions returned in a single paginated IPC response.
 pub(crate) const MAX_SESSION_PAGE_LIMIT: usize = 200;
 
+/// A block that was on this many seconds before the service started is still
+/// in the same session: the service was updated or restarted.
+const RESTART_GAP: f64 = 60.0;
+
 impl Daemon {
     fn next_session_id(&mut self, now: f64) -> String {
         self.next_session_seq = self.next_session_seq.wrapping_add(1);
@@ -33,14 +37,17 @@ impl Daemon {
         format!("{ms:013x}-{:06x}", self.next_session_seq)
     }
 
-    /// Open a new session record for `block_id` unless an open record already exists.
+    /// Open a new session record for `block_id` unless an open record already
+    /// exists. Returns whether the block was already on before the service
+    /// restarted: its record goes on then, and nobody needs to hear that it
+    /// is on.
     pub(super) fn open_session(
         &mut self,
         block_id: String,
         block_name: String,
         trigger: SessionTrigger,
         now: f64,
-    ) {
+    ) -> bool {
         if let Some(existing) = self
             .sessions
             .iter_mut()
@@ -51,7 +58,18 @@ impl Daemon {
                 existing.block_name = block_name;
                 self.sessions_dirty = true;
             }
-            return;
+            return false;
+        }
+        if self.cached_plan.is_none()
+            && let Some(last) = self.sessions.iter_mut().rfind(|s| s.block_id == block_id)
+            && last
+                .end_ts
+                .is_some_and(|end| (0.0..=RESTART_GAP).contains(&(now - end)))
+        {
+            last.end_ts = None;
+            last.block_name = block_name;
+            self.sessions_dirty = true;
+            return true;
         }
         let id = self.next_session_id(now);
         self.sessions.push(SessionRecord {
@@ -67,6 +85,7 @@ impl Daemon {
         });
         self.prune_sessions(now);
         self.sessions_dirty = true;
+        false
     }
 
     /// Close the open session record for `block_id`, if any.

@@ -30,9 +30,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, GetCursorPos, HICON, HMENU, ICONINFO, MF_CHECKED, MF_GRAYED,
     MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassExW, RegisterWindowMessageW,
-    SM_CXSMICON, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_HOTKEY, WM_NULL,
-    WM_SETTINGCHANGE, WNDCLASSEXW, WS_OVERLAPPED,
+    SM_CXSMICON, SW_HIDE, SetForegroundWindow, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_HOTKEY, WM_NULL,
+    WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 use windows::core::PCWSTR;
 
@@ -46,6 +46,9 @@ use crate::store::Store;
 pub const CLASS: &str = "DeepWorkTray";
 /// Sent by a second copy of the app: show the window.
 pub const SHOW: u32 = WM_APP + 2;
+/// Sent by the installer (`windows/deepwork.iss`) before it replaces or
+/// removes the app: quit properly, which turns notifications back on.
+const QUIT: u32 = WM_APP + 3;
 /// The icon's clicks.
 const CALLBACK: u32 = WM_APP + 1;
 /// Explorer (re)started: the icon has to be added again.
@@ -151,7 +154,7 @@ impl Tray {
             // A top-level window (never shown): message-only windows don't
             // get TaskbarCreated.
             CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
+                WS_EX_TOOLWINDOW,
                 PCWSTR(class.as_ptr()),
                 PCWSTR(wide("DeepWork").as_ptr()),
                 WS_OVERLAPPED,
@@ -212,7 +215,12 @@ impl Tray {
 
     fn data(&self) -> NOTIFYICONDATAW {
         let look = self.look.borrow();
-        let mut tip = format!("{} \u{2013} {}", look.title, look.tooltip);
+        // Empty until the first status. Windows keeps this first text as the
+        // icon's name for screen readers.
+        let mut tip = look.title.clone();
+        if !look.tooltip.is_empty() {
+            tip.push_str(&format!(" \u{2013} {}", look.tooltip));
+        }
         if !look.label.is_empty() {
             tip.push_str(&format!(" ({} left)", look.label));
         }
@@ -375,6 +383,18 @@ impl Tray {
             }
             SHOW => {
                 self.act(Action::Open(None));
+                true
+            }
+            QUIT => {
+                glib::idle_add_local_once(|| {
+                    if let Some(app) = gtk::gio::Application::default() {
+                        app.quit();
+                    }
+                });
+                true
+            }
+            WM_CLOSE => {
+                let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
                 true
             }
             WM_HOTKEY => {

@@ -21,7 +21,7 @@ impl HooksSection {
             .description("Run commands on your computer when focus blocks or breaks start and end.")
             .build();
 
-        let timeout_row = adw::SpinRow::with_range(
+        let timeout_row = crate::util::number_row(
             MIN_HOOK_TIMEOUT_SECS as f64,
             MAX_HOOK_TIMEOUT_SECS as f64,
             5.0,

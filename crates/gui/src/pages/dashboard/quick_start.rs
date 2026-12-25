@@ -25,7 +25,7 @@ pub(super) fn build_start_session_button(ctx: &Rc<Ctx>) -> gtk::Button {
     let start_session_btn = text_button_labeled(
         "Start session",
         &["flat"],
-        "Start a focus session with multiple blocks",
+        "Start session with several blocks",
     );
     start_session_btn.set_visible(false);
     set_control_name(&start_session_btn, "start-session");

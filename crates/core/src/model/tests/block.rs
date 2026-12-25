@@ -840,3 +840,49 @@ fn one_off_sessions_combine_window_next_start_and_weakening() {
         .push([start2 + 7200.0, start2 + 9000.0]);
     assert!(weakening_reasons(&old, &extended, false).is_empty());
 }
+
+#[test]
+fn new_blocks_get_the_least_used_color() {
+    assert_eq!(least_used_color([]), COLORS[0]);
+    assert_eq!(least_used_color(["blue"]), "teal");
+    assert_eq!(
+        least_used_color(["teal", "blue", "green", "green"]),
+        "yellow"
+    );
+    let all = COLORS.iter().copied();
+    assert_eq!(least_used_color(all.clone()), COLORS[0]);
+    assert_eq!(least_used_color(all.chain(["blue", "unknown"])), "teal");
+}
+
+#[test]
+fn apps_are_counted_once_and_only_where_they_exist() {
+    use crate::lists::TargetOs;
+
+    // Spotify and TIDAL need two rules each on Linux, and iTunes isn't there.
+    let mut cfg = BlockConfig {
+        lists: vec!["music".into()],
+        ..Default::default()
+    };
+    let on_linux = ["deezer", "ncspot", "spot", "spotify", "tidal hi-fi"];
+    assert!(cfg.counted_apps(TargetOs::Linux).iter().eq(on_linux));
+    let on_windows = [
+        "amazon music",
+        "apple music",
+        "deezer",
+        "itunes",
+        "spotify",
+        "tidal",
+    ];
+    assert!(cfg.counted_apps(TargetOs::Windows).iter().eq(on_windows));
+
+    // An app of its own counts unless a list has it already.
+    cfg.apps = vec!["Tidal-Hifi".into(), "vim".into(), "VIM".into()];
+    assert_eq!(cfg.counted_apps(TargetOs::Linux).len(), on_linux.len() + 1);
+
+    // With only some apps allowed, just the lists' apps are closed by name.
+    cfg.app_mode = AppMode::Allow;
+    assert!(cfg.counted_apps(TargetOs::Linux).iter().eq(on_linux));
+
+    // The rules that are enforced stay those of every system.
+    assert!(cfg.effective_apps().iter().any(|a| a == "itunes"));
+}

@@ -6,10 +6,133 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-25
+
+DeepWork is still in [beta](docs/PLATFORMS.md#beta).
+
+### Added
+
+- **Do Not Disturb**: DeepWork can turn off other apps' notifications while a block runs, and on
+  again during breaks (GNOME, KDE Plasma, Xfce and Windows).
+- **Sounds**: Chimes when blocks and breaks start, are about to end, or end, and background sounds to
+  focus with. *Mute audio* in the tray menu silences them.
+- **Usage limits per hour, period or week**: The allowed time can start over every 30 minutes up to
+  every week, not only every day.
+- **URL patterns**: Block addresses with a wildcard (`*news*`) or a regular expression in browsers
+  with the DeepWork extension.
+- **Queued sessions**: Sessions planned with *Start Later* show on the Focus page and in the block
+  editor, where they can be cancelled.
+- **Freeze schedule guard**: The Freeze page, the tray menu and `deepworkctl freeze` show why a freeze
+  can't be skipped or changed any more, and can bring back one that was skipped.
+- **Help for each command**: `deepworkctl help <command>` and `deepworkctl <command> --help` show that
+  command's options. A wrong command or option says what's wrong instead of printing all of the help.
+- **Man pages and app store metadata** come with `install.sh` too.
+- **Encrypted DNS blocking on Windows**: As on Linux, browsers and other apps can't look up blocked
+  sites at well-known DNS-over-HTTPS/TLS servers while websites are blocked. *Block encrypted DNS* in
+  Settings turns it off.
+- **A notice when Firefox has to be restarted to open sites again**: Firefox keeps the blocked sites
+  it read when it started, even after the block has ended.
+
 ### Changed
 
-- **No window shadow**: GTK's drop shadow is disabled on every platform. The main and mini-timer
-  windows also drop its invisible click/resize margin, so their edge-resize grips are gone.
+- **Settings in tabs**, with shorter and plainer descriptions.
+- **Clearer block editor**: The parts most people need come first, and times show only while they're
+  used. The schedule grid is easier to read, and schedules are summed up like "Weekdays 09:00–17:00,
+  weekends 10:00–15:00".
+- **Works in narrow windows**: Every page fits a window as narrow as a phone. The app also opens in the
+  size you left it in.
+- **Larger text on Windows**: The app uses the text size of current Windows apps; small text was hard
+  to read.
+- **No window shadow**: GTK's drop shadow is gone on every platform. A thin line marks the edge of each
+  window.
+- **Statistics count in hours** ("28h 10m" instead of "1d 4h").
+- **New blocks get a colour of their own** as long as there's one left.
+- **`deepworkctl status` and `lists`** keep their columns lined up and leave out what a block doesn't
+  use. Commands in hints can be pasted, also for blocks with spaces in their names. `status` shows how
+  much of a usage limit is left.
+- **Windows installer**: It shows DeepWork's own pictures and is dark when Windows is.
+- **Block page**: "Hide countdown" replaces "Pause countdown", which sounded like it pauses the block.
+
+### Fixed
+
+- **DeepWork didn't work on a new Windows computer** ("VCRUNTIME140.dll was not found") until another
+  program had installed the Visual C++ runtime. It no longer needs it. The installer now also says so
+  if the service doesn't start.
+- **Notifications stayed off for good** if the app was killed during a block with Do Not Disturb, for
+  example by an update on Windows or by signing out. The app now turns them on again at its next
+  start, and quits properly when the installer or the system asks it to.
+- **Allow-only blocks covered this computer**: While a block that allows only some websites ran,
+  browsers also refused `localhost`, local files and their own tools.
+- **Cut-off dialogs**: Dialogs grow with their content, so unlock texts and error messages are never
+  cut off, and the main button stays in view. They also get wider when the system uses large text.
+- **Accidental changes while scrolling**: The mouse wheel no longer changes times and volumes on its
+  way down a page.
+- **Sessions split by an update**: Restarting the service during a block no longer splits the session
+  in the history or announces the block again.
+- **"Skip next" and "Pause schedule"** name the weekly window they're about, not a one-off session
+  that comes before it.
+- **Screen readers**: Fields for numbers (minutes, breaks, limits) were hidden from them, and buttons
+  only said "Start" or "Stop" without the name of the block. Pages in the sidebar and lists have
+  names too.
+- **Browser extension**: It notices when the service has stopped; before, it kept showing "Connected"
+  and the old blocks. DeepWork no longer asks to restart Firefox while the extension blocks there
+  already.
+- **Settings can't get lost** any more when the app or the computer stops while they're saved.
+- **Tray menu on Linux**: In GNOME, entries got mixed up after a block started or ended: old names
+  stood between the entries, and some couldn't be clicked. In KDE Plasma, submenus could open outside
+  the screen. *Show timer in top bar* is gone where the desktop can't show it (KDE Plasma and Xfce).
+- **Window titles and active windows on Linux with X11**: The service looked only once, before anyone
+  had signed in, whether they are available, so they seldom were. On Wayland, where they aren't,
+  the app could offer them.
+- **KDE Plasma**: The tray icon was black on a dark panel, and some symbols in the app were missing or
+  in colour. When a blocked app or site was opened again, no notification showed.
+- **Outdated notifications on Linux**: Warnings such as "Starting in 5 min" or "Your computer will stay
+  locked" stayed on the screen after the block or freeze had started or ended.
+- **Changes of the system clock**: An ended freeze or editing lock came back when the clock was set
+  back, for example by a flat clock battery or by another system on the same computer. A clock change
+  could also put a running block into a break early; it now keeps its rhythm of focus and breaks.
+- **Hardcore mode** also refuses GRE tunnels over IPv6.
+- **Missing icons on Debian and Ubuntu** when recommended packages aren't installed: the package now
+  asks for the library that draws them.
+- **Firefox that was already open got around blocks**: New versions of Firefox can take a site's
+  address from a second DNS record, which the hosts file has no say in, so Discord and other sites
+  behind Cloudflare stayed reachable until a restart. Lookups of blocked sites are now refused as
+  well, on Linux and Windows.
+- **Missing encrypted DNS servers**: The addresses that Chrome and Firefox use for Cloudflare today,
+  and those of a few other services, weren't blocked.
+- **Pages open over HTTP/3 stayed usable** when a block started, for as long as the browser kept the
+  connection, for example on YouTube. HTTP/3 to newly blocked sites is now refused for a moment, on
+  Linux and Windows, so that browsers have to connect again.
+- **Browsers that already run on Windows** only noticed after up to 15 minutes that a block started
+  or ended, unless the hosts file covered it. Blocks that allow only some websites did nothing in them
+  until then. They now follow within a second.
+- **Freeze did nothing on Windows** where a policy or a tuning tool had turned off locking the computer.
+  It now leads to the sign-in screen there, as *Switch user* does.
+- **Tiny text on Windows on ARM**: The app ignored display scaling between 125 % and 175 %.
+- **First window with larger text**: With display scaling of 150 % on Windows, or large text on Linux,
+  the app opened too small for its sidebar. Its first size now goes by the text and the screen.
+- ***Until restart* lock on Windows**: It relied on a counter that Windows doesn't document, and would
+  never have ended on a computer where that stands still. (If such a lock is on while you update from an
+  older version, it ends with the update.)
+- **App counts** on blocks and lists covered all systems and counted an app twice when it goes by two
+  names. They now count the apps of this system, each once.
+- **Protected browsers on Windows**: The app always listed five browsers. It now names those that are
+  installed.
+- **Tray icon on Windows**: It opens the app again after the window was closed from outside, for
+  example by *End task*.
+- **Window titles in Store apps** (Windows) are found, also in programs that run as administrator.
+- **DeepWork couldn't be removed while its service was stopped**: The uninstallers and packages start
+  the service to ask whether a block is locked. If it doesn't start, the saved blocks decide. The
+  Linux packages also close the app.
+- **`install.sh`** waits until the service answers, finds `nft` in `/usr/sbin`, and refuses to install
+  over a package. `--help` shows how to use the scripts instead of running them.
+- **Fedora package** asks for the right sound library.
+
+### Security
+
+- **Time zone**: It can't be changed to get around a block or freeze that is about to start.
+- **Windows**: Programs without administrator rights can't stop the helper that closes windows with a
+  blocked title. If it stops anyway, it's back within seconds.
 
 ## [0.4.3] - 2026-12-24
 
@@ -429,7 +552,8 @@ First release, in beta.
 - An administrator can always end a block by stopping the service; see the
   [known limitations](https://github.com/ichbinstudent/DeepWork/blob/main/docs/PLATFORMS.md#known-limitations).
 
-[Unreleased]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/ichbinstudent/DeepWork/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.3...v0.5.0
 [0.4.3]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.0...v0.4.1

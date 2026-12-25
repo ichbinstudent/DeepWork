@@ -347,3 +347,20 @@ pub fn freeze_schedule_weakening(old: &Settings, new: &Settings) -> Vec<&'static
     }
     r
 }
+
+/// Returns `Some((start, end))` if clearing an active `freeze_skip_until` at
+/// `now` would immediately enter a scheduled freeze window ending at `end`.
+pub fn freeze_restore_window_at(
+    settings: &Settings,
+    freeze_skip_until: f64,
+    now: f64,
+    zone: &super::TimeZone,
+) -> Option<(f64, f64)> {
+    if freeze_skip_until <= now
+        || !settings.freeze_schedule_enabled
+        || settings.freeze_schedule.is_empty()
+    {
+        return None;
+    }
+    super::schedule_window_in(&settings.freeze_schedule, now, zone)
+}

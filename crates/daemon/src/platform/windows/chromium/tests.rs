@@ -12,6 +12,13 @@ fn domains(d: &[&str]) -> Vec<String> {
     d.iter().map(|s| s.to_string()).collect()
 }
 
+/// The allowed websites in the registry: this computer is always among them.
+fn with_local(site: &str) -> Vec<String> {
+    let mut sites = vec![site];
+    sites.extend(crate::browser::LOCAL_HOSTS);
+    domains(&sites)
+}
+
 #[test]
 fn registry_policies_round_trip() {
     let root = format!(r"Software\DeepWorkTest{}", std::process::id());
@@ -220,7 +227,7 @@ fn registry_policies_detect_and_heal_live_tampering() {
         let key = Key::open(hkcu, &chrome, false).unwrap();
         assert_eq!(
             key.read_list("URLBlocklist").unwrap(),
-            ["*", "bad.example.com"]
+            ["http://*", "https://*", "bad.example.com"]
         );
     }
     assert!(!s.write(&denied, Some(&allowed), &[]).unwrap());
@@ -233,7 +240,10 @@ fn registry_policies_detect_and_heal_live_tampering() {
     assert!(s.write(&denied, Some(&allowed), &[]).unwrap());
     {
         let key = Key::open(hkcu, &chrome, false).unwrap();
-        assert_eq!(key.read_list("URLAllowlist").unwrap(), ["example.com"]);
+        assert_eq!(
+            key.read_list("URLAllowlist").unwrap(),
+            with_local("example.com")
+        );
     }
     assert!(!s.write(&denied, Some(&allowed), &[]).unwrap());
 
@@ -248,9 +258,12 @@ fn registry_policies_detect_and_heal_live_tampering() {
         assert_eq!(key.get("BuiltInDnsClientEnabled"), Some(Saved::Dword(0)));
         assert_eq!(
             key.read_list("URLBlocklist").unwrap(),
-            ["*", "bad.example.com"]
+            ["http://*", "https://*", "bad.example.com"]
         );
-        assert_eq!(key.read_list("URLAllowlist").unwrap(), ["example.com"]);
+        assert_eq!(
+            key.read_list("URLAllowlist").unwrap(),
+            with_local("example.com")
+        );
     }
 
     // Restore cleans up everything.
@@ -280,7 +293,10 @@ fn registry_policies_reconcile_stale_allowlist_after_daemon_restart() {
                 .unwrap()
         );
         let key = Key::open(hkcu, &chrome, false).unwrap();
-        assert_eq!(key.read_list("URLAllowlist").unwrap(), ["docs.rs"]);
+        assert_eq!(
+            key.read_list("URLAllowlist").unwrap(),
+            with_local("docs.rs")
+        );
     }
 
     // Daemon restarts (fresh RegistryPolicies with empty in-memory cache) and
@@ -497,12 +513,12 @@ fn registry_policies_fast_path_skips_rebuilds_and_list_reads_and_heals_tampering
     settle_stamps();
     {
         let sub = Key::open(hkcu, &format!(r"{}\URLBlocklist", keys[2]), true).unwrap();
-        sub.set_sz("2", "t9999.example.com").unwrap();
+        sub.set_sz("3", "t9999.example.com").unwrap();
     }
     assert!(s.write(&denied, Some(&allowed), &[]).unwrap());
     {
         let key = Key::open(hkcu, &keys[2], false).unwrap();
-        assert_eq!(key.read_list("URLBlocklist").unwrap()[1], denied[0]);
+        assert_eq!(key.read_list("URLBlocklist").unwrap()[2], denied[0]);
     }
 
     // Tamper 4 (post-settle): delete the Chromium browser key -> recreated & healed.
@@ -784,4 +800,53 @@ fn removed_policy_names_collects_stale_cached_and_backup_keys() {
         removed_policy_names(&prev, None, &desired),
         BTreeSet::from(["StaleCachedOnly".to_string()])
     );
+}
+
+#[test]
+fn only_installed_browsers_are_listed() {
+    let dir = std::env::temp_dir().join(format!("dw-installed-browsers-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let for_everyone = dir.join("Program Files (x86)");
+    let for_one_person = dir.join(r"Users\kim\AppData\Local");
+    let put = |folder: &std::path::Path, program: &str| {
+        let file = folder.join(program);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "").unwrap();
+    };
+    let folders = [for_everyone.clone(), for_one_person.clone()];
+    let keys: Vec<String> = BROWSERS.iter().map(|b| b.key.to_string()).collect();
+    assert!(installed_browsers(&keys, &folders).is_empty());
+
+    put(&for_everyone, r"Microsoft\Edge\Application\msedge.exe");
+    put(&for_one_person, r"Google\Chrome SxS\Application\chrome.exe");
+    // A folder that an uninstalled browser left behind.
+    fs::create_dir_all(for_everyone.join(r"BraveSoftware\Brave-Browser\Application")).unwrap();
+    assert_eq!(installed_browsers(&keys, &folders), ["Chrome", "Edge"]);
+    assert_eq!(installed_browsers(&keys[1..], &folders), ["Edge"]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn policy_changes_reach_programs_that_wait_for_them() {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::GroupPolicy::{
+        RegisterGPNotification, UnregisterGPNotification,
+    };
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    // Browsers wait for policy changes the same way.
+    // SAFETY: valid arguments; the event is closed after its last use.
+    unsafe {
+        let event = CreateEventW(null(), 0, 0, null());
+        assert!(!event.is_null());
+        assert_ne!(RegisterGPNotification(event, 1), 0);
+        if publish_policy_change() {
+            assert_eq!(WaitForSingleObject(event, 10_000), WAIT_OBJECT_0);
+        } else {
+            eprintln!("skipped: needs administrator rights");
+        }
+        UnregisterGPNotification(event);
+        CloseHandle(event);
+    }
 }

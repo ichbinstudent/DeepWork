@@ -1151,14 +1151,14 @@ fn derive_readiness_card_state_maps_companion_extension_status() {
         ..Default::default()
     };
 
-    // Disconnected extension shows install guidance for HTTPS block pages and redirects.
+    // Without the extension, the card says what it would add.
     let disconnected = derive_readiness_card_state(false, &Status::default(), &caps);
     assert!(disconnected.visible);
     assert_eq!(disconnected.extension_icon, "security-low-symbolic");
     assert!(disconnected.extension_summary.contains("Not connected"));
-    assert!(disconnected.extension_summary.contains("HTTPS"));
+    assert!(disconnected.extension_summary.contains("block page"));
 
-    // Connected extension reports browsers, version, and active HTTPS/HTTP block pages.
+    // Connected extension reports browsers and version.
     let connected_status = Status {
         extension: ExtensionStatus {
             connected: true,
@@ -1176,7 +1176,7 @@ fn derive_readiness_card_state_maps_companion_extension_status() {
             .extension_summary
             .contains("Connected (Firefox, Chrome) (v0.3.0)")
     );
-    assert!(connected.extension_summary.contains("HTTPS and HTTP"));
+    assert!(connected.extension_summary.contains("your block page"));
 }
 
 fn scheduled_block(id: &str, name: &str, active: bool) -> BlockStatus {

@@ -12,12 +12,12 @@ use deepwork_core::protocol::BlockStatus;
 use crate::a11y;
 use crate::announce::announce_widget;
 use crate::dialogs::timers::DebounceTimer;
-use crate::dialogs::{DEBOUNCE, big_button, vbox};
+use crate::dialogs::{DEBOUNCE, big_button, dialog_shell_with_footer, vbox};
 use crate::pages::dashboard::block_matches_search;
 use crate::util::{
     AsyncFocusGuard, MODE_CHOICES, decorative_icon, decorative_lock_icon, dot, glib_escape,
     idle_block_summary, plural, present_dialog_with_focus, row_key, set_row_key,
-    set_sensitive_with_fallback, text_button,
+    set_sensitive_with_fallback, text_button, wire_search_escape,
 };
 use crate::window::Ctx;
 
@@ -131,8 +131,10 @@ impl SessionChecklist {
         let checklist = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .valign(gtk::Align::Start)
+            .overflow(gtk::Overflow::Hidden)
             .build();
         checklist.add_css_class("boxed-list");
+        a11y::set_label(&checklist, "Blocks");
         let empty_placeholder = gtk::Label::builder()
             .label("No matching blocks")
             .margin_top(16)
@@ -155,9 +157,9 @@ impl SessionChecklist {
             let check = gtk::CheckButton::builder()
                 .valign(gtk::Align::Center)
                 .build();
-            a11y::set_label(&check, &format!("Select {}", b.config.name));
             row.add_suffix(&check);
             row.set_activatable_widget(Some(&check));
+            a11y::set_label(&check, &format!("Select {}", b.config.name));
             checks.borrow_mut().push((b.id.clone(), check));
             checklist.append(&row);
         }
@@ -494,33 +496,6 @@ impl SessionDialog {
     }
 }
 
-fn build_session_shell(content: &gtk::Box, go: &gtk::Button) -> adw::Dialog {
-    let footer = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .margin_top(6)
-        .margin_bottom(14)
-        .margin_start(24)
-        .margin_end(24)
-        .build();
-    footer.append(go);
-
-    let scroller = gtk::ScrolledWindow::builder()
-        .child(content)
-        .vexpand(true)
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .build();
-    let tv = adw::ToolbarView::new();
-    tv.add_top_bar(&adw::HeaderBar::new());
-    tv.set_content(Some(&scroller));
-    tv.add_bottom_bar(&footer);
-    adw::Dialog::builder()
-        .title("Start session")
-        .content_width(480)
-        .content_height(700)
-        .child(&tv)
-        .build()
-}
-
 /// Start a focus session with one or more idle blocks sharing the same timer.
 pub fn start_session(ctx: &Rc<Ctx>, blocks: &[BlockStatus]) {
     if blocks.is_empty() {
@@ -552,8 +527,16 @@ pub fn start_session(ctx: &Rc<Ctx>, blocks: &[BlockStatus]) {
     content.append(&lock_group);
 
     let go = big_button("Start session", "suggested-action");
-    let dialog = build_session_shell(&content, &go);
+    let dialog = dialog_shell_with_footer("Start session", 480, &content, &[go.upcast_ref()]);
     let debounce = DebounceTimer::new(&dialog, DEBOUNCE);
+    {
+        let dialog = dialog.downgrade();
+        wire_search_escape(&checklist.filter_entry, move || {
+            if let Some(dialog) = dialog.upgrade() {
+                dialog.close();
+            }
+        });
+    }
 
     let ctrl = Rc::new(SessionDialog {
         ctx: ctx.clone(),

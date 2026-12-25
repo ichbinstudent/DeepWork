@@ -11,8 +11,8 @@ use deepwork_core::protocol::{MAX_SESSION_NOTE_CHARS, SessionRecord, SessionTrig
 
 use crate::a11y;
 use crate::util::{
-    AsyncFocusGuard, plural, rebuild_listbox, set_control_name, set_row_key,
-    set_visible_with_fallback, short_duration,
+    AsyncFocusGuard, focus_total, plural, rebuild_listbox, set_control_name, set_row_key,
+    set_visible_with_fallback, wire_search_escape,
 };
 use crate::window::Ctx;
 
@@ -46,6 +46,15 @@ pub(crate) fn format_session_time(start_ts: f64, end_ts: Option<f64>) -> String 
             }
         }
         None => format!("{start_str} · Active"),
+    }
+}
+
+/// Focus time of one session. A session was there, so it's never "0m".
+pub(crate) fn format_session_focus(secs: f64) -> String {
+    if secs < 60.0 {
+        "<1m".into()
+    } else {
+        focus_total(secs)
     }
 }
 
@@ -118,6 +127,7 @@ impl SessionHistorySection {
             .margin_bottom(8)
             .build();
         a11y::set_label(&search, "Search session history");
+        wire_search_escape(&search, || {});
         group.add(&search);
 
         let list = gtk::ListBox::builder()
@@ -457,6 +467,7 @@ impl SessionHistorySection {
             rec.block_name.as_str()
         };
 
+        crate::a11y::set_label(&row, display_name);
         let (top, edit_btn) = build_row_header(rec, display_name);
         outer.append(&top);
 
@@ -555,10 +566,9 @@ fn build_row_header(rec: &SessionRecord, display_name: &str) -> (adw::WrapBox, g
         .xalign(0.0)
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::WordChar)
-        .css_classes(["heading"])
         .build();
     let time_str = format_session_time(rec.start_ts, rec.end_ts);
-    let dur_str = short_duration(rec.focus_seconds);
+    let dur_str = format_session_focus(rec.focus_seconds);
     let meta_text = if rec.blocked_count > 0 {
         format!(
             "{time_str} · {dur_str} · {} blocked",

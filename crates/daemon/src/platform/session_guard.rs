@@ -24,8 +24,14 @@ pub const ACTIVITY_CACHE_TTL: Duration = Duration::from_secs(15);
 pub const WORKER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Initial backoff after a helper spawn failure or unexpected exit.
 pub const INITIAL_SPAWN_BACKOFF: Duration = Duration::from_secs(1);
+/// Upper bound on per-session helper respawn backoff when a previously healthy
+/// worker exits unexpectedly or window-title enforcement is active.
+pub const MAX_ENFORCEMENT_BACKOFF: Duration = Duration::from_secs(5);
 /// Upper bound on per-session helper respawn backoff.
 pub const MAX_SPAWN_BACKOFF: Duration = Duration::from_secs(30);
+/// Minimum interval between one-shot window-title close fallback invocations
+/// per session while the persistent helper is unavailable.
+pub const FALLBACK_CLOSE_INTERVAL: Duration = Duration::from_secs(2);
 /// Maximum byte length of a single newline-delimited JSON request line.
 pub const MAX_REQUEST_LINE_BYTES: usize = 1024 * 1024;
 /// Maximum byte length of a single newline-delimited JSON response line.
@@ -217,6 +223,15 @@ pub trait SessionGuardBackend: Send {
 
     /// Spawn a persistent `--session-guard` helper inside `session_id`.
     fn spawn_helper(&self, session_id: u32) -> Result<SpawnedHelper, String>;
+
+    /// Best-effort one-shot window-title close fallback inside `session_id`
+    /// used when the persistent `--session-guard` worker is unavailable (for
+    /// example during respawn backoff).
+    fn close_titles_fallback(
+        &self,
+        session_id: u32,
+        rules: &[(String, String)],
+    ) -> Vec<WindowClose>;
 }
 
 enum WorkerEvent {
@@ -243,11 +258,13 @@ struct SessionWorker {
     activity_pending: bool,
     close_pending: bool,
     busy_since: Option<Instant>,
+    healthy: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct BackoffState {
     failures: u32,
+    failed_at: Instant,
     next_spawn_at: Instant,
 }
 
@@ -256,6 +273,8 @@ pub struct SessionGuardManager<B: SessionGuardBackend> {
     backend: B,
     workers: HashMap<u32, SessionWorker>,
     backoff: HashMap<u32, BackoffState>,
+    healthy_sessions: HashSet<u32>,
+    last_fallback_close: HashMap<u32, Instant>,
     event_tx: mpsc::Sender<WorkerEvent>,
     event_rx: mpsc::Receiver<WorkerEvent>,
     last_activity_poll: Option<Instant>,
@@ -264,7 +283,9 @@ pub struct SessionGuardManager<B: SessionGuardBackend> {
     next_worker_id: u64,
     worker_io_timeout: Duration,
     initial_backoff: Duration,
+    max_enforcement_backoff: Duration,
     max_backoff: Duration,
+    fallback_close_interval: Duration,
 }
 
 impl<B: SessionGuardBackend> SessionGuardManager<B> {
@@ -274,6 +295,8 @@ impl<B: SessionGuardBackend> SessionGuardManager<B> {
             backend,
             workers: HashMap::new(),
             backoff: HashMap::new(),
+            healthy_sessions: HashSet::new(),
+            last_fallback_close: HashMap::new(),
             event_tx,
             event_rx,
             last_activity_poll: None,
@@ -282,7 +305,9 @@ impl<B: SessionGuardBackend> SessionGuardManager<B> {
             next_worker_id: 1,
             worker_io_timeout: WORKER_IO_TIMEOUT,
             initial_backoff: INITIAL_SPAWN_BACKOFF,
+            max_enforcement_backoff: MAX_ENFORCEMENT_BACKOFF,
             max_backoff: MAX_SPAWN_BACKOFF,
+            fallback_close_interval: FALLBACK_CLOSE_INTERVAL,
         }
     }
 
@@ -316,7 +341,8 @@ impl<B: SessionGuardBackend> SessionGuardManager<B> {
             return closed;
         };
         for session in sessions {
-            if !self.ensure_worker(session, now) {
+            if !self.ensure_worker(session, now, true) {
+                closed.extend(self.maybe_close_titles_fallback(session, rules, now));
                 continue;
             }
             let failed = {
@@ -339,7 +365,8 @@ impl<B: SessionGuardBackend> SessionGuardManager<B> {
                 }
             };
             if failed {
-                self.remove_failed_worker(session, now, false);
+                self.remove_failed_worker(session, now, false, true);
+                closed.extend(self.maybe_close_titles_fallback(session, rules, now));
             }
         }
         closed
@@ -422,7 +449,7 @@ impl<B: SessionGuardBackend> SessionGuardManager<B> {
             return;
         };
         for session in sessions {
-            if !self.ensure_worker(session, now) {
+            if !self.ensure_worker(session, now, false) {
                 continue;
             }
             let failed = {
@@ -443,7 +470,7 @@ impl<B: SessionGuardBackend> SessionGuardManager<B> {
                 }
             };
             if failed {
-                self.remove_failed_worker(session, now, false);
+                self.remove_failed_worker(session, now, false, false);
             }
         }
     }
@@ -464,8 +491,11 @@ impl<B: SessionGuardBackend> SessionGuardManager<B> {
                     }
                     worker.activity_pending = false;
                     worker.busy_since = worker.close_pending.then_some(now);
+                    worker.healthy = true;
+                    self.healthy_sessions.insert(session);
                     self.cached_reports.insert(session, (now, report));
                     self.backoff.remove(&session);
+                    self.last_fallback_close.remove(&session);
                 }
                 WorkerEvent::ClosedTitles {
                     session,
@@ -480,8 +510,11 @@ impl<B: SessionGuardBackend> SessionGuardManager<B> {
                     }
                     worker.close_pending = false;
                     worker.busy_since = worker.activity_pending.then_some(now);
+                    worker.healthy = true;
+                    self.healthy_sessions.insert(session);
                     self.pending_closes.append(&mut closed);
                     self.backoff.remove(&session);
+                    self.last_fallback_close.remove(&session);
                 }
                 WorkerEvent::Exited { session, worker_id } => {
                     let matches = self
@@ -489,7 +522,7 @@ impl<B: SessionGuardBackend> SessionGuardManager<B> {
                         .get(&session)
                         .is_some_and(|w| w.id == worker_id);
                     if matches {
-                        self.remove_failed_worker(session, now, false);
+                        self.remove_failed_worker(session, now, false, false);
                     }
                 }
             }
@@ -512,7 +545,7 @@ impl<B: SessionGuardBackend> SessionGuardManager<B> {
                 "deepwork: session {session} guard helper timed out after {} ms; restarting",
                 self.worker_io_timeout.as_millis()
             );
-            self.remove_failed_worker(session, now, true);
+            self.remove_failed_worker(session, now, true, false);
         }
     }
 
@@ -528,6 +561,10 @@ impl<B: SessionGuardBackend> SessionGuardManager<B> {
         self.cached_reports
             .retain(|session, _| active_set.contains(session));
         self.backoff
+            .retain(|session, _| active_set.contains(session));
+        self.healthy_sessions
+            .retain(|session| active_set.contains(session));
+        self.last_fallback_close
             .retain(|session, _| active_set.contains(session));
 
         let ended: Vec<u32> = self
@@ -546,14 +583,21 @@ impl<B: SessionGuardBackend> SessionGuardManager<B> {
         Some(sessions)
     }
 
-    fn ensure_worker(&mut self, session: u32, now: Instant) -> bool {
+    fn ensure_worker(&mut self, session: u32, now: Instant, enforcing: bool) -> bool {
         if self.workers.contains_key(&session) {
             return true;
         }
-        if let Some(state) = self.backoff.get(&session)
-            && now < state.next_spawn_at
-        {
-            return false;
+        if let Some(state) = self.backoff.get(&session) {
+            let effective_next_spawn = if enforcing {
+                state
+                    .next_spawn_at
+                    .min(state.failed_at + self.max_enforcement_backoff)
+            } else {
+                state.next_spawn_at
+            };
+            if now < effective_next_spawn {
+                return false;
+            }
         }
         match self.backend.spawn_helper(session) {
             Ok(SpawnedHelper {
@@ -577,41 +621,76 @@ impl<B: SessionGuardBackend> SessionGuardManager<B> {
                         activity_pending: false,
                         close_pending: false,
                         busy_since: None,
+                        healthy: false,
                     },
                 );
                 true
             }
             Err(err) => {
                 eprintln!("deepwork: cannot start session {session} guard helper: {err}");
-                self.record_failure(session, now);
+                self.record_failure(session, now, enforcing);
                 false
             }
         }
     }
 
-    fn remove_failed_worker(&mut self, session: u32, now: Instant, terminate: bool) {
-        if let Some(worker) = self.workers.remove(&session)
-            && terminate
+    fn maybe_close_titles_fallback(
+        &mut self,
+        session: u32,
+        rules: &[(String, String)],
+        now: Instant,
+    ) -> Vec<WindowClose> {
+        if self
+            .last_fallback_close
+            .get(&session)
+            .is_some_and(|last| now.saturating_duration_since(*last) < self.fallback_close_interval)
         {
-            worker.control.terminate();
+            return Vec::new();
         }
-        self.record_failure(session, now);
+        self.last_fallback_close.insert(session, now);
+        self.backend.close_titles_fallback(session, rules)
     }
 
-    fn record_failure(&mut self, session: u32, now: Instant) {
+    fn remove_failed_worker(
+        &mut self,
+        session: u32,
+        now: Instant,
+        terminate: bool,
+        enforcing: bool,
+    ) {
+        let was_healthy = if let Some(worker) = self.workers.remove(&session) {
+            if terminate {
+                worker.control.terminate();
+            }
+            worker.healthy
+        } else {
+            false
+        };
+        if was_healthy {
+            // A previously healthy worker exited unexpectedly; reset escalation
+            // so recovery starts from the initial backoff.
+            self.backoff.remove(&session);
+        }
+        self.record_failure(session, now, enforcing);
+    }
+
+    fn record_failure(&mut self, session: u32, now: Instant, enforcing: bool) {
         let failures = self
             .backoff
             .get(&session)
             .map_or(1, |s| s.failures.saturating_add(1));
         let shift = failures.saturating_sub(1).min(10);
-        let delay = self
-            .initial_backoff
-            .saturating_mul(1u32 << shift)
-            .min(self.max_backoff);
+        let cap = if enforcing || self.healthy_sessions.contains(&session) {
+            self.max_enforcement_backoff
+        } else {
+            self.max_backoff
+        };
+        let delay = self.initial_backoff.saturating_mul(1u32 << shift).min(cap);
         self.backoff.insert(
             session,
             BackoffState {
                 failures,
+                failed_at: now,
                 next_spawn_at: now + delay,
             },
         );

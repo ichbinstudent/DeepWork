@@ -34,7 +34,7 @@ fn ruleset_shapes() {
             ..Default::default()
         },
     );
-    assert!(tunnels.contains("meta oiftype { 0xfffe"));
+    assert!(tunnels.contains("meta oiftype { 0xfffe, ipip, ipip6, ipgre, 0x337, sit } reject"));
     assert!(tunnels.contains("meta skuid < 1000 return"));
     assert!(!tunnels.contains("redirect"));
     let doh = ruleset(
@@ -513,4 +513,75 @@ fn matches_json_ignores_foreign_table_entries() {
         .to_string()
         .replace(r#""family":"inet""#, r#""family":"ip""#);
     assert!(!matches_json(&foreign_only, &c, want));
+}
+
+#[test]
+fn http3_ruleset_names_only_the_given_addresses() {
+    let ips =
+        |list: &[&str]| -> HashSet<IpAddr> { list.iter().map(|ip| ip.parse().unwrap()).collect() };
+    let both = http3_ruleset(&ips(&["203.0.113.9", "203.0.113.7", "2001:db8::7"]), 1000);
+    assert_eq!(
+        both,
+        "table inet deepwork_cut {}
+delete table inet deepwork_cut
+table inet deepwork_cut {
+    set v4 {
+        type ipv4_addr; timeout 45s
+        elements = { 203.0.113.7, 203.0.113.9 }
+    }
+    set v6 {
+        type ipv6_addr; timeout 45s
+        elements = { 2001:db8::7 }
+    }
+    chain cut {
+        type filter hook output priority -150; policy accept;
+        meta skuid < 1000 return
+        ip daddr @v4 udp dport 443 reject
+        ip6 daddr @v6 udp dport 443 reject
+    }
+}
+"
+    );
+    // nft refuses a set without elements.
+    let v4 = http3_ruleset(&ips(&["203.0.113.7"]), 0);
+    assert!(!v4.contains("v6") && !v4.contains("skuid"), "{v4}");
+    let v6 = http3_ruleset(&ips(&["2001:db8::7"]), 0);
+    assert!(!v6.contains("v4"), "{v6}");
+}
+
+#[test]
+fn names_ruleset_matches_whole_names() {
+    let names = |list: &[&str]| -> Vec<String> { list.iter().map(|n| (*n).into()).collect() };
+    let long = format!("{}.{}.example", "a".repeat(26), "b".repeat(27));
+    let too_long = format!("a{long}");
+    assert_eq!(dns_name(&long).len(), LONGEST_NAME);
+    let both = names_ruleset(&names(&["x.com", "ab.example", "y.net", &too_long]), 1000);
+    assert_eq!(
+        both,
+        "table inet deepwork_names {}
+delete table inet deepwork_names
+table inet deepwork_names {
+    set names7 {
+        typeof @th,160,56
+        elements = { 0x017803636f6d00, 0x0179036e657400 }
+    }
+    set names12 {
+        typeof @th,160,96
+        elements = { 0x026162076578616d706c6500 }
+    }
+    chain lookups {
+        type filter hook output priority -150; policy accept;
+        udp dport != 53 return
+        meta skuid < 1000 return
+        @th,160,56 @names7 reject
+        @th,160,96 @names12 reject
+    }
+}
+"
+    );
+    let all = names_ruleset(&names(&[&long]), 0);
+    assert!(
+        all.contains("set names64") && !all.contains("skuid"),
+        "{all}"
+    );
 }

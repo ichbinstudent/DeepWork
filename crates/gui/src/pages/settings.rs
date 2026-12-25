@@ -96,7 +96,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         &settings_tab_page(&general_box),
         Some("general"),
         "General",
-        "emblem-system-symbolic",
+        "dw-gear-symbolic",
     );
     stack.add_titled_with_icon(
         &settings_tab_page(&protection_box),
@@ -107,7 +107,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     stack.add_titled_with_icon(
         &settings_tab_page(&backup_help_box),
         Some("backup_help"),
-        "Backup and Help",
+        "Backup & Help",
         "document-save-symbolic",
     );
     stack.add_titled_with_icon(

@@ -2,7 +2,7 @@
 //! tooltip, countdown and menu for a status.
 
 use deepwork_core::client::ClientError;
-use deepwork_core::model::LockKind;
+use deepwork_core::model::{LockKind, current_zone, freeze_restore_window_at};
 use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::{format_duration, format_time};
 use gtk::{gio, glib};
@@ -215,6 +215,15 @@ fn freeze_submenu(s: &Status, now: f64) -> Item {
                 "Next freeze skipped until {}",
                 format_time(s.freeze_skip_until)
             )));
+            let locks_now =
+                freeze_restore_window_at(&s.settings, s.freeze_skip_until, now, &current_zone())
+                    .is_some();
+            let label = if locks_now {
+                "Restore scheduled freeze…"
+            } else {
+                "Restore scheduled freeze"
+            };
+            children.push(Item::new(label, Action::ResumeFreezeSchedule));
         } else {
             children.push(Item::new(
                 "Skip next scheduled freeze…",

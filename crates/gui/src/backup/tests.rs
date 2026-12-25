@@ -21,7 +21,7 @@ fn format_report_toast_includes_settings_applied_and_counts() {
     };
     assert_eq!(
         format_report_toast(&report),
-        "Imported: 2 added, 1 updated, 3 unchanged, settings applied, 1 stats day merged"
+        "Imported: 2 added, 1 updated, 3 unchanged, settings applied, 1 day of statistics merged"
     );
 
     let settings_only = ImportReport {
@@ -70,7 +70,7 @@ fn format_competitor_confirm_body_preserves_gui_copy_and_uses_shared_clauses() {
     };
     let lb_body = format_competitor_confirm_body(1, &lb_summary);
     assert!(
-        lb_body.starts_with("Detected LeechBlock NG export: 1 block (2 websites, 1 daily limit)."),
+        lb_body.starts_with("Detected LeechBlock NG export: 1 block (2 websites, 1 usage limit)."),
         "unexpected body: {lb_body}"
     );
 }

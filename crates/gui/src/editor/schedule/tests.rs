@@ -90,7 +90,7 @@ fn compute_pause_row_display_paused_state() {
 
     let mut block = scheduled_block("Social Media", LockKind::Password);
     block.schedule_paused_until = paused_until;
-    block.next_sched_start = Some(next_start);
+    block.next_weekly_start = Some(next_start);
 
     assert_eq!(
         compute_pause_row_display(&block, now),
@@ -109,7 +109,7 @@ fn compute_pause_row_display_paused_state() {
         }
     );
 
-    block.next_sched_start = None;
+    block.next_weekly_start = None;
     let display_no_next = compute_pause_row_display(&block, now);
     assert_eq!(display_no_next.subtitle, "Resumes automatically");
 }
@@ -190,7 +190,9 @@ fn compute_pause_row_display_default_state() {
 
     let mut block = scheduled_block("Games", LockKind::None);
     block.schedule_paused_until = now; // expired pause falls through to default
-    block.next_sched_start = Some(next_start);
+    block.next_weekly_start = Some(next_start);
+    // A one-off session before that isn't what "Skip next" skips.
+    block.next_sched_start = Some(now + 60.0);
 
     assert_eq!(
         compute_pause_row_display(&block, now),
@@ -209,7 +211,7 @@ fn compute_pause_row_display_default_state() {
         }
     );
 
-    block.next_sched_start = None;
+    block.next_weekly_start = None;
     assert_eq!(
         compute_pause_row_display(&block, now).subtitle,
         "Pause until a date or skip the next occurrence without turning the schedule off."
@@ -305,7 +307,7 @@ fn time_spin_exposes_value_text_preserves_invalid_input_and_clears_on_step() {
 
         // Linking a visible format hint sets DescribedBy on both spin buttons.
         let hint = gtk::Label::new(Some(
-            "Use 24-hour HH:MM format (00:00 to 23:59 start, 00:01 to 24:00 end)",
+            "Use 24-hour times such as 09:00 or 17:30. 24:00 ends at midnight.",
         ));
         a11y::set_described_by(start.widget(), &[hint.upcast_ref()]);
         a11y::set_described_by(end.widget(), &[hint.upcast_ref()]);

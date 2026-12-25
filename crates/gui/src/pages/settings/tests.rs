@@ -153,6 +153,17 @@ fn settings_error_clears_on_unlock_freeze_end_or_settings_change() {
 }
 
 #[test]
+fn firewall_status_ignores_a_filter_that_does_not_exist_here() {
+    let settings = Settings {
+        block_doh: false,
+        https_filter: true,
+        ..Default::default()
+    };
+    let fw = firewall_status_display(&net_available(), &settings, "Windows");
+    assert_eq!(fw.text, "Off");
+}
+
+#[test]
 fn website_blocking_section_hidden_on_non_linux_without_firewall_capabilities() {
     for os in ["Windows", "macOS"] {
         let caps = Capabilities {
@@ -353,6 +364,7 @@ fn diagnostics_report_includes_system_and_browser_status_and_excludes_private_da
             ],
             firefox_skipped_non_admin: false,
             firefox_restart_required: true,
+            firefox_restart_to_unblock: false,
             chromium_blocked_truncated: 42,
             chromium_allowed_truncated: 0,
             firefox_blocked_truncated: 42,
@@ -437,7 +449,7 @@ fn extension_status_display_shows_install_guidance_and_connected_browsers() {
     assert_eq!(disconnected.icon, "security-low-symbolic");
     assert!(disconnected.subtitle.contains("Not connected"));
     assert!(disconnected.subtitle.contains("extension"));
-    assert!(disconnected.subtitle.contains("HTTPS"));
+    assert!(disconnected.subtitle.contains("block page"));
     assert!(!disconnected.subtitle.contains("Manifest V3"));
 
     let connected = extension_status_display(&ExtensionStatus {
@@ -878,7 +890,7 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
         );
         assert_eq!(
             stack.page(&backup_help).title().as_deref(),
-            Some("Backup and Help")
+            Some("Backup & Help")
         );
         assert_eq!(stack.page(&advanced).title().as_deref(), Some("Advanced"));
 
@@ -983,7 +995,7 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
                 limits_row = Some(row.clone());
             }
         });
-        let limits_row = limits_row.expect("Blocking limits ActionRow in Backup and Help");
+        let limits_row = limits_row.expect("Blocking limits ActionRow in Backup & Help");
         assert!(limits_row.is_activatable());
         adw::prelude::ActionRowExt::activate(&limits_row);
         crate::util::tests::pump_events();

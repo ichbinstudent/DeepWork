@@ -48,7 +48,7 @@ fn derive_queued_sessions_single_session_unlocked() {
     assert_eq!(state.items[0].start_ts, s1);
     assert_eq!(state.items[0].end_ts, e1);
     assert_eq!(state.items[0].start_label, format_time(s1));
-    assert_eq!(state.items[0].duration_label, "1h 00m");
+    assert_eq!(state.items[0].duration_label, "1h");
     assert!(
         state.items[0]
             .cancel_accessible_label
@@ -83,7 +83,7 @@ fn derive_queued_sessions_multiple_sessions_on_active_block() {
     assert_eq!(state.items.len(), 3);
     assert_eq!(state.items[0].duration_label, "30m");
     assert_eq!(state.items[1].duration_label, "1h 30m");
-    assert_eq!(state.items[2].duration_label, "1h 00m");
+    assert_eq!(state.items[2].duration_label, "1h");
     assert_eq!(state.items[1].start_ts, s2);
     assert_eq!(state.items[2].start_ts, s3);
 }

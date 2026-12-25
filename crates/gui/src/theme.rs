@@ -17,6 +17,8 @@ pub const BASELINE_ALPHA: f64 = 0.48;
 pub const RING_TRACK_ALPHA: f64 = 0.48;
 pub const CELL_BORDER_ALPHA: f64 = 0.48;
 pub const FILLED_CELL_STROKE_ALPHA: f64 = 0.85;
+/// Only a guide inside a cell whose border already meets the contrast minimum.
+pub const HALF_HOUR_MARK_ALPHA: f64 = 0.25;
 pub const BAR_HIGHLIGHT_BORDER_ALPHA: f64 = 0.85;
 pub const PREVIEW_BORDER_ALPHA: f64 = 0.85;
 pub const ERASE_BORDER_ALPHA: f64 = 0.65;

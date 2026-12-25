@@ -14,10 +14,15 @@ use crate::platform::{
 };
 use crate::webfilter::{BlockMeta, SiteBlockEvent, WebRules};
 
+/// How often to look whether the rules are still there.
+const RECHECK: Duration = Duration::from_secs(10);
+
 pub(super) trait Firewall: Send + 'static {
     fn matches(&self, cfg: &netfilter::Config, want: NetWant) -> bool;
     fn apply(&self, cfg: &netfilter::Config, want: NetWant) -> Result<(), String>;
     fn remove(&self);
+    fn hides_names(&self) -> bool;
+    fn hide_names(&self, names: &[String], uid_min: u32) -> Result<(), String>;
 }
 
 struct NftFirewall;
@@ -34,11 +39,26 @@ impl Firewall for NftFirewall {
     fn remove(&self) {
         netfilter::remove();
     }
+
+    fn hides_names(&self) -> bool {
+        netfilter::hides_names()
+    }
+
+    fn hide_names(&self, names: &[String], uid_min: u32) -> Result<(), String> {
+        netfilter::hide_names(names, uid_min)
+    }
 }
 
 struct NetRequest {
     cfg: netfilter::Config,
     want: NetWant,
+}
+
+/// What to do about the names whose lookups are refused.
+enum NamesTask {
+    Set(Arc<[String]>),
+    /// Set them again if the rules are gone.
+    Check(Arc<[String]>),
 }
 
 struct NetWorkerState {
@@ -47,12 +67,15 @@ struct NetWorkerState {
     applied: Option<NetWant>,
     applied_ports: Option<FilterPorts>,
     firewall_error: Option<String>,
+    names: Option<NamesTask>,
+    names_in_flight: bool,
     cleanup_requested: bool,
     shutdown: bool,
 }
 
 enum WorkerTask {
     Cleanup,
+    Names(NamesTask),
     Apply { req: NetRequest, same: bool },
 }
 
@@ -68,6 +91,8 @@ pub struct LinuxNet {
     blocked_meta: HashMap<String, BlockMeta>,
     metered: HashMap<String, WebRules>,
     last_check: Instant,
+    names: Arc<[String]>,
+    last_names_check: Instant,
     shared: Arc<(Mutex<NetWorkerState>, Condvar)>,
     worker: Option<JoinHandle<()>>,
     #[cfg(test)]
@@ -89,6 +114,8 @@ impl LinuxNet {
                 applied: None,
                 applied_ports: None,
                 firewall_error: None,
+                names: None,
+                names_in_flight: false,
                 cleanup_requested: false,
                 shutdown: false,
             }),
@@ -99,6 +126,7 @@ impl LinuxNet {
         #[cfg(test)]
         let worker_live = Arc::clone(&live_workers);
         let worker_shared = Arc::clone(&shared);
+        let uid_min = opts.filter_uid_min;
         let worker = std::thread::spawn(move || {
             #[cfg(test)]
             struct LiveGuard(Arc<std::sync::atomic::AtomicUsize>);
@@ -110,7 +138,7 @@ impl LinuxNet {
             }
             #[cfg(test)]
             let _guard = LiveGuard(worker_live);
-            firewall_worker_loop(worker_shared, firewall);
+            firewall_worker_loop(worker_shared, firewall, uid_min);
         });
         LinuxNet {
             uid_min: opts.filter_uid_min,
@@ -122,6 +150,8 @@ impl LinuxNet {
             blocked_meta: HashMap::new(),
             metered: HashMap::new(),
             last_check: Instant::now(),
+            names: Arc::new([]),
+            last_names_check: Instant::now(),
             shared,
             worker: Some(worker),
             #[cfg(test)]
@@ -133,7 +163,11 @@ impl LinuxNet {
     pub(super) fn wait_idle(&self) {
         let (lock, cvar) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while (state.pending.is_some() || state.in_flight.is_some() || state.cleanup_requested)
+        while (state.pending.is_some()
+            || state.in_flight.is_some()
+            || state.names.is_some()
+            || state.names_in_flight
+            || state.cleanup_requested)
             && !state.shutdown
         {
             state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -178,8 +212,10 @@ impl Drop for LinuxNet {
 fn firewall_worker_loop(
     shared: Arc<(Mutex<NetWorkerState>, Condvar)>,
     firewall: Box<dyn Firewall>,
+    uid_min: u32,
 ) {
     let (lock, cvar) = &*shared;
+    let mut names_error = None;
     loop {
         let task = {
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -189,7 +225,12 @@ fn firewall_worker_loop(
                 }
                 if state.cleanup_requested {
                     state.pending = None;
+                    state.names = None;
                     break WorkerTask::Cleanup;
+                }
+                if let Some(task) = state.names.take() {
+                    state.names_in_flight = true;
+                    break WorkerTask::Names(task);
                 }
                 if let Some(req) = state.pending.take() {
                     let same = state.applied == Some(req.want)
@@ -204,11 +245,30 @@ fn firewall_worker_loop(
         match task {
             WorkerTask::Cleanup => {
                 firewall.remove();
+                let _ = firewall.hide_names(&[], uid_min);
                 let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
                 state.applied = Some(NetWant::default());
                 state.applied_ports = None;
                 state.firewall_error = None;
                 state.cleanup_requested = false;
+                cvar.notify_all();
+            }
+            WorkerTask::Names(task) => {
+                let result = match task {
+                    NamesTask::Check(_) if firewall.hides_names() => Ok(()),
+                    NamesTask::Check(names) | NamesTask::Set(names) => {
+                        firewall.hide_names(&names, uid_min)
+                    }
+                };
+                let error = result.err();
+                if error != names_error {
+                    if let Some(e) = &error {
+                        eprintln!("deepwork: cannot refuse lookups of blocked websites: {e}");
+                    }
+                    names_error = error;
+                }
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.names_in_flight = false;
                 cvar.notify_all();
             }
             WorkerTask::Apply { req, same } => {
@@ -261,8 +321,15 @@ impl NetGuard for LinuxNet {
         }
         let ports = self.proxy.as_ref().map(Proxy::ports);
         // Somebody may have flushed or altered the ruleset; check now and then.
-        let recheck = want.any() && self.last_check.elapsed() > Duration::from_secs(10);
+        let recheck = want.any() && self.last_check.elapsed() > RECHECK;
         let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.names.is_empty() && self.last_names_check.elapsed() > RECHECK {
+            self.last_names_check = Instant::now();
+            if state.names.is_none() {
+                state.names = Some(NamesTask::Check(Arc::clone(&self.names)));
+                self.shared.1.notify_all();
+            }
+        }
         let same_applied =
             state.applied == Some(want) && (!want.filter || ports == state.applied_ports);
         let same_queued = state
@@ -295,6 +362,15 @@ impl NetGuard for LinuxNet {
         }
         self.rules = rules;
         self.blocked_meta = meta;
+    }
+
+    fn hide_names(&mut self, names: Vec<String>) {
+        self.names = names.into();
+        self.last_names_check = Instant::now();
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.names = Some(NamesTask::Set(Arc::clone(&self.names)));
+        drop(state);
+        self.shared.1.notify_all();
     }
 
     fn set_metered(&mut self, rules: HashMap<String, WebRules>) {
@@ -348,12 +424,14 @@ impl NetGuard for LinuxNet {
     }
 
     fn cleanup(&mut self) {
+        self.names = Arc::new([]);
         let (lock, cvar) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         if state.shutdown {
             return;
         }
         state.pending = None;
+        state.names = None;
         state.cleanup_requested = true;
         cvar.notify_all();
         while state.cleanup_requested && !state.shutdown {

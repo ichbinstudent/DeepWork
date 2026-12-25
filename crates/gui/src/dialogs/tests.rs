@@ -1113,6 +1113,17 @@ fn pump_gtk_events() {
     while ctx.iteration(false) {}
 }
 
+/// Runs GTK until `widget` is on screen, which can take a few frames.
+/// Announcements for widgets that aren't are left out.
+fn wait_until_mapped(widget: &impl IsA<gtk::Widget>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !widget.is_mapped() && std::time::Instant::now() < deadline {
+        pump_gtk_events();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(widget.is_mapped(), "the widget should be on screen");
+}
+
 #[test]
 fn choose_lists_headings_expose_heading_role_and_level_two() {
     crate::util::tests::run_on_gtk_thread(|| {
@@ -1458,6 +1469,26 @@ fn dialog_shell_wraps_plain_content_once_and_preserves_existing_scroller() {
             .expect("non-scrolled content should be wrapped in gtk::ScrolledWindow");
         assert_eq!(scroller.hscrollbar_policy(), gtk::PolicyType::Never);
         assert!(scroller.propagates_natural_height());
+        assert!(
+            dialog.follows_content_size(),
+            "content that grows later must not be cut off"
+        );
+
+        // A footer sits below the scroller, so it's always in view.
+        let button = gtk::Button::with_label("Start");
+        let dialog = super::dialog_shell_with_footer(
+            "Footer",
+            420,
+            &super::vbox(12),
+            &[button.upcast_ref()],
+        );
+        let shell = dialog.child().expect("dialog_shell sets a child");
+        assert!(button.is_ancestor(&shell));
+        assert!(
+            button
+                .ancestor(gtk::ScrolledWindow::static_type())
+                .is_none()
+        );
 
         // Existing gtk::ScrolledWindow is mounted directly without nesting another ScrolledWindow.
         let inner = super::vbox(12);
@@ -1534,6 +1565,7 @@ fn choose_app_pagination_preserves_focus_and_announces_loaded_count() {
 
         let more_row = find_by_key(dialog.upcast_ref(), "__more__")
             .expect("Show more row should exist when apps exceed page size");
+        wait_until_mapped(&more_row);
         assert!(more_row.grab_focus());
         pump_gtk_events();
         assert!(crate::util::has_focus_within(&more_row));
@@ -1591,6 +1623,7 @@ fn choose_app_pagination_preserves_focus_and_announces_loaded_count() {
 
             let more_unavail = find_by_key(allow_dialog.upcast_ref(), "__more_unavailable__")
                 .expect("unavailable Show more row");
+            wait_until_mapped(&more_unavail);
             assert!(more_unavail.grab_focus());
             pump_gtk_events();
 
@@ -1652,5 +1685,29 @@ fn explain_alert_dialog_restores_focus_on_dismiss() {
         );
         ctx.window.close();
         pump_gtk_events();
+    });
+}
+
+#[test]
+fn dialogs_grow_with_the_text_size() {
+    if !crate::util::tests::has_display() {
+        return;
+    }
+    crate::util::tests::run_on_gtk_thread(|| {
+        let settings = gtk::Settings::default().expect("settings");
+        let before = settings.gtk_xft_dpi();
+        let content = || gtk::Label::new(Some("Text"));
+
+        settings.set_gtk_xft_dpi(96 * 1024);
+        assert_eq!(
+            super::dialog_shell("Normal", 420, &content()).content_width(),
+            420
+        );
+        settings.set_gtk_xft_dpi(96 * 1024 * 2);
+        assert_eq!(
+            super::dialog_shell("Large", 420, &content()).content_width(),
+            840
+        );
+        settings.set_gtk_xft_dpi(before);
     });
 }

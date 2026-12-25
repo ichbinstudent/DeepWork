@@ -19,14 +19,14 @@ impl AudioSection {
         let group = adw::PreferencesGroup::builder()
             .title("Sound and ambience")
             .description(
-                "Built-in transition chimes and continuous focus soundscapes. \
-                 Chimes play even when OS visual notifications are suppressed.",
+                "Chimes when blocks and breaks start or end, and background sounds for focusing. \
+                 Chimes also play while Do Not Disturb is on.",
             )
             .build();
 
         let chimes_row = adw::SwitchRow::builder()
             .title("Transition chimes")
-            .subtitle("Play a short chime when blocks or breaks start, warn, or end")
+            .subtitle("Play a short sound when blocks and breaks start, are about to end, or end")
             .active(initial.chimes_enabled)
             .build();
         group.add(&chimes_row);
@@ -35,7 +35,7 @@ impl AudioSection {
         let tone_model = gtk::StringList::new(&tone_labels);
         let tone_row = adw::ComboRow::builder()
             .title("Chime tone")
-            .subtitle("Choose the sound style used for work and break transitions")
+            .subtitle("The sound of the chimes")
             .model(&tone_model)
             .selected(initial.chime_tone.index())
             .build();
@@ -52,7 +52,7 @@ impl AudioSection {
 
         let (chime_vol_row, chime_vol_scale, chime_vol_label) = build_volume_row(
             "Chime volume",
-            "Volume for session and break transition chimes",
+            "How loud the chimes are",
             initial.chime_volume,
         );
         group.add(&chime_vol_row);
@@ -61,7 +61,7 @@ impl AudioSection {
         let ambient_model = gtk::StringList::new(&ambient_labels);
         let ambient_row = adw::ComboRow::builder()
             .title("Ambient soundscape")
-            .subtitle("Procedural background sound that loops seamlessly during focus")
+            .subtitle("Background sound to focus with")
             .model(&ambient_model)
             .selected(initial.ambient_sound.index())
             .build();
@@ -69,21 +69,21 @@ impl AudioSection {
 
         let (ambient_vol_row, ambient_vol_scale, ambient_vol_label) = build_volume_row(
             "Ambient volume",
-            "Volume for continuous focus soundscapes",
+            "How loud the background sound is",
             initial.ambient_volume,
         );
         group.add(&ambient_vol_row);
 
         let auto_play_row = adw::SwitchRow::builder()
             .title("Auto-play during focus blocks")
-            .subtitle("Start the selected soundscape when a block begins and pause on breaks")
+            .subtitle("Start the background sound with a block and pause it during breaks")
             .active(initial.ambient_auto_play)
             .build();
         group.add(&auto_play_row);
 
         let mute_row = adw::SwitchRow::builder()
             .title("Mute all audio")
-            .subtitle("Temporarily silence both transition chimes and ambient sounds")
+            .subtitle("Silence chimes and background sounds")
             .active(initial.muted)
             .build();
         group.add(&mute_row);
@@ -246,6 +246,7 @@ fn build_volume_row(
     scale.set_width_request(150);
     scale.set_valign(gtk::Align::Center);
     scale.set_value(f64::from(initial_volume));
+    crate::util::ignore_wheel(&scale);
     a11y::set_label(&scale, title);
     a11y::set_progress_range(&scale, 0.0, 100.0);
     let pct_text = format!("{initial_volume}%");

@@ -1,0 +1,5 @@
+# Windows doesn't come with the Visual C++ runtime (VCRUNTIME140.dll): without
+# this, the service and deepworkctl would only start where another program has
+# installed it.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

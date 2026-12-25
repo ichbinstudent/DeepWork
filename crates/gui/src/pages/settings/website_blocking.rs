@@ -173,6 +173,8 @@ impl WebsiteBlockingSection {
         // it stays, to explain what's missing, e.g. system firewall support.)
         let show_website_blocking = website_blocking_visible(caps);
         set_visible_with_fallback(&self.group, show_website_blocking, &[&self.fallback]);
+        self.filter
+            .set_visible(caps.https_filter || caps.os == "Linux");
         if show_website_blocking {
             let fw = firewall_status_display(net, &status.settings, &caps.os);
             self.status_icon.set_icon_name(Some(fw.icon));

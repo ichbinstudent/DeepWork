@@ -15,7 +15,8 @@ use gtk::{gdk, glib};
 use crate::a11y;
 use crate::theme::{
     CAIRO_LABEL_ALPHA, CAIRO_LABEL_HIGHLIGHT_ALPHA, CELL_BORDER_ALPHA, ERASE_BORDER_ALPHA,
-    FILLED_CELL_STROKE_ALPHA, FOCUS_RING_WIDTH, PREVIEW_BORDER_ALPHA, now_marker_colors,
+    FILLED_CELL_STROKE_ALPHA, FOCUS_RING_WIDTH, HALF_HOUR_MARK_ALPHA, PREVIEW_BORDER_ALPHA,
+    now_marker_colors,
 };
 
 use super::{
@@ -840,17 +841,93 @@ fn draw_lock_hatching(
     let _ = cr.restore();
 }
 
+fn draw_empty_frame(ctx: &DrawContext<'_>, (x, y, w, h): (f64, f64, f64, f64)) {
+    set_source_alpha(ctx.cr, &ctx.fg, CELL_BORDER_ALPHA);
+    ctx.cr.set_line_width(1.0);
+    rounded_rect(ctx.cr, x + 0.5, y + 0.5, (w - 1.0).max(1.0), h - 1.0, 3.0);
+    let _ = ctx.cr.stroke();
+}
+
+/// An hour with nothing selected: one frame with a light mark at the half hour,
+/// which keeps a mostly empty week calm.
+fn draw_empty_hour(
+    ctx: &DrawContext<'_>,
+    first: (f64, f64, f64, f64),
+    second: (f64, f64, f64, f64),
+) {
+    let (x, y, _, h) = first;
+    let (second_x, _, second_w, _) = second;
+    draw_empty_frame(ctx, (x, y, second_x + second_w - x, h));
+    let middle = (second_x - GAP / 2.0).round() + 0.5;
+    set_source_alpha(ctx.cr, &ctx.fg, HALF_HOUR_MARK_ALPHA);
+    ctx.cr.set_line_width(1.0);
+    ctx.cr.move_to(middle, y + h * 0.7);
+    ctx.cr.line_to(middle, y + h - 1.0);
+    let _ = ctx.cr.stroke();
+}
+
+/// How one cell looks right now, with any drag applied to it.
+struct SlotState {
+    active: Vec<[u32; 2]>,
+    locked: Vec<[u32; 2]>,
+    coverage: CellCoverage,
+    preview: bool,
+}
+
+impl SlotState {
+    fn new(
+        ranges: &[[u32; 2]],
+        fixed_ranges: &[[u32; 2]],
+        drag: Option<Drag>,
+        d: usize,
+        c: usize,
+    ) -> Self {
+        let (slot_start, slot_end) = slot_bounds(d, c);
+        let mut active = cell_intervals(ranges, d, c);
+        let locked = cell_intervals(fixed_ranges, d, c);
+        let orig_coverage = cell_coverage_from_intervals(&active, d, c);
+        let mut preview = false;
+        if let Some(dr) = drag.filter(|dr| in_rect(dr, d, c)) {
+            let is_single_cell = dr.start == dr.current;
+            if is_single_cell || orig_coverage != CellCoverage::Partial {
+                let target = if dr.paint {
+                    vec![[slot_start, slot_end]]
+                } else {
+                    locked.clone()
+                };
+                preview = active != target;
+                active = target;
+            }
+        }
+        let coverage = cell_coverage_from_intervals(&active, d, c);
+        Self {
+            active,
+            locked,
+            coverage,
+            preview,
+        }
+    }
+
+    fn is_plain_empty(&self) -> bool {
+        self.coverage == CellCoverage::Empty && !self.preview
+    }
+}
+
 fn draw_slot_cell(
     ctx: &DrawContext<'_>,
     rect: (f64, f64, f64, f64),
     slot_start: u32,
-    active_intervals: &[[u32; 2]],
-    locked_intervals: &[[u32; 2]],
-    coverage: CellCoverage,
-    preview: bool,
+    state: &SlotState,
 ) {
     let (x, y, cell_w, cell_h) = rect;
     let cr = ctx.cr;
+    let SlotState {
+        active: active_intervals,
+        locked: locked_intervals,
+        coverage,
+        preview,
+    } = state;
+    let preview = *preview;
     match coverage {
         CellCoverage::Full => {
             set_source_opaque(cr, &ctx.accent);
@@ -867,33 +944,11 @@ fn draw_slot_cell(
                 rounded_rect(cr, x + 0.75, y + 0.75, cell_w - 1.5, cell_h - 1.5, 2.5);
                 let _ = cr.stroke();
                 cr.set_dash(&[], 0.0);
-            } else if cell_w > 1.5 {
-                set_source_alpha(cr, &ctx.fg, FILLED_CELL_STROKE_ALPHA);
-                cr.set_line_width(1.25);
-                rounded_rect(
-                    cr,
-                    x + 0.5,
-                    y + 0.5,
-                    (cell_w - 1.0).max(0.5),
-                    cell_h - 1.0,
-                    2.5,
-                );
-                let _ = cr.stroke();
             }
         }
         CellCoverage::Partial => {
             // Draw the empty cell frame first so the 30-minute grid alignment stays clear.
-            set_source_alpha(cr, &ctx.fg, CELL_BORDER_ALPHA);
-            cr.set_line_width(1.0);
-            rounded_rect(
-                cr,
-                x + 0.5,
-                y + 0.5,
-                (cell_w - 1.0).max(1.0),
-                cell_h - 1.0,
-                3.0,
-            );
-            let _ = cr.stroke();
+            draw_empty_frame(ctx, rect);
 
             // Paint each active sub-interval proportionally, clipped to the rounded cell bounds.
             let _ = cr.save();
@@ -941,17 +996,7 @@ fn draw_slot_cell(
                 let _ = cr.stroke();
                 cr.set_dash(&[], 0.0);
             } else {
-                set_source_alpha(cr, &ctx.fg, CELL_BORDER_ALPHA);
-                cr.set_line_width(1.0);
-                rounded_rect(
-                    cr,
-                    x + 0.5,
-                    y + 0.5,
-                    (cell_w - 1.0).max(1.0),
-                    cell_h - 1.0,
-                    3.0,
-                );
-                let _ = cr.stroke();
+                draw_empty_frame(ctx, rect);
             }
         }
     }
@@ -986,27 +1031,17 @@ fn draw_day_rows(
             DAY_SCALE,
             d == today,
         );
-        for c in 0..SLOTS_PER_DAY {
-            let (slot_start, slot_end) = slot_bounds(d, c);
-            let mut active = cell_intervals(ranges, d, c);
-            let locked = cell_intervals(fixed_ranges, d, c);
-            let orig_coverage = cell_coverage_from_intervals(&active, d, c);
-            let mut preview = false;
-            if let Some(dr) = drag.filter(|dr| in_rect(dr, d, c)) {
-                let is_single_cell = dr.start == dr.current;
-                if is_single_cell || orig_coverage != CellCoverage::Partial {
-                    let target = if dr.paint {
-                        vec![[slot_start, slot_end]]
-                    } else {
-                        locked.clone()
-                    };
-                    preview = active != target;
-                    active = target;
-                }
+        for hour in 0..24 {
+            let cells = [hour * 2, hour * 2 + 1];
+            let states = cells.map(|c| SlotState::new(ranges, fixed_ranges, drag, d, c));
+            let rects = cells.map(|c| m.cell_rect(ctx.width, d, c));
+            if states.iter().all(SlotState::is_plain_empty) {
+                draw_empty_hour(ctx, rects[0], rects[1]);
+                continue;
             }
-            let coverage = cell_coverage_from_intervals(&active, d, c);
-            let rect = m.cell_rect(ctx.width, d, c);
-            draw_slot_cell(ctx, rect, slot_start, &active, &locked, coverage, preview);
+            for ((c, state), rect) in cells.into_iter().zip(&states).zip(rects) {
+                draw_slot_cell(ctx, rect, slot_bounds(d, c).0, state);
+            }
         }
     }
 }
@@ -1339,6 +1374,7 @@ impl ScheduleGrid {
             .propagate_natural_height(true)
             .hexpand(true)
             .build();
+        crate::util::pass_on_vertical_scroll(&widget);
         let grid = Self {
             widget,
             area,

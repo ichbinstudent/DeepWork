@@ -3,42 +3,115 @@
 deepworkctl \- control DeepWork from the command line
 .SH SYNOPSIS
 .B deepworkctl
-.I command
-[\fIarguments\fR]
-.SH COMMANDS
+[\fIcommand\fR [\fIarguments\fR]]
+.SH DESCRIPTION
+Creates, starts, stops and shows DeepWork's blocks without the app. Without a command, it shows the
+blocks. A \fIblock\fR is a block's name or id, a \fIlist\fR a filter list's name or id. A \fItime\fR
+is \fBHH:MM\fR or \fBYYYY\-MM\-DDTHH:MM\fR, in local time.
+.SH BLOCKS
 .TP
-.B status
-Show the blocks and what's running.
+\fBstatus\fR [\fB\-\-json\fR] [\fB\-\-dismiss\-recovery\fR]
+Show the blocks and what is running.
 .TP
-.BI start " block minutes"
-Start a block.
+\fBadd\fR \fIname\fR [\fB\-\-lock none\fR|\fBrandom\fR|\fBcooldown\fR|\fBstrict\fR] [\fB\-\-cooldown\fR \fIminutes\fR] \fIsite\fR|\fBlist:\fR\fIid\fR|\fBapp:\fR\fIname\fR|\fBonly:\fR\fIrule\fR ...
+Create a block, e.g. \fBdeepworkctl add Social list:social reddit.com app:steam\fR. The lock is
+\fBrandom\fR unless given. \fBonly:\fR\fIrule\fR blocks every app except the ones named so: the full path of
+a program that belongs to root (\fB/usr/bin/firefox\fR), \fBflatpak:\fR\fIid\fR or \fBsnap:\fR\fIid\fR.
 .TP
-.BI stop " block"
-Stop a block, if it isn't locked.
+\fBclone\fR \fIblock\fR [\fInew\-name\fR]
+Copy a block.
 .TP
-.BI unlock " block"
-Unlock a block with a random-text lock (type the text shown).
+\fBdelete\fR \fIblock\fR
+Delete a block, if it isn't locked.
 .TP
-.BI freeze " minutes"
-Lock the whole computer.
+\fBstart\fR \fIblock\fR \fIminutes\fR|\fB\-\-until\fR \fItime\fR [\fB\-\-at\fR \fItime\fR] [\fB\-\-yes\fR]
+Start a block now, or once at a later time. \fB\-\-yes\fR skips the question for Strict and Hardcore
+blocks.
+.TP
+\fBcancel\-scheduled\fR \fIblock\fR [\fB\-\-at\fR \fItime\fR] [\fB\-\-yes\fR]
+Cancel a session planned with \fBstart \-\-at\fR.
+.TP
+\fBstop\fR \fIblock\fR
+Stop a block, if it isn't locked. Blocks without a lock ask you to wait 30 seconds and confirm;
+Strict and Hardcore blocks can be stopped in their first 60 seconds.
+.TP
+\fBbreak\fR \fIblock\fR \fIminutes\fR, \fBend\-break\fR \fIblock\fR
+Take a break from a running block, or end it early.
+.TP
+\fBpause\-schedule\fR \fIblock\fR \fIduration\fR|\fItime\fR
+Pause a block's schedule for a while (\fB2h\fR, \fB3d\fR, \fB1w\fR) or until a time.
+.TP
+\fBskip\-next\fR \fIblock\fR, \fBresume\-schedule\fR \fIblock\fR
+Skip the next scheduled start, or undo a skip or a pause.
+.SH LOCKS
+.TP
+\fBunlock\fR \fIblock\fR [\fBsession\fR|\fBsettings\fR]
+Unlock the running session (the default) or the settings of a block with a random\-text, password or
+cooldown lock.
+.TP
+\fBcancel\-unlock\fR \fIblock\fR
+Cancel a cooldown unlock that is waiting.
 .TP
 .B locked
 Exit with status 0 if a block is locked or a freeze is running, 1 if not, or 2 if the service
 cannot be reached or returns an error.
+.SH FREEZE
+.TP
+\fBfreeze\fR [\fB\-\-yes\fR] \fIminutes\fR|\fB\-\-until\fR \fItime\fR
+Lock the whole computer.
+.TP
+\fBfreeze show\fR
+Show the weekly freeze schedule and the next freeze.
+.TP
+\fBfreeze set\fR [\fB\-\-enable\fR] [\fB\-\-yes\fR] \fIdays\fR\fB:\fR\fIHH:MM\fR\fB\-\fR\fIHH:MM\fR ...
+Set the weekly freeze schedule, e.g. \fBmon\-fri:23:00\-07:00\fR.
+.TP
+\fBfreeze enable\fR, \fBfreeze disable\fR, \fBfreeze clear\fR [\fB\-\-yes\fR]
+Turn the freeze schedule on or off, or delete it.
+.TP
+\fBfreeze skip\fR, \fBfreeze resume\fR [\fB\-\-yes\fR]
+Skip the next scheduled freeze, or undo that.
+.SH FILTER LISTS
 .TP
 .B lists
-Show the built-in filter lists.
+Show the built\-in and your own filter lists.
 .TP
-.BI add " name " "[\-\-lock none|random|strict] site|list:ID|app:NAME ..."
-Create a block, e.g. \fBdeepworkctl add Social list:social reddit.com app:steam\fR.
+\fBlist create\fR \fIname\fR [\fB\-\-url\fR \fIhttps\-url\fR] [\fB\-\-file\fR \fIpath\fR] [\fIdomain\fR ...]
+Create a list of websites to use in blocks.
 .TP
-.BI delete " block"
-Delete a block, if it isn't locked.
+\fBlist edit\fR \fIlist\fR [\fB\-\-name\fR \fIname\fR] [\fB\-\-url\fR \fIhttps\-url\fR|\fB\-\-clear\-url\fR] [\fB\-\-file\fR \fIpath\fR] [\fB\-\-add\fR \fIdomain\fR ...] [\fB\-\-remove\fR \fIdomain\fR ...] [\fB\-\-merge\fR]
+Change a list.
+.TP
+\fBlist refresh\fR \fIlist\fR [\fB\-\-url\fR \fIhttps\-url\fR] [\fB\-\-merge\fR]
+Fetch a list again from its web address. \fB\-\-merge\fR only adds websites.
+.TP
+\fBlist delete\fR \fIlist\fR
+Delete a list.
+.SH BACKUP AND TROUBLESHOOTING
+.TP
+\fBexport\fR [\fB\-\-include\-stats\fR] [\fIfile\fR|\fB\-\fR]
+Save blocks and settings, and statistics if asked, as JSON.
+.TP
+\fBimport\fR [\fB\-\-mode merge\fR|\fBreplace\fR] [\fB\-\-include\-stats\fR] \fIfile\fR|\fB\-\fR
+Load such a backup, a Cold Turkey \fB.ctb\fR file or a LeechBlock export.
+.TP
+\fBevents\fR [\fB\-\-json\fR] [\fB\-\-since\fR \fInumber\fR] [\fB\-\-follow\fR]
+Show what the service did recently, or follow it live.
+.TP
+.B diagnostics
+Print a report for bug reports. Nothing is sent anywhere.
+.TP
+.B dismiss\-recovery
+Clear the warning that the service had to restore its saved blocks.
+.SH OPTIONS
+.TP
+\fB\-\-help\fR, \fB\-h\fR
+Show all commands, or the options of one: \fBdeepworkctl start \-\-help\fR.
 .TP
 .B \-\-version
 Print the version.
-.PP
-A \fIblock\fR is a block's name or id.
+.SH EXIT STATUS
+0 if the command worked, 1 if it was refused or failed, 2 for an unknown command or wrong arguments.
 .SH SEE ALSO
 .BR deepwork (1),
 .BR deepwork-daemon (8)

@@ -5,7 +5,7 @@
 | | Supported | Notes |
 | --- | --- | --- |
 | **Windows** | Windows 11, and Windows 10 22H2 (build 19045) or later | x64 and ARM64, each with its own native installer. Windows Server may work but isn't supported. |
-| **Linux** | x86_64 with systemd, GTK 4.14+ and libadwaita 1.7+ | Tested on Arch/CachyOS. Expected to work on Debian 13+, Ubuntu 25.04+, Fedora 42+ and current rolling distributions. |
+| **Linux** | x86_64 with systemd, GTK 4.14+ and libadwaita 1.7+ | The packages are tested on Debian 13, Fedora 42 and Arch. Ubuntu 25.04+ and other current distributions should work too. |
 | **Linux desktops** | GNOME, KDE Plasma, and others with StatusNotifierItem tray support | On GNOME the tray icon needs the AppIndicator extension; without it you can still keep the floating mini-timer open to track countdowns and keep the app alive when closing the main window. |
 | **Browsers** | Chrome, Edge, Brave, Chromium, Vivaldi (Linux), Firefox | Every browser is covered by the hosts file. The Chromium family also gets an enterprise URL blocklist, and Firefox gets a policy file at its next start. |
 | **Not supported** | macOS, Linux on ARM (aarch64), 32-bit systems | aarch64 Linux can be built from source but isn't tested. The macOS code compiles but has never run. |
@@ -26,13 +26,16 @@ and the service refuses it.
 | Browser policies (URL blocklist, secure DNS off) | ✅ | ✅ |
 | App blocking | ✅ | ✅ |
 | Blocking all apps except some | ✅ | — |
-| Encrypted DNS blocking, HTTPS filter, VPN blocking | ✅ | — |
+| Encrypted DNS blocking | ✅ | ✅ |
+| HTTPS filter, VPN blocking | ✅ | — |
 | Freeze (lock the screen) | ✅ | ✅ |
 | Locks: random text, password, strict, protected settings | ✅ | ✅ |
 | *Until restart* lock | ✅ | ✅ |
 | Hardcore lock | ✅ | — |
 | Tray icon | ✅ | ✅ |
 | Floating mini-timer | ✅ (best-effort on-top) | ✅ (always-on-top) |
+| Do Not Disturb during blocks | ✅ (GNOME, KDE Plasma, Xfce) | ✅ |
+| Sounds | ✅ | ✅ |
 | Running-app picker | ✅ | ✅ |
 
 ### Known limitations
@@ -43,16 +46,21 @@ and the service refuses it.
   can't make it impossible for an administrator. Use a standard account for everyday work, or
   hardcore mode on Linux.
 - Browsers that use their own encrypted DNS or a proxy can get around the hosts file. DeepWork
-  turns secure DNS off in the browsers it manages policies for, and on Linux it also blocks
-  well-known encrypted-DNS servers. Proxy and VPN extensions in the Chromium family and Firefox are
+  turns secure DNS off in the browsers it manages policies for, and blocks well-known encrypted-DNS
+  servers. Proxy and VPN extensions in the Chromium family and Firefox are
   covered by the URL blocklist.
+- A Firefox that was already open when a block starts can still open a site it visited just before for
+  up to five minutes, unless the DeepWork extension is connected.
 - A page that is already open loses its connection when a block starts, but its tab stays open
   (it shows the site's own "offline" state until it is reloaded).
 - Schedules follow the computer's time zone (on Windows any user may change it). Changing it
   doesn't end a scheduled block that is running, but later scheduled times move with it.
 
 **Windows:**
-- The network protections and hardcore mode aren't available yet.
+- Firefox only gets its policy when it's installed for all users in the usual folder
+  (`C:\Program Files\Mozilla Firefox`). Copies from the Microsoft Store or in other folders are covered
+  by the hosts file alone, so blocks that allow only some websites don't work in them.
+- The HTTPS filter, VPN blocking and hardcore mode aren't available yet.
 - Windows Fast Startup (hybrid shutdown) preserves kernel session state across a normal *Shut down*,
   so unlocking an *Until restart* lock requires a full **Restart** (not *Shut down* followed by
   turning the PC back on).
@@ -87,13 +95,15 @@ release notes.
 
 DeepWork follows [Semantic Versioning](https://semver.org).
 
-- **Patch** releases (0.1.1) only fix bugs.
-- **Minor** releases (0.2.0) add features. While the major version is 0, they may also change the
-  command-line tool's output and the protocol between the app and the service. The app and the
-  service of the same release always work together; after an update the app asks to be reopened
-  if an older copy is still running.
+- **Patch** releases (0.5.1) only fix bugs.
+- **Minor** releases (0.6.0) add features. While the major version is 0, they may also change or
+  remove something you rely on, such as a command or the `--json` output of `deepworkctl`, or a
+  supported system. The [changelog](../CHANGELOG.md) says so.
+- The app and the service of the same release always work together. The protocol between them may
+  change in any release; after an update the app asks to be reopened if an older copy is still
+  running.
 - **Stored data** (blocks, locks, schedules, statistics, settings) is never lost in an update.
-  Every release reads the data of all earlier releases. The state file has a format number, and a
+  Every release reads the data of all earlier releases. The files have a format number, and a
   release that finds data from a newer release refuses to start instead of overwriting it.
 - **Downgrades** aren't supported: the Windows installer refuses them, and on Linux an older
   service refuses data written by a newer one.

@@ -38,7 +38,7 @@ fi
 SUDO_UID=4242 install || fail "install"
 for p in deepwork deepwork-daemon deepworkctl; do
     version_out=$("$p" --version) || fail "$p --version"
-    grep -q "$p 0" <<<"$version_out" || fail "$p --version"
+    grep -q "^$p [0-9]" <<<"$version_out" || fail "$p --version"
 done
 ok "installed, programs run (libraries found)"
 grep -q 'ExecStart=/usr/bin/deepwork-daemon' /usr/lib/systemd/system/deepwork.service || fail "service unit"
@@ -101,6 +101,16 @@ ok "update keeps blocks and the lock"
 
 # Forget the locked block (the test can't wait for it), then remove.
 stop_service
+# Stands in for the app in the tray. Containers may come without pkill.
+(
+    printf deepwork >/proc/self/task/$BASHPID/comm
+    while :; do sleep 1; done
+) &
+app=$!
+if remove; then fail "removal goes ahead while a block is locked and the service is stopped"; fi
+test -x /usr/bin/deepwork-daemon || fail "still installed"
+kill -0 "$app" || fail "the app keeps running when removal is refused"
+ok "removal refused by the saved blocks while the service is stopped"
 rm /var/lib/deepwork/config.json /var/lib/deepwork/runtime.json
 rm -f /var/lib/deepwork/config.json.bak /var/lib/deepwork/runtime.json.bak \
     /var/lib/deepwork/state.json /var/lib/deepwork/state.json.bak
@@ -110,6 +120,12 @@ stop_service
 test ! -e /usr/bin/deepwork-daemon || fail "programs removed"
 ! grep -q 'example\.' /etc/hosts || fail "hosts file cleaned"
 ok "removed, hosts file clean"
+if command -v pkill >/dev/null; then
+    ! kill -0 "$app" 2>/dev/null || fail "app closed"
+    ok "app closed"
+else
+    kill "$app"
+fi
 if [[ $pkg == *.pkg.tar.zst ]]; then
     test -d /var/lib/deepwork || fail "state directory kept after removal"
     test -d /etc/deepwork || fail "configuration directory kept after removal"
