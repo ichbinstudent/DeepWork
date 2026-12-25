@@ -373,10 +373,7 @@ impl Client {
         })
     }
     pub fn update_session_note(&self, id: &str, note: &str) -> Result<SessionRecord> {
-        self.call(&Request::UpdateSessionNote {
-            id: id.into(),
-            note: note.into(),
-        })
+        self.call(&Request::note(id, note))
     }
     pub fn create_block(&self, config: BlockConfig, password: Option<String>) -> Result<String> {
         self.call(&Request::CreateBlock { config, password })
@@ -394,10 +391,10 @@ impl Client {
         })
     }
     pub fn delete_block(&self, id: &str) -> Result<()> {
-        self.call_unit(&Request::DeleteBlock { id: id.into() })
+        self.call_unit(&Request::delete(id))
     }
     pub fn create_custom_list(&self, list: CustomList) -> Result<String> {
-        self.call(&Request::CreateCustomList { list })
+        self.call(&Request::create_list(list))
     }
     pub fn update_custom_list(&self, id: &str, list: CustomList, merge_only: bool) -> Result<()> {
         self.call_unit(&Request::UpdateCustomList {
@@ -407,7 +404,7 @@ impl Client {
         })
     }
     pub fn delete_custom_list(&self, id: &str) -> Result<()> {
-        self.call_unit(&Request::DeleteCustomList { id: id.into() })
+        self.call_unit(&Request::delete_list(id))
     }
     pub fn start_block(
         &self,
@@ -428,36 +425,26 @@ impl Client {
         })
     }
     pub fn schedule_session(&self, id: &str, start_ts: f64, end_ts: f64) -> Result<()> {
-        self.call_unit(&Request::ScheduleSession {
-            id: id.into(),
-            start_ts,
-            end_ts,
-        })
+        self.call_unit(&Request::schedule(id, start_ts, end_ts))
     }
     pub fn cancel_scheduled_session(&self, id: &str, start_ts: f64) -> Result<()> {
-        self.call_unit(&Request::CancelScheduledSession {
-            id: id.into(),
-            start_ts,
-        })
+        self.call_unit(&Request::cancel_scheduled(id, start_ts))
     }
     pub fn stop_block(&self, id: &str) -> Result<()> {
-        self.call_unit(&Request::StopBlock { id: id.into() })
+        self.call_unit(&Request::stop(id))
     }
     pub fn cancel_exit(&self, id: &str) -> Result<()> {
-        self.call_unit(&Request::CancelExit { id: id.into() })
+        self.call_unit(&Request::cancel_exit(id))
     }
     pub fn extend_exit(&self, id: &str) -> Result<()> {
-        self.call_unit(&Request::ExtendExit { id: id.into() })
+        self.call_unit(&Request::extend_exit(id))
     }
     pub fn unlock_challenge(
         &self,
         id: &str,
         scope: crate::protocol::UnlockScope,
     ) -> Result<String> {
-        self.call(&Request::UnlockChallenge {
-            id: id.into(),
-            scope,
-        })
+        self.call(&Request::challenge(id, scope))
     }
     pub fn unlock(
         &self,
@@ -465,44 +452,34 @@ impl Client {
         response: &str,
         scope: crate::protocol::UnlockScope,
     ) -> Result<()> {
-        self.call_unit(&Request::Unlock {
-            id: id.into(),
-            response: response.into(),
-            scope,
-        })
+        self.call_unit(&Request::unlock(id, response, scope))
     }
     pub fn request_cooldown_unlock(&self, id: &str) -> Result<f64> {
-        self.call(&Request::RequestCooldownUnlock { id: id.into() })
+        self.call(&Request::cooldown(id))
     }
     pub fn cancel_cooldown_unlock(&self, id: &str) -> Result<()> {
-        self.call_unit(&Request::CancelCooldownUnlock { id: id.into() })
+        self.call_unit(&Request::cancel_cooldown(id))
     }
     pub fn extend_cooldown_unlock(&self, id: &str) -> Result<()> {
-        self.call_unit(&Request::ExtendCooldownUnlock { id: id.into() })
+        self.call_unit(&Request::extend_cooldown(id))
     }
     pub fn take_break(&self, id: &str, minutes: u32) -> Result<()> {
-        self.call_unit(&Request::TakeBreak {
-            id: id.into(),
-            minutes,
-        })
+        self.call_unit(&Request::take_break(id, minutes))
     }
     pub fn end_break(&self, id: &str) -> Result<()> {
-        self.call_unit(&Request::EndBreak { id: id.into() })
+        self.call_unit(&Request::end_break(id))
     }
     pub fn pause_schedule(&self, id: &str, until: f64) -> Result<()> {
-        self.call_unit(&Request::PauseSchedule {
-            id: id.into(),
-            until,
-        })
+        self.call_unit(&Request::pause(id, until))
     }
     pub fn skip_next_schedule(&self, id: &str) -> Result<()> {
-        self.call_unit(&Request::SkipNextSchedule { id: id.into() })
+        self.call_unit(&Request::skip_next(id))
     }
     pub fn resume_schedule(&self, id: &str) -> Result<()> {
-        self.call_unit(&Request::ResumeSchedule { id: id.into() })
+        self.call_unit(&Request::resume(id))
     }
     pub fn set_settings(&self, settings: crate::model::Settings) -> Result<()> {
-        self.call_unit(&Request::SetSettings { settings })
+        self.call_unit(&Request::set_settings(settings))
     }
     pub fn freeze(&self, minutes: u32) -> Result<()> {
         self.call_unit(&Request::Freeze { minutes })
@@ -522,11 +499,7 @@ impl Client {
         mode: ImportMode,
         import_stats: bool,
     ) -> Result<ImportReport> {
-        self.call(&Request::ImportConfig {
-            bundle,
-            mode,
-            import_stats,
-        })
+        self.call(&Request::import(bundle, mode, import_stats))
     }
     pub fn dismiss_state_recovery(&self) -> Result<()> {
         self.call_unit(&Request::DismissStateRecovery)

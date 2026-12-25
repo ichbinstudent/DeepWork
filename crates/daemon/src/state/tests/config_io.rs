@@ -13,17 +13,7 @@ fn export_redacts_password_hash_and_runtime_and_serves_under_read_lock() {
         },
         Some(&password),
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 30,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id, 30), T,).ok);
     d.p.stats.insert(
         "2026-01-01".into(),
         DayStats {
@@ -82,30 +72,25 @@ fn import_into_empty_daemon_restores_blocks_settings_and_stats() {
         Capabilities::all("test"),
     );
     let r = src.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Work".into(),
-                websites: vec!["youtube.com".into()],
-                lists: vec!["social".into()],
-                schedule: vec![[540, 1020]],
-                schedule_enabled: true,
-                lock: LockKind::Random,
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Work".into(),
+            websites: vec!["youtube.com".into()],
+            lists: vec!["social".into()],
+            schedule: vec![[540, 1020]],
+            schedule_enabled: true,
+            lock: LockKind::Random,
+            ..Default::default()
+        }),
         T,
     );
     assert!(r.ok);
     assert!(
         src.handle(
-            Request::SetSettings {
-                settings: Settings {
-                    block_doh: true,
-                    https_filter: true,
-                    ..Default::default()
-                },
-            },
+            Request::set_settings(Settings {
+                block_doh: true,
+                https_filter: true,
+                ..Default::default()
+            }),
             T,
         )
         .ok
@@ -138,14 +123,7 @@ fn import_into_empty_daemon_restores_blocks_settings_and_stats() {
         Capabilities::all("test"),
     );
     let v_before = dst.config_version;
-    let resp = dst.handle(
-        Request::ImportConfig {
-            bundle,
-            mode: ImportMode::Replace,
-            import_stats: true,
-        },
-        T + 2.0,
-    );
+    let resp = dst.handle(Request::import(bundle, ImportMode::Replace, true), T + 2.0);
     assert!(resp.ok, "{:?}", resp.error);
     let report: ImportReport = serde_json::from_value(resp.data).unwrap();
     assert_eq!(report.blocks_added, 1);
@@ -178,14 +156,11 @@ fn import_merge_and_stats_keep_higher_daily_totals() {
         None,
     );
     let r2 = d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Untouched".into(),
-                websites: vec!["news.ycombinator.com".into()],
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Untouched".into(),
+            websites: vec!["news.ycombinator.com".into()],
+            ..Default::default()
+        }),
         T,
     );
     assert!(r2.ok);
@@ -261,14 +236,7 @@ fn import_merge_and_stats_keep_higher_daily_totals() {
         sessions: None,
     };
 
-    let resp = d.handle(
-        Request::ImportConfig {
-            bundle,
-            mode: ImportMode::Merge,
-            import_stats: true,
-        },
-        T + 1.0,
-    );
+    let resp = d.handle(Request::import(bundle, ImportMode::Merge, true), T + 1.0);
     assert!(resp.ok, "{:?}", resp.error);
     let report: ImportReport = serde_json::from_value(resp.data).unwrap();
     assert_eq!(report.blocks_added, 1);
@@ -303,28 +271,16 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
     );
     assert!(
         d.handle(
-            Request::SetSettings {
-                settings: Settings {
-                    block_doh: true,
-                    https_filter: true,
-                    ..Default::default()
-                },
-            },
+            Request::set_settings(Settings {
+                block_doh: true,
+                https_filter: true,
+                ..Default::default()
+            }),
             T,
         )
         .ok
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 30,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id, 30), T,).ok);
 
     let snapshot_blocks = d.p.blocks.clone();
     let snapshot_settings = d.p.settings.clone();
@@ -343,11 +299,7 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
         sessions: None,
     };
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: replace_bundle.clone(),
-            mode: ImportMode::Replace,
-            import_stats: false,
-        },
+        Request::import(replace_bundle.clone(), ImportMode::Replace, false),
         after_grace,
     );
     assert!(!r.ok);
@@ -371,11 +323,7 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
         sessions: None,
     };
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: weak_settings_bundle,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(weak_settings_bundle, ImportMode::Merge, false),
         after_grace,
     );
     assert!(!r.ok);
@@ -404,11 +352,7 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
         sessions: None,
     };
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: weak_block_bundle,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(weak_block_bundle, ImportMode::Merge, false),
         after_grace,
     );
     assert!(!r.ok);
@@ -436,11 +380,7 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
         sessions: None,
     };
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: stronger_bundle,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(stronger_bundle, ImportMode::Merge, false),
         after_grace,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -454,11 +394,7 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
     );
     assert!(frozen_d.handle(Request::Freeze { minutes: 10 }, T).ok);
     let r = frozen_d.handle(
-        Request::ImportConfig {
-            bundle: replace_bundle,
-            mode: ImportMode::Replace,
-            import_stats: false,
-        },
+        Request::import(replace_bundle, ImportMode::Replace, false),
         T + 1.0,
     );
     assert!(!r.ok);
@@ -492,14 +428,7 @@ fn import_downgrades_password_lock_and_warns() {
         stats: None,
         sessions: None,
     };
-    let r = d.handle(
-        Request::ImportConfig {
-            bundle,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
-        T,
-    );
+    let r = d.handle(Request::import(bundle, ImportMode::Merge, false), T);
     assert!(r.ok, "{:?}", r.error);
     let report: ImportReport = serde_json::from_value(r.data).unwrap();
     assert_eq!(report.blocks_added, 1);
@@ -528,14 +457,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
         stats: None,
         sessions: None,
     };
-    let r = d.handle(
-        Request::ImportConfig {
-            bundle: future,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
-        T,
-    );
+    let r = d.handle(Request::import(future, ImportMode::Merge, false), T);
     assert!(!r.ok);
     assert_eq!(r.error_code, Some(ErrorCode::InvalidInput));
     assert_eq!(d.p.blocks, orig_blocks);
@@ -575,14 +497,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
         stats: None,
         sessions: None,
     };
-    let r = d.handle(
-        Request::ImportConfig {
-            bundle: partial,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
-        T,
-    );
+    let r = d.handle(Request::import(partial, ImportMode::Merge, false), T);
     assert!(!r.ok);
     assert_eq!(d.p.blocks, orig_blocks);
     assert_eq!(d.p.settings, orig_settings);
@@ -608,14 +523,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
         stats: None,
         sessions: None,
     };
-    let r = d.handle(
-        Request::ImportConfig {
-            bundle: too_many,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
-        T,
-    );
+    let r = d.handle(Request::import(too_many, ImportMode::Merge, false), T);
     assert!(!r.ok);
     assert_eq!(d.p.blocks, orig_blocks);
 
@@ -644,11 +552,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
         sessions: None,
     };
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: too_many_sites,
-            mode: ImportMode::Replace,
-            import_stats: false,
-        },
+        Request::import(too_many_sites, ImportMode::Replace, false),
         T,
     );
     assert!(!r.ok);
@@ -691,11 +595,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
         sessions: None,
     };
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: full_week_hardcore,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(full_week_hardcore, ImportMode::Merge, false),
         T,
     );
     assert!(!r.ok);
@@ -724,14 +624,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
         stats: None,
         sessions: None,
     };
-    let r = limited.handle(
-        Request::ImportConfig {
-            bundle: unsupported,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
-        T,
-    );
+    let r = limited.handle(Request::import(unsupported, ImportMode::Merge, false), T);
     assert!(!r.ok);
     assert_eq!(r.error_code, Some(ErrorCode::Unsupported));
     assert!(limited.p.blocks.is_empty());
@@ -773,11 +666,7 @@ fn import_merge_refuses_block_edits_during_manual_freeze_but_allows_add_skip_and
         sessions: None,
     };
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: edit_bundle,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(edit_bundle, ImportMode::Merge, false),
         frozen_now,
     );
     assert!(!r.ok);
@@ -819,11 +708,7 @@ fn import_merge_refuses_block_edits_during_manual_freeze_but_allows_add_skip_and
         sessions: None,
     };
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: add_skip_bundle,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(add_skip_bundle, ImportMode::Merge, false),
         frozen_now,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -846,17 +731,7 @@ fn import_replace_refuses_active_unlocked_block() {
         },
         None,
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id,
-                minutes: 30,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(id, 30), T,).ok);
     let snapshot_blocks = d.p.blocks.clone();
     let ver_before = d.config_version;
 
@@ -871,11 +746,7 @@ fn import_replace_refuses_active_unlocked_block() {
         sessions: None,
     };
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: replace_bundle,
-            mode: ImportMode::Replace,
-            import_stats: false,
-        },
+        Request::import(replace_bundle, ImportMode::Replace, false),
         T + 1.0,
     );
     assert!(!r.ok);
@@ -895,17 +766,7 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
         },
         None,
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 30,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id, 30), T,).ok);
 
     // Non-weakening merge update (adding a site) succeeds immediately without cooldown.
     let strengthen_bundle = ExportBundle {
@@ -928,11 +789,7 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
         sessions: None,
     };
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: strengthen_bundle,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(strengthen_bundle, ImportMode::Merge, false),
         T + 1.0,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -966,11 +823,7 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
         sessions: None,
     };
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: invalid_weak_bundle,
-            mode: ImportMode::Merge,
-            import_stats: true,
-        },
+        Request::import(invalid_weak_bundle, ImportMode::Merge, true),
         T + 2.0,
     );
     assert!(!r.ok);
@@ -1000,11 +853,7 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
     };
     let t_arm = T + 5.0;
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: weak_bundle.clone(),
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(weak_bundle.clone(), ImportMode::Merge, false),
         t_arm,
     );
     assert!(!r.ok);
@@ -1021,11 +870,7 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
 
     // Retrying before 30 seconds stays refused with Cooldown.
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: weak_bundle.clone(),
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(weak_bundle.clone(), ImportMode::Merge, false),
         t_arm + 10.0,
     );
     assert!(!r.ok);
@@ -1035,11 +880,7 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
     // Retrying at 30 seconds succeeds and consumes the cooldown window.
     let t_ready = t_arm + EXIT_COOLDOWN_SECONDS;
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: weak_bundle,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(weak_bundle, ImportMode::Merge, false),
         t_ready,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -1072,11 +913,7 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
         sessions: None,
     };
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: weaker_bundle,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(weaker_bundle, ImportMode::Merge, false),
         t_ready + 1.0,
     );
     assert!(!r.ok);
@@ -1096,48 +933,25 @@ fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
         None,
     );
     let r2 = d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Second".into(),
-                websites: vec!["c.com".into(), "d.com".into()],
-                lock: LockKind::None,
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Second".into(),
+            websites: vec!["c.com".into(), "d.com".into()],
+            lock: LockKind::None,
+            ..Default::default()
+        }),
         T,
     );
     assert!(r2.ok);
     let id2 = r2.data.as_str().unwrap().to_string();
 
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id1.clone(),
-                minutes: 30,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id2.clone(),
-                minutes: 30,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id1, 30), T,).ok);
+    assert!(d.handle(Request::start(&id2, 30), T,).ok);
 
     // Arm only First's Update cooldown at t1.
     let t1 = T + 5.0;
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: ExportBundle {
+        Request::import(
+            ExportBundle {
                 format_version: EXPORT_FORMAT_VERSION,
                 exported_at: None,
                 deepwork_version: None,
@@ -1156,9 +970,9 @@ fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
                 stats: None,
                 sessions: None,
             },
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+            ImportMode::Merge,
+            false,
+        ),
         t1,
     );
     assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
@@ -1198,11 +1012,7 @@ fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
         sessions: None,
     };
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: combined_bundle.clone(),
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(combined_bundle.clone(), ImportMode::Merge, false),
         t2,
     );
     assert!(!r.ok);
@@ -1229,11 +1039,7 @@ fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
     // retrying the combined merge succeeds and consumes both windows.
     let t3 = t2 + EXIT_COOLDOWN_SECONDS;
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: combined_bundle,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(combined_bundle, ImportMode::Merge, false),
         t3,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -1258,23 +1064,10 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
         },
         None,
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: rand_id.clone(),
-                minutes: 30,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&rand_id, 30), T,).ok);
     let after_grace = T + STRICT_UNDO_GRACE + 1.0;
     let ch = d.handle(
-        Request::UnlockChallenge {
-            id: rand_id.clone(),
-            scope: UnlockScope::Session,
-        },
+        Request::challenge(&rand_id, UnlockScope::Session),
         after_grace,
     );
     assert!(ch.ok, "{:?}", ch.error);
@@ -1304,11 +1097,7 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
         sessions: None,
     };
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: longer_random_bundle,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(longer_random_bundle, ImportMode::Merge, false),
         after_grace + 1.0,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -1332,16 +1121,13 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
     );
     let cool_id = d2
         .handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "Cool".into(),
-                    websites: vec!["x.com".into()],
-                    lock: LockKind::Cooldown,
-                    cooldown_minutes: 5,
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: "Cool".into(),
+                websites: vec!["x.com".into()],
+                lock: LockKind::Cooldown,
+                cooldown_minutes: 5,
+                ..Default::default()
+            }),
             T,
         )
         .data
@@ -1350,15 +1136,12 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
         .to_string();
     let none_id = d2
         .handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "NoneBlock".into(),
-                    websites: vec!["youtube.com".into()],
-                    lock: LockKind::None,
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: "NoneBlock".into(),
+                websites: vec!["youtube.com".into()],
+                lock: LockKind::None,
+                ..Default::default()
+            }),
             T,
         )
         .data
@@ -1367,22 +1150,9 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
         .to_string();
 
     // Start Rand briefly to issue a real RandomChallenge, then let the session end.
-    assert!(
-        d2.handle(
-            Request::StartBlock {
-                id: rand_id2.clone(),
-                minutes: 10,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d2.handle(Request::start(&rand_id2, 10), T,).ok);
     let ch2 = d2.handle(
-        Request::UnlockChallenge {
-            id: rand_id2.clone(),
-            scope: UnlockScope::Session,
-        },
+        Request::challenge(&rand_id2, UnlockScope::Session),
         after_grace,
     );
     assert!(ch2.ok, "{:?}", ch2.error);
@@ -1450,11 +1220,7 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
         sessions: None,
     };
     let r = d2.handle(
-        Request::ImportConfig {
-            bundle: switch_locks_bundle,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(switch_locks_bundle, ImportMode::Merge, false),
         after_session,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -1492,22 +1258,9 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
         },
         None,
     );
-    assert!(
-        d3.handle(
-            Request::StartBlock {
-                id: replace_rand_id.clone(),
-                minutes: 10,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d3.handle(Request::start(&replace_rand_id, 10), T,).ok);
     let ch3 = d3.handle(
-        Request::UnlockChallenge {
-            id: replace_rand_id.clone(),
-            scope: UnlockScope::Session,
-        },
+        Request::challenge(&replace_rand_id, UnlockScope::Session),
         after_grace,
     );
     assert!(ch3.ok, "{:?}", ch3.error);
@@ -1520,14 +1273,14 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
     assert!(!d3.announced_cooldowns.is_empty());
 
     let r = d3.handle(
-        Request::ImportConfig {
-            bundle: ExportBundle {
+        Request::import(
+            ExportBundle {
                 format_version: EXPORT_FORMAT_VERSION,
                 ..Default::default()
             },
-            mode: ImportMode::Replace,
-            import_stats: false,
-        },
+            ImportMode::Replace,
+            false,
+        ),
         after_session,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -1569,11 +1322,7 @@ fn import_password_preserve_on_merge_and_downgrade_on_replace_and_expired_protec
         ..Default::default()
     };
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: merge_keep_pw,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(merge_keep_pw, ImportMode::Merge, false),
         T + 1.0,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -1605,11 +1354,7 @@ fn import_password_preserve_on_merge_and_downgrade_on_replace_and_expired_protec
         ..Default::default()
     };
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: merge_leave_pw,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(merge_leave_pw, ImportMode::Merge, false),
         T + 2.0,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -1636,11 +1381,7 @@ fn import_password_preserve_on_merge_and_downgrade_on_replace_and_expired_protec
         ..Default::default()
     };
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: replace_pw,
-            mode: ImportMode::Replace,
-            import_stats: false,
-        },
+        Request::import(replace_pw, ImportMode::Replace, false),
         T + 3.0,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -1663,16 +1404,13 @@ fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
     );
     let prot_id = d
         .handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "Protected".into(),
-                    websites: vec!["reddit.com".into()],
-                    lock: LockKind::Restart,
-                    protect_until: T + DAY,
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: "Protected".into(),
+                websites: vec!["reddit.com".into()],
+                lock: LockKind::Restart,
+                protect_until: T + DAY,
+                ..Default::default()
+            }),
             T,
         )
         .data
@@ -1698,11 +1436,7 @@ fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
         ..Default::default()
     };
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: same_protect,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(same_protect, ImportMode::Merge, false),
         T + 5.0,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -1725,11 +1459,7 @@ fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
         ..Default::default()
     };
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: extended_protect,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(extended_protect, ImportMode::Merge, false),
         T + 10.0,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -1747,17 +1477,7 @@ fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
         },
         None,
     );
-    assert!(
-        dp.handle(
-            Request::StartBlock {
-                id: pomo_id.clone(),
-                minutes: 60,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(dp.handle(Request::start(&pomo_id, 60), T,).ok);
     let initial_cycle_start = dp.p.blocks[0].rt.cycle_start;
     assert_eq!(initial_cycle_start, T);
 
@@ -1779,11 +1499,7 @@ fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
         ..Default::default()
     };
     let r = dp.handle(
-        Request::ImportConfig {
-            bundle: same_pomo,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(same_pomo, ImportMode::Merge, false),
         T + 120.0,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -1807,11 +1523,7 @@ fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
         ..Default::default()
     };
     let r = dp.handle(
-        Request::ImportConfig {
-            bundle: changed_pomo,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(changed_pomo, ImportMode::Merge, false),
         T + 180.0,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -1824,8 +1536,8 @@ fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
         Capabilities::all("test"),
     );
     let r = dr.handle(
-        Request::ImportConfig {
-            bundle: ExportBundle {
+        Request::import(
+            ExportBundle {
                 format_version: EXPORT_FORMAT_VERSION,
                 blocks: vec![ExportBlock {
                     id: None,
@@ -1840,9 +1552,9 @@ fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
                 }],
                 ..Default::default()
             },
-            mode: ImportMode::Replace,
-            import_stats: false,
-        },
+            ImportMode::Replace,
+            false,
+        ),
         T,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -1888,14 +1600,7 @@ fn import_merge_skips_unlocked_weakening_for_same_bundle_duplicates_and_refuses_
         ],
         ..Default::default()
     };
-    let r = d.handle(
-        Request::ImportConfig {
-            bundle: dup_bundle,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
-        T,
-    );
+    let r = d.handle(Request::import(dup_bundle, ImportMode::Merge, false), T);
     assert!(r.ok, "{:?}", r.error);
     let report: ImportReport = serde_json::from_value(r.data).unwrap();
     assert_eq!(report.blocks_added, 1);
@@ -1940,14 +1645,7 @@ fn import_merge_skips_unlocked_weakening_for_same_bundle_duplicates_and_refuses_
         settings: dc.p.settings.clone(),
         ..Default::default()
     };
-    let r = dc.handle(
-        Request::ImportConfig {
-            bundle: weak_committed,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
-        T,
-    );
+    let r = dc.handle(Request::import(weak_committed, ImportMode::Merge, false), T);
     assert!(!r.ok);
     assert_eq!(r.error_code, Some(ErrorCode::Locked));
     assert!(
@@ -1965,33 +1663,28 @@ fn import_replace_and_merge_protect_usage_metering_unlocked_blocks() {
         Capabilities::all("test"),
     );
     let list_r = d.handle(
-        Request::CreateCustomList {
-            list: CustomList {
-                id: String::new(),
-                name: "Distractions".into(),
-                websites: vec!["reddit.com".into(), "x.com".into()],
-                source_url: None,
-                last_refreshed: None,
-            },
-        },
+        Request::create_list(CustomList {
+            id: String::new(),
+            name: "Distractions".into(),
+            websites: vec!["reddit.com".into(), "x.com".into()],
+            source_url: None,
+            last_refreshed: None,
+        }),
         T,
     );
     assert!(list_r.ok, "{:?}", list_r.error);
     let list_id = list_r.data.as_str().unwrap().to_string();
 
     let b_r = d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Metered".into(),
-                websites: vec!["youtube.com".into()],
-                lists: vec![list_id.clone()],
-                lock: LockKind::None,
-                usage_limit_enabled: true,
-                usage_limit_minutes: 30,
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Metered".into(),
+            websites: vec!["youtube.com".into()],
+            lists: vec![list_id.clone()],
+            lock: LockKind::None,
+            usage_limit_enabled: true,
+            usage_limit_minutes: 30,
+            ..Default::default()
+        }),
         T,
     );
     assert!(b_r.ok, "{:?}", b_r.error);
@@ -2012,11 +1705,7 @@ fn import_replace_and_merge_protect_usage_metering_unlocked_blocks() {
         ..Default::default()
     };
     let r_replace = d.handle(
-        Request::ImportConfig {
-            bundle: replace_bundle,
-            mode: ImportMode::Replace,
-            import_stats: false,
-        },
+        Request::import(replace_bundle, ImportMode::Replace, false),
         T + 5.0,
     );
     assert!(!r_replace.ok);
@@ -2036,22 +1725,14 @@ fn import_replace_and_merge_protect_usage_metering_unlocked_blocks() {
         ..Default::default()
     };
     let r_list_arm = d.handle(
-        Request::ImportConfig {
-            bundle: weak_list_bundle.clone(),
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(weak_list_bundle.clone(), ImportMode::Merge, false),
         T + 10.0,
     );
     assert!(!r_list_arm.ok);
     assert_eq!(r_list_arm.error_code, Some(ErrorCode::Cooldown));
 
     let r_list_ok = d.handle(
-        Request::ImportConfig {
-            bundle: weak_list_bundle,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(weak_list_bundle, ImportMode::Merge, false),
         T + 10.0 + EXIT_COOLDOWN_SECONDS,
     );
     assert!(r_list_ok.ok, "{:?}", r_list_ok.error);
@@ -2077,22 +1758,14 @@ fn import_replace_and_merge_protect_usage_metering_unlocked_blocks() {
     };
     let t_blk = T + 100.0;
     let r_blk_arm = d.handle(
-        Request::ImportConfig {
-            bundle: weak_block_bundle.clone(),
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(weak_block_bundle.clone(), ImportMode::Merge, false),
         t_blk,
     );
     assert!(!r_blk_arm.ok);
     assert_eq!(r_blk_arm.error_code, Some(ErrorCode::Cooldown));
 
     let r_blk_ok = d.handle(
-        Request::ImportConfig {
-            bundle: weak_block_bundle,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(weak_block_bundle, ImportMode::Merge, false),
         t_blk + EXIT_COOLDOWN_SECONDS,
     );
     assert!(r_blk_ok.ok, "{:?}", r_blk_ok.error);
@@ -2121,15 +1794,15 @@ fn import_replace_and_merge_honor_pinned_timezone() {
 
     // Replace mode must refuse while active in the pinned zone.
     let r_replace = d.handle(
-        Request::ImportConfig {
-            bundle: ExportBundle {
+        Request::import(
+            ExportBundle {
                 format_version: EXPORT_FORMAT_VERSION,
                 settings: d.p.settings.clone(),
                 ..Default::default()
             },
-            mode: ImportMode::Replace,
-            import_stats: false,
-        },
+            ImportMode::Replace,
+            false,
+        ),
         T + 1.0,
     );
     assert!(!r_replace.ok);
@@ -2154,22 +1827,14 @@ fn import_replace_and_merge_honor_pinned_timezone() {
         ..Default::default()
     };
     let r_merge_arm = d.handle(
-        Request::ImportConfig {
-            bundle: weak_bundle.clone(),
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(weak_bundle.clone(), ImportMode::Merge, false),
         T + 2.0,
     );
     assert!(!r_merge_arm.ok);
     assert_eq!(r_merge_arm.error_code, Some(ErrorCode::Cooldown));
 
     let r_merge_ok = d.handle(
-        Request::ImportConfig {
-            bundle: weak_bundle,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+        Request::import(weak_bundle, ImportMode::Merge, false),
         T + 2.0 + EXIT_COOLDOWN_SECONDS,
     );
     assert!(r_merge_ok.ok, "{:?}", r_merge_ok.error);
@@ -2212,14 +1877,7 @@ fn import_rejects_invalid_stats_date_keys_and_block_ids() {
             )])),
             ..Default::default()
         };
-        let r = d.handle(
-            Request::ImportConfig {
-                bundle,
-                mode: ImportMode::Replace,
-                import_stats: true,
-            },
-            T,
-        );
+        let r = d.handle(Request::import(bundle, ImportMode::Replace, true), T);
         assert!(!r.ok, "expected rejection for stats date key {bad_date:?}");
         assert_eq!(r.error_code, Some(ErrorCode::InvalidInput));
         assert_eq!(d.p.stats, orig_stats);
@@ -2245,11 +1903,7 @@ fn import_rejects_invalid_stats_date_keys_and_block_ids() {
         ..Default::default()
     };
     let r = d.handle(
-        Request::ImportConfig {
-            bundle: bad_block_stats,
-            mode: ImportMode::Replace,
-            import_stats: true,
-        },
+        Request::import(bad_block_stats, ImportMode::Replace, true),
         T,
     );
     assert!(!r.ok);
@@ -2299,14 +1953,7 @@ fn import_rejects_invalid_session_ids_and_allows_safe_ids() {
             sessions: Some(vec![make_rec(bad_id, bad_block_id)]),
             ..Default::default()
         };
-        let r = d.handle(
-            Request::ImportConfig {
-                bundle,
-                mode: ImportMode::Replace,
-                import_stats: true,
-            },
-            T,
-        );
+        let r = d.handle(Request::import(bundle, ImportMode::Replace, true), T);
         assert!(
             !r.ok,
             "expected rejection for session id={bad_id:?}, block_id={bad_block_id:?}"
@@ -2332,14 +1979,7 @@ fn import_rejects_invalid_session_ids_and_allows_safe_ids() {
         ]),
         ..Default::default()
     };
-    let r = d.handle(
-        Request::ImportConfig {
-            bundle: valid_bundle,
-            mode: ImportMode::Replace,
-            import_stats: true,
-        },
-        T,
-    );
+    let r = d.handle(Request::import(valid_bundle, ImportMode::Replace, true), T);
     assert!(r.ok, "{:?}", r.error);
     assert_eq!(d.sessions.len(), 3);
     assert!(d.p.stats.contains_key("2026-01-12"));
@@ -2411,15 +2051,15 @@ fn import_merge_guards_metering_and_block_page_settings_and_locked_block_pages()
         ),
     ] {
         let r = dm.handle(
-            Request::ImportConfig {
-                bundle: ExportBundle {
+            Request::import(
+                ExportBundle {
                     format_version: EXPORT_FORMAT_VERSION,
                     settings: weak_settings,
                     ..Default::default()
                 },
-                mode: ImportMode::Merge,
-                import_stats: false,
-            },
+                ImportMode::Merge,
+                false,
+            ),
             T,
         );
         assert!(
@@ -2430,8 +2070,8 @@ fn import_merge_guards_metering_and_block_page_settings_and_locked_block_pages()
 
     // Strengthening idle_timeout_minutes to 0 during merge succeeds.
     let r_strict = dm.handle(
-        Request::ImportConfig {
-            bundle: ExportBundle {
+        Request::import(
+            ExportBundle {
                 format_version: EXPORT_FORMAT_VERSION,
                 settings: Settings {
                     idle_timeout_minutes: 0,
@@ -2439,9 +2079,9 @@ fn import_merge_guards_metering_and_block_page_settings_and_locked_block_pages()
                 },
                 ..Default::default()
             },
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+            ImportMode::Merge,
+            false,
+        ),
         T,
     );
     assert!(r_strict.ok, "{:?}", r_strict.error);
@@ -2458,8 +2098,8 @@ fn import_merge_guards_metering_and_block_page_settings_and_locked_block_pages()
     );
     assert!(df.handle(Request::Freeze { minutes: 10 }, T).ok);
     let r_frozen = df.handle(
-        Request::ImportConfig {
-            bundle: ExportBundle {
+        Request::import(
+            ExportBundle {
                 format_version: EXPORT_FORMAT_VERSION,
                 settings: Settings {
                     block_message: "Bypassed".into(),
@@ -2467,9 +2107,9 @@ fn import_merge_guards_metering_and_block_page_settings_and_locked_block_pages()
                 },
                 ..Default::default()
             },
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+            ImportMode::Merge,
+            false,
+        ),
         T + 1.0,
     );
     assert!(!r_frozen.ok && r_frozen.error_code == Some(ErrorCode::Locked));
@@ -2487,8 +2127,8 @@ fn import_merge_guards_metering_and_block_page_settings_and_locked_block_pages()
     };
     let (mut dl, lid) = daemon_with(locked_cfg.clone(), None);
     let r_msg = dl.handle(
-        Request::ImportConfig {
-            bundle: ExportBundle {
+        Request::import(
+            ExportBundle {
                 format_version: EXPORT_FORMAT_VERSION,
                 blocks: vec![ExportBlock {
                     id: Some(lid.clone()),
@@ -2501,9 +2141,9 @@ fn import_merge_guards_metering_and_block_page_settings_and_locked_block_pages()
                 settings: dl.p.settings.clone(),
                 ..Default::default()
             },
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+            ImportMode::Merge,
+            false,
+        ),
         T,
     );
     assert!(!r_msg.ok && r_msg.error_code == Some(ErrorCode::Locked));
@@ -2612,17 +2252,7 @@ fn import_merge_guards_metering_and_block_page_settings_and_locked_block_pages()
         ..Default::default()
     };
     let (mut du, uid) = daemon_with(unlocked_cfg.clone(), None);
-    assert!(
-        du.handle(
-            Request::StartBlock {
-                id: uid.clone(),
-                minutes: 30,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(du.handle(Request::start(&uid, 30), T,).ok);
     let r_unlocked = du.handle(
         Request::ImportConfig {
             bundle: ExportBundle {

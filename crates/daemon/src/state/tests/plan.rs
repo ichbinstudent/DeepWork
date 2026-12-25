@@ -10,17 +10,7 @@ fn start_tick_and_plan() {
         None,
     );
     assert!(d.tick(T, 1.0, 1.0).domains.is_empty());
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 30,
-                pomodoro: None,
-            },
-            T
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id, 30), T).ok);
     let plan = d.tick(T + 1.0, 1.0, 1.0);
     assert!(plan.domains.contains("reddit.com"));
     assert_eq!(
@@ -40,15 +30,7 @@ fn filter_lists_are_enforced() {
     };
     let (mut d, id) = daemon_with(cfg, None);
     assert!(
-        d.handle(
-            Request::StartBlock {
-                id,
-                minutes: 10,
-                pomodoro: None
-            },
-            T
-        )
-        .ok,
+        d.handle(Request::start(id, 10), T).ok,
         "a list alone is enough to start"
     );
     let plan = d.tick(T + 1.0, 1.0, 1.0);
@@ -77,15 +59,8 @@ fn network_settings() {
         https_filter: true,
         ..Settings::default()
     };
-    assert!(d.handle(Request::SetSettings { settings: on }, T).ok);
-    d.handle(
-        Request::StartBlock {
-            id,
-            minutes: 30,
-            pomodoro: None,
-        },
-        T,
-    );
+    assert!(d.handle(Request::set_settings(on), T).ok);
+    d.handle(Request::start(id, 30), T);
     let plan = d.tick(T + STRICT_UNDO_GRACE + 1.0, 1.0, 1.0);
     assert!(plan.block_doh && plan.https_filter);
     // locked: can't relax
@@ -94,10 +69,7 @@ fn network_settings() {
         https_filter: false,
         ..Settings::default()
     };
-    let r = d.handle(
-        Request::SetSettings { settings: off },
-        T + STRICT_UNDO_GRACE + 2.0,
-    );
+    let r = d.handle(Request::set_settings(off), T + STRICT_UNDO_GRACE + 2.0);
     assert!(!r.ok);
     assert!(
         r.error
@@ -124,25 +96,15 @@ fn websites_of_locked_blocks_come_first() {
         None,
     );
     let r = d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                lock: LockKind::Strict,
-                ..sites()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            lock: LockKind::Strict,
+            ..sites()
+        }),
         T,
     );
     let locked = r.data.as_str().unwrap().to_string();
     for id in [&big, &locked] {
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 60,
-                pomodoro: None,
-            },
-            T,
-        );
+        d.handle(Request::start(id, 60), T);
     }
     let after_grace = T + STRICT_UNDO_GRACE + 1.0;
     let plan = d.tick(after_grace, 1.0, 1.0);
@@ -154,15 +116,8 @@ fn websites_of_locked_blocks_come_first() {
     cfg.websites
         .extend((0..3000).map(|i| format!("a{i:04}.earlier")));
     assert!(
-        d.handle(
-            Request::UpdateBlock {
-                id: locked.clone(),
-                config: cfg,
-                password: None,
-            },
-            after_grace + 1.0
-        )
-        .ok
+        d.handle(Request::update(&locked, cfg), after_grace + 1.0)
+            .ok
     );
     let plan = d.tick(after_grace + 2.0, 1.0, 1.0);
     assert_eq!(plan.priority[0], "reddit.com");
@@ -199,20 +154,12 @@ fn websites_of_protected_blocks_keep_their_place() {
     let mut cfg = (*d.p.blocks[0].config).clone();
     cfg.websites
         .extend((0..3000).map(|i| format!("a{i:04}.earlier")));
-    let update = Request::UpdateBlock {
-        id: id.clone(),
-        config: cfg,
-        password: None,
-    };
+    let update = Request::update(&id, cfg);
     assert!(d.handle(update, T).ok);
     d.tick(T + 1.0, 1.0, 1.0);
     assert!(d.p.lock_order.contains_key("reddit.com"));
 
-    let start = Request::StartBlock {
-        id,
-        minutes: 60,
-        pomodoro: None,
-    };
+    let start = Request::start(id, 60);
     assert!(d.handle(start, T + DAY).ok);
     let plan = d.tick(T + DAY, 1.0, 1.0);
     assert_eq!(plan.priority[0], "reddit.com");
@@ -259,17 +206,7 @@ fn lock_order_tracks_dirty_dedup_and_resets_across_updates_and_ticks() {
     let mut cfg = (*d.p.blocks[0].config).clone();
     cfg.websites.push("alpha.example".into());
     cfg.websites.push("alpha.example".into());
-    assert!(
-        d.handle(
-            Request::UpdateBlock {
-                id,
-                config: cfg,
-                password: None,
-            },
-            T + 2.0,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::update(id, cfg), T + 2.0,).ok);
     d.config_dirty = false;
     d.tick(T + 3.0, 1.0, 1.0);
     assert!(
@@ -302,17 +239,7 @@ fn steady_state_tick_reuses_cached_plan() {
         },
         None,
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id,
-                minutes: 60,
-                pomodoro: None
-            },
-            T
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(id, 60), T).ok);
 
     let first = d.tick(T, 1.0, 1.0);
     let gen_after_first = d.plan_generation;
@@ -347,17 +274,7 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
     assert!(p0.domains.is_empty());
 
     // StartBlock -> enforces on next tick.
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 60,
-                pomodoro: None,
-            },
-            T + 1.0
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id, 60), T + 1.0).ok);
     let p_start = d.tick(T + 1.0, 1.0, 1.0);
     assert_eq!(d.plan_generation, 2);
     assert!(!Arc::ptr_eq(&p0, &p_start));
@@ -366,38 +283,19 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
     // UpdateBlock (adding a website while locked) -> rebuilds on next tick.
     let mut updated_cfg = (*d.p.blocks[0].config).clone();
     updated_cfg.websites.push("news.ycombinator.com".into());
-    assert!(
-        d.handle(
-            Request::UpdateBlock {
-                id: id.clone(),
-                config: updated_cfg,
-                password: None,
-            },
-            T + 2.0
-        )
-        .ok
-    );
+    assert!(d.handle(Request::update(&id, updated_cfg), T + 2.0).ok);
     let p_update = d.tick(T + 2.0, 1.0, 1.0);
     assert_eq!(d.plan_generation, 3);
     assert!(p_update.domains.contains("news.ycombinator.com"));
 
     // TakeBreak -> pauses enforcement on next tick.
-    assert!(
-        d.handle(
-            Request::TakeBreak {
-                id: id.clone(),
-                minutes: 5,
-            },
-            T + 3.0
-        )
-        .ok
-    );
+    assert!(d.handle(Request::take_break(&id, 5), T + 3.0).ok);
     let p_break = d.tick(T + 3.0, 1.0, 1.0);
     assert_eq!(d.plan_generation, 4);
     assert!(p_break.domains.is_empty());
 
     // EndBreak -> resumes enforcement on next tick.
-    assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 4.0).ok);
+    assert!(d.handle(Request::end_break(&id), T + 4.0).ok);
     let p_resumed = d.tick(T + 4.0, 1.0, 1.0);
     assert_eq!(d.plan_generation, 5);
     assert!(p_resumed.domains.contains("reddit.com"));
@@ -405,7 +303,7 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
     // SetSettings -> updates plan flags on next tick.
     let mut settings = d.p.settings.clone();
     settings.https_filter = true;
-    assert!(d.handle(Request::SetSettings { settings }, T + 5.0).ok);
+    assert!(d.handle(Request::set_settings(settings), T + 5.0).ok);
     let p_settings = d.tick(T + 5.0, 1.0, 1.0);
     assert_eq!(d.plan_generation, 6);
     assert!(p_settings.https_filter);
@@ -423,24 +321,14 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
 
     // Unlock settings -> removes block from settings-locked set and prunes lock_order on next tick.
     let challenge = d
-        .handle(
-            Request::UnlockChallenge {
-                id: id.clone(),
-                scope: UnlockScope::Settings,
-            },
-            T + 71.0,
-        )
+        .handle(Request::challenge(&id, UnlockScope::Settings), T + 71.0)
         .data
         .as_str()
         .unwrap()
         .to_string();
     assert!(
         d.handle(
-            Request::Unlock {
-                id: id.clone(),
-                response: challenge,
-                scope: UnlockScope::Settings,
-            },
+            Request::unlock(&id, challenge, UnlockScope::Settings),
             T + 80.0
         )
         .ok
@@ -451,43 +339,30 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
 
     // Unlock session, then StopBlock -> stops enforcing on next tick.
     let session_challenge = d
-        .handle(
-            Request::UnlockChallenge {
-                id: id.clone(),
-                scope: UnlockScope::Session,
-            },
-            T + 81.0,
-        )
+        .handle(Request::challenge(&id, UnlockScope::Session), T + 81.0)
         .data
         .as_str()
         .unwrap()
         .to_string();
     assert!(
         d.handle(
-            Request::Unlock {
-                id: id.clone(),
-                response: session_challenge,
-                scope: UnlockScope::Session,
-            },
+            Request::unlock(&id, session_challenge, UnlockScope::Session),
             T + 90.0
         )
         .ok
     );
-    assert!(d.handle(Request::StopBlock { id: id.clone() }, T + 91.0).ok);
+    assert!(d.handle(Request::stop(&id), T + 91.0).ok);
     let p_stopped = d.tick(T + 91.0, 1.0, 1.0);
     assert_eq!(d.plan_generation, 10);
     assert!(p_stopped.domains.is_empty());
 
     // CreateBlock -> marks plan dirty and increments generation on next tick.
     let r = d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Second".into(),
-                websites: vec!["example.org".into()],
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Second".into(),
+            websites: vec!["example.org".into()],
+            ..Default::default()
+        }),
         T + 92.0,
     );
     assert!(r.ok);
@@ -496,7 +371,7 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
     assert_eq!(d.plan_generation, 11);
 
     // DeleteBlock -> marks plan dirty and increments generation on next tick.
-    assert!(d.handle(Request::DeleteBlock { id: id2 }, T + 93.0).ok);
+    assert!(d.handle(Request::delete(id2), T + 93.0).ok);
     let _p_deleted = d.tick(T + 93.0, 1.0, 1.0);
     assert_eq!(d.plan_generation, 12);
 
@@ -507,16 +382,13 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
         Capabilities::all("test"),
     );
     let r = sched_d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Scheduled".into(),
-                websites: vec!["scheduled.example".into()],
-                schedule: window_around_t(),
-                schedule_enabled: true,
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Scheduled".into(),
+            websites: vec!["scheduled.example".into()],
+            schedule: window_around_t(),
+            schedule_enabled: true,
+            ..Default::default()
+        }),
         T - 3700.0,
     );
     assert!(r.ok);
@@ -548,18 +420,7 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
         },
         None,
     );
-    assert!(
-        pomo_d
-            .handle(
-                Request::StartBlock {
-                    id: pomo_id,
-                    minutes: 60,
-                    pomodoro: None,
-                },
-                T
-            )
-            .ok
-    );
+    assert!(pomo_d.handle(Request::start(pomo_id, 60), T).ok);
     let p_focus1 = pomo_d.tick(T, 1.0, 1.0);
     assert!(p_focus1.domains.contains("reddit.com"));
     let g_focus1 = pomo_d.plan_generation;
@@ -591,17 +452,7 @@ fn locked_update_places_new_websites_after_existing_in_priority() {
         },
         None,
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 60,
-                pomodoro: None,
-            },
-            T
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id, 60), T).ok);
     let after_grace = T + STRICT_UNDO_GRACE + 1.0;
     let p1 = d.tick(after_grace, 1.0, 1.0);
     assert_eq!(p1.priority, vec!["middle.example", "zeta.example"]);
@@ -611,17 +462,7 @@ fn locked_update_places_new_websites_after_existing_in_priority() {
     let mut cfg = (*d.p.blocks[0].config).clone();
     cfg.websites.push("beta.example".into());
     cfg.websites.push("alpha.example".into());
-    assert!(
-        d.handle(
-            Request::UpdateBlock {
-                id,
-                config: cfg,
-                password: None,
-            },
-            after_grace + 1.0
-        )
-        .ok
-    );
+    assert!(d.handle(Request::update(id, cfg), after_grace + 1.0).ok);
     let p2 = d.tick(after_grace + 2.0, 1.0, 1.0);
     assert_eq!(d.plan_generation, gen1 + 1);
     assert_eq!(
@@ -639,46 +480,30 @@ fn locked_update_places_new_websites_after_existing_in_priority() {
 fn build_plan_attaches_block_metadata_per_domain() {
     let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
     let r1 = d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Morning Focus".into(),
-                websites: vec!["reddit.com".into(), "news.ycombinator.com".into()],
-                allowance_minutes: 10,
-                lock: LockKind::None,
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Morning Focus".into(),
+            websites: vec!["reddit.com".into(), "news.ycombinator.com".into()],
+            allowance_minutes: 10,
+            lock: LockKind::None,
+            ..Default::default()
+        }),
         T,
     );
     let id1: String = serde_json::from_value(r1.data).unwrap();
     let r2 = d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Deep Sprint".into(),
-                websites: vec!["reddit.com".into()],
-                allowance_minutes: 0,
-                lock: LockKind::Strict,
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Deep Sprint".into(),
+            websites: vec!["reddit.com".into()],
+            allowance_minutes: 0,
+            lock: LockKind::Strict,
+            ..Default::default()
+        }),
         T,
     );
     let id2: String = serde_json::from_value(r2.data).unwrap();
 
     // Start only Morning Focus for 30 minutes: both domains have break_available = true.
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id1.clone(),
-                minutes: 30,
-                pomodoro: None,
-            },
-            T
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id1, 30), T).ok);
     let plan = d.tick(T, 1.0, 1.0);
     let reddit = plan.domain_meta.get("reddit.com").unwrap();
     assert_eq!(reddit.block_name, "Morning Focus");
@@ -690,17 +515,7 @@ fn build_plan_attaches_block_metadata_per_domain() {
 
     // Start Deep Sprint for 90 minutes (no allowance): reddit.com now takes the later
     // unblock timestamp and marks break_available = false, while news.ycombinator.com stays unaffected.
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id2,
-                minutes: 90,
-                pomodoro: None,
-            },
-            T + 1.0
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(id2, 90), T + 1.0).ok);
     let plan = d.tick(T + 1.0, 1.0, 1.0);
     let reddit = plan.domain_meta.get("reddit.com").unwrap();
     assert_eq!(reddit.block_name, "Deep Sprint");
@@ -728,20 +543,17 @@ fn website_allowlist_plan_intersection_and_network_protections() {
     // Block 1: Allow docs.rs, rust-lang.org, github.com (locked).
     let id1: String = serde_json::from_value(
         d.handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "Research".into(),
-                    website_mode: WebsiteMode::Allow,
-                    websites: vec![
-                        "docs.rs".into(),
-                        "rust-lang.org".into(),
-                        "github.com".into(),
-                    ],
-                    lock: LockKind::Strict,
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: "Research".into(),
+                website_mode: WebsiteMode::Allow,
+                websites: vec![
+                    "docs.rs".into(),
+                    "rust-lang.org".into(),
+                    "github.com".into(),
+                ],
+                lock: LockKind::Strict,
+                ..Default::default()
+            }),
             T,
         )
         .data,
@@ -750,20 +562,17 @@ fn website_allowlist_plan_intersection_and_network_protections() {
     // Block 2: Allow sub.docs.rs, rust-lang.org, github.com (unlocked).
     let id2: String = serde_json::from_value(
         d.handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "StrictResearch".into(),
-                    website_mode: WebsiteMode::Allow,
-                    websites: vec![
-                        "sub.docs.rs".into(),
-                        "rust-lang.org".into(),
-                        "github.com".into(),
-                    ],
-                    lock: LockKind::None,
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: "StrictResearch".into(),
+                website_mode: WebsiteMode::Allow,
+                websites: vec![
+                    "sub.docs.rs".into(),
+                    "rust-lang.org".into(),
+                    "github.com".into(),
+                ],
+                lock: LockKind::None,
+                ..Default::default()
+            }),
             T,
         )
         .data,
@@ -772,16 +581,13 @@ fn website_allowlist_plan_intersection_and_network_protections() {
     // Block 3: Deny github.com.
     let id3: String = serde_json::from_value(
         d.handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "NoGitHub".into(),
-                    website_mode: WebsiteMode::Block,
-                    websites: vec!["github.com".into()],
-                    lock: LockKind::None,
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: "NoGitHub".into(),
+                website_mode: WebsiteMode::Block,
+                websites: vec!["github.com".into()],
+                lock: LockKind::None,
+                ..Default::default()
+            }),
             T,
         )
         .data,
@@ -789,17 +595,7 @@ fn website_allowlist_plan_intersection_and_network_protections() {
     .unwrap();
 
     for id in [&id1, &id2, &id3] {
-        assert!(
-            d.handle(
-                Request::StartBlock {
-                    id: id.clone(),
-                    minutes: 60,
-                    pomodoro: None,
-                },
-                T,
-            )
-            .ok
-        );
+        assert!(d.handle(Request::start(id, 60), T,).ok);
     }
 
     let plan = d.tick(T + STRICT_UNDO_GRACE + 1.0, 0.0, 0.0);
@@ -853,13 +649,7 @@ fn max_blocks_tick_and_status_wire_do_not_recompile_schedules() {
             break_length: if i % 2 == 0 { 5 } else { 0 },
             ..Default::default()
         };
-        let r = d.handle(
-            Request::CreateBlock {
-                config: cfg,
-                password: None,
-            },
-            mon_1000,
-        );
+        let r = d.handle(Request::create(cfg), mon_1000);
         assert!(r.ok, "{:?}", r.error);
     }
     assert_eq!(d.p.blocks.len(), MAX_BLOCKS);
@@ -927,17 +717,8 @@ fn compiled_schedule_lifecycle_and_break_resume_warnings() {
         break_length: 5,
         ..Default::default()
     };
-    let id: String = serde_json::from_value(
-        d.handle(
-            Request::CreateBlock {
-                config: cfg.clone(),
-                password: None,
-            },
-            mon_0900,
-        )
-        .data,
-    )
-    .unwrap();
+    let id: String =
+        serde_json::from_value(d.handle(Request::create(cfg.clone()), mon_0900).data).unwrap();
     assert!(d.compiled_schedules.contains_key(&id));
 
     // Start enforcing at 09:00, then take a 10-minute manual break at 09:18 so
@@ -945,21 +726,12 @@ fn compiled_schedule_lifecycle_and_break_resume_warnings() {
     let _ = d.tick(mon_0900, 1.0, 1.0);
     let mon_0918 = mon_0900 + 18.0 * 60.0;
     let r = d.handle(
-        Request::TakeBreak {
-            id: id.clone(),
-            minutes: 10,
-        },
+        Request::take_break(&id, 10),
         mon_0918 - EXIT_COOLDOWN_SECONDS,
     );
     assert!(!r.ok);
     assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
-    let r = d.handle(
-        Request::TakeBreak {
-            id: id.clone(),
-            minutes: 10,
-        },
-        mon_0918,
-    );
+    let r = d.handle(Request::take_break(&id, 10), mon_0918);
     assert!(r.ok, "{:?}", r.error);
     // At 09:25 (5 minutes before 09:30), a BreakEnd warning should fire with 0 recompilations.
     let mon_0925 = mon_0900 + 25.0 * 60.0;
@@ -979,28 +751,11 @@ fn compiled_schedule_lifecycle_and_break_resume_warnings() {
         schedule: vec![[13 * 60, 14 * 60]],
         ..cfg
     };
-    let r = d.handle(
-        Request::UpdateBlock {
-            id: id.clone(),
-            config: updated.clone(),
-            password: None,
-        },
-        mon_0925 + 1.0,
-    );
+    let r = d.handle(Request::update(&id, updated.clone()), mon_0925 + 1.0);
     assert!(!r.ok);
     assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
     let update_at = mon_0925 + 1.0 + EXIT_COOLDOWN_SECONDS;
-    assert!(
-        d.handle(
-            Request::UpdateBlock {
-                id: id.clone(),
-                config: updated,
-                password: None,
-            },
-            update_at,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::update(&id, updated), update_at,).ok);
     let c1 = schedule_compile_count();
     let _ = d.tick(update_at + 1.0, 1.0, 1.0);
     assert_eq!(schedule_compile_count(), c1);
@@ -1009,10 +764,7 @@ fn compiled_schedule_lifecycle_and_break_resume_warnings() {
     assert!(d.status(mon_1330).blocks[0].active);
 
     // Delete block: compiled schedule entry must be removed.
-    assert!(
-        d.handle(Request::DeleteBlock { id: id.clone() }, update_at + 2.0)
-            .ok
-    );
+    assert!(d.handle(Request::delete(&id), update_at + 2.0).ok);
     assert!(!d.compiled_schedules.contains_key(&id));
 }
 
@@ -1048,13 +800,7 @@ fn bench_max_blocks_tick_and_status_wire() {
             break_length: if i % 2 == 0 { 5 } else { 0 },
             ..Default::default()
         };
-        let r = d.handle(
-            Request::CreateBlock {
-                config: cfg,
-                password: None,
-            },
-            T,
-        );
+        let r = d.handle(Request::create(cfg), T);
         assert!(r.ok, "{:?}", r.error);
     }
     assert_eq!(d.p.blocks.len(), MAX_BLOCKS);
@@ -1184,17 +930,7 @@ fn plan_priority_unlocked_empty_lock_order_is_alphabetical() {
         },
         None,
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id,
-                minutes: 60,
-                pomodoro: None
-            },
-            T
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(id, 60), T).ok);
     let plan = d.tick(T + 1.0, 1.0, 1.0);
     assert!(d.p.lock_order.is_empty());
     assert_eq!(
@@ -1227,15 +963,12 @@ fn plan_priority_mixed_locked_unlocked_and_boundary_lock_order() {
     );
     let unlocked_id = d
         .handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "Unlocked".into(),
-                    websites: vec!["e.example".into(), "a.example".into()],
-                    lock: LockKind::None,
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: "Unlocked".into(),
+                websites: vec!["e.example".into(), "a.example".into()],
+                lock: LockKind::None,
+                ..Default::default()
+            }),
             T,
         )
         .data
@@ -1244,17 +977,7 @@ fn plan_priority_mixed_locked_unlocked_and_boundary_lock_order() {
         .to_string();
 
     for id in [&locked_id, &unlocked_id] {
-        assert!(
-            d.handle(
-                Request::StartBlock {
-                    id: id.clone(),
-                    minutes: 60,
-                    pomodoro: None,
-                },
-                T,
-            )
-            .ok
-        );
+        assert!(d.handle(Request::start(id, 60), T,).ok);
     }
 
     // Seed persisted lock_order with non-alphabetical order, duplicate keys,
@@ -1299,17 +1022,7 @@ fn allowed_priority_empty_mixed_and_boundary_lock_order() {
         },
         None,
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id,
-                minutes: 60,
-                pomodoro: None
-            },
-            T
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(id, 60), T).ok);
     let plan = d.tick(T + 1.0, 1.0, 1.0);
     assert!(d.p.lock_order.is_empty());
     assert_eq!(
@@ -1369,17 +1082,7 @@ fn allowed_priority_empty_mixed_and_boundary_lock_order() {
         .to_string();
 
     for id in [&locked_id, &unlocked_allow_id] {
-        assert!(
-            d.handle(
-                Request::StartBlock {
-                    id: id.clone(),
-                    minutes: 60,
-                    pomodoro: None,
-                },
-                T,
-            )
-            .ok
-        );
+        assert!(d.handle(Request::start(id, 60), T,).ok);
     }
 
     let after_grace = T + STRICT_UNDO_GRACE + 1.0;
@@ -1434,15 +1137,12 @@ fn website_allowlist_parent_with_denied_subdomain_enforces_deny_precedence() {
     // Block 1: Allow parent domain example.com and unrelated docs.rs.
     let id1: String = serde_json::from_value(
         d.handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "AllowParent".into(),
-                    website_mode: WebsiteMode::Allow,
-                    websites: vec!["example.com".into(), "docs.rs".into()],
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: "AllowParent".into(),
+                website_mode: WebsiteMode::Allow,
+                websites: vec!["example.com".into(), "docs.rs".into()],
+                ..Default::default()
+            }),
             T,
         )
         .data,
@@ -1451,15 +1151,12 @@ fn website_allowlist_parent_with_denied_subdomain_enforces_deny_precedence() {
     // Block 2: Deny subdomain bad.example.com.
     let id2: String = serde_json::from_value(
         d.handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "DenySubdomain".into(),
-                    website_mode: WebsiteMode::Block,
-                    websites: vec!["bad.example.com".into()],
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: "DenySubdomain".into(),
+                website_mode: WebsiteMode::Block,
+                websites: vec!["bad.example.com".into()],
+                ..Default::default()
+            }),
             T,
         )
         .data,
@@ -1467,17 +1164,7 @@ fn website_allowlist_parent_with_denied_subdomain_enforces_deny_precedence() {
     .unwrap();
 
     for id in [&id1, &id2] {
-        assert!(
-            d.handle(
-                Request::StartBlock {
-                    id: id.clone(),
-                    minutes: 60,
-                    pomodoro: None,
-                },
-                T,
-            )
-            .ok
-        );
+        assert!(d.handle(Request::start(id, 60), T,).ok);
     }
 
     let plan = d.tick(T + 1.0, 0.0, 0.0);
@@ -1561,17 +1248,14 @@ fn block_blocks_nothing_handles_empty_allowlists_exceptions_and_cache_fallback()
 
     // 1. Empty WebsiteMode::Allow block: block_counts is (0, 0), yet it blocks all websites.
     let r = d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Strict Web Allow".into(),
-                website_mode: WebsiteMode::Allow,
-                websites: vec![],
-                schedule: vec![[local_mow, local_mow + 60]],
-                schedule_enabled: true,
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Strict Web Allow".into(),
+            website_mode: WebsiteMode::Allow,
+            websites: vec![],
+            schedule: vec![[local_mow, local_mow + 60]],
+            schedule_enabled: true,
+            ..Default::default()
+        }),
         start - 600.0,
     );
     assert!(r.ok);
@@ -1581,17 +1265,14 @@ fn block_blocks_nothing_handles_empty_allowlists_exceptions_and_cache_fallback()
 
     // 2. Empty AppMode::Allow block: block_counts is (0, 0), yet it blocks all apps.
     let r = d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Strict App Allow".into(),
-                app_mode: AppMode::Allow,
-                apps: vec![],
-                schedule: vec![[local_mow, local_mow + 60]],
-                schedule_enabled: true,
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Strict App Allow".into(),
+            app_mode: AppMode::Allow,
+            apps: vec![],
+            schedule: vec![[local_mow, local_mow + 60]],
+            schedule_enabled: true,
+            ..Default::default()
+        }),
         start - 600.0,
     );
     assert!(r.ok);
@@ -1601,17 +1282,14 @@ fn block_blocks_nothing_handles_empty_allowlists_exceptions_and_cache_fallback()
 
     // 3. Normal block whose websites are all covered by website_exceptions -> blocks nothing.
     let r = d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "All Excepted".into(),
-                websites: vec!["example.com".into(), "sub.example.com".into()],
-                website_exceptions: vec!["example.com".into()],
-                schedule: vec![[local_mow, local_mow + 60]],
-                schedule_enabled: true,
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "All Excepted".into(),
+            websites: vec!["example.com".into(), "sub.example.com".into()],
+            website_exceptions: vec!["example.com".into()],
+            schedule: vec![[local_mow, local_mow + 60]],
+            schedule_enabled: true,
+            ..Default::default()
+        }),
         start - 600.0,
     );
     assert!(r.ok);
@@ -1621,16 +1299,13 @@ fn block_blocks_nothing_handles_empty_allowlists_exceptions_and_cache_fallback()
 
     // 4. Hardcore block whose own websites are all excepted -> still blocks HARDCORE_LIST.
     let r = d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Hardcore Excepted".into(),
-                lock: LockKind::Hardcore,
-                websites: vec!["example.com".into()],
-                website_exceptions: vec!["example.com".into()],
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Hardcore Excepted".into(),
+            lock: LockKind::Hardcore,
+            websites: vec!["example.com".into()],
+            website_exceptions: vec!["example.com".into()],
+            ..Default::default()
+        }),
         start - 600.0,
     );
     assert!(r.ok);
@@ -1655,48 +1330,20 @@ fn block_blocks_nothing_handles_empty_allowlists_exceptions_and_cache_fallback()
 
     // Starting empty allowlist and hardcore blocks succeeds; starting all-excepted fails.
     assert!(
-        d.handle(
-            Request::StartBlock {
-                id: web_allow_id.clone(),
-                minutes: 10,
-                pomodoro: None,
-            },
-            start - 250.0,
-        )
-        .ok
+        d.handle(Request::start(&web_allow_id, 10), start - 250.0,)
+            .ok
     );
     assert!(
-        d.handle(
-            Request::StartBlock {
-                id: app_allow_id.clone(),
-                minutes: 10,
-                pomodoro: None,
-            },
-            start - 250.0,
-        )
-        .ok
+        d.handle(Request::start(&app_allow_id, 10), start - 250.0,)
+            .ok
     );
     assert!(
-        d.handle(
-            Request::StartBlock {
-                id: hardcore_id.clone(),
-                minutes: 10,
-                pomodoro: None,
-            },
-            start - 250.0,
-        )
-        .ok
+        d.handle(Request::start(&hardcore_id, 10), start - 250.0,)
+            .ok
     );
     assert!(
-        !d.handle(
-            Request::StartBlock {
-                id: excepted_id.clone(),
-                minutes: 10,
-                pomodoro: None,
-            },
-            start - 250.0,
-        )
-        .ok
+        !d.handle(Request::start(&excepted_id, 10), start - 250.0,)
+            .ok
     );
 
     // Fallback when block_counts lacks an entry still returns exact results.
@@ -1721,45 +1368,29 @@ fn steady_state_tick_stays_fast_with_large_website_lists() {
             .map(|j| format!("site-{i}-{j}.example.com"))
             .collect();
         let r = d.handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: format!("Large Active {i}"),
-                    websites,
-                    website_exceptions: vec!["allowed.example.com".into()],
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: format!("Large Active {i}"),
+                websites,
+                website_exceptions: vec!["allowed.example.com".into()],
+                ..Default::default()
+            }),
             T,
         );
         assert!(r.ok);
         let id: String = serde_json::from_value(r.data).unwrap();
-        assert!(
-            d.handle(
-                Request::StartBlock {
-                    id,
-                    minutes: 60,
-                    pomodoro: None
-                },
-                T
-            )
-            .ok
-        );
+        assert!(d.handle(Request::start(id, 60), T).ok);
     }
 
     let idle_websites: Vec<String> = (0..2_000)
         .map(|j| format!("idle-{j}.example.org"))
         .collect();
     let r = d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Large Idle".into(),
-                websites: idle_websites,
-                website_exceptions: vec!["allowed.example.org".into()],
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Large Idle".into(),
+            websites: idle_websites,
+            website_exceptions: vec!["allowed.example.org".into()],
+            ..Default::default()
+        }),
         T,
     );
     assert!(r.ok);
@@ -1809,17 +1440,7 @@ fn plan_partitions_path_rules_and_path_exceptions_from_network_domains() {
     );
     assert!(r.ok, "create failed: {:?}", r.error);
     let id: String = serde_json::from_value(r.data).unwrap();
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id,
-                minutes: 60,
-                pomodoro: None
-            },
-            T
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(id, 60), T).ok);
 
     let plan = d.tick(T + 1.0, 1.0, 1.0);
 
@@ -1902,32 +1523,19 @@ fn hardcore_list_is_immune_to_path_exceptions_and_user_paths_stay_in_browser_bud
         .unwrap();
 
     let r = d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Hardcore Focus".into(),
-                lock: LockKind::Hardcore,
-                websites: vec!["zzz-youtube.com/shorts".into()],
-                lists: vec![largest_list.id.into()],
-                website_exceptions: vec![vpn_path_ex.clone()],
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Hardcore Focus".into(),
+            lock: LockKind::Hardcore,
+            websites: vec!["zzz-youtube.com/shorts".into()],
+            lists: vec![largest_list.id.into()],
+            website_exceptions: vec![vpn_path_ex.clone()],
+            ..Default::default()
+        }),
         T,
     );
     assert!(r.ok, "create failed: {:?}", r.error);
     let id: String = serde_json::from_value(r.data).unwrap();
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id,
-                minutes: 30,
-                pomodoro: None
-            },
-            T
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(id, 30), T).ok);
 
     let plan = d.tick(T + 1.0, 1.0, 1.0);
 
@@ -1953,49 +1561,33 @@ fn build_plan_attaches_block_id_and_metadata_to_single_and_overlapping_allowlist
     let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
 
     let r1 = d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Docs Focus".into(),
-                website_mode: WebsiteMode::Allow,
-                websites: vec!["docs.rs".into(), "rust-lang.org".into()],
-                allowance_minutes: 10,
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Docs Focus".into(),
+            website_mode: WebsiteMode::Allow,
+            websites: vec!["docs.rs".into(), "rust-lang.org".into()],
+            allowance_minutes: 10,
+            ..Default::default()
+        }),
         T,
     );
     assert!(r1.ok);
     let id1: String = serde_json::from_value(r1.data).unwrap();
 
     let r2 = d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Strict Research".into(),
-                website_mode: WebsiteMode::Allow,
-                websites: vec!["rust-lang.org".into()],
-                allowance_minutes: 0,
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Strict Research".into(),
+            website_mode: WebsiteMode::Allow,
+            websites: vec!["rust-lang.org".into()],
+            allowance_minutes: 0,
+            ..Default::default()
+        }),
         T,
     );
     assert!(r2.ok);
     let id2: String = serde_json::from_value(r2.data).unwrap();
 
     // Start single allowlist block first.
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id1.clone(),
-                minutes: 30,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id1, 30), T,).ok);
     let plan = d.tick(T + 1.0, 0.0, 0.0);
     assert_eq!(plan.allow_domains.len(), 1);
     assert_eq!(plan.allow_domains[0].block_id, id1);
@@ -2015,17 +1607,7 @@ fn build_plan_attaches_block_id_and_metadata_to_single_and_overlapping_allowlist
     );
 
     // Start second overlapping allowlist block with longer duration and no break allowance.
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id2.clone(),
-                minutes: 60,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id2, 60), T,).ok);
     let plan = d.tick(T + 2.0, 0.0, 0.0);
     assert_eq!(plan.allow_domains.len(), 2);
     assert_eq!(plan.allow_domains[0].block_id, id1);
@@ -2066,13 +1648,7 @@ fn plan_resolves_per_block_message_redirect_global_defaults_and_rotating_quotes(
     );
 
     let create = |d: &mut Daemon, config: BlockConfig| -> String {
-        let r = d.handle(
-            Request::CreateBlock {
-                config,
-                password: None,
-            },
-            T,
-        );
+        let r = d.handle(Request::create(config), T);
         assert!(r.ok, "{:?}", r.error);
         r.data.as_str().unwrap().to_string()
     };
@@ -2108,17 +1684,7 @@ fn plan_resolves_per_block_message_redirect_global_defaults_and_rotating_quotes(
     );
 
     for id in [&id0, &id1, &id2] {
-        assert!(
-            d.handle(
-                Request::StartBlock {
-                    id: id.clone(),
-                    minutes: 30,
-                    pomodoro: None,
-                },
-                T,
-            )
-            .ok
-        );
+        assert!(d.handle(Request::start(id, 30), T,).ok);
     }
 
     let plan = d.tick(T + 1.0, 0.0, 0.0);
@@ -2161,17 +1727,7 @@ fn plan_resolves_per_block_message_redirect_global_defaults_and_rotating_quotes(
         .ok
     );
     for id in [&id0, &id1, &id2] {
-        assert!(
-            d.handle(
-                Request::StartBlock {
-                    id: id.clone(),
-                    minutes: 30,
-                    pomodoro: None,
-                },
-                t_after,
-            )
-            .ok
-        );
+        assert!(d.handle(Request::start(id, 30), t_after,).ok);
     }
     let plan2 = d.tick(t_after + 1.0, 0.0, 0.0);
     assert_eq!(
@@ -2225,46 +1781,30 @@ fn plan_keeps_domain_and_meta_when_other_active_block_denies_unconditionally() {
     );
 
     let r1 = d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Study".into(),
-                websites: vec!["youtube.com".into()],
-                website_exceptions: vec!["youtube.com/@mitocw".into()],
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Study".into(),
+            websites: vec!["youtube.com".into()],
+            website_exceptions: vec!["youtube.com/@mitocw".into()],
+            ..Default::default()
+        }),
         T,
     );
     assert!(r1.ok, "create failed: {:?}", r1.error);
     let id1: String = serde_json::from_value(r1.data).unwrap();
 
     let r2 = d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Hard Focus".into(),
-                websites: vec!["youtube.com".into()],
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Hard Focus".into(),
+            websites: vec!["youtube.com".into()],
+            ..Default::default()
+        }),
         T,
     );
     assert!(r2.ok, "create failed: {:?}", r2.error);
     let id2: String = serde_json::from_value(r2.data).unwrap();
 
     // Start only Study first: youtube.com is demoted from network domains and domain_meta.
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id1,
-                minutes: 60,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(id1, 60), T,).ok);
     let plan_single = d.tick(T + 1.0, 1.0, 1.0);
     assert!(!plan_single.domains.contains("youtube.com"));
     assert!(!plan_single.domain_meta.contains_key("youtube.com"));
@@ -2272,17 +1812,7 @@ fn plan_keeps_domain_and_meta_when_other_active_block_denies_unconditionally() {
 
     // Now start Hard Focus, which denies youtube.com unconditionally:
     // the exception is dropped and youtube.com returns to network domains + domain_meta.
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id2,
-                minutes: 60,
-                pomodoro: None,
-            },
-            T + 2.0,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(id2, 60), T + 2.0,).ok);
     let plan_both = d.tick(T + 3.0, 1.0, 1.0);
     assert!(plan_both.domains.contains("youtube.com"));
     assert!(plan_both.domain_meta.contains_key("youtube.com"));
@@ -2338,17 +1868,7 @@ fn indexed_path_exception_handles_subdomain_bare_domain_denial() {
         },
         None,
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id,
-                minutes: 60,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(id, 60), T,).ok);
 
     let plan = d.tick(T + 1.0, 1.0, 1.0);
     assert_eq!(plan.browser_exceptions, vec!["docs.example.com/a"]);
@@ -2499,17 +2019,7 @@ fn indexed_path_exception_preserves_hardcore_list_immunity() {
         },
         None,
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id,
-                minutes: 60,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(id, 60), T,).ok);
 
     let plan = d.tick(T + 1.0, 1.0, 1.0);
     assert_eq!(plan.browser_exceptions, vec!["example.com/allowed"]);
@@ -2617,26 +2127,10 @@ fn bench_path_exception_plan_rebuild() {
                 website_exceptions,
                 ..Default::default()
             };
-            let r = d.handle(
-                Request::CreateBlock {
-                    config: cfg,
-                    password: None,
-                },
-                T,
-            );
+            let r = d.handle(Request::create(cfg), T);
             assert!(r.ok, "{:?}", r.error);
             let id: String = serde_json::from_value(r.data).unwrap();
-            assert!(
-                d.handle(
-                    Request::StartBlock {
-                        id,
-                        minutes: 60,
-                        pomodoro: None,
-                    },
-                    T,
-                )
-                .ok
-            );
+            assert!(d.handle(Request::start(id, 60), T,).ok);
         }
 
         // Warmup rebuild.
@@ -2670,16 +2164,13 @@ fn website_metering_enables_block_doh_when_setting_enabled() {
     );
     assert!(d.p.settings.block_doh);
     let r = d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Metered".into(),
-                websites: vec!["metered.example".into()],
-                usage_limit_enabled: true,
-                usage_limit_minutes: 10,
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Metered".into(),
+            websites: vec!["metered.example".into()],
+            usage_limit_enabled: true,
+            usage_limit_minutes: 10,
+            ..Default::default()
+        }),
         T,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -2698,7 +2189,7 @@ fn website_metering_enables_block_doh_when_setting_enabled() {
         block_doh: false,
         ..d.p.settings.clone()
     };
-    assert!(d.handle(Request::SetSettings { settings: off }, T + 1.0).ok);
+    assert!(d.handle(Request::set_settings(off), T + 1.0).ok);
     let plan = d.tick(T + 1.0, 1.0, 1.0);
     assert!(plan.meter_websites.contains_key(&id));
     assert!(plan.https_filter);
@@ -2711,16 +2202,13 @@ fn website_metering_enables_block_doh_when_setting_enabled() {
         Capabilities::all("Linux"),
     );
     let r = d_apps.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "AppMetered".into(),
-                apps: vec!["discord".into()],
-                usage_limit_enabled: true,
-                usage_limit_minutes: 10,
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "AppMetered".into(),
+            apps: vec!["discord".into()],
+            usage_limit_enabled: true,
+            usage_limit_minutes: 10,
+            ..Default::default()
+        }),
         T,
     );
     assert!(r.ok, "{:?}", r.error);

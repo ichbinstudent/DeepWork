@@ -136,10 +136,7 @@ fn status_request_is_backwards_compatible() {
     ));
 
     // New clients sending None emit the exact legacy wire payload.
-    let wire_none = serde_json::to_string(&Request::Status {
-        known_config_version: None,
-    })
-    .unwrap();
+    let wire_none = serde_json::to_string(&Request::status()).unwrap();
     assert_eq!(wire_none, r#"{"cmd":"status"}"#);
 
     // Versioned request round-trips known_config_version.

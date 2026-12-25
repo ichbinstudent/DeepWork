@@ -286,6 +286,49 @@ pub enum ErrorCode {
     Unknown,
 }
 
+/// Short ways to make the requests that are sent most.
+macro_rules! requests {
+    ($($(#[$doc:meta])* $name:ident($($arg:ident: $ty:ty),*) => $variant:ident { $($field:ident: $value:expr),* };)*) => {
+        impl Request {
+            $($(#[$doc])* pub fn $name($($arg: $ty),*) -> Self {
+                Self::$variant { $($field: $value),* }
+            })*
+        }
+    };
+}
+
+requests! {
+    status() => Status { known_config_version: None };
+    note(id: impl Into<String>, note: impl Into<String>) => UpdateSessionNote { id: id.into(), note: note.into() };
+    /// Without a password.
+    create(config: BlockConfig) => CreateBlock { config: config, password: None };
+    /// Keeps the password.
+    update(id: impl Into<String>, config: BlockConfig) => UpdateBlock { id: id.into(), config: config, password: None };
+    delete(id: impl Into<String>) => DeleteBlock { id: id.into() };
+    create_list(list: CustomList) => CreateCustomList { list: list };
+    update_list(id: impl Into<String>, list: CustomList) => UpdateCustomList { id: id.into(), list: list, merge_only: false };
+    delete_list(id: impl Into<String>) => DeleteCustomList { id: id.into() };
+    /// With the block's own Pomodoro rhythm.
+    start(id: impl Into<String>, minutes: u32) => StartBlock { id: id.into(), minutes: minutes, pomodoro: None };
+    schedule(id: impl Into<String>, start_ts: f64, end_ts: f64) => ScheduleSession { id: id.into(), start_ts: start_ts, end_ts: end_ts };
+    cancel_scheduled(id: impl Into<String>, start_ts: f64) => CancelScheduledSession { id: id.into(), start_ts: start_ts };
+    stop(id: impl Into<String>) => StopBlock { id: id.into() };
+    cancel_exit(id: impl Into<String>) => CancelExit { id: id.into() };
+    extend_exit(id: impl Into<String>) => ExtendExit { id: id.into() };
+    challenge(id: impl Into<String>, scope: UnlockScope) => UnlockChallenge { id: id.into(), scope: scope };
+    unlock(id: impl Into<String>, response: impl Into<String>, scope: UnlockScope) => Unlock { id: id.into(), response: response.into(), scope: scope };
+    cooldown(id: impl Into<String>) => RequestCooldownUnlock { id: id.into() };
+    cancel_cooldown(id: impl Into<String>) => CancelCooldownUnlock { id: id.into() };
+    extend_cooldown(id: impl Into<String>) => ExtendCooldownUnlock { id: id.into() };
+    take_break(id: impl Into<String>, minutes: u32) => TakeBreak { id: id.into(), minutes: minutes };
+    end_break(id: impl Into<String>) => EndBreak { id: id.into() };
+    pause(id: impl Into<String>, until: f64) => PauseSchedule { id: id.into(), until: until };
+    skip_next(id: impl Into<String>) => SkipNextSchedule { id: id.into() };
+    resume(id: impl Into<String>) => ResumeSchedule { id: id.into() };
+    set_settings(settings: Settings) => SetSettings { settings: settings };
+    import(bundle: ExportBundle, mode: ImportMode, import_stats: bool) => ImportConfig { bundle: bundle, mode: mode, import_stats: import_stats };
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response<T = serde_json::Value> {
     pub ok: bool,

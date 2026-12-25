@@ -36,17 +36,7 @@ fn update_stats_tracks_stats_dirty() {
     assert!(!d.stats_dirty);
 
     // Active enforcing tick increments focus_seconds and marks stats_dirty.
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id,
-                minutes: 10,
-                pomodoro: None
-            },
-            T
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(id, 10), T).ok);
     d.config_dirty = false;
     d.runtime_dirty = false;
     d.stats_dirty = false;
@@ -186,18 +176,7 @@ fn website_blocks_overflow_updates_totals_and_dirty_flag() {
         },
         None,
     );
-    assert!(
-        d_attr
-            .handle(
-                Request::StartBlock {
-                    id: id.clone(),
-                    minutes: 30,
-                    pomodoro: None,
-                },
-                T,
-            )
-            .ok
-    );
+    assert!(d_attr.handle(Request::start(&id, 30), T,).ok);
     d_attr.tick(T, 0.0, 0.0);
     d_attr.stats_dirty = false;
     d_attr.record_website_blocks_attributed(
@@ -238,28 +217,8 @@ fn concurrent_block_transitions_emit_distinct_sequence_numbers() {
         "boot-1".into(),
         Capabilities::all("test"),
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id1,
-                minutes: 10,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id2,
-                minutes: 10,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(id1, 10), T,).ok);
+    assert!(d.handle(Request::start(id2, 10), T,).ok);
     d.tick(T, 1.0, 1.0);
     assert_eq!(d.events.len(), 2);
     assert_eq!(d.events[0].kind, "block_started");
@@ -409,34 +368,15 @@ fn transition_events_include_block_id_and_block_name() {
     );
 
     // Start block -> block_started
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 20,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id, 20), T,).ok);
     d.tick(T + 1.0, 1.0, 1.0);
 
     // Take manual break -> break_started
-    assert!(
-        d.handle(
-            Request::TakeBreak {
-                id: id.clone(),
-                minutes: 5,
-            },
-            T + 2.0,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::take_break(&id, 5), T + 2.0,).ok);
     d.tick(T + 3.0, 1.0, 1.0);
 
     // End break -> break_ended
-    assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 4.0).ok);
+    assert!(d.handle(Request::end_break(&id), T + 4.0).ok);
     d.tick(T + 5.0, 1.0, 1.0);
 
     // Session expires -> block_ended

@@ -12,29 +12,23 @@ fn tick_emits_block_warning_once_per_lead_time_for_scheduled_start() {
 
     // Create a scheduled block with websites, plus an empty scheduled block that must not warn.
     let r = d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Deep Focus".into(),
-                websites: vec!["reddit.com".into()],
-                schedule: vec![[local_mow, local_mow + 60]],
-                schedule_enabled: true,
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Deep Focus".into(),
+            websites: vec!["reddit.com".into()],
+            schedule: vec![[local_mow, local_mow + 60]],
+            schedule_enabled: true,
+            ..Default::default()
+        }),
         start - 600.0,
     );
     assert!(r.ok);
     let r_empty = d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Empty Block".into(),
-                schedule: vec![[local_mow, local_mow + 60]],
-                schedule_enabled: true,
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Empty Block".into(),
+            schedule: vec![[local_mow, local_mow + 60]],
+            schedule_enabled: true,
+            ..Default::default()
+        }),
         start - 600.0,
     );
     assert!(r_empty.ok);
@@ -106,17 +100,7 @@ fn tick_emits_block_warning_for_pomodoro_break_end() {
         },
         None,
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 60,
-                pomodoro: None,
-            },
-            T
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id, 60), T).ok);
     // Focus runs [T, T + 1500), break runs [T + 1500, T + 2100).
     let break_end = T + 2100.0;
 
@@ -162,27 +146,8 @@ fn tick_emits_block_warning_for_allowance_break_end() {
         },
         None,
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 60,
-                pomodoro: None,
-            },
-            T
-        )
-        .ok
-    );
-    assert!(
-        d.handle(
-            Request::TakeBreak {
-                id: id.clone(),
-                minutes: 10
-            },
-            T + 10.0
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id, 60), T).ok);
+    assert!(d.handle(Request::take_break(&id, 10), T + 10.0).ok);
     let pause_until = T + 610.0;
 
     // 5 minutes before allowance break ends -> 5-minute warning once.
@@ -202,16 +167,7 @@ fn tick_emits_block_warning_for_allowance_break_end() {
 
     // Short 2-minute break must not emit a bogus 5-minute warning.
     d.tick(pause_until, 1.0, 1.0);
-    assert!(
-        d.handle(
-            Request::TakeBreak {
-                id: id.clone(),
-                minutes: 2
-            },
-            pause_until + 10.0
-        )
-        .ok
-    );
+    assert!(d.handle(Request::take_break(&id, 2), pause_until + 10.0).ok);
     let short_end = pause_until + 130.0;
     d.tick(short_end - 119.0, 1.0, 1.0);
     assert_eq!(warning_events(&d).len(), 2);
@@ -229,17 +185,7 @@ fn updating_warning_minutes_allowed_while_locked_and_validates_inputs() {
         },
         None,
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id,
-                minutes: 30,
-                pomodoro: None
-            },
-            T
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(id, 30), T).ok);
     let after_grace = T + STRICT_UNDO_GRACE + 1.0;
     d.tick(after_grace, 1.0, 1.0);
     assert!(d.status(after_grace).blocks[0].locked);
@@ -250,11 +196,8 @@ fn updating_warning_minutes_allowed_while_locked_and_validates_inputs() {
         ..d.p.settings.clone()
     };
     assert!(
-        d.handle(
-            Request::SetSettings { settings: updated },
-            after_grace + 1.0
-        )
-        .ok
+        d.handle(Request::set_settings(updated), after_grace + 1.0)
+            .ok
     );
     assert_eq!(
         d.status(after_grace + 1.0).settings.warning_minutes,
@@ -267,11 +210,8 @@ fn updating_warning_minutes_allowed_while_locked_and_validates_inputs() {
         ..d.p.settings.clone()
     };
     assert!(
-        d.handle(
-            Request::SetSettings { settings: disabled },
-            after_grace + 2.0
-        )
-        .ok
+        d.handle(Request::set_settings(disabled), after_grace + 2.0)
+            .ok
     );
     assert!(
         d.status(after_grace + 2.0)
@@ -286,7 +226,7 @@ fn updating_warning_minutes_allowed_while_locked_and_validates_inputs() {
             warning_minutes: bad,
             ..d.p.settings.clone()
         };
-        let r = d.handle(Request::SetSettings { settings: s }, after_grace + 3.0);
+        let r = d.handle(Request::set_settings(s), after_grace + 3.0);
         assert!(!r.ok);
         assert_eq!(r.error_code, Some(ErrorCode::InvalidInput));
     }
@@ -304,27 +244,8 @@ fn clock_jump_does_not_trigger_duplicate_or_spurious_warnings() {
         },
         None,
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 60,
-                pomodoro: None,
-            },
-            T
-        )
-        .ok
-    );
-    assert!(
-        d.handle(
-            Request::TakeBreak {
-                id: id.clone(),
-                minutes: 10
-            },
-            T + 10.0
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id, 60), T).ok);
+    assert!(d.handle(Request::take_break(&id, 10), T + 10.0).ok);
     let pause_until = T + 610.0;
 
     // 5-minute warning fires once at remaining = 300s.
@@ -396,17 +317,7 @@ fn pomodoro_long_break_emits_break_end_warnings_at_long_break_end() {
         },
         None,
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id,
-                minutes: 120,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(id, 120), T,).ok);
 
     // Cycle 2 long break spans [T + 55m, T + 70m].
     // At T + 58m (12m left in long break): no warning yet.
@@ -441,10 +352,7 @@ fn tick_emits_scheduled_freeze_warning_once_per_lead_time() {
         freeze_schedule_enabled: true,
         ..d.p.settings.clone()
     };
-    assert!(
-        d.handle(Request::SetSettings { settings }, start - 600.0)
-            .ok
-    );
+    assert!(d.handle(Request::set_settings(settings), start - 600.0).ok);
 
     // 10 minutes before freeze -> no warning.
     d.tick(start - 600.0, 1.0, 1.0);
@@ -501,10 +409,7 @@ fn clock_jump_suppresses_scheduled_freeze_warning_without_re_emitting() {
         freeze_schedule_enabled: true,
         ..d.p.settings.clone()
     };
-    assert!(
-        d.handle(Request::SetSettings { settings }, start - 600.0)
-            .ok
-    );
+    assert!(d.handle(Request::set_settings(settings), start - 600.0).ok);
 
     d.tick(start - 600.0, 1.0, 1.0);
     assert!(freeze_warning_events(&d).is_empty());
@@ -550,10 +455,7 @@ fn pause_extending_past_active_window_warns_only_for_unpaused_next_schedule() {
     );
     // Enter window 1, then take a 5-minute break at start + 7m -> pause_until = start + 12m.
     d.tick(start + 7.0 * 60.0, 1.0, 1.0);
-    assert!(
-        d.handle(Request::TakeBreak { id, minutes: 5 }, start + 7.0 * 60.0,)
-            .ok
-    );
+    assert!(d.handle(Request::take_break(id, 5), start + 7.0 * 60.0,).ok);
     // At start + 8m (still inside window 1, 5 minutes before window 2 start):
     // must emit a Schedule warning for window 2, not a BreakEnd warning.
     d.tick(window2_start - 300.0, 1.0, 1.0);
@@ -577,14 +479,8 @@ fn pause_extending_past_active_window_warns_only_for_unpaused_next_schedule() {
     // Enter window 1, then take a 10-minute break at start + 7m -> pause_until = start + 17m.
     d2.tick(start + 7.0 * 60.0, 1.0, 1.0);
     assert!(
-        d2.handle(
-            Request::TakeBreak {
-                id: id2,
-                minutes: 10,
-            },
-            start + 7.0 * 60.0,
-        )
-        .ok
+        d2.handle(Request::take_break(id2, 10), start + 7.0 * 60.0,)
+            .ok
     );
     d2.tick(window2_start - 300.0, 1.0, 1.0);
     assert!(warning_events(&d2).is_empty());

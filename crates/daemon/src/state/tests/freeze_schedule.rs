@@ -17,7 +17,7 @@ fn scheduled_freeze_activates_plan_status_and_lock_guards() {
         freeze_schedule_enabled: true,
         ..Settings::default()
     };
-    let r = d.handle(Request::SetSettings { settings }, T);
+    let r = d.handle(Request::set_settings(settings), T);
     assert!(r.ok, "{:?}", r.error);
 
     // Before the window starts: not frozen.
@@ -35,26 +35,22 @@ fn scheduled_freeze_activates_plan_status_and_lock_guards() {
 
     // Disabling or shrinking the freeze schedule while frozen is refused with Locked.
     let disable_res = d.handle(
-        Request::SetSettings {
-            settings: Settings {
-                freeze_schedule: vec![[win_start, win_end]],
-                freeze_schedule_enabled: false,
-                ..Settings::default()
-            },
-        },
+        Request::set_settings(Settings {
+            freeze_schedule: vec![[win_start, win_end]],
+            freeze_schedule_enabled: false,
+            ..Settings::default()
+        }),
         inside,
     );
     assert!(!disable_res.ok);
     assert_eq!(disable_res.error_code, Some(ErrorCode::Locked));
 
     let shrink_res = d.handle(
-        Request::SetSettings {
-            settings: Settings {
-                freeze_schedule: vec![[win_start, win_end - 30]],
-                freeze_schedule_enabled: true,
-                ..Settings::default()
-            },
-        },
+        Request::set_settings(Settings {
+            freeze_schedule: vec![[win_start, win_end - 30]],
+            freeze_schedule_enabled: true,
+            ..Settings::default()
+        }),
         inside,
     );
     assert!(!shrink_res.ok);
@@ -62,14 +58,14 @@ fn scheduled_freeze_activates_plan_status_and_lock_guards() {
 
     // ImportMode::Replace is refused during an active scheduled freeze.
     let replace_res = d.handle(
-        Request::ImportConfig {
-            bundle: ExportBundle {
+        Request::import(
+            ExportBundle {
                 format_version: EXPORT_FORMAT_VERSION,
                 ..Default::default()
             },
-            mode: ImportMode::Replace,
-            import_stats: false,
-        },
+            ImportMode::Replace,
+            false,
+        ),
         inside,
     );
     assert!(!replace_res.ok);
@@ -99,14 +95,12 @@ fn scheduled_freeze_emits_advance_warnings_and_suppresses_duplicates_on_clock_ju
     let end_min = m + 70;
 
     let r = d.handle(
-        Request::SetSettings {
-            settings: Settings {
-                warning_minutes: vec![5, 1],
-                freeze_schedule: vec![[start_min, end_min]],
-                freeze_schedule_enabled: true,
-                ..Settings::default()
-            },
-        },
+        Request::set_settings(Settings {
+            warning_minutes: vec![5, 1],
+            freeze_schedule: vec![[start_min, end_min]],
+            freeze_schedule_enabled: true,
+            ..Settings::default()
+        }),
         base,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -148,13 +142,11 @@ fn skip_next_freeze_suppresses_only_upcoming_window_and_refuses_while_frozen() {
 
     // Two windows: [m+10, m+70] and [m+130, m+190].
     let r = d.handle(
-        Request::SetSettings {
-            settings: Settings {
-                freeze_schedule: vec![[m + 10, m + 70], [m + 130, m + 190]],
-                freeze_schedule_enabled: true,
-                ..Settings::default()
-            },
-        },
+        Request::set_settings(Settings {
+            freeze_schedule: vec![[m + 10, m + 70], [m + 130, m + 190]],
+            freeze_schedule_enabled: true,
+            ..Settings::default()
+        }),
         base,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -201,13 +193,11 @@ fn unsupported_platform_rejects_freeze_schedule_and_skip() {
     let mut d = daemon_with_caps(caps);
 
     let enable_res = d.handle(
-        Request::SetSettings {
-            settings: Settings {
-                freeze_schedule: vec![[60, 120]],
-                freeze_schedule_enabled: true,
-                ..Settings::default()
-            },
-        },
+        Request::set_settings(Settings {
+            freeze_schedule: vec![[60, 120]],
+            freeze_schedule_enabled: true,
+            ..Settings::default()
+        }),
         T,
     );
     assert!(!enable_res.ok);
@@ -219,12 +209,10 @@ fn unsupported_platform_rejects_freeze_schedule_and_skip() {
 
     // Unrelated settings updates (e.g. warning_minutes) still succeed on Windows.
     let ok_res = d.handle(
-        Request::SetSettings {
-            settings: Settings {
-                warning_minutes: vec![10, 2],
-                ..Settings::default()
-            },
-        },
+        Request::set_settings(Settings {
+            warning_minutes: vec![10, 2],
+            ..Settings::default()
+        }),
         T,
     );
     assert!(ok_res.ok, "{:?}", ok_res.error);
@@ -238,15 +226,7 @@ fn export_and_import_preserve_freeze_schedule_and_respect_freeze_lock() {
         freeze_schedule_enabled: true,
         ..Settings::default()
     };
-    assert!(
-        src.handle(
-            Request::SetSettings {
-                settings: settings.clone()
-            },
-            T
-        )
-        .ok
-    );
+    assert!(src.handle(Request::set_settings(settings.clone()), T).ok);
 
     let export_res = src.handle(
         Request::ExportConfig {
@@ -260,14 +240,7 @@ fn export_and_import_preserve_freeze_schedule_and_respect_freeze_lock() {
     assert!(bundle.settings.freeze_schedule_enabled);
 
     let mut dst = daemon_with_caps(Capabilities::all("Linux"));
-    let import_res = dst.handle(
-        Request::ImportConfig {
-            bundle,
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
-        T,
-    );
+    let import_res = dst.handle(Request::import(bundle, ImportMode::Merge, false), T);
     assert!(import_res.ok, "{:?}", import_res.error);
     assert_eq!(dst.p.settings.freeze_schedule, settings.freeze_schedule);
     assert!(dst.p.settings.freeze_schedule_enabled);
@@ -283,13 +256,11 @@ fn clock_jump_shifts_freeze_skip_until_and_preserves_active_scheduled_freeze() {
 
     assert!(
         d.handle(
-            Request::SetSettings {
-                settings: Settings {
-                    freeze_schedule: vec![[m + 10, m + 70]],
-                    freeze_schedule_enabled: true,
-                    ..Settings::default()
-                },
-            },
+            Request::set_settings(Settings {
+                freeze_schedule: vec![[m + 10, m + 70]],
+                freeze_schedule_enabled: true,
+                ..Settings::default()
+            }),
             base,
         )
         .ok
@@ -323,15 +294,7 @@ fn freeze_schedule_weakening_refused_when_block_locked_or_active_and_allows_stre
         freeze_schedule_enabled: true,
         ..Settings::default()
     };
-    assert!(
-        d.handle(
-            Request::SetSettings {
-                settings: initial.clone()
-            },
-            base
-        )
-        .ok
-    );
+    assert!(d.handle(Request::set_settings(initial.clone()), base).ok);
 
     // Create a block with protect_until (settings_locked even when not active).
     let cfg_protected = BlockConfig {
@@ -341,23 +304,15 @@ fn freeze_schedule_weakening_refused_when_block_locked_or_active_and_allows_stre
         protect_until: base + DAY,
         ..Default::default()
     };
-    let r = d.handle(
-        Request::CreateBlock {
-            config: cfg_protected,
-            password: None,
-        },
-        base,
-    );
+    let r = d.handle(Request::create(cfg_protected), base);
     assert!(r.ok, "{:?}", r.error);
 
     // Disabling or shrinking is refused with Locked and names the locked block.
     let disable_res = d.handle(
-        Request::SetSettings {
-            settings: Settings {
-                freeze_schedule_enabled: false,
-                ..initial.clone()
-            },
-        },
+        Request::set_settings(Settings {
+            freeze_schedule_enabled: false,
+            ..initial.clone()
+        }),
         base,
     );
     assert!(!disable_res.ok);
@@ -373,12 +328,10 @@ fn freeze_schedule_weakening_refused_when_block_locked_or_active_and_allows_stre
     );
 
     let shrink_res = d.handle(
-        Request::SetSettings {
-            settings: Settings {
-                freeze_schedule: vec![[m + 120, m + 150]],
-                ..initial.clone()
-            },
-        },
+        Request::set_settings(Settings {
+            freeze_schedule: vec![[m + 120, m + 150]],
+            ..initial.clone()
+        }),
         base,
     );
     assert!(!shrink_res.ok);
@@ -386,73 +339,46 @@ fn freeze_schedule_weakening_refused_when_block_locked_or_active_and_allows_stre
 
     // Strengthening (adding a new window) is still allowed even while locked.
     let strengthen_res = d.handle(
-        Request::SetSettings {
-            settings: Settings {
-                freeze_schedule: vec![[m + 120, m + 180], [m + 240, m + 300]],
-                ..initial.clone()
-            },
-        },
+        Request::set_settings(Settings {
+            freeze_schedule: vec![[m + 120, m + 180], [m + 240, m + 300]],
+            ..initial.clone()
+        }),
         base,
     );
     assert!(strengthen_res.ok, "{:?}", strengthen_res.error);
 
     // Non-weakening settings update (warning_minutes) is also allowed.
     let unrelated_res = d.handle(
-        Request::SetSettings {
-            settings: Settings {
-                warning_minutes: vec![10, 5],
-                freeze_schedule: vec![[m + 120, m + 180], [m + 240, m + 300]],
-                freeze_schedule_enabled: true,
-                ..Settings::default()
-            },
-        },
+        Request::set_settings(Settings {
+            warning_minutes: vec![10, 5],
+            freeze_schedule: vec![[m + 120, m + 180], [m + 240, m + 300]],
+            freeze_schedule_enabled: true,
+            ..Settings::default()
+        }),
         base,
     );
     assert!(unrelated_res.ok, "{:?}", unrelated_res.error);
 
     // Now test an active unlocked block (`in_window` without `settings_locked`).
     let mut d2 = daemon_with_caps(Capabilities::all("Linux"));
-    assert!(
-        d2.handle(
-            Request::SetSettings {
-                settings: initial.clone()
-            },
-            base
-        )
-        .ok
-    );
+    assert!(d2.handle(Request::set_settings(initial.clone()), base).ok);
     let r2 = d2.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Focus".into(),
-                websites: vec!["reddit.com".into()],
-                lock: LockKind::None,
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Focus".into(),
+            websites: vec!["reddit.com".into()],
+            lock: LockKind::None,
+            ..Default::default()
+        }),
         base,
     );
     let id2 = r2.data.as_str().unwrap().to_string();
-    assert!(
-        d2.handle(
-            Request::StartBlock {
-                id: id2,
-                minutes: 30,
-                pomodoro: None,
-            },
-            base
-        )
-        .ok
-    );
+    assert!(d2.handle(Request::start(id2, 30), base).ok);
 
     let active_disable = d2.handle(
-        Request::SetSettings {
-            settings: Settings {
-                freeze_schedule_enabled: false,
-                ..initial
-            },
-        },
+        Request::set_settings(Settings {
+            freeze_schedule_enabled: false,
+            ..initial
+        }),
         base,
     );
     assert!(!active_disable.ok);
@@ -483,27 +409,16 @@ fn skip_next_freeze_refused_when_block_locked_or_active() {
 
     // 1. settings_locked (protect_until) refuses skip_next_freeze with Locked.
     let mut d1 = daemon_with_caps(Capabilities::all("Linux"));
+    assert!(d1.handle(Request::set_settings(schedule.clone()), base).ok);
     assert!(
         d1.handle(
-            Request::SetSettings {
-                settings: schedule.clone()
-            },
-            base
-        )
-        .ok
-    );
-    assert!(
-        d1.handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "Guarded".into(),
-                    websites: vec!["reddit.com".into()],
-                    lock: LockKind::Random,
-                    protect_until: base + DAY,
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: "Guarded".into(),
+                websites: vec!["reddit.com".into()],
+                lock: LockKind::Random,
+                protect_until: base + DAY,
+                ..Default::default()
+            }),
             base,
         )
         .ok
@@ -515,43 +430,22 @@ fn skip_next_freeze_refused_when_block_locked_or_active() {
 
     // 2. session_locked (running Random block) refuses skip_next_freeze with Locked.
     let mut d2 = daemon_with_caps(Capabilities::all("Linux"));
-    assert!(
-        d2.handle(
-            Request::SetSettings {
-                settings: schedule.clone()
-            },
-            base
-        )
-        .ok
-    );
+    assert!(d2.handle(Request::set_settings(schedule.clone()), base).ok);
     let id2 = d2
         .handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "StrictWork".into(),
-                    websites: vec!["reddit.com".into()],
-                    lock: LockKind::Strict,
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: "StrictWork".into(),
+                websites: vec!["reddit.com".into()],
+                lock: LockKind::Strict,
+                ..Default::default()
+            }),
             base,
         )
         .data
         .as_str()
         .unwrap()
         .to_string();
-    assert!(
-        d2.handle(
-            Request::StartBlock {
-                id: id2,
-                minutes: 30,
-                pomodoro: None,
-            },
-            base
-        )
-        .ok
-    );
+    assert!(d2.handle(Request::start(id2, 30), base).ok);
     let r2 = d2.handle(Request::SkipNextFreeze, base);
     assert!(!r2.ok);
     assert_eq!(r2.error_code, Some(ErrorCode::Locked));
@@ -559,38 +453,22 @@ fn skip_next_freeze_refused_when_block_locked_or_active() {
 
     // 3. active unlocked block (`in_window`) refuses skip_next_freeze with Locked.
     let mut d3 = daemon_with_caps(Capabilities::all("Linux"));
-    assert!(
-        d3.handle(Request::SetSettings { settings: schedule }, base)
-            .ok
-    );
+    assert!(d3.handle(Request::set_settings(schedule), base).ok);
     let id3 = d3
         .handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "UnlockedActive".into(),
-                    websites: vec!["reddit.com".into()],
-                    lock: LockKind::None,
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: "UnlockedActive".into(),
+                websites: vec!["reddit.com".into()],
+                lock: LockKind::None,
+                ..Default::default()
+            }),
             base,
         )
         .data
         .as_str()
         .unwrap()
         .to_string();
-    assert!(
-        d3.handle(
-            Request::StartBlock {
-                id: id3,
-                minutes: 30,
-                pomodoro: None,
-            },
-            base
-        )
-        .ok
-    );
+    assert!(d3.handle(Request::start(id3, 30), base).ok);
     let r3 = d3.handle(Request::SkipNextFreeze, base);
     assert!(!r3.ok);
     assert_eq!(r3.error_code, Some(ErrorCode::Locked));
@@ -612,30 +490,14 @@ fn pre_freeze_cooldown_gates_imminent_weakening_and_skip_but_not_unrelated_setti
         freeze_schedule_enabled: true,
         ..Settings::default()
     };
-    assert!(
-        d.handle(
-            Request::SetSettings {
-                settings: settings.clone()
-            },
-            base
-        )
-        .ok
-    );
+    assert!(d.handle(Request::set_settings(settings.clone()), base).ok);
 
     // At base (40m before start, outside 30m guard window): weakening succeeds immediately.
     let shrunk = Settings {
         freeze_schedule: vec![[m + 40, m + 90]],
         ..settings.clone()
     };
-    assert!(
-        d.handle(
-            Request::SetSettings {
-                settings: shrunk.clone()
-            },
-            base
-        )
-        .ok
-    );
+    assert!(d.handle(Request::set_settings(shrunk.clone()), base).ok);
 
     // At base + 15m (25m before start, INSIDE 30m warning_minutes guard window):
     let t_imminent = base + 15.0 * 60.0;
@@ -645,12 +507,7 @@ fn pre_freeze_cooldown_gates_imminent_weakening_and_skip_but_not_unrelated_setti
         block_doh: !shrunk.block_doh,
         ..shrunk.clone()
     };
-    let r_ok = d.handle(
-        Request::SetSettings {
-            settings: non_weakening.clone(),
-        },
-        t_imminent,
-    );
+    let r_ok = d.handle(Request::set_settings(non_weakening.clone()), t_imminent);
     assert!(r_ok.ok, "{:?}", r_ok.error);
     assert_eq!(d.p.freeze_exit_cooldown_until, 0.0);
 
@@ -659,12 +516,7 @@ fn pre_freeze_cooldown_gates_imminent_weakening_and_skip_but_not_unrelated_setti
         freeze_schedule_enabled: false,
         ..non_weakening.clone()
     };
-    let r1 = d.handle(
-        Request::SetSettings {
-            settings: disabled.clone(),
-        },
-        t_imminent,
-    );
+    let r1 = d.handle(Request::set_settings(disabled.clone()), t_imminent);
     assert!(!r1.ok);
     assert_eq!(r1.error_code, Some(ErrorCode::Cooldown));
     assert_eq!(
@@ -674,9 +526,7 @@ fn pre_freeze_cooldown_gates_imminent_weakening_and_skip_but_not_unrelated_setti
 
     // Retrying before EXIT_COOLDOWN_SECONDS still returns Cooldown.
     let r2 = d.handle(
-        Request::SetSettings {
-            settings: disabled.clone(),
-        },
+        Request::set_settings(disabled.clone()),
         t_imminent + EXIT_COOLDOWN_SECONDS - 1.0,
     );
     assert!(!r2.ok);
@@ -684,12 +534,7 @@ fn pre_freeze_cooldown_gates_imminent_weakening_and_skip_but_not_unrelated_setti
 
     // Retrying AFTER grace expires arms a fresh cooldown instead of succeeding.
     let after_grace = t_imminent + EXIT_COOLDOWN_SECONDS + EXIT_COOLDOWN_GRACE + 1.0;
-    let r_expired = d.handle(
-        Request::SetSettings {
-            settings: disabled.clone(),
-        },
-        after_grace,
-    );
+    let r_expired = d.handle(Request::set_settings(disabled.clone()), after_grace);
     assert!(!r_expired.ok);
     assert_eq!(r_expired.error_code, Some(ErrorCode::Cooldown));
     assert_eq!(
@@ -699,7 +544,7 @@ fn pre_freeze_cooldown_gates_imminent_weakening_and_skip_but_not_unrelated_setti
 
     // Retrying after the fresh cooldown completes within grace succeeds!
     let t_ready = after_grace + EXIT_COOLDOWN_SECONDS;
-    let r_done = d.handle(Request::SetSettings { settings: disabled }, t_ready);
+    let r_done = d.handle(Request::set_settings(disabled), t_ready);
     assert!(r_done.ok, "{:?}", r_done.error);
     assert_eq!(d.p.freeze_exit_cooldown_until, 0.0);
 }
@@ -719,7 +564,7 @@ fn clock_jump_shifts_freeze_exit_cooldown_until_and_persists() {
         freeze_schedule_enabled: true,
         ..Settings::default()
     };
-    assert!(d.handle(Request::SetSettings { settings }, base).ok);
+    assert!(d.handle(Request::set_settings(settings), base).ok);
 
     // Arm pre-freeze cooldown via SkipNextFreeze.
     let r1 = d.handle(Request::SkipNextFreeze, base);
@@ -759,15 +604,7 @@ fn toggling_or_importing_freeze_schedule_preserves_freeze_skip_until_and_enforce
         freeze_schedule_enabled: true,
         ..Settings::default()
     };
-    assert!(
-        d.handle(
-            Request::SetSettings {
-                settings: schedule.clone()
-            },
-            base
-        )
-        .ok
-    );
+    assert!(d.handle(Request::set_settings(schedule.clone()), base).ok);
 
     // Skip the first upcoming freeze.
     let skip_res = d.handle(Request::SkipNextFreeze, base);
@@ -778,13 +615,11 @@ fn toggling_or_importing_freeze_schedule_preserves_freeze_skip_until_and_enforce
     // Toggle freeze_schedule_enabled off, clear schedule, and re-enable it.
     assert!(
         d.handle(
-            Request::SetSettings {
-                settings: Settings {
-                    freeze_schedule: vec![],
-                    freeze_schedule_enabled: false,
-                    ..schedule.clone()
-                },
-            },
+            Request::set_settings(Settings {
+                freeze_schedule: vec![],
+                freeze_schedule_enabled: false,
+                ..schedule.clone()
+            }),
             base + 10.0,
         )
         .ok
@@ -796,13 +631,8 @@ fn toggling_or_importing_freeze_schedule_preserves_freeze_skip_until_and_enforce
 
     // Re-enable schedule and attempt to skip again before skip_until expires: still refused!
     assert!(
-        d.handle(
-            Request::SetSettings {
-                settings: schedule.clone()
-            },
-            base + 20.0
-        )
-        .ok
+        d.handle(Request::set_settings(schedule.clone()), base + 20.0)
+            .ok
     );
     let second_skip = d.handle(Request::SkipNextFreeze, base + 25.0);
     assert!(!second_skip.ok);
@@ -810,8 +640,8 @@ fn toggling_or_importing_freeze_schedule_preserves_freeze_skip_until_and_enforce
 
     // Importing a backup with disabled schedule also preserves freeze_skip_until.
     let import_disable = d.handle(
-        Request::ImportConfig {
-            bundle: ExportBundle {
+        Request::import(
+            ExportBundle {
                 format_version: EXPORT_FORMAT_VERSION,
                 settings: Settings {
                     freeze_schedule: vec![],
@@ -820,9 +650,9 @@ fn toggling_or_importing_freeze_schedule_preserves_freeze_skip_until_and_enforce
                 },
                 ..Default::default()
             },
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+            ImportMode::Merge,
+            false,
+        ),
         base + 30.0,
     );
     assert!(import_disable.ok, "{:?}", import_disable.error);
@@ -831,18 +661,13 @@ fn toggling_or_importing_freeze_schedule_preserves_freeze_skip_until_and_enforce
     // Re-enable, advance into imminent window (5m before second window at m+180),
     // and verify ImportConfig cannot bypass pre-freeze cooldown.
     assert!(
-        d.handle(
-            Request::SetSettings {
-                settings: schedule.clone()
-            },
-            base + 125.0 * 60.0,
-        )
-        .ok
+        d.handle(Request::set_settings(schedule.clone()), base + 125.0 * 60.0,)
+            .ok
     );
     let imminent_second = base + 175.0 * 60.0;
     let import_bypass = d.handle(
-        Request::ImportConfig {
-            bundle: ExportBundle {
+        Request::import(
+            ExportBundle {
                 format_version: EXPORT_FORMAT_VERSION,
                 settings: Settings {
                     freeze_schedule_enabled: false,
@@ -850,9 +675,9 @@ fn toggling_or_importing_freeze_schedule_preserves_freeze_skip_until_and_enforce
                 },
                 ..Default::default()
             },
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+            ImportMode::Merge,
+            false,
+        ),
         imminent_second,
     );
     assert!(!import_bypass.ok);
@@ -870,13 +695,11 @@ fn backward_clock_jump_preserves_active_scheduled_freeze_and_respects_skip() {
     let mut d = daemon_with_caps(Capabilities::all("Linux"));
     assert!(
         d.handle(
-            Request::SetSettings {
-                settings: Settings {
-                    freeze_schedule: vec![[m + 10, m + 70]],
-                    freeze_schedule_enabled: true,
-                    ..Settings::default()
-                },
-            },
+            Request::set_settings(Settings {
+                freeze_schedule: vec![[m + 10, m + 70]],
+                freeze_schedule_enabled: true,
+                ..Settings::default()
+            }),
             base,
         )
         .ok
@@ -910,13 +733,11 @@ fn backward_clock_jump_preserves_active_scheduled_freeze_and_respects_skip() {
     assert!(
         d_skip
             .handle(
-                Request::SetSettings {
-                    settings: Settings {
-                        freeze_schedule: vec![[m + 10, m + 70]],
-                        freeze_schedule_enabled: true,
-                        ..Settings::default()
-                    },
-                },
+                Request::set_settings(Settings {
+                    freeze_schedule: vec![[m + 10, m + 70]],
+                    freeze_schedule_enabled: true,
+                    ..Settings::default()
+                }),
                 base,
             )
             .ok
@@ -946,14 +767,11 @@ fn scheduled_freeze_blocks_merge_edits_but_allows_add_and_skip() {
     let mut d = daemon_with_caps(Capabilities::all("Linux"));
     let block_id = d
         .handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "Existing".into(),
-                    websites: vec!["reddit.com".into()],
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: "Existing".into(),
+                websites: vec!["reddit.com".into()],
+                ..Default::default()
+            }),
             T,
         )
         .data
@@ -970,15 +788,7 @@ fn scheduled_freeze_blocks_merge_edits_but_allows_add_and_skip() {
         freeze_schedule_enabled: true,
         ..Settings::default()
     };
-    assert!(
-        d.handle(
-            Request::SetSettings {
-                settings: settings.clone()
-            },
-            T
-        )
-        .ok
-    );
+    assert!(d.handle(Request::set_settings(settings.clone()), T).ok);
 
     let inside = T + 15.0 * 60.0;
     assert!(d.tick(inside, 1.0, 1.0).frozen);
@@ -986,8 +796,8 @@ fn scheduled_freeze_blocks_merge_edits_but_allows_add_and_skip() {
 
     // Editing an existing block via ImportMode::Merge during a scheduled freeze is refused.
     let edit_res = d.handle(
-        Request::ImportConfig {
-            bundle: ExportBundle {
+        Request::import(
+            ExportBundle {
                 format_version: EXPORT_FORMAT_VERSION,
                 exported_at: None,
                 deepwork_version: None,
@@ -1005,9 +815,9 @@ fn scheduled_freeze_blocks_merge_edits_but_allows_add_and_skip() {
                 stats: None,
                 sessions: None,
             },
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+            ImportMode::Merge,
+            false,
+        ),
         inside,
     );
     assert!(!edit_res.ok);
@@ -1016,8 +826,8 @@ fn scheduled_freeze_blocks_merge_edits_but_allows_add_and_skip() {
 
     // Skipping the unchanged block and adding a new block via Merge still succeeds.
     let add_skip_res = d.handle(
-        Request::ImportConfig {
-            bundle: ExportBundle {
+        Request::import(
+            ExportBundle {
                 format_version: EXPORT_FORMAT_VERSION,
                 exported_at: None,
                 deepwork_version: None,
@@ -1046,9 +856,9 @@ fn scheduled_freeze_blocks_merge_edits_but_allows_add_and_skip() {
                 stats: None,
                 sessions: None,
             },
-            mode: ImportMode::Merge,
-            import_stats: false,
-        },
+            ImportMode::Merge,
+            false,
+        ),
         inside,
     );
     assert!(add_skip_res.ok, "{:?}", add_skip_res.error);
@@ -1084,13 +894,8 @@ fn freeze_guard_status_distinguishes_weaken_skip_and_imminent_and_omits_default_
         ..Settings::default()
     };
     assert!(
-        d.handle(
-            Request::SetSettings {
-                settings: far_settings.clone()
-            },
-            base
-        )
-        .ok
+        d.handle(Request::set_settings(far_settings.clone()), base)
+            .ok
     );
     assert!(d.status(base).freeze_guard.is_default());
 
@@ -1105,32 +910,19 @@ fn freeze_guard_status_distinguishes_weaken_skip_and_imminent_and_omits_default_
     //    skip_blocked_by is Locked (session_locked), while weaken_blocked_by is Active (in_window).
     let id_sess = d
         .handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "Deep Focus".into(),
-                    websites: vec!["reddit.com".into()],
-                    lock: LockKind::Random,
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: "Deep Focus".into(),
+                websites: vec!["reddit.com".into()],
+                lock: LockKind::Random,
+                ..Default::default()
+            }),
             base,
         )
         .data
         .as_str()
         .unwrap()
         .to_string();
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id_sess.clone(),
-                minutes: 30,
-                pomodoro: None,
-            },
-            base
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id_sess, 30), base).ok);
     // Advance past undo grace window and unlock settings scope while keeping session locked.
     let after_grace = base + 30.0;
     d.p.blocks
@@ -1157,29 +949,17 @@ fn freeze_guard_status_distinguishes_weaken_skip_and_imminent_and_omits_default_
 
     // 5. Settings-locked block (protect_until) reports Locked for both weaken and skip.
     let mut d_prot = daemon_with_caps(Capabilities::all("Linux"));
+    assert!(d_prot.handle(Request::set_settings(far_settings), base).ok);
     assert!(
         d_prot
             .handle(
-                Request::SetSettings {
-                    settings: far_settings,
-                },
-                base
-            )
-            .ok
-    );
-    assert!(
-        d_prot
-            .handle(
-                Request::CreateBlock {
-                    config: BlockConfig {
-                        name: "Protected".into(),
-                        websites: vec!["reddit.com".into()],
-                        lock: LockKind::Random,
-                        protect_until: base + DAY,
-                        ..Default::default()
-                    },
-                    password: None,
-                },
+                Request::create(BlockConfig {
+                    name: "Protected".into(),
+                    websites: vec!["reddit.com".into()],
+                    lock: LockKind::Random,
+                    protect_until: base + DAY,
+                    ..Default::default()
+                }),
                 base,
             )
             .ok
@@ -1207,15 +987,7 @@ fn resume_freeze_schedule_clears_skip_and_warnings_under_locks_and_locks_immedia
         freeze_schedule_enabled: true,
         ..Settings::default()
     };
-    assert!(
-        d.handle(
-            Request::SetSettings {
-                settings: settings.clone()
-            },
-            base
-        )
-        .ok
-    );
+    assert!(d.handle(Request::set_settings(settings.clone()), base).ok);
 
     // Skip the upcoming window.
     let skip_res = d.handle(Request::SkipNextFreeze, base);
@@ -1226,16 +998,13 @@ fn resume_freeze_schedule_clears_skip_and_warnings_under_locks_and_locks_immedia
     // Add a protected/locked block: ResumeFreezeSchedule must still succeed because it strengthens commitment.
     assert!(
         d.handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "Locked Block".into(),
-                    websites: vec!["reddit.com".into()],
-                    lock: LockKind::Random,
-                    protect_until: base + DAY,
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: "Locked Block".into(),
+                websites: vec!["reddit.com".into()],
+                lock: LockKind::Random,
+                protect_until: base + DAY,
+                ..Default::default()
+            }),
             base,
         )
         .ok
@@ -1263,7 +1032,7 @@ fn resume_freeze_schedule_clears_skip_and_warnings_under_locks_and_locks_immedia
 
     // Now test resuming DURING an active skipped window: immediately triggers scheduled freeze!
     let mut d2 = daemon_with_caps(Capabilities::all("Linux"));
-    assert!(d2.handle(Request::SetSettings { settings }, base).ok);
+    assert!(d2.handle(Request::set_settings(settings), base).ok);
     let skip2 = d2.handle(Request::SkipNextFreeze, base);
     assert!(skip2.ok);
     let inside_window = base + 75.0 * 60.0;

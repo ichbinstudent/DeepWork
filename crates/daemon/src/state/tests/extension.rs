@@ -16,14 +16,7 @@ fn extension_state_exposes_rules_meta_and_updates_connection_status() {
     cfg.website_exceptions = vec!["reddit.com/r/rust".into()];
 
     let (mut d, id) = daemon_with(cfg, None);
-    let r = d.handle(
-        Request::StartBlock {
-            id,
-            minutes: 30,
-            pomodoro: None,
-        },
-        T,
-    );
+    let r = d.handle(Request::start(id, 30), T);
     assert!(r.ok);
     let plan = d.tick(T, 0.0, 0.0);
     assert!(!plan.defer_firefox_url_filter);
@@ -112,14 +105,7 @@ fn extension_block_rendered_suppresses_duplicate_site_block_notifications() {
         ..Default::default()
     };
     let (mut d, id) = daemon_with(cfg, None);
-    let r = d.handle(
-        Request::StartBlock {
-            id,
-            minutes: 15,
-            pomodoro: None,
-        },
-        T,
-    );
+    let r = d.handle(Request::start(id, 15), T);
     assert!(r.ok);
     d.tick(T, 0.0, 0.0);
 
@@ -183,14 +169,7 @@ fn url_patterns_export_to_extension_state_without_leaking_to_hosts_sni_or_browse
         ..Default::default()
     };
     let (mut d, id) = daemon_with(cfg, None);
-    let r = d.handle(
-        Request::StartBlock {
-            id,
-            minutes: 20,
-            pomodoro: None,
-        },
-        T,
-    );
+    let r = d.handle(Request::start(id, 20), T);
     assert!(r.ok, "{:?}", r.error);
 
     let plan = d.tick(T, 0.0, 0.0);

@@ -17,10 +17,7 @@ fn clock_jump_does_not_end_a_scheduled_window() {
         plan.domains.contains("reddit.com"),
         "still blocking after the jump"
     );
-    assert!(
-        !d.handle(Request::StopBlock { id: id.clone() }, jumped).ok,
-        "still locked"
-    );
+    assert!(!d.handle(Request::stop(&id), jumped).ok, "still locked");
     // it ends after the hour that was left
     assert!(!d.tick(jumped + 3500.0, 1.0, 1.0).domains.is_empty());
     assert!(d.tick(jumped + 3700.0, 1.0, 1.0).domains.is_empty());
@@ -41,7 +38,7 @@ fn sleeping_past_a_scheduled_window_ends_it() {
     let woke = T + 1.0 + 10.0 * 3600.0;
     let slept = 10.0 * 3600.0 + 1.0;
     assert!(d.tick(woke, slept, slept).domains.is_empty());
-    assert!(d.handle(Request::StopBlock { id }, woke).ok);
+    assert!(d.handle(Request::stop(id), woke).ok);
     assert!(!d.events.iter().any(|e| e.kind == "clock"));
 }
 
@@ -69,10 +66,7 @@ fn time_zone_change_does_not_end_a_scheduled_window() {
     d.zone = Some(east);
     let plan = d.tick(T, 1.0, 1.0);
     assert!(plan.domains.contains("reddit.com"), "still blocking");
-    assert!(
-        !d.handle(Request::StopBlock { id }, T + 1.0).ok,
-        "still locked"
-    );
+    assert!(!d.handle(Request::stop(id), T + 1.0).ok, "still locked");
     assert!(d.events.iter().any(|e| e.title.contains("Time zone")));
     // It ends when the window would have ended.
     assert!(!d.tick(T + 3500.0, 1.0, 1.0).domains.is_empty());
@@ -86,14 +80,7 @@ fn time_zone_change_does_not_end_a_scheduled_window() {
 #[test]
 fn clock_jump_preserves_remaining_time() {
     let (mut d, id) = daemon_with(sites(), None);
-    d.handle(
-        Request::StartBlock {
-            id,
-            minutes: 60,
-            pomodoro: None,
-        },
-        T,
-    );
+    d.handle(Request::start(id, 60), T);
     d.tick(T + 1.0, 1.0, 1.0);
     // wall clock jumps two hours ahead within one tick
     let jumped = T + 2.0 + 7200.0;
@@ -147,14 +134,7 @@ fn clock_jump_keeps_the_rhythm_of_focus_and_breaks() {
             ..sites()
         };
         let (mut d, id) = daemon_with(cfg, None);
-        d.handle(
-            Request::StartBlock {
-                id,
-                minutes: 120,
-                pomodoro: None,
-            },
-            T,
-        );
+        d.handle(Request::start(id, 120), T);
         d.tick(T + 1.0, 1.0, 1.0);
         d.tick(T + 600.0, 599.0, 599.0);
         let now = T + 601.0 + skew;
@@ -190,16 +170,9 @@ fn time_zone_change_is_noticed_by_requests() {
     d.zone = Some(east);
     let mut off = (*d.p.blocks[0].config).clone();
     off.schedule_enabled = false;
-    let r = d.handle(
-        Request::UpdateBlock {
-            id: id.clone(),
-            config: off,
-            password: None,
-        },
-        T,
-    );
+    let r = d.handle(Request::update(&id, off), T);
     assert!(!r.ok, "the schedule can't be turned off");
-    assert!(!d.handle(Request::DeleteBlock { id }, T).ok, "nor deleted");
+    assert!(!d.handle(Request::delete(id), T).ok, "nor deleted");
     assert!(d.tick(T + 1.0, 1.0, 1.0).domains.contains("reddit.com"));
 }
 
@@ -326,19 +299,12 @@ fn end_break_after_time_zone_change_does_not_inflate_allowance() {
 
     // System zone is now `sys`: `handle(EndBreak)` notices the zone shift,
     // carries over the 600s usage to `sys_key`, and refunds `prev_key` only.
-    assert!(d.handle(Request::EndBreak { id: id.clone() }, t + 60.0).ok);
+    assert!(d.handle(Request::end_break(&id), t + 60.0).ok);
     assert!((d.p.blocks[0].rt.allowance_used[&prev_key] - 60.0).abs() < 1e-6);
     assert_eq!(d.p.blocks[0].rt.allowance_used[&sys_key], 600.0);
     assert_eq!(d.p.blocks[0].allowance_left(t + 60.0), 0.0);
     assert!(
-        !d.handle(
-            Request::TakeBreak {
-                id: id.clone(),
-                minutes: 1,
-            },
-            t + 61.0,
-        )
-        .ok,
+        !d.handle(Request::take_break(&id, 1), t + 61.0,).ok,
         "cannot take another break after mid-break zone shift"
     );
 
@@ -356,13 +322,10 @@ fn repeated_small_clock_steps_preserve_session_freeze_and_hardcore() {
     );
     let session_id: String = serde_json::from_value(
         d.handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    lock: LockKind::Strict,
-                    ..sites()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                lock: LockKind::Strict,
+                ..sites()
+            }),
             T,
         )
         .data,
@@ -370,43 +333,20 @@ fn repeated_small_clock_steps_preserve_session_freeze_and_hardcore() {
     .unwrap();
     let hardcore_id: String = serde_json::from_value(
         d.handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "Hardcore".into(),
-                    websites: vec!["x.com".into()],
-                    lock: LockKind::Hardcore,
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: "Hardcore".into(),
+                websites: vec!["x.com".into()],
+                lock: LockKind::Hardcore,
+                ..Default::default()
+            }),
             T,
         )
         .data,
     )
     .unwrap();
 
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: session_id.clone(),
-                minutes: 60,
-                pomodoro: None,
-            },
-            T
-        )
-        .ok
-    );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: hardcore_id.clone(),
-                minutes: 60,
-                pomodoro: None,
-            },
-            T
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&session_id, 60), T).ok);
+    assert!(d.handle(Request::start(&hardcore_id, 60), T).ok);
     // Advance past the 60s Strict/Hardcore undo grace window so Hardcore is armed.
     let t_armed = T + 65.0;
     assert!(d.handle(Request::Freeze { minutes: 10 }, t_armed).ok);
@@ -461,17 +401,7 @@ fn cumulative_sub_threshold_skew_compensates_and_ntp_slew_is_ignored() {
         },
         None,
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id,
-                minutes: 60,
-                pomodoro: None
-            },
-            T
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(id, 60), T).ok);
     d.tick(T, 1.0, 1.0);
 
     // 100 ticks of normal 400 ppm NTP slew should never emit a clock event.
@@ -521,17 +451,7 @@ fn clock_jump_shifts_password_backoff_and_carries_over_allowance_across_midnight
         Some("secret"),
     );
     d.zone = Some(utc.clone());
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 120,
-                pomodoro: None,
-            },
-            late
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id, 120), late).ok);
 
     // Exhaust today's break allowance.
     assert!(d.take_break(&id, 10, late).is_ok());
@@ -539,14 +459,7 @@ fn clock_jump_shifts_password_backoff_and_carries_over_allowance_across_midnight
 
     // Trigger password backoff (FREE_GUESSES wrong passwords => 5s wait).
     for _ in 0..FREE_GUESSES {
-        let r = d.handle(
-            Request::Unlock {
-                id: id.clone(),
-                response: "wrong".into(),
-                scope: UnlockScope::Session,
-            },
-            late,
-        );
+        let r = d.handle(Request::unlock(&id, "wrong", UnlockScope::Session), late);
         assert!(!r.ok);
     }
     let (_, next_before) = d.p.guesses[&id];
@@ -601,28 +514,9 @@ fn clock_jump_preserves_break_cooldown() {
         },
         None,
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 120,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
-    assert!(
-        d.handle(
-            Request::TakeBreak {
-                id: id.clone(),
-                minutes: 1,
-            },
-            T + 1.0,
-        )
-        .ok
-    );
-    assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 10.0).ok);
+    assert!(d.handle(Request::start(&id, 120), T,).ok);
+    assert!(d.handle(Request::take_break(&id, 1), T + 1.0,).ok);
+    assert!(d.handle(Request::end_break(&id), T + 10.0).ok);
     // Cooldown ends at T + 310.0.
     d.tick(T + 11.0, 1.0, 1.0);
 
@@ -630,16 +524,7 @@ fn clock_jump_preserves_break_cooldown() {
     let jumped = T + 12.0 + 600.0;
     d.tick(jumped, 601.0, 1.0);
     assert!((d.p.blocks[0].rt.break_cooldown_until - (T + 310.0 + 600.0)).abs() < 1.0);
-    assert!(
-        !d.handle(
-            Request::TakeBreak {
-                id: id.clone(),
-                minutes: 1,
-            },
-            jumped + 1.0,
-        )
-        .ok
-    );
+    assert!(!d.handle(Request::take_break(&id, 1), jumped + 1.0,).ok);
 }
 
 #[test]
@@ -651,18 +536,8 @@ fn clock_jump_shifts_pending_exit_cooldown() {
         },
         None,
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 30,
-                pomodoro: None,
-            },
-            T
-        )
-        .ok
-    );
-    let r = d.handle(Request::StopBlock { id: id.clone() }, T + 1.0);
+    assert!(d.handle(Request::start(&id, 30), T).ok);
+    let r = d.handle(Request::stop(&id), T + 1.0);
     assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
     let initial_until = T + 1.0 + EXIT_COOLDOWN_SECONDS;
     assert_eq!(
@@ -679,12 +554,12 @@ fn clock_jump_shifts_pending_exit_cooldown() {
         "cooldown should still have ~29s left after forward clock jump, got {}",
         shifted_until - jumped
     );
-    let refused = d.handle(Request::StopBlock { id: id.clone() }, jumped);
+    let refused = d.handle(Request::stop(&id), jumped);
     assert!(!refused.ok);
     assert_eq!(refused.error_code, Some(ErrorCode::Cooldown));
 
     // After the shifted cooldown actually elapses, StopBlock succeeds.
-    assert!(d.handle(Request::StopBlock { id }, shifted_until).ok);
+    assert!(d.handle(Request::stop(id), shifted_until).ok);
 }
 
 #[test]
@@ -695,36 +570,18 @@ fn clock_jump_shifts_all_per_action_exit_cooldowns() {
         ..sites()
     };
     let (mut d, id) = daemon_with(base.clone(), None);
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 30,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id, 30), T,).ok);
 
     // Arm both Stop and Update cooldowns.
     assert_eq!(
-        d.handle(Request::StopBlock { id: id.clone() }, T + 1.0)
-            .error_code,
+        d.handle(Request::stop(&id), T + 1.0).error_code,
         Some(ErrorCode::Cooldown)
     );
     let mut weaker = base.clone();
     weaker.websites.retain(|w| w != "reddit.com");
     assert_eq!(
-        d.handle(
-            Request::UpdateBlock {
-                id: id.clone(),
-                config: weaker.clone(),
-                password: None,
-            },
-            T + 2.0,
-        )
-        .error_code,
+        d.handle(Request::update(&id, weaker.clone()), T + 2.0,)
+            .error_code,
         Some(ErrorCode::Cooldown)
     );
 
@@ -734,37 +591,22 @@ fn clock_jump_shifts_all_per_action_exit_cooldowns() {
 
     // Both Stop and Update must remain refused at the jumped timestamp.
     assert_eq!(
-        d.handle(Request::StopBlock { id: id.clone() }, jumped)
-            .error_code,
+        d.handle(Request::stop(&id), jumped).error_code,
         Some(ErrorCode::Cooldown)
     );
     assert_eq!(
-        d.handle(
-            Request::UpdateBlock {
-                id: id.clone(),
-                config: weaker.clone(),
-                password: None,
-            },
-            jumped,
-        )
-        .error_code,
+        d.handle(Request::update(&id, weaker.clone()), jumped,)
+            .error_code,
         Some(ErrorCode::Cooldown)
     );
 
     // After the shifted cooldowns elapse, Update succeeds and Stop also succeeds.
     let shifted_update_until = d.status(jumped).blocks[0].exit_cooldown_until;
     assert!(
-        d.handle(
-            Request::UpdateBlock {
-                id: id.clone(),
-                config: weaker,
-                password: None,
-            },
-            shifted_update_until,
-        )
-        .ok
+        d.handle(Request::update(&id, weaker), shifted_update_until,)
+            .ok
     );
-    assert!(d.handle(Request::StopBlock { id }, shifted_update_until).ok);
+    assert!(d.handle(Request::stop(id), shifted_update_until).ok);
 }
 
 #[test]
@@ -778,30 +620,16 @@ fn clock_jump_shifts_exit_cooldown_first_ready_at_alongside_until() {
         },
         None,
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 120,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id, 120), T,).ok);
 
     // Arm Stop cooldown, wait until ready, and perform 1 extension.
     assert_eq!(
-        d.handle(Request::StopBlock { id: id.clone() }, T + 1.0)
-            .error_code,
+        d.handle(Request::stop(&id), T + 1.0).error_code,
         Some(ErrorCode::Cooldown)
     );
     let first_ready = T + 1.0 + EXIT_COOLDOWN_SECONDS;
     let first_ext = first_ready + 20.0;
-    assert!(
-        d.handle(Request::ExtendExit { id: id.clone() }, first_ext)
-            .ok
-    );
+    assert!(d.handle(Request::extend_exit(&id), first_ext).ok);
 
     // Forward wall-clock jump of +2 hours while 1 monotonic second passes.
     let fwd_skew = 7200.0;
@@ -826,14 +654,14 @@ fn clock_jump_shifts_exit_cooldown_first_ready_at_alongside_until() {
     let mut now = after_bwd;
     for i in 1..EXIT_COOLDOWN_MAX_EXTENSIONS {
         now += 30.0;
-        let ext = d.handle(Request::ExtendExit { id: id.clone() }, now);
+        let ext = d.handle(Request::extend_exit(&id), now);
         assert!(
             ext.ok,
             "extension {i} after clock jumps should succeed: {:?}",
             ext.error
         );
     }
-    let eleventh = d.handle(Request::ExtendExit { id: id.clone() }, now + 10.0);
+    let eleventh = d.handle(Request::extend_exit(&id), now + 10.0);
     assert!(!eleventh.ok);
     assert_eq!(eleventh.error_code, Some(ErrorCode::Cooldown));
     assert!(now + 10.0 < expected_first_ready + EXIT_COOLDOWN_MAX_LIFETIME);
@@ -851,29 +679,16 @@ fn clock_jump_shifts_cooldown_unlock_first_ready_at_alongside_unlock_at() {
         },
         None,
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 120,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id, 120), T,).ok);
 
     // Arm cooldown unlock, wait until ready, and perform 1 extension.
     let first_ready = d
-        .handle(Request::RequestCooldownUnlock { id: id.clone() }, T + 1.0)
+        .handle(Request::cooldown(&id), T + 1.0)
         .data
         .as_f64()
         .unwrap();
     let first_ext = first_ready + 20.0;
-    assert!(
-        d.handle(Request::ExtendCooldownUnlock { id: id.clone() }, first_ext)
-            .ok
-    );
+    assert!(d.handle(Request::extend_cooldown(&id), first_ext).ok);
 
     // Forward wall-clock jump of +2 hours while 1 monotonic second passes.
     let fwd_skew = 7200.0;
@@ -898,14 +713,14 @@ fn clock_jump_shifts_cooldown_unlock_first_ready_at_alongside_unlock_at() {
     let mut now = after_bwd;
     for i in 1..COOLDOWN_CLAIM_MAX_EXTENSIONS {
         now += 60.0;
-        let ext = d.handle(Request::ExtendCooldownUnlock { id: id.clone() }, now);
+        let ext = d.handle(Request::extend_cooldown(&id), now);
         assert!(
             ext.ok,
             "extension {i} after clock jumps should succeed: {:?}",
             ext.error
         );
     }
-    let eleventh = d.handle(Request::ExtendCooldownUnlock { id: id.clone() }, now + 10.0);
+    let eleventh = d.handle(Request::extend_cooldown(&id), now + 10.0);
     assert!(!eleventh.ok);
     assert_eq!(eleventh.error_code, Some(ErrorCode::Locked));
     assert!(now + 10.0 < expected_first_ready + COOLDOWN_CLAIM_MAX_LIFETIME);
@@ -926,17 +741,8 @@ fn backward_clock_jump_preserves_scheduled_strict_and_hardcore_blocks() {
         lock: LockKind::Strict,
         ..Default::default()
     };
-    let strict_id: String = serde_json::from_value(
-        d.handle(
-            Request::CreateBlock {
-                config: strict_cfg.clone(),
-                password: None,
-            },
-            T,
-        )
-        .data,
-    )
-    .unwrap();
+    let strict_id: String =
+        serde_json::from_value(d.handle(Request::create(strict_cfg.clone()), T).data).unwrap();
     let hardcore_cfg = BlockConfig {
         name: "Hardcore Scheduled".into(),
         websites: vec!["x.com".into()],
@@ -945,17 +751,8 @@ fn backward_clock_jump_preserves_scheduled_strict_and_hardcore_blocks() {
         lock: LockKind::Hardcore,
         ..Default::default()
     };
-    let hardcore_id: String = serde_json::from_value(
-        d.handle(
-            Request::CreateBlock {
-                config: hardcore_cfg.clone(),
-                password: None,
-            },
-            T,
-        )
-        .data,
-    )
-    .unwrap();
+    let hardcore_id: String =
+        serde_json::from_value(d.handle(Request::create(hardcore_cfg.clone()), T).data).unwrap();
 
     // Advance past any undo grace window so both blocks are actively enforced and armed.
     let active_t = T + STRICT_UNDO_GRACE + 5.0;
@@ -989,57 +786,25 @@ fn backward_clock_jump_preserves_scheduled_strict_and_hardcore_blocks() {
 
     // Both blocks remain locked against stopping, weakening settings, and deletion.
     assert!(
-        !d.handle(
-            Request::StopBlock {
-                id: strict_id.clone()
-            },
-            jumped
-        )
-        .ok,
+        !d.handle(Request::stop(&strict_id), jumped).ok,
         "strict block must stay locked after backward jump"
     );
     assert!(
-        !d.handle(
-            Request::StopBlock {
-                id: hardcore_id.clone(),
-            },
-            jumped,
-        )
-        .ok,
+        !d.handle(Request::stop(&hardcore_id), jumped,).ok,
         "hardcore block must stay locked after backward jump"
     );
     let mut disabled = strict_cfg;
     disabled.schedule_enabled = false;
     assert!(
-        !d.handle(
-            Request::UpdateBlock {
-                id: strict_id.clone(),
-                config: disabled,
-                password: None,
-            },
-            jumped,
-        )
-        .ok,
+        !d.handle(Request::update(&strict_id, disabled), jumped,).ok,
         "strict settings must remain protected after backward jump"
     );
     assert!(
-        !d.handle(
-            Request::DeleteBlock {
-                id: strict_id.clone()
-            },
-            jumped
-        )
-        .ok,
+        !d.handle(Request::delete(&strict_id), jumped).ok,
         "strict block must not be deletable after backward jump"
     );
     assert!(
-        !d.handle(
-            Request::DeleteBlock {
-                id: hardcore_id.clone(),
-            },
-            jumped,
-        )
-        .ok,
+        !d.handle(Request::delete(&hardcore_id), jumped,).ok,
         "hardcore block must not be deletable after backward jump"
     );
 
@@ -1058,11 +823,8 @@ fn backward_clock_jump_preserves_scheduled_strict_and_hardcore_blocks() {
     let plan_after_end = d.tick(after_end, 120.0, 120.0);
     assert!(plan_after_end.domains.is_empty());
     assert_eq!(plan_after_end.hardcore_until, 0.0);
-    assert!(d.handle(Request::StopBlock { id: strict_id }, after_end).ok);
-    assert!(
-        d.handle(Request::StopBlock { id: hardcore_id }, after_end)
-            .ok
-    );
+    assert!(d.handle(Request::stop(strict_id), after_end).ok);
+    assert!(d.handle(Request::stop(hardcore_id), after_end).ok);
 }
 
 #[test]
@@ -1078,11 +840,7 @@ fn backward_clock_jump_keeps_suppressed_schedule_inactive_and_small_jump_keeps_w
         ..sites()
     };
     let (mut d_skip, id_skip) = daemon_with(cfg, None);
-    assert!(
-        d_skip
-            .handle(Request::SkipNextSchedule { id: id_skip }, base)
-            .ok
-    );
+    assert!(d_skip.handle(Request::skip_next(id_skip), base).ok);
     let during_skipped = base + 20.0 * 60.0;
     assert!(d_skip.tick(during_skipped, 1.0, 1.0).domains.is_empty());
     let jumped_back = during_skipped - 3600.0 + 1.0;
@@ -1542,19 +1300,11 @@ fn backward_zone_shift_pins_zone_during_imminent_commitment_lock() {
     let mut disabled = cfg;
     disabled.schedule_enabled = false;
     assert!(
-        !d.handle(
-            Request::UpdateBlock {
-                id: id.clone(),
-                config: disabled,
-                password: None,
-            },
-            base + 3.0,
-        )
-        .ok,
+        !d.handle(Request::update(&id, disabled), base + 3.0,).ok,
         "schedule weakening must remain commitment-locked"
     );
     assert!(
-        !d.handle(Request::DeleteBlock { id }, base + 4.0).ok,
+        !d.handle(Request::delete(id), base + 4.0).ok,
         "block deletion must remain commitment-locked"
     );
 
@@ -1631,11 +1381,7 @@ fn backward_zone_shift_adopts_zone_after_commitment_unlock() {
 
     // Unlock settings to resolve the commitment lock.
     let unlock = d.handle(
-        Request::Unlock {
-            id,
-            response: password,
-            scope: UnlockScope::Settings,
-        },
+        Request::unlock(id, password, UnlockScope::Settings),
         base + 2.0,
     );
     assert!(unlock.ok, "{:?}", unlock.error);

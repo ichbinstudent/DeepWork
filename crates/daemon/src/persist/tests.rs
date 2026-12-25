@@ -238,42 +238,20 @@ fn restart_on_same_boot_reconciles_clock_and_timezone_changes() {
     d1.sync_clock_and_zone(t0, mono0, utc.clone());
     let id: String = serde_json::from_value(
         d1.handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "Focus".into(),
-                    websites: vec!["reddit.com".into()],
-                    lock: LockKind::Strict,
-                    allowance_minutes: 10,
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: "Focus".into(),
+                websites: vec!["reddit.com".into()],
+                lock: LockKind::Strict,
+                allowance_minutes: 10,
+                ..Default::default()
+            }),
             t0,
         )
         .data,
     )
     .unwrap();
-    assert!(
-        d1.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 60,
-                pomodoro: None,
-            },
-            t0,
-        )
-        .ok
-    );
-    assert!(
-        d1.handle(
-            Request::TakeBreak {
-                id: id.clone(),
-                minutes: 10,
-            },
-            t0,
-        )
-        .ok
-    );
+    assert!(d1.handle(Request::start(&id, 60), t0,).ok);
+    assert!(d1.handle(Request::take_break(&id, 10), t0,).ok);
     assert_eq!(d1.p.blocks[0].allowance_left(t0), 0.0);
 
     // Advance past the 60s Strict undo grace window before saving so the block is armed and locked.
@@ -350,17 +328,14 @@ fn restart_on_different_boot_backward_clock_jump_preserves_scheduled_block_and_f
     d1.sync_clock_and_zone(base, mono0, utc.clone());
     let id: String = serde_json::from_value(
         d1.handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "Scheduled Focus".into(),
-                    websites: vec!["reddit.com".into()],
-                    schedule: window.clone(),
-                    schedule_enabled: true,
-                    lock: LockKind::Strict,
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: "Scheduled Focus".into(),
+                websites: vec!["reddit.com".into()],
+                schedule: window.clone(),
+                schedule_enabled: true,
+                lock: LockKind::Strict,
+                ..Default::default()
+            }),
             base,
         )
         .data,
@@ -368,13 +343,11 @@ fn restart_on_different_boot_backward_clock_jump_preserves_scheduled_block_and_f
     .unwrap();
     assert!(
         d1.handle(
-            Request::SetSettings {
-                settings: Settings {
-                    freeze_schedule: window,
-                    freeze_schedule_enabled: true,
-                    ..Settings::default()
-                },
-            },
+            Request::set_settings(Settings {
+                freeze_schedule: window,
+                freeze_schedule_enabled: true,
+                ..Settings::default()
+            }),
             base,
         )
         .ok
@@ -405,8 +378,7 @@ fn restart_on_different_boot_backward_clock_jump_preserves_scheduled_block_and_f
         "scheduled block must remain enforcing after cross-restart backward jump"
     );
     assert!(
-        !d2.handle(Request::StopBlock { id: id.clone() }, t_restart)
-            .ok,
+        !d2.handle(Request::stop(&id), t_restart).ok,
         "scheduled block must remain locked after cross-restart backward jump"
     );
     assert!(
@@ -429,7 +401,7 @@ fn restart_on_different_boot_backward_clock_jump_preserves_scheduled_block_and_f
     let plan_expired = d2.tick(t_expired, expected_rem + 60.0, expected_rem + 60.0);
     assert!(plan_expired.domains.is_empty());
     assert!(!plan_expired.frozen);
-    assert!(d2.handle(Request::StopBlock { id }, t_expired).ok);
+    assert!(d2.handle(Request::stop(id), t_expired).ok);
 
     pin_zone(system_zone());
 }
@@ -557,13 +529,10 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
         allowance_minutes: 10,
         ..Default::default()
     };
-    let created = daemon.write().unwrap().handle(
-        Request::CreateBlock {
-            config: cfg.clone(),
-            password: None,
-        },
-        now,
-    );
+    let created = daemon
+        .write()
+        .unwrap()
+        .handle(Request::create(cfg.clone()), now);
     assert!(created.ok, "{:?}", created.error);
     let id = created.data.as_str().unwrap().to_string();
     saver.save_sync(&daemon).unwrap();
@@ -580,14 +549,7 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
         daemon
             .write()
             .unwrap()
-            .handle(
-                Request::UpdateBlock {
-                    id: id.clone(),
-                    config: updated_cfg,
-                    password: None,
-                },
-                now,
-            )
+            .handle(Request::update(&id, updated_cfg), now,)
             .ok
     );
     saver.save_sync(&daemon).unwrap();
@@ -606,39 +568,23 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
         daemon
             .write()
             .unwrap()
-            .handle(
-                Request::StartBlock {
-                    id: id.clone(),
-                    minutes: 30,
-                    pomodoro: None,
-                },
-                now,
-            )
+            .handle(Request::start(&id, 30), now,)
             .ok
     );
     saver.save_sync(&daemon).unwrap();
     assert!(rt_file.exists());
 
     // TakeBreak (two calls because LockKind::None has a 30s per-action exit cooldown).
-    let _ = daemon.write().unwrap().handle(
-        Request::TakeBreak {
-            id: id.clone(),
-            minutes: 2,
-        },
-        now + 1.0,
-    );
+    let _ = daemon
+        .write()
+        .unwrap()
+        .handle(Request::take_break(&id, 2), now + 1.0);
     saver.save_sync(&daemon).unwrap();
     assert!(
         daemon
             .write()
             .unwrap()
-            .handle(
-                Request::TakeBreak {
-                    id: id.clone(),
-                    minutes: 2,
-                },
-                now + 32.0,
-            )
+            .handle(Request::take_break(&id, 2), now + 32.0,)
             .ok
     );
     saver.save_sync(&daemon).unwrap();
@@ -647,13 +593,13 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
     let _ = daemon
         .write()
         .unwrap()
-        .handle(Request::StopBlock { id: id.clone() }, now + 33.0);
+        .handle(Request::stop(&id), now + 33.0);
     saver.save_sync(&daemon).unwrap();
     assert!(
         daemon
             .write()
             .unwrap()
-            .handle(Request::StopBlock { id: id.clone() }, now + 64.0)
+            .handle(Request::stop(&id), now + 64.0)
             .ok
     );
     saver.save_sync(&daemon).unwrap();
@@ -713,15 +659,12 @@ fn split_files_recover_from_corrupt_or_missing_primary_and_refuse_newer_format()
     )));
     let saver = Saver::new(path.clone(), daemon.clone());
     let created = daemon.write().unwrap().handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Deep".into(),
-                websites: vec!["example.com".into()],
-                lock: LockKind::Strict,
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Deep".into(),
+            websites: vec!["example.com".into()],
+            lock: LockKind::Strict,
+            ..Default::default()
+        }),
         now,
     );
     let id = created.data.as_str().unwrap().to_string();
@@ -729,14 +672,7 @@ fn split_files_recover_from_corrupt_or_missing_primary_and_refuse_newer_format()
         daemon
             .write()
             .unwrap()
-            .handle(
-                Request::StartBlock {
-                    id,
-                    minutes: 20,
-                    pomodoro: None
-                },
-                now
-            )
+            .handle(Request::start(id, 20), now)
             .ok
     );
     saver.save_sync(&daemon).unwrap();
@@ -1005,14 +941,7 @@ fn large_blocklist_50k_domains_runtime_and_stats_saves_stay_compact_and_share_ar
         daemon
             .write()
             .unwrap()
-            .handle(
-                Request::StartBlock {
-                    id: first_id.clone(),
-                    minutes: 90,
-                    pomodoro: None,
-                },
-                now + 3.0,
-            )
+            .handle(Request::start(&first_id, 90), now + 3.0,)
             .ok
     );
     saver.save_sync(&daemon).unwrap();
@@ -1020,13 +949,7 @@ fn large_blocklist_50k_domains_runtime_and_stats_saves_stay_compact_and_share_ar
         daemon
             .write()
             .unwrap()
-            .handle(
-                Request::TakeBreak {
-                    id: first_id,
-                    minutes: 2,
-                },
-                now + 4.0,
-            )
+            .handle(Request::take_break(first_id, 2), now + 4.0,)
             .ok
     );
     saver.save_sync(&daemon).unwrap();

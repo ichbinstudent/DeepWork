@@ -189,14 +189,11 @@ fn slim_status_omits_large_website_lists_on_the_wire() {
                 .map(|i| format!("site-{b}-{i:05}.example.com"))
                 .collect();
             let r = d.handle(
-                Request::CreateBlock {
-                    config: BlockConfig {
-                        name: format!("Block {b}"),
-                        websites,
-                        ..Default::default()
-                    },
-                    password: None,
-                },
+                Request::create(BlockConfig {
+                    name: format!("Block {b}"),
+                    websites,
+                    ..Default::default()
+                }),
                 1_800_000_000.0,
             );
             assert!(r.ok, "{:?}", r.error);
@@ -271,14 +268,11 @@ fn status_ipc_roundtrip_20k_websites() {
                 .map(|i| format!("site-{b}-{i:05}.example.com"))
                 .collect();
             let r = d.handle(
-                Request::CreateBlock {
-                    config: BlockConfig {
-                        name: format!("Block {b}"),
-                        websites,
-                        ..Default::default()
-                    },
-                    password: None,
-                },
+                Request::create(BlockConfig {
+                    name: format!("Block {b}"),
+                    websites,
+                    ..Default::default()
+                }),
                 1_800_000_000.0,
             );
             assert!(r.ok, "{:?}", r.error);
@@ -337,12 +331,10 @@ fn status_ipc_roundtrip_20k_websites() {
     }
     slim_times.sort_by(f64::total_cmp);
 
-    let full_wire = daemon.write().unwrap().handle_to_wire(
-        Request::Status {
-            known_config_version: None,
-        },
-        1_800_000_000.0,
-    );
+    let full_wire = daemon
+        .write()
+        .unwrap()
+        .handle_to_wire(Request::status(), 1_800_000_000.0);
     let slim_wire = daemon.write().unwrap().handle_to_wire(
         Request::Status {
             known_config_version: Some(ver),
@@ -460,15 +452,12 @@ fn rate_limit_rejects_password_burst_without_blocking_other_callers() {
         &daemon,
         Caller::Uid(1000),
         &limiter,
-        &Request::CreateBlock {
-            config: BlockConfig {
-                name: "NoPw".into(),
-                websites: vec!["example.com".into()],
-                lock: LockKind::None,
-                ..Default::default()
-            },
-            password: None,
-        },
+        &Request::create(BlockConfig {
+            name: "NoPw".into(),
+            websites: vec!["example.com".into()],
+            lock: LockKind::None,
+            ..Default::default()
+        }),
     );
     assert!(r3.ok, "{:?}", r3.error);
 
@@ -663,31 +652,9 @@ fn concurrent_reads_stay_fast_during_password_operations() {
     );
     assert!(create.ok);
     let id = create.data.as_str().unwrap().to_string();
-    assert!(
-        send_req(
-            &daemon,
-            Caller::Admin,
-            &limiter,
-            &Request::StartBlock {
-                id: id.clone(),
-                minutes: 30,
-                pomodoro: None,
-            },
-        )
-        .ok
-    );
+    assert!(send_req(&daemon, Caller::Admin, &limiter, &Request::start(&id, 30),).ok);
     // Prime time zone once so subsequent Status polls take the shared read path.
-    assert!(
-        send_req(
-            &daemon,
-            Caller::Admin,
-            &limiter,
-            &Request::Status {
-                known_config_version: None,
-            },
-        )
-        .ok
-    );
+    assert!(send_req(&daemon, Caller::Admin, &limiter, &Request::status(),).ok);
 
     let done = Arc::new(AtomicBool::new(false));
     let start_barrier = Arc::new(Barrier::new(3));
@@ -703,11 +670,11 @@ fn concurrent_reads_stay_fast_during_password_operations() {
             &d1,
             Caller::Uid(1000),
             &l1,
-            &Request::Unlock {
-                id: id1,
-                response: "wrong-pass".into(),
-                scope: deepwork_core::protocol::UnlockScope::Session,
-            },
+            &Request::unlock(
+                id1,
+                "wrong-pass",
+                deepwork_core::protocol::UnlockScope::Session,
+            ),
         );
         let elapsed = t0.elapsed();
         assert!(!resp.ok);
@@ -751,14 +718,7 @@ fn concurrent_reads_stay_fast_during_password_operations() {
             let started_in_flight = !done3.load(Ordering::Acquire);
 
             let t0 = Instant::now();
-            let resp = send_req(
-                &d3,
-                Caller::Admin,
-                &l3,
-                &Request::Status {
-                    known_config_version: None,
-                },
-            );
+            let resp = send_req(&d3, Caller::Admin, &l3, &Request::status());
             let status_elapsed = t0.elapsed();
             assert!(resp.ok);
             status_latencies.push(status_elapsed);
@@ -866,19 +826,7 @@ fn parallel_wrong_unlocks_enforce_backoff_without_bypass() {
         },
     );
     let id = create.data.as_str().unwrap().to_string();
-    assert!(
-        send_req(
-            &daemon,
-            Caller::Admin,
-            &limiter,
-            &Request::StartBlock {
-                id: id.clone(),
-                minutes: 30,
-                pomodoro: None,
-            },
-        )
-        .ok
-    );
+    assert!(send_req(&daemon, Caller::Admin, &limiter, &Request::start(&id, 30),).ok);
 
     // 4 wrong guesses leave 1 free guess before exponential backoff activates.
     for _ in 0..4 {
@@ -886,11 +834,7 @@ fn parallel_wrong_unlocks_enforce_backoff_without_bypass() {
             &daemon,
             Caller::Uid(1000),
             &limiter,
-            &Request::Unlock {
-                id: id.clone(),
-                response: "wrong".into(),
-                scope: deepwork_core::protocol::UnlockScope::Session,
-            },
+            &Request::unlock(&id, "wrong", deepwork_core::protocol::UnlockScope::Session),
         );
         assert_eq!(r.error.as_deref(), Some("Wrong password"));
     }
@@ -910,11 +854,7 @@ fn parallel_wrong_unlocks_enforce_backoff_without_bypass() {
                 &d,
                 Caller::Uid(1000),
                 &l,
-                &Request::Unlock {
-                    id,
-                    response: "wrong".into(),
-                    scope: deepwork_core::protocol::UnlockScope::Session,
-                },
+                &Request::unlock(id, "wrong", deepwork_core::protocol::UnlockScope::Session),
             )
         }));
     }
@@ -940,11 +880,11 @@ fn parallel_wrong_unlocks_enforce_backoff_without_bypass() {
         &daemon,
         Caller::Uid(1000),
         &limiter,
-        &Request::Unlock {
+        &Request::unlock(
             id,
-            response: "right-password".into(),
-            scope: deepwork_core::protocol::UnlockScope::Session,
-        },
+            "right-password",
+            deepwork_core::protocol::UnlockScope::Session,
+        ),
     );
     assert!(!r.ok);
     assert!(
@@ -1012,29 +952,17 @@ fn password_create_update_and_unlock_over_ipc() {
     assert!(!missing.ok);
 
     // Start block: old password fails, new password unlocks.
-    assert!(
-        send_req(
-            &daemon,
-            Caller::Admin,
-            &limiter,
-            &Request::StartBlock {
-                id: id.clone(),
-                minutes: 30,
-                pomodoro: None,
-            },
-        )
-        .ok
-    );
+    assert!(send_req(&daemon, Caller::Admin, &limiter, &Request::start(&id, 30),).ok);
     assert!(
         !send_req(
             &daemon,
             Caller::Admin,
             &limiter,
-            &Request::Unlock {
-                id: id.clone(),
-                response: "pass-v1".into(),
-                scope: deepwork_core::protocol::UnlockScope::Session,
-            },
+            &Request::unlock(
+                &id,
+                "pass-v1",
+                deepwork_core::protocol::UnlockScope::Session
+            ),
         )
         .ok
     );
@@ -1043,11 +971,7 @@ fn password_create_update_and_unlock_over_ipc() {
             &daemon,
             Caller::Admin,
             &limiter,
-            &Request::Unlock {
-                id,
-                response: "pass-v2".into(),
-                scope: deepwork_core::protocol::UnlockScope::Session,
-            },
+            &Request::unlock(id, "pass-v2", deepwork_core::protocol::UnlockScope::Session),
         )
         .ok
     );
@@ -1090,30 +1014,10 @@ fn ipc_dispatch_compensates_clock_jump_before_next_tick() {
         lock: LockKind::Strict,
         ..Default::default()
     };
-    let strict_id: String = serde_json::from_value(
-        dispatch(
-            Request::CreateBlock {
-                config: strict_cfg.clone(),
-                password: None,
-            },
-            t0,
-            mono0,
-        )
-        .data,
-    )
-    .unwrap();
-    assert!(
-        dispatch(
-            Request::StartBlock {
-                id: strict_id.clone(),
-                minutes: 10,
-                pomodoro: None,
-            },
-            t0,
-            mono0,
-        )
-        .ok
-    );
+    let strict_id: String =
+        serde_json::from_value(dispatch(Request::create(strict_cfg.clone()), t0, mono0).data)
+            .unwrap();
+    assert!(dispatch(Request::start(&strict_id, 10), t0, mono0,).ok);
 
     let pw_cfg = BlockConfig {
         name: "Pw".into(),
@@ -1133,18 +1037,7 @@ fn ipc_dispatch_compensates_clock_jump_before_next_tick() {
         .data,
     )
     .unwrap();
-    assert!(
-        dispatch(
-            Request::StartBlock {
-                id: pw_id.clone(),
-                minutes: 10,
-                pomodoro: None,
-            },
-            t0,
-            mono0,
-        )
-        .ok
-    );
+    assert!(dispatch(Request::start(&pw_id, 10), t0, mono0,).ok);
 
     // Advance past the 60s Strict undo grace window so the strict block is armed and locked.
     let t1 = t0 + 65.0;
@@ -1153,11 +1046,7 @@ fn ipc_dispatch_compensates_clock_jump_before_next_tick() {
     // Exhaust free guesses so password backoff (5s) is active.
     for _ in 0..5 {
         let r = dispatch(
-            Request::Unlock {
-                id: pw_id.clone(),
-                response: "wrong".into(),
-                scope: UnlockScope::Session,
-            },
+            Request::unlock(&pw_id, "wrong", UnlockScope::Session),
             t1,
             mono1,
         );
@@ -1185,20 +1074,12 @@ fn ipc_dispatch_compensates_clock_jump_before_next_tick() {
     );
 
     // StopBlock must be refused because the session deadline was shifted before evaluation.
-    let stop_res = dispatch(
-        Request::StopBlock {
-            id: strict_id.clone(),
-        },
-        jumped_wall,
-        jumped_mono,
-    );
+    let stop_res = dispatch(Request::stop(&strict_id), jumped_wall, jumped_mono);
     assert!(!stop_res.ok, "StopBlock must be refused after clock jump");
 
     // DeleteBlock must be refused.
     let del_res = dispatch(
-        Request::DeleteBlock {
-            id: strict_id.clone(),
-        },
+        Request::delete(&strict_id),
         jumped_wall + 0.1,
         jumped_mono + 0.1,
     );
@@ -1208,11 +1089,7 @@ fn ipc_dispatch_compensates_clock_jump_before_next_tick() {
     let mut weakened = strict_cfg;
     weakened.websites.clear();
     let upd_res = dispatch(
-        Request::UpdateBlock {
-            id: strict_id,
-            config: weakened,
-            password: None,
-        },
+        Request::update(strict_id, weakened),
         jumped_wall + 0.2,
         jumped_mono + 0.2,
     );
@@ -1220,11 +1097,7 @@ fn ipc_dispatch_compensates_clock_jump_before_next_tick() {
 
     // Unlock must still be blocked by the shifted password backoff even with the right password.
     let unlock_res = dispatch(
-        Request::Unlock {
-            id: pw_id,
-            response: "correct-pass".into(),
-            scope: UnlockScope::Session,
-        },
+        Request::unlock(pw_id, "correct-pass", UnlockScope::Session),
         jumped_wall + 0.3,
         jumped_mono + 0.3,
     );
@@ -1244,9 +1117,7 @@ fn ipc_dispatch_compensates_clock_jump_before_next_tick() {
 
     // Status reflects the shifted session_until.
     let status_wire = dispatch_request_with_clock(
-        Request::Status {
-            known_config_version: None,
-        },
+        Request::status(),
         &daemon,
         None,
         Some(&Caller::Admin),
@@ -1323,34 +1194,21 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
     );
 
     // StartBlock commits immediately before reply.
-    assert!(
-        send_sync(&Request::StartBlock {
-            id: id.clone(),
-            minutes: 30,
-            pomodoro: None,
-        })
-        .ok
-    );
+    assert!(send_sync(&Request::start(&id, 30)).ok);
     assert!(runtime_path.exists());
     assert!(runtime_backup.exists());
     let after_start = crate::persist::load(&state_path).unwrap().persisted;
     assert!(after_start.blocks[0].rt.session_until > 0.0);
 
     // TakeBreak and EndBreak commit immediately before reply.
-    assert!(
-        send_sync(&Request::TakeBreak {
-            id: id.clone(),
-            minutes: 2,
-        })
-        .ok
-    );
+    assert!(send_sync(&Request::take_break(&id, 2)).ok);
     assert!(
         crate::persist::load(&state_path).unwrap().persisted.blocks[0]
             .rt
             .pause_until
             > 0.0
     );
-    assert!(send_sync(&Request::EndBreak { id: id.clone() }).ok);
+    assert!(send_sync(&Request::end_break(&id)).ok);
     assert_eq!(
         crate::persist::load(&state_path).unwrap().persisted.blocks[0]
             .rt
@@ -1363,7 +1221,7 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
         block_doh: true,
         ..Default::default()
     };
-    assert!(send_sync(&Request::SetSettings { settings }).ok);
+    assert!(send_sync(&Request::set_settings(settings)).ok);
     assert!(
         crate::persist::load(&state_path)
             .unwrap()
@@ -1374,11 +1232,11 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
 
     // 5 failed password guesses commit backoff synchronously before each reply.
     for _ in 0..5 {
-        let resp = send_sync(&Request::Unlock {
-            id: id.clone(),
-            response: "wrong-guess".into(),
-            scope: deepwork_core::protocol::UnlockScope::Session,
-        });
+        let resp = send_sync(&Request::unlock(
+            &id,
+            "wrong-guess",
+            deepwork_core::protocol::UnlockScope::Session,
+        ));
         assert!(!resp.ok);
     }
     let persisted_after_guesses = crate::persist::load(&state_path).unwrap().persisted;
@@ -1391,11 +1249,11 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
         Capabilities::all("test"),
     );
     let blocked = restarted.handle(
-        Request::Unlock {
+        Request::unlock(
             id,
-            response: "correct-horse".into(),
-            scope: deepwork_core::protocol::UnlockScope::Session,
-        },
+            "correct-horse",
+            deepwork_core::protocol::UnlockScope::Session,
+        ),
         deepwork_core::now(),
     );
     assert!(!blocked.ok);

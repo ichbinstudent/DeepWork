@@ -13,20 +13,11 @@ fn hardcore_blocks() {
         https_filter: false,
         ..Settings::default()
     };
-    assert!(d.handle(Request::SetSettings { settings: off }, T).ok);
+    assert!(d.handle(Request::set_settings(off), T).ok);
     assert_eq!(d.tick(T, 1.0, 1.0).hardcore_until, 0.0);
 
     // At most 7 days in one go.
-    let start = |d: &mut Daemon, minutes, now| {
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes,
-                pomodoro: None,
-            },
-            now,
-        )
-    };
+    let start = |d: &mut Daemon, minutes, now| d.handle(Request::start(&id, minutes), now);
     assert!(!start(&mut d, 7 * 24 * 60 + 1, T).ok);
     assert!(start(&mut d, 120, T).ok);
     assert!(
@@ -48,39 +39,29 @@ fn hardcore_blocks() {
     assert!(plan.block_doh && plan.https_filter);
 
     // Strict: no stopping, no unlocking, no changing the lock.
-    assert!(
-        !d.handle(Request::StopBlock { id: id.clone() }, after_grace + 1.0)
-            .ok
-    );
+    assert!(!d.handle(Request::stop(&id), after_grace + 1.0).ok);
     assert!(
         !d.handle(
-            Request::UnlockChallenge {
-                id: id.clone(),
-                scope: UnlockScope::Session,
-            },
+            Request::challenge(&id, UnlockScope::Session),
             after_grace + 1.0
         )
         .ok
     );
     assert!(
         !d.handle(
-            Request::UnlockChallenge {
-                id: id.clone(),
-                scope: UnlockScope::Settings,
-            },
+            Request::challenge(&id, UnlockScope::Settings),
             after_grace + 1.0
         )
         .ok
     );
     let r = d.handle(
-        Request::UpdateBlock {
-            id: id.clone(),
-            config: BlockConfig {
+        Request::update(
+            &id,
+            BlockConfig {
                 lock: LockKind::Strict,
                 ..hardcore.clone()
             },
-            password: None,
-        },
+        ),
         after_grace + 1.0,
     );
     assert!(!r.ok);
@@ -115,25 +96,11 @@ fn hardcore_blocks_together_stop_after_7_days() {
     );
     let mut ids = vec![];
     for name in ["A", "B", "C"] {
-        let r = d.handle(
-            Request::CreateBlock {
-                config: hardcore(name),
-                password: None,
-            },
-            T,
-        );
+        let r = d.handle(Request::create(hardcore(name)), T);
         ids.push(r.data.as_str().unwrap().to_string());
     }
-    let start = |d: &mut Daemon, i: usize, minutes, now| {
-        d.handle(
-            Request::StartBlock {
-                id: ids[i].clone(),
-                minutes,
-                pomodoro: None,
-            },
-            now,
-        )
-    };
+    let start =
+        |d: &mut Daemon, i: usize, minutes, now| d.handle(Request::start(&ids[i], minutes), now);
     let day = 24 * 60;
     assert!(start(&mut d, 0, 6 * day, T).ok);
     // Hardcore arms once the 60-second undo grace window ends.
@@ -227,64 +194,25 @@ fn long_sessions_cant_become_hardcore() {
         lock: LockKind::Hardcore,
         ..(*d.p.blocks[0].config).clone()
     };
-    let update = |d: &mut Daemon, now| {
-        d.handle(
-            Request::UpdateBlock {
-                id: id.clone(),
-                config: hardcore.clone(),
-                password: None,
-            },
-            now,
-        )
-    };
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 30 * 24 * 60,
-                pomodoro: None,
-            },
-            T
-        )
-        .ok
-    );
+    let update = |d: &mut Daemon, now| d.handle(Request::update(&id, hardcore.clone()), now);
+    assert!(d.handle(Request::start(&id, 30 * 24 * 60), T).ok);
     let r = update(&mut d, T + 60.0);
     assert!(!r.ok);
     assert!(r.error.unwrap().contains("at most 7 days"));
     assert_ne!(d.p.blocks[0].config.lock, LockKind::Hardcore);
 
-    let r = d.handle(Request::StopBlock { id: id.clone() }, T + 120.0);
+    let r = d.handle(Request::stop(&id), T + 120.0);
     assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
     assert!(
-        d.handle(
-            Request::StopBlock { id: id.clone() },
-            T + 120.0 + EXIT_COOLDOWN_SECONDS
-        )
-        .ok
+        d.handle(Request::stop(&id), T + 120.0 + EXIT_COOLDOWN_SECONDS)
+            .ok
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 120,
-                pomodoro: None,
-            },
-            T + 180.0
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id, 120), T + 180.0).ok);
     assert!(update(&mut d, T + 240.0).ok, "a short one may");
     // Once hardcore, adding to it is fine.
     let mut more = (*d.p.blocks[0].config).clone();
     more.apps.push("lutris".into());
-    let r = d.handle(
-        Request::UpdateBlock {
-            id: id.clone(),
-            config: more,
-            password: None,
-        },
-        T + 300.0,
-    );
+    let r = d.handle(Request::update(&id, more), T + 300.0);
     assert!(r.ok, "{:?}", r.error);
 }
 
@@ -302,15 +230,7 @@ fn hardcore_schedules_leave_time_free() {
         "boot-1".into(),
         Capabilities::all("test"),
     );
-    let create = |d: &mut Daemon, cfg| {
-        d.handle(
-            Request::CreateBlock {
-                config: cfg,
-                password: None,
-            },
-            T,
-        )
-    };
+    let create = |d: &mut Daemon, cfg| d.handle(Request::create(cfg), T);
     let r = create(&mut d, week(vec![[0, WEEK_MINUTES]]));
     assert!(!r.ok);
     assert!(r.error.unwrap().contains("leave some time free"));
@@ -338,17 +258,7 @@ fn hardcore_break_keeps_tunnel_blocking_while_unblocking_sites_and_apps() {
         },
         None,
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 60,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id, 60), T,).ok);
     // Advance past the 60s undo grace window so Hardcore enforcement is active.
     let plan = d.tick(T + 61.0, 1.0, 1.0);
     assert!(plan.block_tunnels);
@@ -356,16 +266,7 @@ fn hardcore_break_keeps_tunnel_blocking_while_unblocking_sites_and_apps() {
     assert!(plan.apps.block.iter().any(|(a, _)| a == "steam"));
 
     // Start an allowance break: websites and apps unblock, VPN tunnels stay blocked.
-    assert!(
-        d.handle(
-            Request::TakeBreak {
-                id: id.clone(),
-                minutes: 5,
-            },
-            T + 70.0,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::take_break(&id, 5), T + 70.0,).ok);
     let plan = d.tick(T + 71.0, 1.0, 1.0);
     assert!(plan.block_tunnels);
     assert!(plan.domains.is_empty());

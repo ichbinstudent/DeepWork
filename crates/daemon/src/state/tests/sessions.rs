@@ -13,54 +13,28 @@ fn overlapping_blocks_do_not_double_count_union_focus_seconds() {
         Capabilities::all("test"),
     );
     let r1 = d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Deep Code".into(),
-                websites: vec!["reddit.com".into()],
-                apps: vec!["steam".into()],
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Deep Code".into(),
+            websites: vec!["reddit.com".into()],
+            apps: vec!["steam".into()],
+            ..Default::default()
+        }),
         T,
     );
     let id1 = r1.data.as_str().unwrap().to_string();
     let r2 = d.handle(
-        Request::CreateBlock {
-            config: BlockConfig {
-                name: "Writing".into(),
-                websites: vec!["news.ycombinator.com".into()],
-                apps: vec!["discord".into()],
-                ..Default::default()
-            },
-            password: None,
-        },
+        Request::create(BlockConfig {
+            name: "Writing".into(),
+            websites: vec!["news.ycombinator.com".into()],
+            apps: vec!["discord".into()],
+            ..Default::default()
+        }),
         T,
     );
     let id2 = r2.data.as_str().unwrap().to_string();
 
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id1.clone(),
-                minutes: 30,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id2.clone(),
-                minutes: 30,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id1, 30), T,).ok);
+    assert!(d.handle(Request::start(&id2, 30), T,).ok);
 
     // First tick initializes enforcement; advance 60s in 5s ticks (under single-tick clamp).
     d.tick(T, 0.0, 0.0);
@@ -98,15 +72,12 @@ fn per_block_app_kills_and_website_blocks_are_attributed_and_capped() {
     );
     let id1 = d
         .handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "Social".into(),
-                    websites: vec!["reddit.com".into()],
-                    apps: vec!["discord".into()],
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: "Social".into(),
+                websites: vec!["reddit.com".into()],
+                apps: vec!["discord".into()],
+                ..Default::default()
+            }),
             T,
         )
         .data
@@ -115,15 +86,12 @@ fn per_block_app_kills_and_website_blocks_are_attributed_and_capped() {
         .to_string();
     let id2 = d
         .handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "Games".into(),
-                    websites: vec!["twitch.tv".into()],
-                    apps: vec!["steam".into()],
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: "Games".into(),
+                websites: vec!["twitch.tv".into()],
+                apps: vec!["steam".into()],
+                ..Default::default()
+            }),
             T,
         )
         .data
@@ -131,28 +99,8 @@ fn per_block_app_kills_and_website_blocks_are_attributed_and_capped() {
         .unwrap()
         .to_string();
 
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id1.clone(),
-                minutes: 30,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id2.clone(),
-                minutes: 30,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id1, 30), T,).ok);
+    assert!(d.handle(Request::start(&id2, 30), T,).ok);
     d.tick(T, 0.0, 0.0);
 
     d.record_kills(
@@ -211,14 +159,11 @@ fn session_lifecycle_notes_search_pagination_and_delete_preservation() {
     );
     let id = d
         .handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "Deep Focus".into(),
-                    websites: vec!["reddit.com".into()],
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: "Deep Focus".into(),
+                websites: vec!["reddit.com".into()],
+                ..Default::default()
+            }),
             T,
         )
         .data
@@ -227,17 +172,7 @@ fn session_lifecycle_notes_search_pagination_and_delete_preservation() {
         .to_string();
 
     // 1. Manual session start, focus, and natural completion after 1 minute.
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 1,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id, 1), T,).ok);
     d.tick(T, 0.0, 0.0);
     for i in 1..=6 {
         d.tick(T + i as f64 * 5.0, 5.0, 5.0);
@@ -277,10 +212,7 @@ fn session_lifecycle_notes_search_pagination_and_delete_preservation() {
     let manual_id = page.sessions[1].id.clone();
     assert!(
         d.handle(
-            Request::UpdateSessionNote {
-                id: manual_id.clone(),
-                note: "  Shipped RFC draft  ".into(),
-            },
+            Request::note(&manual_id, "  Shipped RFC draft  "),
             T + 605.0,
         )
         .ok
@@ -288,10 +220,7 @@ fn session_lifecycle_notes_search_pagination_and_delete_preservation() {
     // Overly long note is rejected.
     assert!(
         !d.handle(
-            Request::UpdateSessionNote {
-                id: manual_id.clone(),
-                note: "x".repeat(MAX_SESSION_NOTE_CHARS + 1),
-            },
+            Request::note(&manual_id, "x".repeat(MAX_SESSION_NOTE_CHARS + 1)),
             T + 606.0,
         )
         .ok
@@ -314,10 +243,7 @@ fn session_lifecycle_notes_search_pagination_and_delete_preservation() {
     assert_eq!(searched.sessions[0].note, "Shipped RFC draft");
 
     // Deleting the block preserves its historical stats and session records.
-    assert!(
-        d.handle(Request::DeleteBlock { id: id.clone() }, T + 610.0,)
-            .ok
-    );
+    assert!(d.handle(Request::delete(&id), T + 610.0,).ok);
     let after_del: SessionHistoryPage = serde_json::from_value(
         d.handle(
             Request::SessionHistory {
@@ -387,17 +313,7 @@ fn a_service_restart_does_not_split_a_session() {
         },
         None,
     );
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: id.clone(),
-                minutes: 60,
-                pomodoro: None,
-            },
-            T,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&id, 60), T,).ok);
     d.tick(T + 1.0, 1.0, 1.0);
     d.tick(T + 2.0, 1.0, 1.0);
     assert_eq!(events(&d), ["block_started"]);
@@ -412,16 +328,7 @@ fn a_service_restart_does_not_split_a_session() {
     assert!(events(&d).is_empty(), "{:?}", events(&d));
 
     // The same during a break.
-    assert!(
-        d.handle(
-            Request::TakeBreak {
-                id: id.clone(),
-                minutes: 10,
-            },
-            T + 20.0,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::take_break(&id, 10), T + 20.0,).ok);
     d.tick(T + 20.0, 1.0, 1.0);
     d.finalize_open_sessions(T + 30.0);
     let mut d = restart(&d, T + 31.0);
@@ -517,14 +424,7 @@ fn session_history_enforces_1000_entry_cap_and_export_import_roundtrips() {
         "boot-1".into(),
         Capabilities::all("test"),
     );
-    let imp = d2.handle(
-        Request::ImportConfig {
-            bundle: exported,
-            mode: ImportMode::Replace,
-            import_stats: true,
-        },
-        T,
-    );
+    let imp = d2.handle(Request::import(exported, ImportMode::Replace, true), T);
     assert!(imp.ok, "{:?}", imp.error);
     let report: ImportReport = serde_json::from_value(imp.data).unwrap();
     assert_eq!(report.sessions_merged, 1_000);
@@ -541,14 +441,11 @@ fn freeze_ticks_populate_day_blocks_without_double_counting_total_focus() {
     );
     let block_id = d
         .handle(
-            Request::CreateBlock {
-                config: BlockConfig {
-                    name: "Work".into(),
-                    websites: vec!["reddit.com".into()],
-                    ..Default::default()
-                },
-                password: None,
-            },
+            Request::create(BlockConfig {
+                name: "Work".into(),
+                websites: vec!["reddit.com".into()],
+                ..Default::default()
+            }),
             T,
         )
         .data
@@ -574,17 +471,7 @@ fn freeze_ticks_populate_day_blocks_without_double_counting_total_focus() {
     // 2. Start a regular block while still frozen for 15s (3 ticks of 5s).
     // Total day.focus_seconds must advance by 15s (not 30s), while both
     // block_id and FREEZE_SESSION_BLOCK_ID record 15s each.
-    assert!(
-        d.handle(
-            Request::StartBlock {
-                id: block_id.clone(),
-                minutes: 5,
-                pomodoro: None,
-            },
-            T + 25.0,
-        )
-        .ok
-    );
+    assert!(d.handle(Request::start(&block_id, 5), T + 25.0,).ok);
     d.tick(T + 25.0, 0.0, 0.0);
     for i in 1..=3 {
         d.tick(T + 25.0 + i as f64 * 5.0, 5.0, 5.0);
