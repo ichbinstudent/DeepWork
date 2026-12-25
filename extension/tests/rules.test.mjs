@@ -26,6 +26,8 @@ import {
   formatPopupStatusAnnouncement,
 } from "../src/countdown.js";
 
+import { describeProblem } from "../src/problem.js";
+
 const BLOCK_PAGE_BASE = "chrome-extension://abcdefghijklmnop/block.html";
 
 test("normalizeHost and sanitizeHostDisplay clean hostnames", () => {
@@ -985,5 +987,18 @@ test("background script notices that the service is gone, and forgets its blocks
     globalThis.setInterval = setInterval;
     globalThis.chrome = prevChrome;
     globalThis.browser = prevBrowser;
+  }
+});
+
+test("describeProblem says what to do for each kind of error", () => {
+  for (const [error, hint] of [
+    ["Specified native messaging host not found.", /Install or update/],
+    ["No such native application io.github.ichbinstudent.deepwork", /Install or update/],
+    ["Access to the specified native messaging host is forbidden.", /Set Up/],
+    ["Native host has exited.", /service isn't answering/],
+    ["DeepWork service unavailable: the service isn't running.", /service isn't answering/],
+    [null, /service isn't answering/],
+  ]) {
+    assert.match(describeProblem(error), hint, String(error));
   }
 });

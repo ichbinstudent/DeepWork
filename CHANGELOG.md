@@ -6,6 +6,22 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ## [Unreleased]
 
+### Added
+
+- **Browser extension on Linux**: The packages and `install.sh` include the extension and connect
+  browsers to DeepWork. Before, this took several steps by hand.
+- **Help with adding the extension**: *Set Up* next to *Browser extension* in Settings shows what to do
+  in your browser, and whether the extension is connected.
+
+### Changed
+
+- **Browser extension**: When it isn't connected, it says what to do about it.
+
+### Fixed
+
+- **Browser extension in Firefox on Windows**: The installed folder only worked in Chrome, Edge and
+  Brave. Firefox now has its own.
+
 ## [0.5.1] - 2026-12-25
 
 ### Changed

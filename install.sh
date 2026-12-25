@@ -78,6 +78,9 @@ $SUDO rm -f "$DATADIR/applications/io.github.deepwork.DeepWork.desktop" \
     /etc/xdg/autostart/io.github.deepwork.DeepWork-autostart.desktop
 # The uninstaller and the licenses stay with the program.
 $SUDO install -Dm755 uninstall.sh "$PREFIX/lib/deepwork/uninstall.sh"
+EXTENSION=install-extension.sh
+[[ -f $EXTENSION ]] || EXTENSION=packaging/linux/install-extension.sh
+$SUDO bash "$EXTENSION" "$PREFIX"
 $SUDO install -Dm644 LICENSE "$DATADIR/doc/deepwork/LICENSE"
 if [[ -f THIRD-PARTY-NOTICES.txt ]]; then
     $SUDO install -Dm644 THIRD-PARTY-NOTICES.txt "$DATADIR/doc/deepwork/THIRD-PARTY-NOTICES.txt"

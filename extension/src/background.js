@@ -283,7 +283,8 @@ function connectNative() {
       }
     });
     port.onDisconnect.addListener(() => {
-      const err = api.runtime.lastError?.message;
+      // Firefox puts the error on the port.
+      const err = port.error?.message || api.runtime.lastError?.message;
       if (err) {
         lastError = err;
       }

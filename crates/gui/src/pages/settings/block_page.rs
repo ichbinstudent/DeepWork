@@ -11,7 +11,7 @@ use deepwork_core::model::{
 use deepwork_core::protocol::Status;
 
 use crate::util::{
-    AsyncFocusGuard, FormError, decorative_image, glib_escape, has_focus_within,
+    AsyncFocusGuard, FormError, action_button_row, decorative_image, glib_escape, has_focus_within,
     icon_button_labeled, rebuild_listbox, set_control_name, set_row_key,
 };
 use crate::window::Ctx;
@@ -57,7 +57,7 @@ impl BlockPageSection {
             )
             .build();
 
-        let (extension_row, extension_icon) = build_extension_row(&group);
+        let (extension_row, extension_icon) = build_extension_row(ctx, &group);
         let in_flight = Rc::new(Cell::new(false));
 
         let message = SyncedTextField::new(&group, "Default block message");
@@ -118,9 +118,13 @@ impl BlockPageSection {
     }
 }
 
-fn build_extension_row(group: &adw::PreferencesGroup) -> (adw::ActionRow, gtk::Image) {
-    let row = adw::ActionRow::builder().title("Browser extension").build();
-    row.add_css_class("property");
+fn build_extension_row(
+    ctx: &Rc<Ctx>,
+    group: &adw::PreferencesGroup,
+) -> (adw::ActionRow, gtk::Image) {
+    let label = "Set up the browser extension";
+    let (row, button) = action_button_row("Browser extension", "", "Set Up", &[], label);
+    button.connect_clicked(with!([ctx], move |_| crate::dialogs::extension_setup(&ctx)));
     let icon = decorative_image();
     icon.set_icon_name(Some("security-low-symbolic"));
     row.add_prefix(&icon);

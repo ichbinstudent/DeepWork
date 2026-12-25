@@ -108,7 +108,8 @@ DeepWork 0.x is in **beta**. [Install](#install) ·
 - **Automation hooks**: run your own commands when a block or a break starts or ends.
 - **[Browser extension](extension/README.md)** (optional): shows DeepWork's own block page on HTTPS
   sites too, with your message or a redirect. It also adds blocking by pattern (`*news*`, or a
-  regular expression). The Windows installer includes it.
+  regular expression). It comes with the app: *Settings → Block page → Set Up* shows how to add it to
+  your browser.
 - **Notifications** when an app is blocked or a block starts or ends.
 - **Clock-change protection**: changing the system clock doesn't end blocks early.
 - **Command line**: `deepworkctl` starts, stops and unlocks blocks, takes breaks, freezes the
@@ -203,7 +204,9 @@ This installs:
 | `deepwork` (app), `deepwork-daemon`, `deepworkctl` | `/usr/local/bin` |
 | systemd service `deepwork.service` (runs as root) | `/etc/systemd/system` |
 | desktop entry, icon, app store metadata and man pages | `/usr/local/share` |
-| `uninstall.sh` | `/usr/local/lib/deepwork` |
+| browser extension | `/usr/local/share/deepwork` |
+| links that let browsers connect to the service | `native-messaging-hosts` in `/etc/opt/chrome`, `/etc/chromium`, `/etc/opt/edge` and `/usr/lib/mozilla` |
+| `uninstall.sh`, the script that browsers start | `/usr/local/lib/deepwork` |
 | top-bar indicator autostart (`deepwork --background`) | `/etc/xdg/autostart` |
 | who may control the service | `/etc/deepwork/config.json` (`allowed_users`) |
 | blocks and statistics | `/var/lib/deepwork` |

@@ -196,6 +196,8 @@ fn controls_are_exposed_to_assistive_technologies() {
         check();
         crate::dialogs::choose_lists(&ctx, vec![], vec![], |_| {});
         check();
+        crate::dialogs::extension_setup(&ctx);
+        check();
         ctx.edit(&idle);
         check();
     });

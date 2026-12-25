@@ -11,61 +11,36 @@ The DeepWork Companion extension renders DeepWork's in-tab block page (with the 
 
 ## Installing the Extension
 
-### Windows, with DeepWork installed
+The extension comes with DeepWork, and browsers can connect to the service without any setup. In the app,
+open **Settings**, find **Browser extension** under *Block page* and choose **Set Up**. It shows these
+steps, with buttons that copy the addresses and paths:
 
-The installer includes the extension for Chrome, Edge and Brave and registers its connection to the
-service. Chrome and Brave only add extensions from the Chrome Web Store by themselves, so until this
-one is published ([listing](STORE.md)), load it by hand as described below, from
-`C:\Program Files\DeepWork\browser-extension`.
+- **Chrome, Chromium, Edge, Brave, Vivaldi**: open `chrome://extensions`, turn on **Developer mode**, choose
+  **Load unpacked** and select the folder `browser-extension`. The extension's ID is always
+  `affbhkbblidmmbokjacjjbeglikdnmmf`.
+- **Firefox (128+)**: open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on** and
+  select `manifest.json` in the folder `browser-extension-firefox`. Firefox removes the extension when it's
+  closed; a permanent installation needs a package signed by Mozilla.
 
-### Chromium-based browsers (Chrome, Edge, Brave)
+The folders are in `C:\Program Files\DeepWork` on Windows, in `/usr/share/deepwork` with the Linux packages
+and in `/usr/local/share/deepwork` after `install.sh`. Chrome and Brave only add extensions from the Chrome
+Web Store by themselves, so these steps are needed until this one is published ([listing](STORE.md)).
 
-1. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`).
-2. Enable **Developer mode**.
-3. Click **Load unpacked** and select this `extension/` directory. Its ID is always
-   `affbhkbblidmmbokjacjjbeglikdnmmf`.
+Firefox takes any file you select as a sign to load `manifest.json` from the same folder. That's why it
+has a folder of its own: `manifest.firefox.json` is the `manifest.json` there.
 
-### Firefox (128+)
+## The Connection to the Service
 
-1. Copy `extension/manifest.firefox.json` over `manifest.json` in a staging copy of `extension/` (Firefox MV3 uses `background.scripts` and `browser_specific_settings.gecko`).
-2. Open `about:debugging#/runtime/this-firefox`.
-3. Click **Load Temporary Add-on…** and select the Firefox `manifest.json` (or package as a signed `.xpi` for permanent installation).
+Browsers start `deepwork-daemon --native-host` through a small script, `deepwork-native-host.sh` (Linux) or
+`deepwork-native-host.cmd` (Windows). They find it in a *native messaging host manifest* called
+`io.github.ichbinstudent.deepwork`:
 
-## Registering the Native Messaging Host
-
-Native messaging manifests point to `deepwork-native-host.sh` (Linux/macOS) or `deepwork-native-host.cmd` (Windows), which launches `deepwork-daemon --native-host`.
-
-### Linux
-
-1. Install the launcher script:
-   ```sh
-   sudo install -Dm755 extension/native-messaging/deepwork-native-host.sh /usr/local/lib/deepwork/deepwork-native-host.sh
-   ```
-2. Copy the manifest template to your browser's native messaging host directory:
-   - **Chrome**: `~/.config/google-chrome/NativeMessagingHosts/io.github.ichbinstudent.deepwork.json`
-   - **Chromium**: `~/.config/chromium/NativeMessagingHosts/io.github.ichbinstudent.deepwork.json`
-   - **Brave**: `~/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts/io.github.ichbinstudent.deepwork.json`
-   - **Edge**: `~/.config/microsoft-edge/NativeMessagingHosts/io.github.ichbinstudent.deepwork.json`
-   - **Firefox**: `~/.mozilla/native-messaging-hosts/io.github.ichbinstudent.deepwork.json`
-
-### macOS
-
-1. Install `deepwork-native-host.sh` to `/usr/local/lib/deepwork/deepwork-native-host.sh` (`chmod +x`).
-2. Copy the manifest template to:
-   - **Chrome**: `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/io.github.ichbinstudent.deepwork.json`
-   - **Brave**: `~/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts/io.github.ichbinstudent.deepwork.json`
-   - **Edge**: `~/Library/Application Support/Microsoft Edge/NativeMessagingHosts/io.github.ichbinstudent.deepwork.json`
-   - **Firefox**: `~/Library/Application Support/Mozilla/NativeMessagingHosts/io.github.ichbinstudent.deepwork.json`
-
-### Windows
-
-The installer does this. By hand:
-
-1. Place `deepwork-native-host.cmd` alongside `deepwork-daemon.exe` and update `"path"` in the manifest JSON to its full Windows path (e.g. `C:\\Program Files\\DeepWork\\deepwork-native-host.cmd`).
-2. Register the manifest path in the Windows Registry:
-   - **Chrome**: `HKCU\Software\Google\Chrome\NativeMessagingHosts\io.github.ichbinstudent.deepwork`
-   - **Edge**: `HKCU\Software\Microsoft\Edge\NativeMessagingHosts\io.github.ichbinstudent.deepwork`
-   - **Firefox**: `HKCU\Software\Mozilla\NativeMessagingHosts\io.github.ichbinstudent.deepwork`
+- **Linux**: `packaging/linux/install-extension.sh` puts links to the manifests into
+  `native-messaging-hosts` in `/etc/opt/chrome`, `/etc/chromium`, `/etc/opt/edge` and `/usr/lib/mozilla`
+  (`/usr/lib64/mozilla` on Fedora). Brave and Vivaldi use Chrome's or Chromium's.
+- **Windows**: the installer registers them under `HKLM\Software\<browser>\NativeMessagingHosts`.
+- **macOS** (not supported yet): copy the templates from `native-messaging/` to `NativeMessagingHosts` in
+  the browser's folder in `~/Library/Application Support`, and the script to `/usr/local/lib/deepwork`.
 
 ## Running Extension Tests
 

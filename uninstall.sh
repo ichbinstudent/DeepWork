@@ -75,7 +75,12 @@ $SUDO rm -f "$BINDIR/deepwork" "$BINDIR/deepwork-daemon" "$BINDIR/deepworkctl" \
     "$DATADIR/man/man8/deepwork-daemon.8" \
     /etc/xdg/autostart/io.github.ichbinstudent.DeepWork-autostart.desktop \
     /etc/systemd/system/deepwork.service
-$SUDO rm -rf "$PREFIX/lib/deepwork" "$DATADIR/doc/deepwork"
+$SUDO rm -rf "$PREFIX/lib/deepwork" "$DATADIR/deepwork" "$DATADIR/doc/deepwork"
+# The browser extension's connection to the service.
+for dir in /etc/opt/chrome /etc/chromium /etc/opt/edge /usr/lib/mozilla /usr/lib64/mozilla; do
+    $SUDO rm -f "$dir/native-messaging-hosts/io.github.ichbinstudent.deepwork.json"
+    $SUDO rmdir "$dir/native-messaging-hosts" "$dir" 2>/dev/null || true
+done
 $SUDO systemctl daemon-reload
 
 if [[ $PURGE -eq 1 ]]; then
