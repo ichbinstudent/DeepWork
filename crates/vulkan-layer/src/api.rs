@@ -16,6 +16,8 @@ pub const LAYER_LINK_INFO: i32 = 0;
 pub type GetProcAddr = unsafe extern "system" fn(Object, *const c_char) -> Address;
 pub type DestroyObject = unsafe extern "system" fn(Object, Allocator);
 pub type CreateInstance = unsafe extern "system" fn(*const c_void, Allocator, *mut Object) -> i32;
+pub type CreateWindowSurface =
+    unsafe extern "system" fn(Object, *const WindowSurfaceCreateInfo, Allocator, *mut u64) -> i32;
 pub type CreateDevice =
     unsafe extern "system" fn(Object, *const c_void, Allocator, *mut Object) -> i32;
 pub type CreateSwapchain =
@@ -52,6 +54,16 @@ pub struct LayerLink {
     pub get_instance_proc_addr: GetProcAddr,
     /// Of a device only.
     pub get_device_proc_addr: Option<GetProcAddr>,
+}
+
+/// `VkWin32SurfaceCreateInfoKHR`.
+#[repr(C)]
+pub struct WindowSurfaceCreateInfo {
+    pub kind: i32,
+    pub next: *const c_void,
+    pub flags: u32,
+    pub program: *mut c_void,
+    pub window: *mut c_void,
 }
 
 #[repr(C)]

@@ -6,6 +6,11 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ## [Unreleased]
 
+### Fixed
+
+- **Ghost windows in Alt+Tab on Windows on ARM**: After closing the window to the tray, Alt+Tab still
+  showed it and its menus as windows without a name.
+
 ## [0.5.0] - 2026-12-25
 
 DeepWork is still in [beta](docs/PLATFORMS.md#beta).
