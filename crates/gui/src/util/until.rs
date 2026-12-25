@@ -240,15 +240,11 @@ impl UntilPicker {
             })
         };
 
-        {
-            let confirm = confirm.clone();
-            done_button.connect_clicked(move |_| confirm());
-        }
+        done_button.connect_clicked(with!([confirm], move |_| confirm()));
 
         let calendar_key_ctrl = gtk::EventControllerKey::new();
         {
-            let confirm = confirm.clone();
-            calendar_key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            calendar_key_ctrl.connect_key_pressed(with!([confirm], move |_, key, _, mods| {
                 let blocked_mods = gdk::ModifierType::CONTROL_MASK
                     | gdk::ModifierType::ALT_MASK
                     | gdk::ModifierType::SUPER_MASK;
@@ -260,21 +256,18 @@ impl UntilPicker {
                 } else {
                     glib::Propagation::Proceed
                 }
-            });
+            }));
             calendar.add_controller(calendar_key_ctrl.clone());
         }
 
-        {
-            let date_button = date_button.clone();
-            popover.connect_closed(move |_| {
-                let btn_weak = date_button.downgrade();
-                glib::idle_add_local_once(move || {
-                    if let Some(btn) = btn_weak.upgrade() {
-                        restore_date_button_focus_if_unclaimed(&btn);
-                    }
-                });
+        popover.connect_closed(with!([date_button], move |_| {
+            let btn_weak = date_button.downgrade();
+            glib::idle_add_local_once(move || {
+                if let Some(btn) = btn_weak.upgrade() {
+                    restore_date_button_focus_if_unclaimed(&btn);
+                }
             });
-        }
+        }));
 
         Self {
             container,

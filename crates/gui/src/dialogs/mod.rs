@@ -140,12 +140,11 @@ pub(super) fn for_each_text_descendant(root: &gtk::Widget, f: &mut impl FnMut(gt
 
 pub(super) fn bind_spin_activate(spin: &adw::SpinRow, default_btn: &gtk::Button) {
     for_each_text_descendant(spin.upcast_ref(), &mut |text| {
-        let btn = default_btn.clone();
-        text.connect_activate(move |_| {
+        text.connect_activate(with!([btn = default_btn], move |_| {
             if btn.is_sensitive() {
                 btn.emit_clicked();
             }
-        });
+        }));
     });
 }
 

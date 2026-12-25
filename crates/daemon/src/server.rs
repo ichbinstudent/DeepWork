@@ -1,6 +1,7 @@
 //! Request handling for one client connection. The transport (Unix socket,
 //! named pipe) comes from the platform, see [`crate::platform::serve`].
 
+use deepwork_core::Held;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
@@ -84,7 +85,7 @@ impl Slots {
     }
 
     fn take(&'static self, caller: &Caller) -> Option<Slot> {
-        let mut taken = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut taken = self.0.lock().held();
         let mut free = taken.len() < MAX_CONNECTIONS;
         if *caller != Caller::Admin {
             let users = taken.iter().filter(|c| **c != Caller::Admin).count();
@@ -105,7 +106,7 @@ impl Slots {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut taken = self.slots.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut taken = self.slots.0.lock().held();
         if let Some(i) = taken.iter().position(|c| *c == self.caller) {
             taken.swap_remove(i);
         }
@@ -156,7 +157,7 @@ impl HashRateLimiter {
     }
 
     pub fn check_at(&self, caller: &Caller, now: Instant) -> bool {
-        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let mut buckets = self.buckets.lock().held();
         if buckets.len() >= MAX_HASH_BUCKETS {
             let burst = self.burst;
             let rate = self.refill_per_sec;
@@ -207,10 +208,7 @@ impl<'a> VerifyGuard<'a> {
 impl Drop for VerifyGuard<'_> {
     fn drop(&mut self) {
         if self.active {
-            self.daemon
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .cancel_password_unlock(&self.id);
+            self.daemon.write().held().cancel_password_unlock(&self.id);
         }
     }
 }
@@ -252,14 +250,14 @@ fn dispatch_request_with_clock(
         let (now, mono, zone) = clock();
         pin_zone(zone.clone());
         {
-            let d = daemon.read().unwrap_or_else(|e| e.into_inner());
+            let d = daemon.read().held();
             if !d.needs_clock_sync(now, mono) && !d.needs_zone_update(&zone, now) {
                 return d
                     .handle_read_to_wire(&req, now)
                     .expect("read-only request handled under read lock");
             }
         }
-        let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+        let mut d = daemon.write().held();
         d.sync_clock_and_zone(now, mono, zone);
         return d
             .handle_read_to_wire(&req, now)
@@ -274,7 +272,7 @@ fn dispatch_request_with_clock(
         } => {
             let (now, mono, zone) = clock();
             let step = {
-                let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+                let mut d = daemon.write().held();
                 d.sync_clock_and_zone(now, mono, zone);
                 d.begin_unlock_synced(&id, &response, scope, now)
             };
@@ -285,7 +283,7 @@ fn dispatch_request_with_clock(
                     let matched = verify_password(&response, &hash);
                     guard.defuse();
                     let (now2, mono2, zone2) = clock();
-                    let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+                    let mut d = daemon.write().held();
                     d.sync_clock_and_zone(now2, mono2, zone2);
                     d.finish_password_unlock_synced(&id, &hash, matched, scope, now2)
                 }
@@ -307,7 +305,7 @@ fn dispatch_request_with_clock(
                 None => None,
             };
             let (now, mono, zone) = clock();
-            let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+            let mut d = daemon.write().held();
             d.sync_clock_and_zone(now, mono, zone);
             d.handle_prehashed_to_wire_synced(other, prehashed, now)
         }

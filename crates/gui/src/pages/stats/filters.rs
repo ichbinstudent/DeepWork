@@ -264,12 +264,14 @@ impl FilterBarSection {
 
     /// Wire block dropdown, date-range dropdown, and custom date controls.
     pub(super) fn connect_changed(&self, on_change: Rc<dyn Fn()>) {
-        {
-            let block_options = self.block_options.clone();
-            let selected_block_id = self.selected_block_id.clone();
-            let syncing_blocks = self.syncing_blocks.clone();
-            let on_change = on_change.clone();
-            self.block_dropdown.connect_selected_notify(move |dd| {
+        self.block_dropdown.connect_selected_notify(with!(
+            [
+                block_options = self.block_options,
+                selected_block_id = self.selected_block_id,
+                syncing_blocks = self.syncing_blocks,
+                on_change
+            ],
+            move |dd| {
                 if syncing_blocks.get() {
                     return;
                 }
@@ -277,14 +279,16 @@ impl FilterBarSection {
                 let next_id = block_options.borrow().get(idx).and_then(|o| o.id.clone());
                 *selected_block_id.borrow_mut() = next_id;
                 on_change();
-            });
-        }
-        {
-            let selected_preset = self.selected_preset.clone();
-            let custom_row = self.custom_row.clone();
-            let range_error = self.range_error.clone();
-            let on_change = on_change.clone();
-            self.range_dropdown.connect_selected_notify(move |dd| {
+            }
+        ));
+        self.range_dropdown.connect_selected_notify(with!(
+            [
+                selected_preset = self.selected_preset,
+                custom_row = self.custom_row,
+                range_error = self.range_error,
+                on_change
+            ],
+            move |dd| {
                 let preset = DateRangePreset::from_index(dd.selected());
                 selected_preset.set(preset);
                 set_visible_with_fallback(
@@ -296,40 +300,41 @@ impl FilterBarSection {
                     range_error.clear();
                 }
                 on_change();
-            });
-        }
+            }
+        ));
         {
-            let start_entry = self.start_entry.clone();
-            let end_entry = self.end_entry.clone();
-            let applied_custom = self.applied_custom.clone();
-            let range_error = self.range_error.clone();
-            let apply = Rc::new(move || {
-                let s = start_entry.text().trim().to_string();
-                let e = end_entry.text().trim().to_string();
-                match resolve_date_range(DateRangePreset::Custom, &s, &e, deepwork_core::now()) {
-                    Ok(_) => {
-                        range_error.clear();
-                        *applied_custom.borrow_mut() = (s, e);
-                        on_change();
-                    }
-                    Err(msg) => {
-                        let target = if is_end_date_error(msg) {
-                            &end_entry
-                        } else {
-                            &start_entry
-                        };
-                        range_error.set_for(target, msg);
+            let apply = Rc::new(with!(
+                [
+                    start_entry = self.start_entry,
+                    end_entry = self.end_entry,
+                    applied_custom = self.applied_custom,
+                    range_error = self.range_error
+                ],
+                move || {
+                    let s = start_entry.text().trim().to_string();
+                    let e = end_entry.text().trim().to_string();
+                    match resolve_date_range(DateRangePreset::Custom, &s, &e, deepwork_core::now())
+                    {
+                        Ok(_) => {
+                            range_error.clear();
+                            *applied_custom.borrow_mut() = (s, e);
+                            on_change();
+                        }
+                        Err(msg) => {
+                            let target = if is_end_date_error(msg) {
+                                &end_entry
+                            } else {
+                                &start_entry
+                            };
+                            range_error.set_for(target, msg);
+                        }
                     }
                 }
-            });
-            {
-                let apply = apply.clone();
-                self.apply_custom_btn.connect_clicked(move |_| apply());
-            }
-            {
-                let apply = apply.clone();
-                self.start_entry.connect_activate(move |_| apply());
-            }
+            ));
+            self.apply_custom_btn
+                .connect_clicked(with!([apply], move |_| apply()));
+            self.start_entry
+                .connect_activate(with!([apply], move |_| apply()));
             self.end_entry.connect_activate(move |_| apply());
         }
     }

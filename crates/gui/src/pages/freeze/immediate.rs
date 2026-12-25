@@ -199,16 +199,15 @@ impl ImmediateSection {
         now: f64,
         focus_guard: AsyncFocusGuard,
     ) {
-        let section_start = self.clone();
         let section_done = self.clone();
         crate::dialogs::confirm_freeze_with_hooks(
             ctx,
             minutes,
             now,
             mode == MODE_UNTIL,
-            move || {
+            with!([section_start = self], move || {
                 section_start.go.set_sensitive(false);
-            },
+            }),
             move || {
                 section_done.refresh();
                 focus_guard.restore();

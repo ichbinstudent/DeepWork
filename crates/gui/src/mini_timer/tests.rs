@@ -314,19 +314,13 @@ fn mini_timer_window_updates_from_store_while_main_ui_hidden() {
         let restored = Rc::new(Cell::new(false));
         let closed = Rc::new(Cell::new(false));
         let callbacks = MiniTimerCallbacks {
-            on_restore: {
-                let r = restored.clone();
-                Rc::new(move || r.set(true))
-            },
+            on_restore: { Rc::new(with!([restored], move || restored.set(true))) },
             on_take_break: Rc::new(|_| {}),
             on_add_time_confirm: Rc::new(|_, _| {}),
             on_stop: Rc::new(|_| {}),
             on_unlock: Rc::new(|_| {}),
             on_error: Rc::new(|_| {}),
-            on_closed: {
-                let c = closed.clone();
-                Rc::new(move || c.set(true))
-            },
+            on_closed: { Rc::new(with!([closed], move || closed.set(true))) },
         };
 
         let mini = MiniTimer::new(&app, store.clone(), callbacks);

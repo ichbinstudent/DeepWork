@@ -1,4 +1,5 @@
 use super::*;
+use deepwork_core::Held;
 use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows_sys::Win32::System::GroupPolicy::{RegisterGPNotification, UnregisterGPNotification};
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -526,7 +527,7 @@ fn registry_policies_fast_path_skips_rebuilds_and_list_reads_and_heals_tampering
     // Restore clears cached inputs, desired maps, written values, and key stamps.
     assert!(s.write(&[], None, &[]).unwrap());
     {
-        let cache = s.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = s.cache.lock().held();
         assert!(cache.backup.is_none());
         assert!(cache.inputs.is_none());
         assert!(cache.desired.is_empty());
@@ -586,7 +587,7 @@ fn registry_policies_bench_unchanged_tick_1000_entries_four_keys() {
 
     // Measure baseline (uncached inputs & stamps -> full policy rebuild + full list reads).
     {
-        let mut cache = s.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = s.cache.lock().held();
         cache.inputs = None;
         cache.stamps.clear();
     }

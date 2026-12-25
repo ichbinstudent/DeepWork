@@ -1,5 +1,6 @@
 //! Blocking client for the daemon socket.
 
+use crate::Held;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::sync::Mutex;
 
@@ -248,7 +249,7 @@ impl Client {
             });
         }
 
-        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.conn.lock().held();
         let mut reused = guard.is_some();
         let buf = loop {
             if guard.is_none() {

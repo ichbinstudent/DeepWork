@@ -70,10 +70,7 @@ impl SetupReadinessCard {
             .build();
 
         let open_settings_btn = text_button_labeled("Open Settings", &["flat"], "Open Settings");
-        {
-            let ctx = ctx.clone();
-            open_settings_btn.connect_clicked(move |_| ctx.go_settings_tab("protection"));
-        }
+        open_settings_btn.connect_clicked(with!([ctx], move |_| ctx.go_settings_tab("protection")));
         let dismiss_btn =
             text_button_labeled("Dismiss", &["flat"], "Dismiss protection readiness card");
         {

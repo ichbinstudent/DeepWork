@@ -148,33 +148,21 @@ pub(in crate::editor) fn commit_pending_url_pattern_exception(ed: &Rc<Editor>) -
 pub(in crate::editor) fn build_url_pattern_group(ed: &Rc<Editor>) {
     let add_pattern = ed.add_url_pattern.clone();
     ed.url_pattern_error.clear_on_changed(&add_pattern);
-    {
-        let ed = ed.clone();
-        add_pattern.connect_apply(move |_| {
-            commit_pending_url_pattern(&ed);
-        });
-    }
-    {
-        let ed = ed.clone();
-        add_pattern.connect_entry_activated(move |_| {
-            commit_pending_url_pattern(&ed);
-        });
-    }
+    add_pattern.connect_apply(with!([ed], move |_| {
+        commit_pending_url_pattern(&ed);
+    }));
+    add_pattern.connect_entry_activated(with!([ed], move |_| {
+        commit_pending_url_pattern(&ed);
+    }));
 
     let add_exc = ed.add_url_pattern_exception.clone();
     ed.url_pattern_exception_error.clear_on_changed(&add_exc);
-    {
-        let ed = ed.clone();
-        add_exc.connect_apply(move |_| {
-            commit_pending_url_pattern_exception(&ed);
-        });
-    }
-    {
-        let ed = ed.clone();
-        add_exc.connect_entry_activated(move |_| {
-            commit_pending_url_pattern_exception(&ed);
-        });
-    }
+    add_exc.connect_apply(with!([ed], move |_| {
+        commit_pending_url_pattern_exception(&ed);
+    }));
+    add_exc.connect_entry_activated(with!([ed], move |_| {
+        commit_pending_url_pattern_exception(&ed);
+    }));
 
     ed.url_patterns_group.add(&add_pattern);
     ed.url_patterns_group.add(ed.url_pattern_error.widget());

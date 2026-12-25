@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use deepwork_core::lock;
+use deepwork_core::Held;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use super::super::epoll::{Epoll, EventFd};
@@ -216,7 +216,7 @@ pub(super) struct Inbox {
 
 impl Inbox {
     pub(super) fn send(&self, job: impl FnOnce(&mut Reactor, Cx) + Send + 'static) {
-        lock(&self.jobs).push(Box::new(job));
+        self.jobs.lock().held().push(Box::new(job));
         self.wake.notify();
     }
 }
@@ -535,7 +535,8 @@ impl Reactor {
             self.watch_listeners(IN);
         }
         self.expire_timers(cx);
-        if self.exit_when_empty && self.conns.is_empty() && lock(&self.inbox.jobs).is_empty() {
+        if self.exit_when_empty && self.conns.is_empty() && self.inbox.jobs.lock().held().is_empty()
+        {
             return None;
         }
         let timer = self.timers.peek().map(|Reverse((at, ..))| *at);
@@ -599,7 +600,7 @@ impl Reactor {
 
     fn wake_up(&mut self, cx: Cx) {
         self.inbox.wake.drain();
-        let jobs = std::mem::take(&mut *lock(&self.inbox.jobs));
+        let jobs = std::mem::take(&mut *self.inbox.jobs.lock().held());
         for job in jobs {
             job(self, cx);
         }

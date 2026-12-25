@@ -182,65 +182,66 @@ impl Ring {
         a11y::set_progress_range(&area, 0.0, 100.0);
         let state = Rc::new(RefCell::new((0.0, RingColor::Accent)));
         let layout = Rc::new(Cell::new(RingLayout::Circular));
-        let st = state.clone();
-        let draw_layout = layout.clone();
-        area.set_draw_func(move |area, cr, w, h| {
-            let (frac, color): (f64, gdk::RGBA) = {
-                let s = st.borrow();
-                (s.0, s.1.resolve())
-            };
-            let fg = area.color();
-            match draw_layout.get() {
-                RingLayout::Circular => {
-                    let line = STROKE_WIDTH;
-                    let size = w.min(h) as f64;
-                    let r = ((size - line) / 2.0 - FOCUS_MARGIN).max(1.0);
-                    let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
-                    cr.set_line_width(line);
-                    cr.set_line_cap(gtk::cairo::LineCap::Round);
-                    set_source_alpha(cr, &fg, RING_TRACK_ALPHA);
-                    cr.arc(cx, cy, r, 0.0, 2.0 * PI);
-                    let _ = cr.stroke();
-                    if frac > 0.0 {
-                        set_source_opaque(cr, &color);
-                        let start = -PI / 2.0;
-                        cr.arc(cx, cy, r, start, start + 2.0 * PI * frac.clamp(0.002, 1.0));
+        area.set_draw_func(with!(
+            [st = state, draw_layout = layout],
+            move |area, cr, w, h| {
+                let (frac, color): (f64, gdk::RGBA) = {
+                    let s = st.borrow();
+                    (s.0, s.1.resolve())
+                };
+                let fg = area.color();
+                match draw_layout.get() {
+                    RingLayout::Circular => {
+                        let line = STROKE_WIDTH;
+                        let size = w.min(h) as f64;
+                        let r = ((size - line) / 2.0 - FOCUS_MARGIN).max(1.0);
+                        let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+                        cr.set_line_width(line);
+                        cr.set_line_cap(gtk::cairo::LineCap::Round);
+                        set_source_alpha(cr, &fg, RING_TRACK_ALPHA);
+                        cr.arc(cx, cy, r, 0.0, 2.0 * PI);
                         let _ = cr.stroke();
+                        if frac > 0.0 {
+                            set_source_opaque(cr, &color);
+                            let start = -PI / 2.0;
+                            cr.arc(cx, cy, r, start, start + 2.0 * PI * frac.clamp(0.002, 1.0));
+                            let _ = cr.stroke();
+                        }
+                        if area.has_visible_focus() {
+                            let focus_r = size / 2.0 - FOCUS_RING_WIDTH / 2.0;
+                            a11y::draw_focus_circle(cr, &fg, cx, cy, focus_r);
+                        }
                     }
-                    if area.has_visible_focus() {
-                        let focus_r = size / 2.0 - FOCUS_RING_WIDTH / 2.0;
-                        a11y::draw_focus_circle(cr, &fg, cx, cy, focus_r);
-                    }
-                }
-                RingLayout::Linear => {
-                    let bar_w = (w as f64 - 2.0 * FOCUS_MARGIN).max(0.0);
-                    if bar_w <= 0.0 {
-                        return;
-                    }
-                    let bar_h = ((h as f64) - 2.0 * FOCUS_MARGIN).clamp(2.0, STROKE_WIDTH);
-                    let bar_x = FOCUS_MARGIN;
-                    let bar_y = (h as f64 - bar_h) / 2.0;
-                    let radius = bar_h / 2.0;
-                    set_source_alpha(cr, &fg, RING_TRACK_ALPHA);
-                    rounded_rect(cr, bar_x, bar_y, bar_w, bar_h, radius);
-                    let _ = cr.fill();
-                    if frac > 0.0 {
-                        set_source_opaque(cr, &color);
-                        let fill_w = (bar_w * frac.clamp(0.0, 1.0)).max(bar_h.min(bar_w));
-                        rounded_rect(cr, bar_x, bar_y, fill_w, bar_h, radius);
+                    RingLayout::Linear => {
+                        let bar_w = (w as f64 - 2.0 * FOCUS_MARGIN).max(0.0);
+                        if bar_w <= 0.0 {
+                            return;
+                        }
+                        let bar_h = ((h as f64) - 2.0 * FOCUS_MARGIN).clamp(2.0, STROKE_WIDTH);
+                        let bar_x = FOCUS_MARGIN;
+                        let bar_y = (h as f64 - bar_h) / 2.0;
+                        let radius = bar_h / 2.0;
+                        set_source_alpha(cr, &fg, RING_TRACK_ALPHA);
+                        rounded_rect(cr, bar_x, bar_y, bar_w, bar_h, radius);
                         let _ = cr.fill();
-                    }
-                    if area.has_visible_focus() {
-                        let inset = FOCUS_RING_WIDTH / 2.0;
-                        let focus_w = (w as f64 - FOCUS_RING_WIDTH).max(0.0);
-                        let focus_h = (h as f64 - FOCUS_RING_WIDTH).max(0.0);
-                        let focus_r =
-                            (radius + FOCUS_GAP + FOCUS_RING_WIDTH / 2.0).min(focus_h / 2.0);
-                        a11y::draw_focus_rect(cr, &fg, inset, inset, focus_w, focus_h, focus_r);
+                        if frac > 0.0 {
+                            set_source_opaque(cr, &color);
+                            let fill_w = (bar_w * frac.clamp(0.0, 1.0)).max(bar_h.min(bar_w));
+                            rounded_rect(cr, bar_x, bar_y, fill_w, bar_h, radius);
+                            let _ = cr.fill();
+                        }
+                        if area.has_visible_focus() {
+                            let inset = FOCUS_RING_WIDTH / 2.0;
+                            let focus_w = (w as f64 - FOCUS_RING_WIDTH).max(0.0);
+                            let focus_h = (h as f64 - FOCUS_RING_WIDTH).max(0.0);
+                            let focus_r =
+                                (radius + FOCUS_GAP + FOCUS_RING_WIDTH / 2.0).min(focus_h / 2.0);
+                            a11y::draw_focus_rect(cr, &fg, inset, inset, focus_w, focus_h, focus_r);
+                        }
                     }
                 }
             }
-        });
+        ));
         let time = gtk::Label::builder()
             .css_classes(["ring-time"])
             .wrap_mode(gtk::pango::WrapMode::WordChar)
@@ -287,10 +288,7 @@ impl Ring {
             time,
             caption,
         };
-        {
-            let r = ring.clone();
-            on_font_change(&ring.area, move || r.update_size());
-        }
+        on_font_change(&ring.area, with!([ring], move || ring.update_size()));
         ring
     }
 

@@ -223,43 +223,25 @@ impl ProtectUntilPopover {
     }
 
     fn connect_signals(&self, clear: &gtk::Button) {
-        {
-            let protect_error = self.protect_error.clone();
-            self.pop.connect_closed(move |_| protect_error.clear());
-        }
-        {
-            let h = self.clone();
-            self.cal
-                .connect_day_selected(move |_| h.sync_calendar_status());
-        }
-        {
-            let h = self.clone();
-            self.cal
-                .connect_prev_month(move |_| h.sync_calendar_status());
-        }
-        {
-            let h = self.clone();
-            self.cal
-                .connect_next_month(move |_| h.sync_calendar_status());
-        }
-        {
-            let h = self.clone();
-            self.cal
-                .connect_prev_year(move |_| h.sync_calendar_status());
-        }
-        {
-            let h = self.clone();
-            self.cal
-                .connect_next_year(move |_| h.sync_calendar_status());
-        }
-        {
-            let h = self.clone();
-            self.apply.connect_clicked(move |_| h.commit());
-        }
+        self.pop
+            .connect_closed(with!([protect_error = self.protect_error], move |_| {
+                protect_error.clear()
+            }));
+        self.cal
+            .connect_day_selected(with!([h = self], move |_| h.sync_calendar_status()));
+        self.cal
+            .connect_prev_month(with!([h = self], move |_| h.sync_calendar_status()));
+        self.cal
+            .connect_next_month(with!([h = self], move |_| h.sync_calendar_status()));
+        self.cal
+            .connect_prev_year(with!([h = self], move |_| h.sync_calendar_status()));
+        self.cal
+            .connect_next_year(with!([h = self], move |_| h.sync_calendar_status()));
+        self.apply
+            .connect_clicked(with!([h = self], move |_| h.commit()));
         {
             let key_ctrl = gtk::EventControllerKey::new();
-            let h = self.clone();
-            key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            key_ctrl.connect_key_pressed(with!([h = self], move |_, key, _, mods| {
                 let blocked_mods = gdk::ModifierType::CONTROL_MASK
                     | gdk::ModifierType::ALT_MASK
                     | gdk::ModifierType::SUPER_MASK;
@@ -271,29 +253,23 @@ impl ProtectUntilPopover {
                 } else {
                     glib::Propagation::Proceed
                 }
-            });
+            }));
             self.cal.add_controller(key_ctrl);
         }
-        {
-            let h = self.clone();
-            self.pop.connect_show(move |_| {
-                let ts = h.ed.draft.borrow().config.protect_until;
-                if let Some(dt) = initial_protect_date(ts, deepwork_core::now()) {
-                    h.cal.select_day(&dt);
-                }
-                h.sync_calendar_status();
-                h.cal.grab_focus();
-            });
-        }
-        {
-            let h = self.clone();
-            clear.connect_clicked(move |_| {
-                h.protect_error.clear();
-                h.ed.draft.borrow_mut().config.protect_until = 0.0;
-                h.update_subtitle(0.0);
-                h.pop.popdown();
-            });
-        }
+        self.pop.connect_show(with!([h = self], move |_| {
+            let ts = h.ed.draft.borrow().config.protect_until;
+            if let Some(dt) = initial_protect_date(ts, deepwork_core::now()) {
+                h.cal.select_day(&dt);
+            }
+            h.sync_calendar_status();
+            h.cal.grab_focus();
+        }));
+        clear.connect_clicked(with!([h = self], move |_| {
+            h.protect_error.clear();
+            h.ed.draft.borrow_mut().config.protect_until = 0.0;
+            h.update_subtitle(0.0);
+            h.pop.popdown();
+        }));
     }
 }
 
@@ -375,13 +351,9 @@ pub(super) fn build_lock_group(
     sync_lock_rows(cfg.lock);
 
     let protect = ProtectUntilPopover::new(ed, cfg.lock, cfg.protect_until, locked);
-    {
-        let ed = ed.clone();
-        let hint = sched_hint.clone();
-        let hardcore_row = hardcore_row.clone();
-        let protect = protect.clone();
-        let kinds = kinds.clone();
-        lock_row.connect_selected_notify(move |row| {
+    lock_row.connect_selected_notify(with!(
+        [ed, hint = sched_hint, hardcore_row, protect, kinds],
+        move |row| {
             let k = kinds[row.selected() as usize];
             let was_hardcore = hardcore_row.is_visible();
             row.set_subtitle(k.description());
@@ -403,20 +375,14 @@ pub(super) fn build_lock_group(
             let ts = ed.draft.borrow().config.protect_until;
             protect.update_subtitle(ts);
             ed.refresh_usage_limit();
-        });
-    }
-    {
-        let ed = ed.clone();
-        random_len.connect_value_notify(move |r| {
-            ed.draft.borrow_mut().config.random_length = r.value() as u32
-        });
-    }
-    {
-        let ed = ed.clone();
-        cooldown_mins.connect_value_notify(move |r| {
-            ed.draft.borrow_mut().config.cooldown_minutes = r.value() as u32
-        });
-    }
+        }
+    ));
+    random_len.connect_value_notify(with!([ed], move |r| {
+        ed.draft.borrow_mut().config.random_length = r.value() as u32
+    }));
+    cooldown_mins.connect_value_notify(with!([ed], move |r| {
+        ed.draft.borrow_mut().config.cooldown_minutes = r.value() as u32
+    }));
     if locked {
         // Mirror the daemon's rules so the form only offers allowed changes.
         lock_row.set_sensitive(false);

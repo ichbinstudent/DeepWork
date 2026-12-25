@@ -489,18 +489,17 @@ fn build_domain_row(
     );
     set_control_name(&rm, "remove");
     rm.set_sensitive(removable);
-    let ed2 = ed.clone();
-    rm.connect_clicked(move |_| match kind {
+    rm.connect_clicked(with!([ed], move |_| match kind {
         DomainListKind::Sites => {
-            ed2.draft.borrow_mut().remove_site(&domain);
-            render_sites(&ed2);
+            ed.draft.borrow_mut().remove_site(&domain);
+            render_sites(&ed);
         }
         DomainListKind::Exceptions => {
-            ed2.draft.borrow_mut().remove_exception(&domain);
-            render_exceptions(&ed2);
-            render_sites(&ed2);
+            ed.draft.borrow_mut().remove_exception(&domain);
+            render_exceptions(&ed);
+            render_sites(&ed);
         }
-    });
+    }));
     row.add_suffix(&rm);
     row
 }
@@ -584,8 +583,7 @@ fn build_remove_all_row(ed: &Rc<Editor>) -> adw::ButtonRow {
         .build();
     set_row_key(&clear, "__clear__");
     clear.add_css_class("destructive-action");
-    let ed2 = ed.clone();
-    clear.connect_activated(move |_| confirm_remove_all_websites(&ed2));
+    clear.connect_activated(with!([ed], move |_| confirm_remove_all_websites(&ed)));
     clear
 }
 
@@ -762,46 +760,34 @@ pub(in crate::editor) fn build_website_group(ed: &Rc<Editor>, caps: &Capabilitie
         .sensitive(!locked && (caps.website_allowlist || mode == WebsiteMode::Allow))
         .visible(caps.website_allowlist || mode == WebsiteMode::Allow)
         .build();
-    {
-        let ed = ed.clone();
-        allow_only.connect_active_notify(move |row| {
-            let mode = if row.is_active() {
-                WebsiteMode::Allow
-            } else {
-                WebsiteMode::Block
-            };
-            let mut pending = ed.add_site.text().to_string();
-            let changed = ed.draft.borrow_mut().set_website_mode(mode, &mut pending);
-            if changed {
-                ed.add_site.set_text(&pending);
-                ed.site_error.clear();
-                ed.sites_limit.set(PAGE_SIZE);
-                render_sites(&ed);
-            }
-        });
-    }
+    allow_only.connect_active_notify(with!([ed], move |row| {
+        let mode = if row.is_active() {
+            WebsiteMode::Allow
+        } else {
+            WebsiteMode::Block
+        };
+        let mut pending = ed.add_site.text().to_string();
+        let changed = ed.draft.borrow_mut().set_website_mode(mode, &mut pending);
+        if changed {
+            ed.add_site.set_text(&pending);
+            ed.site_error.clear();
+            ed.sites_limit.set(PAGE_SIZE);
+            render_sites(&ed);
+        }
+    }));
     ed.sites_group.add(&allow_only);
     let add_site = ed.add_site.clone();
     ed.site_error.clear_on_changed(&add_site);
     let import = ed.import_sites.clone();
     import.add_css_class("flat");
-    {
-        let ed = ed.clone();
-        import.connect_clicked(move |_| import_sites(&ed));
-    }
+    import.connect_clicked(with!([ed], move |_| import_sites(&ed)));
     ed.sites_group.set_header_suffix(Some(&import));
-    {
-        let ed = ed.clone();
-        add_site.connect_apply(move |_| {
-            commit_pending_site(&ed);
-        });
-    }
-    {
-        let ed = ed.clone();
-        add_site.connect_entry_activated(move |_| {
-            commit_pending_site(&ed);
-        });
-    }
+    add_site.connect_apply(with!([ed], move |_| {
+        commit_pending_site(&ed);
+    }));
+    add_site.connect_entry_activated(with!([ed], move |_| {
+        commit_pending_site(&ed);
+    }));
     ed.sites_group.add(&add_site);
     ed.sites_group.add(ed.site_error.widget());
     ed.sites_group.add(ed.site_status.widget());
@@ -820,18 +806,12 @@ pub(in crate::editor) fn build_website_group(ed: &Rc<Editor>, caps: &Capabilitie
 
     let add_exception = ed.add_exception.clone();
     ed.exception_error.clear_on_changed(&add_exception);
-    {
-        let ed = ed.clone();
-        add_exception.connect_apply(move |_| {
-            commit_pending_exception(&ed);
-        });
-    }
-    {
-        let ed = ed.clone();
-        add_exception.connect_entry_activated(move |_| {
-            commit_pending_exception(&ed);
-        });
-    }
+    add_exception.connect_apply(with!([ed], move |_| {
+        commit_pending_exception(&ed);
+    }));
+    add_exception.connect_entry_activated(with!([ed], move |_| {
+        commit_pending_exception(&ed);
+    }));
     ed.exceptions_group.add(&add_exception);
     ed.exceptions_group.add(ed.exception_error.widget());
     set_control_name(&ed.exceptions_search, "exceptions-search");

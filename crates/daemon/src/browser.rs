@@ -8,6 +8,7 @@
 //! The policy contents are the same everywhere; the platform supplies the
 //! file locations as a [`Layout`].
 
+use deepwork_core::Held;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -905,7 +906,7 @@ impl Policies {
     }
 
     fn lock_cache(&self) -> MutexGuard<'_, PolicyCache> {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+        self.cache.lock().held()
     }
 
     /// Whether to look again whether Firefox was restarted, after a block.

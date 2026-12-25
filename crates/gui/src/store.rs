@@ -63,12 +63,11 @@ impl Store {
 
     pub fn with_client(client: Client) -> Self {
         let (worker, rx) = async_channel::unbounded::<WorkerJob>();
-        let worker_client = client.clone();
-        std::thread::spawn(move || {
+        std::thread::spawn(with!([worker_client = client], move || {
             while let Ok(job) = rx.recv_blocking() {
                 job(&worker_client);
             }
-        });
+        }));
         Self {
             client,
             worker,
@@ -202,11 +201,13 @@ impl Store {
     /// Ask the service for fresh status on the background worker and invoke
     /// `on_done` on the GTK main thread once applied.
     pub fn refresh_then(self: &Rc<Self>, on_done: impl FnOnce() + 'static) {
-        let known_config_version = self.known_config_version.clone();
         self.dispatch_status(
             true,
             |_| {},
-            move |client, _| fetch_slim_status(client, &known_config_version),
+            with!(
+                [known_config_version = self.known_config_version],
+                move |client, _| fetch_slim_status(client, &known_config_version)
+            ),
             move |_| on_done(),
         );
     }
@@ -219,14 +220,16 @@ impl Store {
         op: impl FnOnce(&Client) -> Result<T, ClientError> + Send + 'static,
         on_done: impl FnOnce(Result<T, ClientError>) + 'static,
     ) {
-        let known_config_version = self.known_config_version.clone();
         self.dispatch_status(
             true,
             op,
-            move |client, result| match result {
-                Err(e) if e.is_connection_error() => Err(e.clone()),
-                _ => fetch_slim_status(client, &known_config_version),
-            },
+            with!(
+                [known_config_version = self.known_config_version],
+                move |client, result| match result {
+                    Err(e) if e.is_connection_error() => Err(e.clone()),
+                    _ => fetch_slim_status(client, &known_config_version),
+                }
+            ),
             on_done,
         );
     }

@@ -440,16 +440,14 @@ fn build_chooser_row(
     row.add_prefix(&icon_img);
     {
         let loaded = Cell::new(false);
-        let e = e.clone();
-        let icon_img = icon_img.clone();
-        row.connect_map(move |_| {
+        row.connect_map(with!([e, icon_img], move |_| {
             if loaded.replace(true) {
                 return;
             }
             if let Some(gicon) = e.icon() {
                 icon_img.set_from_gicon(&gicon);
             }
-        });
+        }));
     }
     if let Some(rules) = effective_rules {
         let lower_rules: Vec<String> = rules.into_iter().map(|r| r.to_ascii_lowercase()).collect();
@@ -701,18 +699,14 @@ fn build_unavailable_section(
         on_toggle: tab_ctx.on_toggle.clone(),
         user_expanded: false,
     }));
-    {
-        let section = state.clone();
-        let programmatic_expand = programmatic_expand.clone();
-        expander.connect_expanded_notify(move |exp| {
-            if !programmatic_expand.get() {
-                section.borrow_mut().user_expanded = exp.is_expanded();
-            }
-            if exp.is_expanded() {
-                append_next_unavailable_page(&section);
-            }
-        });
-    }
+    expander.connect_expanded_notify(with!([section = state, programmatic_expand], move |exp| {
+        if !programmatic_expand.get() {
+            section.borrow_mut().user_expanded = exp.is_expanded();
+        }
+        if exp.is_expanded() {
+            append_next_unavailable_page(&section);
+        }
+    }));
     let initial_matches = reset_unavailable_filter(
         &state,
         &programmatic_expand,
@@ -803,14 +797,11 @@ fn app_list(
         .vexpand(true)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .build();
-    {
-        let pager = pager.clone();
-        scrolled.connect_edge_reached(move |_, pos| {
-            if pos == gtk::PositionType::Bottom {
-                append_next_page(&pager);
-            }
-        });
-    }
+    scrolled.connect_edge_reached(with!([pager], move |_, pos| {
+        if pos == gtk::PositionType::Bottom {
+            append_next_page(&pager);
+        }
+    }));
     {
         let pager = pager.clone();
         let scrolled_weak = scrolled.downgrade();
@@ -891,9 +882,7 @@ fn build_search_announcer(
                 Some("running") => (running_names.borrow().clone(), "running"),
                 _ => (installed_names.borrow().clone(), "installed"),
             };
-            let Some(index) = index else {
-                return;
-            };
+            let Some(index) = index else { return };
             let compatible_count = count_search_matches(&index.compatible, query.as_str());
             let unavailable_count = count_search_matches(&index.unavailable, query.as_str());
             let msg =
@@ -1118,18 +1107,13 @@ fn build_choose_app_dialog(
             schedule_announce.clone(),
         );
     }
-    {
-        let schedule_announce = schedule_announce.clone();
-        search.connect_search_changed(move |_| schedule_announce());
-    }
-    {
-        let search = search.clone();
-        tabs.stack.connect_visible_child_name_notify(move |_| {
+    search.connect_search_changed(with!([schedule_announce], move |_| schedule_announce()));
+    tabs.stack
+        .connect_visible_child_name_notify(with!([search], move |_| {
             if !search.text().is_empty() {
                 schedule_announce();
             }
-        });
-    }
+        }));
 
     {
         let dialog = dialog.downgrade();

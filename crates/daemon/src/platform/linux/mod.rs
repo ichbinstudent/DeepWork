@@ -17,6 +17,7 @@ mod procs;
 mod proxy;
 mod x11;
 
+use deepwork_core::Held;
 use std::collections::HashSet;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
@@ -171,7 +172,7 @@ impl CutWorker {
     }
 
     fn enqueue(&self, ips: &[IpAddr]) {
-        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.shared.0.lock().held();
         if state.shutdown {
             return;
         }
@@ -190,16 +191,16 @@ impl CutWorker {
     #[cfg(test)]
     fn wait_idle(&self) {
         let (lock, cvar) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock.lock().held();
         while (state.pending.is_some() || state.busy) && !state.shutdown {
-            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            state = cvar.wait(state).held();
         }
     }
 }
 
 impl Drop for CutWorker {
     fn drop(&mut self) {
-        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.shared.0.lock().held();
         state.shutdown = true;
         state.pending = None;
         drop(state);
@@ -219,7 +220,7 @@ fn cut_worker_loop(
     let mut http3_refused = false;
     loop {
         let ips = {
-            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = lock.lock().held();
             loop {
                 if state.shutdown {
                     drop(state);
@@ -232,7 +233,7 @@ fn cut_worker_loop(
                     state.busy = true;
                     break ips;
                 }
-                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                state = cvar.wait(state).held();
             }
         };
 
@@ -258,7 +259,7 @@ fn cut_worker_loop(
             cutter.allow_http3();
         }
 
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock.lock().held();
         state.busy = false;
         cvar.notify_all();
     }
@@ -328,7 +329,7 @@ impl LockWorker {
     }
 
     fn enqueue(&self) -> Result<(), String> {
-        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.shared.0.lock().held();
         let latest = state.last_result.clone();
         if state.shutdown {
             return latest;
@@ -342,16 +343,16 @@ impl LockWorker {
     #[cfg(test)]
     fn wait_idle(&self) {
         let (lock, cvar) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock.lock().held();
         while (state.pending || state.busy) && !state.shutdown {
-            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            state = cvar.wait(state).held();
         }
     }
 }
 
 impl Drop for LockWorker {
     fn drop(&mut self) {
-        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.shared.0.lock().held();
         state.shutdown = true;
         state.pending = false;
         drop(state);
@@ -366,7 +367,7 @@ fn lock_worker_loop(shared: Arc<(Mutex<LockState>, Condvar)>, locker: Box<dyn Se
     let (lock, cvar) = &*shared;
     loop {
         {
-            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = lock.lock().held();
             loop {
                 if state.shutdown {
                     return;
@@ -376,13 +377,13 @@ fn lock_worker_loop(shared: Arc<(Mutex<LockState>, Condvar)>, locker: Box<dyn Se
                     state.busy = true;
                     break;
                 }
-                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                state = cvar.wait(state).held();
             }
         }
 
         let result = run_lock_cycle(&*locker);
 
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock.lock().held();
         state.last_result = result;
         state.busy = false;
         cvar.notify_all();

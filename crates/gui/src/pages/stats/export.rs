@@ -288,31 +288,35 @@ pub(super) fn show_export_dialog(
 
     dialog.set_extra_child(Some(&group));
 
-    let ctx_c = ctx.clone();
-    present_alert_dialog_with_focus(&dialog, &ctx.window, &[fallback_focus], move |response| {
-        if response != "export" {
-            return;
-        }
-        let req = ExportRequest {
-            data: if data_row.selected() == 0 {
-                ExportDataKind::DailyStats
-            } else {
-                ExportDataKind::SessionHistory
-            },
-            format: if format_row.selected() == 0 {
-                ExportFormat::Csv
-            } else {
-                ExportFormat::Json
-            },
-            scope: if scope_row.selected() == 0 {
-                ExportScope::CurrentFilter
-            } else {
-                ExportScope::AllHistory
-            },
-            filter: filter.clone(),
-        };
-        open_save_dialog(&ctx_c, req);
-    });
+    present_alert_dialog_with_focus(
+        &dialog,
+        &ctx.window,
+        &[fallback_focus],
+        with!([ctx], move |response| {
+            if response != "export" {
+                return;
+            }
+            let req = ExportRequest {
+                data: if data_row.selected() == 0 {
+                    ExportDataKind::DailyStats
+                } else {
+                    ExportDataKind::SessionHistory
+                },
+                format: if format_row.selected() == 0 {
+                    ExportFormat::Csv
+                } else {
+                    ExportFormat::Json
+                },
+                scope: if scope_row.selected() == 0 {
+                    ExportScope::CurrentFilter
+                } else {
+                    ExportScope::AllHistory
+                },
+                filter: filter.clone(),
+            };
+            open_save_dialog(&ctx, req);
+        }),
+    );
 }
 
 fn open_save_dialog(ctx: &Rc<Ctx>, req: ExportRequest) {
@@ -355,9 +359,12 @@ fn export_daily_stats(ctx: &Rc<Ctx>, req: &ExportRequest, file: gio::File, defau
         ExportScope::AllHistory => (400, None, None, None, None),
     };
     let format = req.format;
-    let ctx2 = ctx.clone();
-    ctx.store
-        .fetch_stats_filtered(days, start_date, end_date, block_id, move |stats_res| {
+    ctx.store.fetch_stats_filtered(
+        days,
+        start_date,
+        end_date,
+        block_id,
+        with!([ctx], move |stats_res| {
             let stats = match stats_res {
                 Ok(stats) => stats,
                 Err(e) => {
@@ -365,18 +372,23 @@ fn export_daily_stats(ctx: &Rc<Ctx>, req: &ExportRequest, file: gio::File, defau
                         "Couldn't load statistics for export. {}",
                         crate::util::log_and_format_client_error(&e)
                     );
-                    ctx2.toast_error(&msg);
+                    ctx.toast_error(&msg);
                     return;
                 }
             };
             let file = file.clone();
             let default_name = default_name.clone();
-            let csv_dates = csv_dates.clone();
-            spawn_format_and_write(&ctx2, file, default_name, move || match format {
-                ExportFormat::Csv => Ok(format_daily_stats_csv(&stats, csv_dates.as_deref())),
-                ExportFormat::Json => super::format_stats_json(&stats),
-            });
-        });
+            spawn_format_and_write(
+                &ctx,
+                file,
+                default_name,
+                with!([csv_dates], move || match format {
+                    ExportFormat::Csv => Ok(format_daily_stats_csv(&stats, csv_dates.as_deref())),
+                    ExportFormat::Json => super::format_stats_json(&stats),
+                }),
+            );
+        }),
+    );
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

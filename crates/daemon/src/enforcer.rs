@@ -1,6 +1,7 @@
 //! Applies a [`Plan`] to the system through the [`Platform`]. Features the
 //! platform doesn't have are skipped.
 
+use deepwork_core::Held;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::net::{IpAddr, ToSocketAddrs};
@@ -872,7 +873,7 @@ impl Resolver {
             self.spawn_worker();
             self.spawned_workers += 1;
         }
-        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.shared.0.lock().held();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         state.generation = generation;
         state.deadline = Instant::now() + self.batch_deadline;
@@ -887,7 +888,7 @@ impl Resolver {
     }
 
     fn cancel(&mut self) -> u64 {
-        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.shared.0.lock().held();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         state.generation = generation;
         state.queue.clear();
@@ -928,7 +929,7 @@ impl Resolver {
 
 impl Drop for Resolver {
     fn drop(&mut self) {
-        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.shared.0.lock().held();
         self.generation.fetch_add(1, Ordering::SeqCst);
         state.shutdown = true;
         state.queue.clear();
@@ -947,7 +948,7 @@ fn worker_loop(
     let (lock, cvar) = &*shared;
     loop {
         let (host, job_gen) = {
-            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = lock.lock().held();
             loop {
                 if state.shutdown {
                     return;
@@ -967,7 +968,7 @@ fn worker_loop(
                     }
                     break (host, state.generation);
                 }
-                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                state = cvar.wait(state).held();
             }
         };
 
@@ -991,7 +992,7 @@ fn worker_loop(
             });
         }
 
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock.lock().held();
         if state.generation == job_gen {
             state.remaining = state.remaining.saturating_sub(1);
             if state.remaining == 0 {

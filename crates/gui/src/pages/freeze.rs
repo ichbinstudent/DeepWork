@@ -59,20 +59,17 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .child(&clamp)
         .build();
 
-    let update = {
-        let ctx = ctx.clone();
-        move || {
-            let Some(s) = ctx.store.status() else { return };
-            let now = deepwork_core::now();
-            let frozen = s.frozen_until > now;
-            let caps = ctx.store.capabilities();
+    let update = with!([ctx], move || {
+        let Some(s) = ctx.store.status() else { return };
+        let now = deepwork_core::now();
+        let frozen = s.frozen_until > now;
+        let caps = ctx.store.capabilities();
 
-            let schedule_fb = schedule.focus_fallback();
-            immediate.update(caps.freeze, frozen, &[&schedule_fb]);
-            hero.update(&ctx, &caps, s.frozen_until, now);
-            schedule.update(&s, caps.freeze, frozen, now);
-        }
-    };
+        let schedule_fb = schedule.focus_fallback();
+        immediate.update(caps.freeze, frozen, &[&schedule_fb]);
+        hero.update(&ctx, &caps, s.frozen_until, now);
+        schedule.update(&s, caps.freeze, frozen, now);
+    });
     update();
     ctx.store.subscribe_ui(update);
 

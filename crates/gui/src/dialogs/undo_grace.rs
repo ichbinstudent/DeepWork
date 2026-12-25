@@ -197,17 +197,15 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
 
     refresh_ui();
 
-    {
-        let refresh = refresh_ui.clone();
-        attach_periodic_timer(&dialog, Duration::from_millis(250), move || refresh());
-    }
+    attach_periodic_timer(
+        &dialog,
+        Duration::from_millis(250),
+        with!([refresh = refresh_ui], move || refresh()),
+    );
 
-    {
-        let dialog = dialog.clone();
-        keep.connect_clicked(move |_| {
-            dialog.close();
-        });
-    }
+    keep.connect_clicked(with!([dialog], move |_| {
+        dialog.close();
+    }));
 
     {
         let (ctx, id, name, dialog, in_flight, refresh_ui, keep, error) = (
@@ -268,12 +266,9 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
         });
     }
 
-    {
-        let ctx = ctx.clone();
-        dialog.connect_closed(move |_| {
-            ctx.clear_announcement_state(UNDO_GRACE_ANNOUNCE_KEY);
-        });
-    }
+    dialog.connect_closed(with!([ctx], move |_| {
+        ctx.clear_announcement_state(UNDO_GRACE_ANNOUNCE_KEY);
+    }));
 
     dialog.set_default_widget(Some(&keep));
     present_dialog_with_focus(&dialog, &ctx.window, Some(&keep));

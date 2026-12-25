@@ -176,38 +176,31 @@ impl SessionHistorySection {
             on_sessions_loaded: Rc::new(RefCell::new(None)),
         };
 
-        {
-            let sec = section.clone();
-            search.connect_search_changed(move |entry| {
-                let text = entry.text().trim().to_string();
-                let query = (!text.is_empty()).then_some(text);
-                if let Some(id) = sec.search_timer.borrow_mut().take() {
-                    id.remove();
-                }
-                let sec2 = sec.clone();
-                let id = gtk::glib::timeout_add_local_once(
-                    std::time::Duration::from_millis(200),
-                    move || {
-                        sec2.search_timer.borrow_mut().take();
-                        let filter = {
-                            let mut st = sec2.state.borrow_mut();
-                            st.filter.query = query;
-                            st.filter.clone()
-                        };
-                        sec2.fetch_page(filter, false);
-                    },
-                );
-                *sec.search_timer.borrow_mut() = Some(id);
-            });
-        }
+        search.connect_search_changed(with!([sec = section], move |entry| {
+            let text = entry.text().trim().to_string();
+            let query = (!text.is_empty()).then_some(text);
+            if let Some(id) = sec.search_timer.borrow_mut().take() {
+                id.remove();
+            }
+            let id = gtk::glib::timeout_add_local_once(
+                std::time::Duration::from_millis(200),
+                with!([sec], move || {
+                    sec.search_timer.borrow_mut().take();
+                    let filter = {
+                        let mut st = sec.state.borrow_mut();
+                        st.filter.query = query;
+                        st.filter.clone()
+                    };
+                    sec.fetch_page(filter, false);
+                }),
+            );
+            *sec.search_timer.borrow_mut() = Some(id);
+        }));
 
-        {
-            let sec = section.clone();
-            load_more.connect_clicked(move |_| {
-                let filter = sec.state.borrow().filter.clone();
-                sec.fetch_page(filter, true);
-            });
-        }
+        load_more.connect_clicked(with!([sec = section], move |_| {
+            let filter = sec.state.borrow().filter.clone();
+            sec.fetch_page(filter, true);
+        }));
 
         section
     }
@@ -281,7 +274,6 @@ impl SessionHistorySection {
     ) {
         let offset = acc.len() as u32;
         let limit = (target_count.saturating_sub(acc.len())).clamp(1, MAX_PAGE_LIMIT) as u32;
-        let sec = self.clone();
         self.ctx.store.fetch_session_history(
             limit,
             offset,
@@ -289,7 +281,7 @@ impl SessionHistorySection {
             filter.start_date.clone(),
             filter.end_date.clone(),
             filter.query.clone(),
-            move |res| match res {
+            with!([sec = self], move |res| match res {
                 Ok(page) => {
                     if sec.state.borrow().request_gen != req_gen {
                         return;
@@ -337,7 +329,7 @@ impl SessionHistorySection {
                     );
                     sec.ctx.toast_error(&msg);
                 }
-            },
+            }),
         );
     }
 
@@ -355,7 +347,6 @@ impl SessionHistorySection {
         let load_more_focus = AsyncFocusGuard::capture(&self.load_more);
         self.load_more.set_sensitive(false);
 
-        let sec = self.clone();
         self.ctx.store.fetch_session_history(
             PAGE_SIZE,
             offset,
@@ -363,7 +354,7 @@ impl SessionHistorySection {
             filter.start_date,
             filter.end_date,
             filter.query,
-            move |res| {
+            with!([sec = self], move |res| {
                 let mut fetch_ok = false;
                 {
                     let mut st = sec.state.borrow_mut();
@@ -395,7 +386,7 @@ impl SessionHistorySection {
                 if let Some(cb) = sec.on_sessions_loaded.borrow().as_ref() {
                     cb(&sec.state.borrow().sessions);
                 }
-            },
+            }),
         );
     }
 
@@ -673,9 +664,8 @@ struct NoteEditorController {
 
 impl NoteEditorController {
     fn wire(&self) {
-        {
-            let ctrl = self.clone();
-            self.edit_btn.connect_clicked(move |_| {
+        self.edit_btn
+            .connect_clicked(with!([ctrl = self], move |_| {
                 let show = !ctrl.editor_box.get_visible();
                 if show {
                     let initial = ctrl
@@ -703,38 +693,29 @@ impl NoteEditorController {
                         &[ctrl.edit_btn.upcast_ref()],
                     );
                 }
-            });
-        }
-        {
-            let ctrl = self.clone();
-            self.entry.connect_changed(move |entry| {
+            }));
+        self.entry
+            .connect_changed(with!([ctrl = self], move |entry| {
                 if ctrl.editor_box.get_visible() {
                     ctrl.state
                         .borrow_mut()
                         .open_note_drafts
                         .insert(ctrl.session_id.clone(), entry.text().to_string());
                 }
-            });
-        }
-        {
-            let ctrl = self.clone();
-            self.cancel_btn.connect_clicked(move |_| {
+            }));
+        self.cancel_btn
+            .connect_clicked(with!([ctrl = self], move |_| {
                 ctrl.state
                     .borrow_mut()
                     .open_note_drafts
                     .remove(&ctrl.session_id);
                 set_visible_with_fallback(&ctrl.editor_box, false, &[ctrl.edit_btn.upcast_ref()]);
                 ctrl.entry.set_text(&ctrl.current_note.borrow());
-            });
-        }
-        {
-            let ctrl = self.clone();
-            self.save_btn.connect_clicked(move |_| ctrl.save());
-        }
-        {
-            let ctrl = self.clone();
-            self.entry.connect_activate(move |_| ctrl.save());
-        }
+            }));
+        self.save_btn
+            .connect_clicked(with!([ctrl = self], move |_| ctrl.save()));
+        self.entry
+            .connect_activate(with!([ctrl = self], move |_| ctrl.save()));
     }
 
     fn save(&self) {
@@ -755,13 +736,13 @@ impl NoteEditorController {
         self.save_btn.set_sensitive(false);
         self.cancel_btn.set_sensitive(false);
 
-        let ctrl = self.clone();
-        let note_for_cb = new_note.clone();
-        self.ctx
-            .store
-            .update_session_note(self.session_id.clone(), new_note, move |res| {
+        self.ctx.store.update_session_note(
+            self.session_id.clone(),
+            new_note.clone(),
+            with!([ctrl = self, note_for_cb = new_note], move |res| {
                 ctrl.apply_save_result(note_for_cb, res, &focus_guard);
-            });
+            }),
+        );
     }
 
     fn apply_save_result(

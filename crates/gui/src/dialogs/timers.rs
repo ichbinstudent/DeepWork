@@ -76,14 +76,15 @@ impl DebounceTimer {
         if self.closed.get() {
             return;
         }
-        let pending = self.pending.clone();
-        let closed = self.closed.clone();
-        let id = gtk::glib::timeout_add_local_once(self.delay, move || {
-            pending.borrow_mut().take();
-            if !closed.get() {
-                f();
-            }
-        });
+        let id = gtk::glib::timeout_add_local_once(
+            self.delay,
+            with!([pending = self.pending, closed = self.closed], move || {
+                pending.borrow_mut().take();
+                if !closed.get() {
+                    f();
+                }
+            }),
+        );
         *self.pending.borrow_mut() = Some(id);
     }
 }

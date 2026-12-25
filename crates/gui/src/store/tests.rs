@@ -65,14 +65,8 @@ fn visibility_gates_ui_subscribers_but_not_tray() {
     let store = Store::offline();
     let tray_calls = Rc::new(Cell::new(0usize));
     let ui_calls = Rc::new(Cell::new(0usize));
-    {
-        let c = tray_calls.clone();
-        store.subscribe(move || c.set(c.get() + 1));
-    }
-    {
-        let c = ui_calls.clone();
-        store.subscribe_ui(move || c.set(c.get() + 1));
-    }
+    store.subscribe(with!([tray_calls], move || tray_calls.set(tray_calls.get() + 1)));
+    store.subscribe_ui(with!([ui_calls], move || ui_calls.set(ui_calls.get() + 1)));
 
     // Window hidden to tray: only tray subscriber runs.
     store.set_ui_visible(false);
@@ -96,10 +90,8 @@ fn visibility_gates_ui_subscribers_but_not_tray() {
 fn mini_timer_visibility_notifies_listeners_on_transitions() {
     let store = Store::offline();
     let listener_calls = Rc::new(Cell::new(0usize));
-    {
-        let c = listener_calls.clone();
-        store.subscribe(move || c.set(c.get() + 1));
-    }
+    store.subscribe(with!([listener_calls], move || listener_calls
+        .set(listener_calls.get() + 1)));
 
     assert!(!store.mini_timer_visible());
     store.set_mini_timer_visible(false);
@@ -198,14 +190,8 @@ fn set_stats_deduplicates_identical_payloads_and_increments_version_on_change() 
 
     let tray_calls = Rc::new(Cell::new(0usize));
     let ui_calls = Rc::new(Cell::new(0usize));
-    {
-        let c = tray_calls.clone();
-        store.subscribe(move || c.set(c.get() + 1));
-    }
-    {
-        let c = ui_calls.clone();
-        store.subscribe_ui(move || c.set(c.get() + 1));
-    }
+    store.subscribe(with!([tray_calls], move || tray_calls.set(tray_calls.get() + 1)));
+    store.subscribe_ui(with!([ui_calls], move || ui_calls.set(ui_calls.get() + 1)));
 
     // Identical empty Stats does not bump version, replace Rc, or notify listeners.
     let initial = store.stats();
@@ -280,8 +266,9 @@ mod unix_tests {
     /// Calls `start` with a callback and waits until that has a value.
     fn wait_for<T: 'static>(ctx: &glib::MainContext, start: impl FnOnce(Box<dyn Fn(T)>)) -> T {
         let slot: Rc<RefCell<Option<T>>> = Rc::default();
-        let done = slot.clone();
-        start(Box::new(move |value| *done.borrow_mut() = Some(value)));
+        start(Box::new(with!([done = slot], move |value| *done
+            .borrow_mut() =
+            Some(value))));
         run_until(ctx, || slot.borrow().is_some());
         slot.take().unwrap()
     }
@@ -472,8 +459,7 @@ mod unix_tests {
             let store = store_of(&daemon);
             store.set_ui_visible(true);
             let ui_calls = Rc::new(Cell::new(0usize));
-            let c = ui_calls.clone();
-            store.subscribe_ui(move || c.set(c.get() + 1));
+            store.subscribe_ui(with!([ui_calls], move || ui_calls.set(ui_calls.get() + 1)));
 
             // First refresh: stats changed from empty -> version 1, UI notified.
             refresh_stats(ctx, &store).unwrap();

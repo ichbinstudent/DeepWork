@@ -29,12 +29,11 @@ pub fn confirm_stop(ctx: &Rc<Ctx>, block: &BlockStatus) {
     if block.config.lock == LockKind::None {
         let id = block.id.clone();
         let name = block.config.name.clone();
-        let id_op = id.clone();
         let ctx_done = ctx.clone();
         let name_done = name.clone();
         confirm_action_with_cooldown(
             ctx,
-            id,
+            id.clone(),
             CooldownDialogSpec {
                 action: ExitCooldownAction::Stop,
                 window_title: "Stop block".into(),
@@ -48,7 +47,7 @@ pub fn confirm_stop(ctx: &Rc<Ctx>, block: &BlockStatus) {
                 destructive: true,
                 arm_on_open: true,
             },
-            Arc::new(move |c| c.stop_block(&id_op)),
+            Arc::new(with!([id_op = id], move |c| c.stop_block(&id_op))),
             move || ctx_done.toast(&format!("Stopped “{name_done}”")),
         );
         return;
@@ -69,8 +68,7 @@ pub fn confirm_stop(ctx: &Rc<Ctx>, block: &BlockStatus) {
     let (ctx2, id) = (ctx.clone(), block.id.clone());
     present_alert_dialog_with_focus(&d, &ctx.window, &[], move |resp| {
         if resp == "stop" {
-            let id = id.clone();
-            ctx2.act(move |c| c.stop_block(&id), |_| {});
+            ctx2.act(with!([id], move |c| c.stop_block(&id)), |_| {});
         }
     });
 }
@@ -340,11 +338,11 @@ impl CooldownDialogController {
 
     fn arm_on_open(self: &Rc<Self>) {
         let ctrl = Rc::clone(self);
-        let op = self.op.clone();
-        self.ctx.store.run_and_refresh(
-            move |c| op(c),
-            move |res| ctrl.handle_action_result(res, None, true),
-        );
+        self.ctx
+            .store
+            .run_and_refresh(with!([op = self.op], move |c| op(c)), move |res| {
+                ctrl.handle_action_result(res, None, true)
+            });
     }
 
     fn on_extend_clicked(self: &Rc<Self>, btn: &gtk::Button) {
@@ -428,14 +426,13 @@ impl CooldownDialogController {
             .cloned()
             .collect();
         let ctrl = Rc::clone(self);
-        let op = self.op.clone();
         self.ctx.store.run_and_refresh(
-            move |c| {
+            with!([op = self.op], move |c| {
                 for id in &cancel_ids {
                     c.cancel_exit(id)?;
                 }
                 op(c)
-            },
+            }),
             move |res| ctrl.handle_action_result(res, Some(focus_guard), false),
         );
     }
@@ -443,14 +440,13 @@ impl CooldownDialogController {
     fn on_keep_clicked(&self) {
         if self.phase.get().should_cancel_on_close() {
             self.update_phase(DialogPhase::mark_canceled);
-            let ids = self.ids.clone();
             self.ctx.store.run_and_refresh(
-                move |c| {
+                with!([ids = self.ids], move |c| {
                     for id in &ids {
                         let _ = c.cancel_exit(id);
                     }
                     Ok(())
-                },
+                }),
                 |_| {},
             );
         }
@@ -467,11 +463,11 @@ impl CooldownDialogController {
         self.extend.set_sensitive(false);
         self.restart.set_sensitive(false);
         let ctrl = Rc::clone(self);
-        let op = self.op.clone();
-        self.ctx.store.run_and_refresh(
-            move |c| op(c),
-            move |res| ctrl.handle_action_result(res, Some(focus_guard), false),
-        );
+        self.ctx
+            .store
+            .run_and_refresh(with!([op = self.op], move |c| op(c)), move |res| {
+                ctrl.handle_action_result(res, Some(focus_guard), false)
+            });
     }
 
     fn on_closed(&self) {
@@ -479,14 +475,13 @@ impl CooldownDialogController {
             .clear_announcement_state(EXIT_COOLDOWN_ANNOUNCE_KEY);
         if self.phase.get().should_cancel_on_close() {
             self.update_phase(DialogPhase::mark_canceled);
-            let ids = self.ids.clone();
             self.ctx.store.run_and_refresh(
-                move |c| {
+                with!([ids = self.ids], move |c| {
                     for id in &ids {
                         let _ = c.cancel_exit(id);
                     }
                     Ok(())
-                },
+                }),
                 |_| {},
             );
         }

@@ -71,33 +71,31 @@ pub(super) fn build_locked_banner(
             .build();
         let (ctx, b, ed_unlock) = (ed.ctx.clone(), b.clone(), ed.clone());
         btn.connect_clicked(move |_| {
-            let ctx2 = ctx.clone();
-            let id = b.id.clone();
-            let ed2 = ed_unlock.clone();
             // Reopen the editor so it reflects the unlocked state while keeping
             // unsaved edits.
-            let reopen: Rc<dyn Fn()> = Rc::new(move || {
-                let preserved = PreservedDraft {
-                    config: ed2.draft.borrow().config.clone(),
-                    hooks: ed2.hooks.borrow().clone(),
-                    add_site: ed2.add_site.text().to_string(),
-                    add_exception: ed2.add_exception.text().to_string(),
-                    add_app: ed2.add_app.text().to_string(),
-                    add_window_title: ed2.add_window_title.text().to_string(),
-                    password: ed2.password.text().to_string(),
-                };
-                let return_target = ctx2.take_editor_return_target();
-                ctx2.blocks_nav.pop();
-                if let Some(fresh) = ctx2.store.block(&id) {
-                    open_with_draft_and_return(
-                        &ctx2,
-                        Some(&fresh),
-                        Some(preserved),
-                        return_target,
-                        None,
-                    );
-                }
-            });
+            let reopen: Rc<dyn Fn()> =
+                Rc::new(with!([ctx, id = b.id, ed2 = ed_unlock], move || {
+                    let preserved = PreservedDraft {
+                        config: ed2.draft.borrow().config.clone(),
+                        hooks: ed2.hooks.borrow().clone(),
+                        add_site: ed2.add_site.text().to_string(),
+                        add_exception: ed2.add_exception.text().to_string(),
+                        add_app: ed2.add_app.text().to_string(),
+                        add_window_title: ed2.add_window_title.text().to_string(),
+                        password: ed2.password.text().to_string(),
+                    };
+                    let return_target = ctx.take_editor_return_target();
+                    ctx.blocks_nav.pop();
+                    if let Some(fresh) = ctx.store.block(&id) {
+                        open_with_draft_and_return(
+                            &ctx,
+                            Some(&fresh),
+                            Some(preserved),
+                            return_target,
+                            None,
+                        );
+                    }
+                }));
             dialogs::unlock_then(&ctx, &b, UnlockScope::Settings, reopen);
         });
         bar.append(&btn);

@@ -32,18 +32,15 @@ pub(super) fn build_actions_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
         .title("Duplicate Block")
         .start_icon_name("edit-copy-symbolic")
         .build();
-    {
-        let ed = ed.clone();
-        dup.connect_activated(move |_| {
-            let ctx = ed.ctx.clone();
-            let source = ed.draft.borrow().original.clone();
-            ed.ctx.confirm_discard_editor(Rc::new(move || {
-                let return_target = ctx.take_editor_return_target();
-                ctx.blocks_nav.pop();
-                open_duplicate_with_return(&ctx, &source, return_target);
-            }));
-        });
-    }
+    dup.connect_activated(with!([ed], move |_| {
+        let ctx = ed.ctx.clone();
+        let source = ed.draft.borrow().original.clone();
+        ed.ctx.confirm_discard_editor(Rc::new(move || {
+            let return_target = ctx.take_editor_return_target();
+            ctx.blocks_nav.pop();
+            open_duplicate_with_return(&ctx, &source, return_target);
+        }));
+    }));
     actions.add(&dup);
 
     let del = adw::ButtonRow::builder()
@@ -52,8 +49,7 @@ pub(super) fn build_actions_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
         .build();
     del.add_css_class("destructive-action");
     del.set_sensitive(!locked);
-    let ed = ed.clone();
-    del.connect_activated(move |del_btn| {
+    del.connect_activated(with!([ed], move |del_btn| {
         let focus_guard = AsyncFocusGuard::capture(del_btn);
         let d = adw::AlertDialog::new(
             Some("Delete this block?"),
@@ -94,12 +90,11 @@ pub(super) fn build_actions_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
                             ..
                         }) => {
                             del_btn.set_sensitive(true);
-                            let id_op = id_cd.clone();
                             let id_cleanup = id_cd.clone();
                             let ctx_done = ed3.ctx.clone();
                             dialogs::confirm_action_with_cooldown(
                                 &ed3.ctx,
-                                id_cd,
+                                id_cd.clone(),
                                 dialogs::CooldownDialogSpec {
                                     action: ExitCooldownAction::Delete,
                                     window_title: "Delete block".into(),
@@ -116,7 +111,7 @@ pub(super) fn build_actions_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
                                     destructive: true,
                                     arm_on_open: false,
                                 },
-                                Arc::new(move |c| c.delete_block(&id_op)),
+                                Arc::new(with!([id_op = id_cd], move |c| c.delete_block(&id_op))),
                                 move || {
                                     prefs::remove_block_hooks(&id_cleanup);
                                     ctx_done.blocks_nav.pop();
@@ -134,7 +129,7 @@ pub(super) fn build_actions_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
                 );
             }
         });
-    });
+    }));
     actions.add(&del);
     actions
 }
@@ -247,20 +242,15 @@ fn wire_discard_guard(
     let request_pop: Rc<dyn Fn()> = {
         let (ed, confirm_discard) = (ed.clone(), confirm_discard.clone());
         Rc::new(move || {
-            let ctx = ed.ctx.clone();
-            confirm_discard(Rc::new(move || {
+            confirm_discard(Rc::new(with!([ctx = ed.ctx], move || {
                 ctx.blocks_nav.pop();
-            }));
+            })));
         })
     };
-    {
-        let request_pop = request_pop.clone();
-        back_btn.connect_clicked(move |_| request_pop());
-    }
+    back_btn.connect_clicked(with!([request_pop], move |_| request_pop()));
     {
         let key_ctrl = gtk::EventControllerKey::new();
-        let request_pop = request_pop.clone();
-        key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+        key_ctrl.connect_key_pressed(with!([request_pop], move |_, key, _, mods| {
             let nav_mods = gdk::ModifierType::CONTROL_MASK
                 | gdk::ModifierType::ALT_MASK
                 | gdk::ModifierType::SUPER_MASK;
@@ -275,17 +265,14 @@ fn wire_discard_guard(
             } else {
                 glib::Propagation::Proceed
             }
-        });
+        }));
         page.add_controller(key_ctrl);
     }
-    {
-        let ed_dirty = ed.clone();
-        ed.ctx.register_editor_guard(
-            page,
-            Rc::new(move || ed_dirty.is_dirty()),
-            confirm_discard.clone(),
-        );
-    }
+    ed.ctx.register_editor_guard(
+        page,
+        Rc::new(with!([ed], move || ed.is_dirty())),
+        confirm_discard.clone(),
+    );
 }
 
 struct SaveRequest {
@@ -302,15 +289,14 @@ struct SaveRequest {
 fn wire_save_shortcut(page: &adw::NavigationPage, save: &gtk::Button) {
     let shortcuts = gtk::ShortcutController::new();
     shortcuts.set_scope(gtk::ShortcutScope::Managed);
-    let save_btn = save.clone();
-    let action = gtk::CallbackAction::new(move |_, _| {
-        if save_btn.is_sensitive() && save_btn.is_mapped() {
-            save_btn.emit_clicked();
+    let action = gtk::CallbackAction::new(with!([save], move |_, _| {
+        if save.is_sensitive() && save.is_mapped() {
+            save.emit_clicked();
             glib::Propagation::Stop
         } else {
             glib::Propagation::Proceed
         }
-    });
+    }));
     shortcuts.add_shortcut(gtk::Shortcut::new(
         gtk::ShortcutTrigger::parse_string("<Control>s"),
         Some(action),
@@ -446,15 +432,19 @@ fn handle_save_result(req: SaveRequest, res: Result<Option<String>, ClientError>
 
 fn execute_save(req: SaveRequest) {
     req.btn.set_sensitive(false);
-    let id_rpc = req.id_opt.clone();
-    let cfg_rpc = req.cfg.clone();
-    let pw_rpc = req.password.clone();
     let ctx = req.ed.ctx.clone();
     ctx.store.run_and_refresh(
-        move |c| match &id_rpc {
-            Some(id) => c.update_block(id, cfg_rpc, pw_rpc).map(|()| None),
-            None => c.create_block(cfg_rpc, pw_rpc).map(Some),
-        },
+        with!(
+            [
+                id_rpc = req.id_opt,
+                cfg_rpc = req.cfg,
+                pw_rpc = req.password
+            ],
+            move |c| match &id_rpc {
+                Some(id) => c.update_block(id, cfg_rpc, pw_rpc).map(|()| None),
+                None => c.create_block(cfg_rpc, pw_rpc).map(Some),
+            }
+        ),
         move |res| handle_save_result(req, res),
     );
 }
@@ -520,8 +510,7 @@ fn wire_save_button(
     block_page: BlockPageWidgets,
 ) {
     wire_save_shortcut(page, save);
-    let ed = ed.clone();
-    save.connect_clicked(move |btn| {
+    save.connect_clicked(with!([ed], move |btn| {
         if !commit_pending_entries(&ed) {
             return;
         }
@@ -551,7 +540,7 @@ fn wire_save_button(
         } else {
             confirm_protect_if_needed(req);
         }
-    });
+    }));
 }
 
 #[cfg(test)]

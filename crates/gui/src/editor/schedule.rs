@@ -164,60 +164,45 @@ fn make_time_spin(
         .build();
     crate::util::ignore_wheel(&spin);
     let state = Rc::new(RefCell::new(TimeSpinState::new(initial)));
-    {
-        let state = state.clone();
-        spin.connect_output(move |s| {
-            if state.borrow().invalid_text {
-                return glib::Propagation::Stop;
-            }
-            let mins = s.value().round().clamp(0.0, 1440.0) as u32;
-            let formatted = state.borrow_mut().commit_value(mins);
-            a11y::set_value_text(s, &formatted);
-            set_spin_text_programmatic(s, &state, &formatted);
-            glib::Propagation::Stop
-        });
-    }
+    spin.connect_output(with!([state], move |s| {
+        if state.borrow().invalid_text {
+            return glib::Propagation::Stop;
+        }
+        let mins = s.value().round().clamp(0.0, 1440.0) as u32;
+        let formatted = state.borrow_mut().commit_value(mins);
+        a11y::set_value_text(s, &formatted);
+        set_spin_text_programmatic(s, &state, &formatted);
+        glib::Propagation::Stop
+    }));
     spin.connect_input(move |s| match parse_hm(&s.text(), allow_24) {
         Ok(mins) => Some(Ok(mins as f64)),
         Err(_) => Some(Err(())),
     });
-    {
-        let state = state.clone();
-        let err = schedule_error.clone();
-        spin.connect_changed(move |s| {
-            let text = s.text();
-            let user_edit = state.borrow_mut().on_user_changed(&text, allow_24);
-            if user_edit {
-                err.clear();
-            }
-        });
-    }
+    spin.connect_changed(with!([state, err = schedule_error], move |s| {
+        let text = s.text();
+        let user_edit = state.borrow_mut().on_user_changed(&text, allow_24);
+        if user_edit {
+            err.clear();
+        }
+    }));
     {
         let spin_weak = spin.downgrade();
-        let state = state.clone();
-        let err = schedule_error.clone();
-        adj.connect_value_changed(move |a| {
-            let Some(s) = spin_weak.upgrade() else {
-                return;
-            };
+        adj.connect_value_changed(with!([state, err = schedule_error], move |a| {
+            let Some(s) = spin_weak.upgrade() else { return };
             let mins = a.value().round().clamp(0.0, 1440.0) as u32;
             let formatted = state.borrow_mut().commit_value(mins);
             a11y::set_value_text(&s, &formatted);
             set_spin_text_programmatic(&s, &state, &formatted);
             err.clear();
-        });
+        }));
     }
-    {
-        let state = state.clone();
-        let err = schedule_error.clone();
-        spin.connect_change_value(move |s, _| {
-            state.borrow_mut().clear_invalid();
-            let mins = s.value().round().clamp(0.0, 1440.0) as u32;
-            let formatted = format_hm(mins);
-            a11y::set_value_text(s, &formatted);
-            err.clear();
-        });
-    }
+    spin.connect_change_value(with!([state, err = schedule_error], move |s, _| {
+        state.borrow_mut().clear_invalid();
+        let mins = s.value().round().clamp(0.0, 1440.0) as u32;
+        let formatted = format_hm(mins);
+        a11y::set_value_text(s, &formatted);
+        err.clear();
+    }));
     let initial_text = format_hm(initial);
     set_spin_text_programmatic(&spin, &state, &initial_text);
     a11y::set_value_text(&spin, &initial_text);
@@ -280,45 +265,45 @@ impl ScheduleView {
     }
 
     fn connect_grid_changed(&self) {
-        let view = self.clone();
-        self.grid.connect_changed(move |ranges| {
-            let (merged, sched_locked) = {
-                let mut draft = view.ed.draft.borrow_mut();
-                let m = draft.set_schedule(ranges.clone());
-                (m, draft.schedule_locked())
-            };
-            view.sync_schedule(&merged, sched_locked, merged != ranges);
-        });
+        self.grid
+            .connect_changed(with!([view = self], move |ranges| {
+                let (merged, sched_locked) = {
+                    let mut draft = view.ed.draft.borrow_mut();
+                    let m = draft.set_schedule(ranges.clone());
+                    (m, draft.schedule_locked())
+                };
+                view.sync_schedule(&merged, sched_locked, merged != ranges);
+            }));
 
-        let view_partial = self.clone();
-        self.grid.connect_partial_modified(move |previous| {
-            view_partial.dismiss_undo_toast();
-            let view_undo = view_partial.clone();
-            let toast = view_partial.ed.ctx.toast_with_action(
-                "Updated exact time span",
-                "Undo",
-                move || {
-                    let (merged, sched_locked) = {
-                        let mut draft = view_undo.ed.draft.borrow_mut();
-                        let m = draft.set_schedule(previous.clone());
-                        (m, draft.schedule_locked())
-                    };
-                    view_undo.sync_schedule(&merged, sched_locked, true);
-                    view_undo.ed.ctx.announce(
-                        "Restored previous schedule",
-                        gtk::AccessibleAnnouncementPriority::Medium,
-                    );
-                },
-            );
-            *view_partial.undo_toast.borrow_mut() = Some(toast.downgrade());
-        });
+        self.grid
+            .connect_partial_modified(with!([view_partial = self], move |previous| {
+                view_partial.dismiss_undo_toast();
+                let toast = view_partial.ed.ctx.toast_with_action(
+                    "Updated exact time span",
+                    "Undo",
+                    with!([view_undo = view_partial], move || {
+                        let (merged, sched_locked) = {
+                            let mut draft = view_undo.ed.draft.borrow_mut();
+                            let m = draft.set_schedule(previous.clone());
+                            (m, draft.schedule_locked())
+                        };
+                        view_undo.sync_schedule(&merged, sched_locked, true);
+                        view_undo.ed.ctx.announce(
+                            "Restored previous schedule",
+                            gtk::AccessibleAnnouncementPriority::Medium,
+                        );
+                    }),
+                );
+                *view_partial.undo_toast.borrow_mut() = Some(toast.downgrade());
+            }));
 
-        let undo_toast = self.undo_toast.clone();
-        self.grid.widget.connect_unmap(move |_| {
-            if let Some(toast) = undo_toast.borrow_mut().take().and_then(|w| w.upgrade()) {
-                toast.dismiss();
-            }
-        });
+        self.grid
+            .widget
+            .connect_unmap(with!([undo_toast = self.undo_toast], move |_| {
+                if let Some(toast) = undo_toast.borrow_mut().take().and_then(|w| w.upgrade()) {
+                    toast.dismiss();
+                }
+            }));
     }
 }
 
@@ -375,15 +360,14 @@ fn render_schedule_ranges(view: &ScheduleView) {
                 let rm_label = format!("Remove {} {time_str}", FULL_DAY_NAMES[day_idx]);
                 a11y::set_label(&rm, &rm_label);
                 rm.set_sensitive(lock_state != RangeLockState::Locked);
-                let view_rm = view.clone();
-                rm.connect_clicked(move |_| {
+                rm.connect_clicked(with!([view], move |_| {
                     let (merged, sched_locked) = {
-                        let mut draft = view_rm.ed.draft.borrow_mut();
+                        let mut draft = view.ed.draft.borrow_mut();
                         let m = draft.remove_schedule_range(weekly_range);
                         (m, draft.schedule_locked())
                     };
-                    view_rm.sync_schedule(&merged, sched_locked, true);
-                });
+                    view.sync_schedule(&merged, sched_locked, true);
+                }));
                 row.add_suffix(&rm);
                 list.append(&row);
             }
@@ -420,17 +404,21 @@ fn confirm_clear_schedule(view: &ScheduleView) {
     d.set_response_appearance("clear", adw::ResponseAppearance::Destructive);
     d.set_default_response(Some("cancel"));
     d.set_close_response("cancel");
-    let view_clear = view.clone();
-    crate::util::present_alert_dialog_with_focus(&d, &view.ed.ctx.window, &[], move |r| {
-        if r == "clear" {
-            let (merged, sched_locked) = {
-                let mut draft = view_clear.ed.draft.borrow_mut();
-                let m = draft.set_schedule(vec![]);
-                (m, draft.schedule_locked())
-            };
-            view_clear.sync_schedule(&merged, sched_locked, true);
-        }
-    });
+    crate::util::present_alert_dialog_with_focus(
+        &d,
+        &view.ed.ctx.window,
+        &[],
+        with!([view], move |r| {
+            if r == "clear" {
+                let (merged, sched_locked) = {
+                    let mut draft = view.ed.draft.borrow_mut();
+                    let m = draft.set_schedule(vec![]);
+                    (m, draft.schedule_locked())
+                };
+                view.sync_schedule(&merged, sched_locked, true);
+            }
+        }),
+    );
 }
 
 fn build_preset_row(view: &ScheduleView) -> adw::WrapBox {
@@ -449,21 +437,20 @@ fn build_preset_row(view: &ScheduleView) -> adw::WrapBox {
     for (label, ranges) in schedule_presets {
         let b = gtk::Button::builder().label(label).build();
         b.add_css_class("flat");
-        let view_btn = view.clone();
-        b.connect_clicked(move |_| {
+        b.connect_clicked(with!([view], move |_| {
             if label == "Clear" {
-                confirm_clear_schedule(&view_btn);
+                confirm_clear_schedule(&view);
                 return;
             }
-            let mut merged = view_btn.ed.draft.borrow().config.schedule.clone();
+            let mut merged = view.ed.draft.borrow().config.schedule.clone();
             merged.extend(ranges.iter().copied());
             let (merged, sched_locked) = {
-                let mut draft = view_btn.ed.draft.borrow_mut();
+                let mut draft = view.ed.draft.borrow_mut();
                 let m = draft.set_schedule(merged);
                 (m, draft.schedule_locked())
             };
-            view_btn.sync_schedule(&merged, sched_locked, true);
-        });
+            view.sync_schedule(&merged, sched_locked, true);
+        }));
         preset_row.append(&b);
     }
     preset_row
@@ -485,8 +472,7 @@ fn build_day_toggles(schedule_error: &FormError) -> (adw::WrapBox, Vec<gtk::Togg
             .build();
         btn.add_css_class("schedule-day-btn");
         a11y::set_label(&btn, FULL_DAY_NAMES[idx]);
-        let err = schedule_error.clone();
-        btn.connect_toggled(move |_| err.clear());
+        btn.connect_toggled(with!([err = schedule_error], move |_| err.clear()));
         day_box.append(&btn);
         day_buttons.push(btn);
     }
@@ -525,10 +511,8 @@ fn connect_overnight_hint(
         }
     };
     for spin in [start_spin.widget(), end_spin.widget()] {
-        let sync_val = sync_overnight_hint.clone();
-        spin.connect_value_changed(move |_| sync_val());
-        let sync_txt = sync_overnight_hint.clone();
-        spin.connect_changed(move |_| sync_txt());
+        spin.connect_value_changed(with!([sync_val = sync_overnight_hint], move |_| sync_val()));
+        spin.connect_changed(with!([sync_txt = sync_overnight_hint], move |_| sync_txt()));
     }
 }
 
@@ -540,53 +524,51 @@ fn connect_add_range_action(
     end_spin: &TimeSpin,
     schedule_error: &FormError,
 ) {
-    let view_add = view.clone();
-    let day_box = day_box.clone();
-    let start_spin = start_spin.clone();
-    let end_spin = end_spin.clone();
-    let schedule_error = schedule_error.clone();
-    view.add_range_btn.connect_clicked(move |_| {
-        let selected_days: Vec<usize> = day_buttons
-            .iter()
-            .enumerate()
-            .filter_map(|(i, b)| b.is_active().then_some(i))
-            .collect();
-        if selected_days.is_empty() {
-            schedule_error.set_for(&day_box, "Select at least one day");
-            return;
-        }
-        let start_min = match start_spin.parse() {
-            Ok(m) => m,
-            Err(msg) => {
-                schedule_error.set_for(start_spin.widget(), msg);
+    view.add_range_btn.connect_clicked(with!(
+        [view, day_box, start_spin, end_spin, schedule_error],
+        move |_| {
+            let selected_days: Vec<usize> = day_buttons
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| b.is_active().then_some(i))
+                .collect();
+            if selected_days.is_empty() {
+                schedule_error.set_for(&day_box, "Select at least one day");
                 return;
             }
-        };
-        let end_min = match end_spin.parse() {
-            Ok(m) => m,
-            Err(msg) => {
-                schedule_error.set_for(end_spin.widget(), msg);
-                return;
-            }
-        };
-        let res = {
-            let mut draft = view_add.ed.draft.borrow_mut();
-            draft
-                .add_schedule_ranges(&selected_days, start_min, end_min)
-                .map(|m| (m, draft.schedule_locked()))
-        };
-        match res {
-            Ok((merged, sched_locked)) => {
-                start_spin.commit_value(start_min);
-                end_spin.commit_value(end_min);
-                schedule_error.clear();
-                view_add.sync_schedule(&merged, sched_locked, true);
-            }
-            Err(msg) => {
-                schedule_error.set_for(end_spin.widget(), &msg);
+            let start_min = match start_spin.parse() {
+                Ok(m) => m,
+                Err(msg) => {
+                    schedule_error.set_for(start_spin.widget(), msg);
+                    return;
+                }
+            };
+            let end_min = match end_spin.parse() {
+                Ok(m) => m,
+                Err(msg) => {
+                    schedule_error.set_for(end_spin.widget(), msg);
+                    return;
+                }
+            };
+            let res = {
+                let mut draft = view.ed.draft.borrow_mut();
+                draft
+                    .add_schedule_ranges(&selected_days, start_min, end_min)
+                    .map(|m| (m, draft.schedule_locked()))
+            };
+            match res {
+                Ok((merged, sched_locked)) => {
+                    start_spin.commit_value(start_min);
+                    end_spin.commit_value(end_min);
+                    schedule_error.clear();
+                    view.sync_schedule(&merged, sched_locked, true);
+                }
+                Err(msg) => {
+                    schedule_error.set_for(end_spin.widget(), &msg);
+                }
             }
         }
-    });
+    ));
 }
 
 fn build_time_input_row(
@@ -686,20 +668,20 @@ fn wire_schedule_toggle(
         widget.set_visible(view.sched_switch.is_active());
     }
 
-    let ed = view.ed.clone();
-    let schedule_error = schedule_error.clone();
-    let hint = sched_hint.clone();
-    view.sched_switch.connect_active_notify(move |s| {
-        let active = s.is_active();
-        ed.draft.borrow_mut().config.schedule_enabled = active;
-        for widget in &times {
-            widget.set_visible(active);
+    view.sched_switch.connect_active_notify(with!(
+        [ed = view.ed, schedule_error, hint = sched_hint],
+        move |s| {
+            let active = s.is_active();
+            ed.draft.borrow_mut().config.schedule_enabled = active;
+            for widget in &times {
+                widget.set_visible(active);
+            }
+            if !active {
+                schedule_error.clear();
+            }
+            hint.set_visible(active && ed.draft.borrow().config.lock == LockKind::None);
         }
-        if !active {
-            schedule_error.clear();
-        }
-        hint.set_visible(active && ed.draft.borrow().config.lock == LockKind::None);
-    });
+    ));
 }
 
 pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, adw::ActionRow) {

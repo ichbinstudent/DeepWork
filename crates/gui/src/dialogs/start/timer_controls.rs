@@ -205,11 +205,9 @@ impl TimerControls {
         on_duration_edit: Option<Rc<dyn Fn()>>,
         on_refresh: Rc<dyn Fn(bool)>,
     ) {
-        {
-            let timer = self.clone();
-            let on_edit = on_duration_edit.clone();
-            let on_refresh = on_refresh.clone();
-            self.toggles.connect_changed(move |m| {
+        self.toggles.connect_changed(with!(
+            [timer = self, on_edit = on_duration_edit, on_refresh],
+            move |m| {
                 if !timer.updating.get() {
                     if let Some(cb) = &on_edit {
                         timer.with_updating(|| cb());
@@ -217,29 +215,26 @@ impl TimerControls {
                     timer.set_total(m, true);
                     on_refresh(true);
                 }
-            });
-        }
+            }
+        ));
         for row in [&self.hours, &self.minutes] {
-            let timer = self.clone();
-            let on_edit = on_duration_edit.clone();
-            let on_refresh = on_refresh.clone();
-            row.connect_value_notify(move |_| {
-                if !timer.updating.get() {
-                    if let Some(cb) = &on_edit {
-                        timer.with_updating(|| cb());
+            row.connect_value_notify(with!(
+                [timer = self, on_edit = on_duration_edit, on_refresh],
+                move |_| {
+                    if !timer.updating.get() {
+                        if let Some(cb) = &on_edit {
+                            timer.with_updating(|| cb());
+                        }
+                        let m = timer.hours.value() as u32 * 60 + timer.minutes.value() as u32;
+                        timer.set_total(m, false);
+                        on_refresh(true);
                     }
-                    let m = timer.hours.value() as u32 * 60 + timer.minutes.value() as u32;
-                    timer.set_total(m, false);
-                    on_refresh(true);
                 }
-            });
+            ));
         }
-        {
-            let on_refresh = on_refresh.clone();
-            self.until.connect_changed(move || {
-                on_refresh(true);
-            });
-        }
+        self.until.connect_changed(with!([on_refresh], move || {
+            on_refresh(true);
+        }));
     }
 
     pub(super) fn connect_signals(
@@ -247,10 +242,8 @@ impl TimerControls {
         min_end_fn: Rc<dyn Fn(f64) -> Option<f64>>,
         on_refresh: Rc<dyn Fn(bool)>,
     ) {
-        {
-            let timer = self.clone();
-            let on_refresh = on_refresh.clone();
-            self.mode_switch.connect_changed(move |next_mode| {
+        self.mode_switch
+            .connect_changed(with!([timer = self, on_refresh], move |next_mode| {
                 timer.set_mode(next_mode);
                 let is_until = next_mode == MODE_UNTIL;
                 timer.set_duration_visible(!is_until);
@@ -262,8 +255,7 @@ impl TimerControls {
                         .reset_if_unpinned(now, timer.total.get(), min_end_fn(now));
                 }
                 on_refresh(true);
-            });
-        }
+            }));
         self.connect_inputs(None, on_refresh);
     }
 
@@ -290,10 +282,9 @@ impl TimerControls {
                 self.duration_error.clear();
                 if opts.announce {
                     let msg = format_duration_announcement(&duration, &ends_text);
-                    let ctx = ctx.clone();
-                    debounce.schedule(move || {
+                    debounce.schedule(with!([ctx], move || {
                         ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
-                    });
+                    }));
                 }
                 true
             }
@@ -314,10 +305,9 @@ impl TimerControls {
                     if opts.announce {
                         let msg =
                             format_duration_announcement(&dur_text, &format!("until {until_text}"));
-                        let ctx = ctx.clone();
-                        debounce.schedule(move || {
+                        debounce.schedule(with!([ctx], move || {
                             ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
-                        });
+                        }));
                     }
                     true
                 }

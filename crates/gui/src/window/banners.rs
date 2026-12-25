@@ -171,32 +171,29 @@ impl ShellBanners {
         // App and service from different versions (e.g. the app was open during
         // an update): it works, but newer features may be missing.
         let mismatch = adw::Banner::builder().build();
-        let window = ctx.window.clone();
-        mismatch.connect_button_clicked(move |_| {
+        mismatch.connect_button_clicked(with!([window = ctx.window], move |_| {
             if let Some(app) = window.application() {
                 app.activate_action("quit", None);
             }
-        });
+        }));
 
         let recovery = adw::Banner::builder()
             .name("state-recovery-banner")
             .button_label("Dismiss")
             .use_markup(false)
             .build();
-        let ctx_dismiss = ctx.clone();
-        recovery.connect_button_clicked(move |_| {
-            ctx_dismiss.act(|client| client.dismiss_state_recovery(), |_| {});
-        });
+        recovery.connect_button_clicked(with!([ctx], move |_| {
+            ctx.act(|client| client.dismiss_state_recovery(), |_| {});
+        }));
 
         let browser_policy = adw::Banner::builder()
             .name("browser-policy-banner")
             .button_label("Open Settings")
             .use_markup(false)
             .build();
-        let ctx_settings = ctx.clone();
-        browser_policy.connect_button_clicked(move |_| {
-            ctx_settings.go_settings_tab("protection");
-        });
+        browser_policy.connect_button_clicked(with!([ctx], move |_| {
+            ctx.go_settings_tab("protection");
+        }));
 
         Self {
             mismatch,

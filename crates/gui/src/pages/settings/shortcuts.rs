@@ -405,12 +405,11 @@ fn build_overlay_row(window: &adw::ApplicationWindow) -> adw::ActionRow {
         .activatable(true)
         .build();
     overlay_row.add_suffix(&decorative_icon("go-next-symbolic"));
-    let window = window.clone();
-    overlay_row.connect_activated(move |_| {
+    overlay_row.connect_activated(with!([window], move |_| {
         if let Some(app) = window.application() {
             app.activate_action("shortcuts", None);
         }
-    });
+    }));
     overlay_row
 }
 
@@ -430,36 +429,30 @@ fn wire_status_handlers(
         });
     }
 
-    {
-        let state = state.clone();
-        let ctx = ctx.clone();
-        let widgets = status_widgets.clone();
-        status_widgets.enable_row.connect_active_notify(move |row| {
+    status_widgets.enable_row.connect_active_notify(with!(
+        [state, ctx, widgets = status_widgets],
+        move |row| {
             let active = row.is_active();
             update_shortcut_prefs(&ctx, &state, |prefs| {
                 prefs.enabled = active;
                 true
             });
             widgets.apply(&ctx, &ctx.hotkeys.status(), &state);
-        });
-    }
+        }
+    ));
 
-    {
-        let state = state.clone();
-        let ctx = ctx.clone();
-        let widgets = status_widgets.clone();
-        status_widgets
-            .bind_btn
-            .connect_clicked(move |_| match ctx.hotkeys.status().backend {
-                HotkeyBackendKind::Portal => {
-                    ctx.hotkeys.configure(Some(ctx.window.upcast_ref()));
-                }
-                HotkeyBackendKind::InAppRecorder => {
-                    open_recorder_dialog(&ctx, &state, &widgets);
-                }
-                HotkeyBackendKind::Unsupported => {}
-            });
-    }
+    status_widgets.bind_btn.connect_clicked(with!(
+        [state, ctx, widgets = status_widgets],
+        move |_| match ctx.hotkeys.status().backend {
+            HotkeyBackendKind::Portal => {
+                ctx.hotkeys.configure(Some(ctx.window.upcast_ref()));
+            }
+            HotkeyBackendKind::InAppRecorder => {
+                open_recorder_dialog(&ctx, &state, &widgets);
+            }
+            HotkeyBackendKind::Unsupported => {}
+        }
+    ));
 }
 
 fn wire_block_row_handler(
@@ -469,11 +462,7 @@ fn wire_block_row_handler(
     block_options: &Rc<RefCell<Vec<TargetBlockOption>>>,
     block_row: &adw::ComboRow,
 ) {
-    let state = state.clone();
-    let syncing = syncing.clone();
-    let block_options = block_options.clone();
-    let ctx = ctx.clone();
-    block_row.connect_selected_notify(move |row| {
+    block_row.connect_selected_notify(with!([state, syncing, block_options, ctx], move |row| {
         if syncing.get() {
             return;
         }
@@ -489,7 +478,7 @@ fn wire_block_row_handler(
             prefs.block_id = selected_id;
             true
         });
-    });
+    }));
 }
 
 fn wire_duration_row_handler(
@@ -497,9 +486,7 @@ fn wire_duration_row_handler(
     state: &Rc<RefCell<GlobalShortcutPrefs>>,
     duration_row: &adw::SpinRow,
 ) {
-    let state = state.clone();
-    let ctx = ctx.clone();
-    duration_row.connect_value_notify(move |row| {
+    duration_row.connect_value_notify(with!([state, ctx], move |row| {
         let minutes = (row.value() as u32).clamp(MIN_DURATION_MINUTES, MAX_DURATION_MINUTES);
         update_shortcut_prefs(&ctx, &state, |prefs| {
             if prefs.duration_minutes == Some(minutes) {
@@ -508,7 +495,7 @@ fn wire_duration_row_handler(
             prefs.duration_minutes = Some(minutes);
             true
         });
-    });
+    }));
 }
 
 pub(super) struct ShortcutsSection {
@@ -660,10 +647,9 @@ fn build_recorder_dialog(current_accel: &str) -> RecorderDialogWidgets {
     a11y::set_described_by(&recorder_target, &[prompt.upcast_ref()]);
     {
         let target_click = gtk::GestureClick::new();
-        let target_ref = recorder_target.clone();
-        target_click.connect_pressed(move |_, _, _, _| {
+        target_click.connect_pressed(with!([target_ref = recorder_target], move |_, _, _, _| {
             let _ = target_ref.grab_focus();
-        });
+        }));
         recorder_target.add_controller(target_click);
     }
     content.append(&recorder_target);
@@ -710,15 +696,11 @@ fn wire_recorder_key_controller(
 ) {
     let key_ctrl = gtk::EventControllerKey::new();
 
-    let dialog_clone = dialog.clone();
-    let state = state.clone();
-    let ctx = ctx.clone();
-    let status_widgets = status_widgets.clone();
-    let feedback = feedback.clone();
-    key_ctrl.connect_key_pressed(
+    key_ctrl.connect_key_pressed(with!(
+        [dialog, state, ctx, status_widgets, feedback],
         move |_, key, _, mods| match classify_recorder_key(key, mods) {
             RecorderKeyAction::Close => {
-                dialog_clone.close();
+                dialog.close();
                 glib::Propagation::Stop
             }
             RecorderKeyAction::PassThrough => glib::Propagation::Proceed,
@@ -744,7 +726,7 @@ fn wire_recorder_key_controller(
                         "Global shortcut set to {}",
                         parsed.to_display_label()
                     ));
-                    dialog_clone.close();
+                    dialog.close();
                 }
                 glib::Propagation::Stop
             }
@@ -752,8 +734,8 @@ fn wire_recorder_key_controller(
                 feedback.set(&err);
                 glib::Propagation::Stop
             }
-        },
-    );
+        }
+    ));
     recorder_target.add_controller(key_ctrl);
 }
 
@@ -764,27 +746,23 @@ fn open_recorder_dialog(
 ) {
     let widgets = build_recorder_dialog(&state.borrow().accelerator);
 
-    {
-        let dialog = widgets.dialog.clone();
-        widgets.cancel_btn.connect_clicked(move |_| {
+    widgets
+        .cancel_btn
+        .connect_clicked(with!([dialog = widgets.dialog], move |_| {
             dialog.close();
-        });
-    }
+        }));
 
-    {
-        let dialog = widgets.dialog.clone();
-        let state = state.clone();
-        let ctx = ctx.clone();
-        let status_widgets = status_widgets.clone();
-        widgets.reset_btn.connect_clicked(move |_| {
+    widgets.reset_btn.connect_clicked(with!(
+        [dialog = widgets.dialog, state, ctx, status_widgets],
+        move |_| {
             update_shortcut_prefs(&ctx, &state, |prefs| {
                 prefs.accelerator = DEFAULT_GLOBAL_SHORTCUT_ACCEL.to_string();
                 true
             });
             status_widgets.apply(&ctx, &ctx.hotkeys.status(), &state);
             dialog.close();
-        });
-    }
+        }
+    ));
 
     wire_recorder_key_controller(
         ctx,

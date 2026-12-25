@@ -1,5 +1,6 @@
 //! Reading processes from `/proc`.
 
+use deepwork_core::Held;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -89,10 +90,7 @@ impl ProcFs {
         let mtime = fs::metadata(&self.autostart)
             .and_then(|m| m.modified())
             .ok();
-        let mut cache = self
-            .autostart_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.autostart_cache.lock().held();
         if let Some(c) = cache.as_ref()
             && c.mtime == mtime
         {
@@ -182,7 +180,7 @@ impl ProcessTable for ProcFs {
             return vec![];
         };
         let system = self.system_autostart();
-        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        let mut known = self.known.lock().held();
         let mut now = HashMap::new();
         for pid in dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok()) {
             let base = format!("/proc/{pid}");

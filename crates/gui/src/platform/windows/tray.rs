@@ -189,8 +189,7 @@ impl Tray {
         tray.render_icons();
         tray.add();
 
-        let t = tray.clone();
-        app.connect_shutdown(move |_| t.remove());
+        app.connect_shutdown(with!([tray], move |_| tray.remove()));
         Ok(tray)
     }
 
@@ -330,8 +329,7 @@ impl Tray {
 
     fn act(self: &Rc<Self>, action: Action) {
         // Leave the window procedure first.
-        let t = self.clone();
-        glib::idle_add_local_once(move || (t.on_action)(action));
+        glib::idle_add_local_once(with!([t = self], move || (t.on_action)(action)));
     }
 
     fn show_menu(self: &Rc<Self>) {
@@ -339,9 +337,7 @@ impl Tray {
         let mut actions = vec![];
         // SAFETY: menus we create and destroy here; our own window.
         let chosen = unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
+            let Ok(menu) = CreatePopupMenu() else { return };
             append(menu, &items, &mut actions);
             let mut at = POINT { x: 0, y: 0 };
             let _ = GetCursorPos(&mut at);

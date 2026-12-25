@@ -72,8 +72,7 @@ fn confirm_hardcore_cancel_restores_trigger_focus() {
         let cfg = make!(deepwork_core::model::BlockConfig, name: "Hardcore Block", lock: LockKind::Hardcore);
         let (ed, _) = Editor::new(&ctx, None, cfg.clone(), &cfg, None, true);
         let confirmed = Rc::new(Cell::new(false));
-        let confirmed_cb = confirmed.clone();
-        confirm_hardcore(&ed, move || confirmed_cb.set(true));
+        confirm_hardcore(&ed, with!([confirmed], move || confirmed.set(true)));
         pump_events();
 
         let dialog = ctx.dialog();

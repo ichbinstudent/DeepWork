@@ -120,15 +120,10 @@ pub fn text(
 /// automatically disconnecting the settings handlers when `widget` is destroyed.
 pub fn on_font_change(widget: &impl IsA<gtk::Widget>, f: impl Fn() + 'static) {
     let f = std::rc::Rc::new(f);
-    {
-        let f = f.clone();
-        widget.connect_realize(move |_| f());
-    }
+    widget.connect_realize(with!([f], move |_| f()));
     if let Some(settings) = gtk::Settings::default() {
-        let f1 = f.clone();
-        let h1 = settings.connect_notify_local(Some("gtk-xft-dpi"), move |_, _| f1());
-        let f2 = f.clone();
-        let h2 = settings.connect_notify_local(Some("gtk-font-name"), move |_, _| f2());
+        let h1 = settings.connect_notify_local(Some("gtk-xft-dpi"), with!([f], move |_, _| f()));
+        let h2 = settings.connect_notify_local(Some("gtk-font-name"), with!([f], move |_, _| f()));
         let ids = std::rc::Rc::new(std::cell::RefCell::new(Some((h1, h2))));
         widget.connect_destroy(move |_| {
             if let Some((h1, h2)) = ids.borrow_mut().take() {
@@ -390,75 +385,61 @@ pub fn connect_escape_dismiss<T: Copy + PartialEq + 'static>(
     type AttachedKeyController = Option<(glib::WeakRef<gtk::Widget>, gtk::EventControllerKey)>;
     let attached: Rc<RefCell<AttachedKeyController>> = Rc::default();
 
-    let detach = {
-        let attached = attached.clone();
-        move || {
-            if let Some((root_weak, ctrl)) = attached.borrow_mut().take()
-                && let Some(root) = root_weak.upgrade()
-            {
-                root.remove_controller(&ctrl);
+    let detach = with!([attached], move || {
+        if let Some((root_weak, ctrl)) = attached.borrow_mut().take()
+            && let Some(root) = root_weak.upgrade()
+        {
+            root.remove_controller(&ctrl);
+        }
+    });
+
+    let attach = with!([attached, detach, callout], move |w: &gtk::Widget| {
+        detach();
+        let Some(root) = w.root() else { return };
+        let root_widget: gtk::Widget = root.upcast();
+        let ctrl = gtk::EventControllerKey::new();
+        ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let w_weak = w.downgrade();
+        ctrl.connect_key_pressed(with!([callout], move |_, key, _, mods| {
+            if !is_unmodified_escape(key, mods) {
+                return glib::Propagation::Proceed;
             }
-        }
-    };
-
-    let attach = {
-        let attached = attached.clone();
-        let detach = detach.clone();
-        let callout = callout.clone();
-        move |w: &gtk::Widget| {
-            detach();
-            let Some(root) = w.root() else {
-                return;
+            let Some(w) = w_weak.upgrade() else {
+                return glib::Propagation::Proceed;
             };
-            let root_widget: gtk::Widget = root.upcast();
-            let ctrl = gtk::EventControllerKey::new();
-            ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
-            let w_weak = w.downgrade();
-            let callout = callout.clone();
-            ctrl.connect_key_pressed(move |_, key, _, mods| {
-                if !is_unmodified_escape(key, mods) {
+            if !w.is_mapped() || !w.is_visible() {
+                return glib::Propagation::Proceed;
+            }
+            if let Some(root) = w.root() {
+                if let Some(win) = root.downcast_ref::<adw::ApplicationWindow>()
+                    && win.visible_dialog().is_some()
+                {
                     return glib::Propagation::Proceed;
                 }
-                let Some(w) = w_weak.upgrade() else {
+                if let Some(win) = root.downcast_ref::<adw::Window>()
+                    && win.visible_dialog().is_some()
+                {
                     return glib::Propagation::Proceed;
-                };
-                if !w.is_mapped() || !w.is_visible() {
+                }
+                if let Some(win) = root.downcast_ref::<gtk::Window>()
+                    && let Some(focus) = gtk::prelude::GtkWindowExt::focus(win)
+                    && focus.ancestor(gtk::Popover::static_type()).is_some()
+                {
                     return glib::Propagation::Proceed;
                 }
-                if let Some(root) = w.root() {
-                    if let Some(win) = root.downcast_ref::<adw::ApplicationWindow>()
-                        && win.visible_dialog().is_some()
-                    {
-                        return glib::Propagation::Proceed;
-                    }
-                    if let Some(win) = root.downcast_ref::<adw::Window>()
-                        && win.visible_dialog().is_some()
-                    {
-                        return glib::Propagation::Proceed;
-                    }
-                    if let Some(win) = root.downcast_ref::<gtk::Window>()
-                        && let Some(focus) = gtk::prelude::GtkWindowExt::focus(win)
-                        && focus.ancestor(gtk::Popover::static_type()).is_some()
-                    {
-                        return glib::Propagation::Proceed;
-                    }
-                }
-                if callout.borrow_mut().dismiss() {
-                    w.queue_draw();
-                    glib::Propagation::Stop
-                } else {
-                    glib::Propagation::Proceed
-                }
-            });
-            root_widget.add_controller(ctrl.clone());
-            *attached.borrow_mut() = Some((root_widget.downgrade(), ctrl));
-        }
-    };
+            }
+            if callout.borrow_mut().dismiss() {
+                w.queue_draw();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        }));
+        root_widget.add_controller(ctrl.clone());
+        *attached.borrow_mut() = Some((root_widget.downgrade(), ctrl));
+    });
 
-    {
-        let attach = attach.clone();
-        widget.connect_root_notify(move |w| attach(w.upcast_ref()));
-    }
+    widget.connect_root_notify(with!([attach], move |w| attach(w.upcast_ref())));
     widget.connect_destroy(move |_| detach());
     attach(widget.upcast_ref());
 }

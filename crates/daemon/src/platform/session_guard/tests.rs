@@ -1,3 +1,4 @@
+use deepwork_core::Held;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Cursor};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -30,12 +31,7 @@ impl MockControl {
 impl HelperControl for MockControl {
     fn terminate(&self) {
         self.terminated.store(true, Ordering::SeqCst);
-        if let Some(cb) = self
-            .on_terminate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(cb) = self.on_terminate.lock().held().take() {
             cb();
         }
     }
@@ -247,10 +243,7 @@ impl MockBackend {
     }
 
     fn set_report(&self, session: u32, report: SessionActivityReport) {
-        self.reports
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(session, report);
+        self.reports.lock().held().insert(session, report);
     }
 }
 
@@ -260,17 +253,14 @@ impl SessionGuardBackend for MockBackend {
     }
 
     fn active_user_sessions(&self) -> Result<Vec<u32>, String> {
-        self.active_sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.active_sessions.lock().held().clone()
     }
 
     fn query_activity_local(&self) -> SessionActivityReport {
         self.local_activity_calls.fetch_add(1, Ordering::SeqCst);
         self.reports
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .held()
             .get(&self.current_session.unwrap_or(0))
             .cloned()
             .unwrap_or_default()
@@ -291,10 +281,7 @@ impl SessionGuardBackend for MockBackend {
     fn spawn_helper(&self, session_id: u32) -> Result<SpawnedHelper, String> {
         self.spawn_count.fetch_add(1, Ordering::SeqCst);
         {
-            let mut remaining = self
-                .fail_next_spawns
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut remaining = self.fail_next_spawns.lock().held();
             if *remaining > 0 {
                 *remaining -= 1;
                 return Err("simulated spawn failure".into());
@@ -312,13 +299,10 @@ impl SessionGuardBackend for MockBackend {
             let out_drop = held_out.clone();
             let in_drop = held_in.clone();
             let control = MockControl::with_on_terminate(move || {
-                drop(out_drop.lock().unwrap_or_else(|e| e.into_inner()).take());
-                drop(in_drop.lock().unwrap_or_else(|e| e.into_inner()).take());
+                drop(out_drop.lock().held().take());
+                drop(in_drop.lock().held().take());
             });
-            self.controls
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(control.clone());
+            self.controls.lock().held().push(control.clone());
             return Ok(SpawnedHelper {
                 stdin: Box::new(parent_in_tx),
                 stdout: Box::new(BufReader::new(parent_out_rx)),
@@ -331,14 +315,11 @@ impl SessionGuardBackend for MockBackend {
         let kill_flag = Arc::new(AtomicBool::new(false));
         self.helper_killers
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .held()
             .insert(session_id, kill_flag.clone());
 
         let control = Arc::new(MockControl::default());
-        self.controls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(control.clone());
+        self.controls.lock().held().push(control.clone());
 
         std::thread::spawn(move || {
             let mut reader = BufReader::new(helper_in_rx);
@@ -355,7 +336,7 @@ impl SessionGuardBackend for MockBackend {
                     GuardRequest::QueryActivity => GuardResponse::Activity {
                         report: reports
                             .lock()
-                            .unwrap_or_else(|e| e.into_inner())
+                            .held()
                             .get(&session_id)
                             .cloned()
                             .unwrap_or_default(),

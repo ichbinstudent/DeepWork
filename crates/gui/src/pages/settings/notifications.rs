@@ -243,11 +243,9 @@ impl NotificationsSection {
             });
         }
 
-        {
-            let state = dnd_state.clone();
-            let ctx = ctx.clone();
-            let widgets = dnd_widgets.clone();
-            dnd_widgets.enable_row.connect_active_notify(move |row| {
+        dnd_widgets.enable_row.connect_active_notify(with!(
+            [state = dnd_state, ctx, widgets = dnd_widgets],
+            move |row| {
                 let active = row.is_active();
                 if update_dnd_prefs(&ctx, &state, |prefs| {
                     if prefs.enabled == active {
@@ -258,28 +256,24 @@ impl NotificationsSection {
                 }) {
                     widgets.apply(&ctx, &ctx.dnd.status(), &state);
                 }
-            });
-        }
+            }
+        ));
 
-        {
-            let state = dnd_state.clone();
-            let ctx = ctx.clone();
-            let widgets = dnd_widgets.clone();
-            dnd_widgets
-                .pause_breaks_row
-                .connect_active_notify(move |row| {
-                    let active = row.is_active();
-                    if update_dnd_prefs(&ctx, &state, |prefs| {
-                        if prefs.pause_during_breaks == active {
-                            return false;
-                        }
-                        prefs.pause_during_breaks = active;
-                        true
-                    }) {
-                        widgets.apply(&ctx, &ctx.dnd.status(), &state);
+        dnd_widgets.pause_breaks_row.connect_active_notify(with!(
+            [state = dnd_state, ctx, widgets = dnd_widgets],
+            move |row| {
+                let active = row.is_active();
+                if update_dnd_prefs(&ctx, &state, |prefs| {
+                    if prefs.pause_during_breaks == active {
+                        return false;
                     }
-                });
-        }
+                    prefs.pause_during_breaks = active;
+                    true
+                }) {
+                    widgets.apply(&ctx, &ctx.dnd.status(), &state);
+                }
+            }
+        ));
 
         let last_synced_warnings: Rc<RefCell<Option<Vec<u32>>>> = Rc::new(RefCell::new(None));
         let in_flight = Rc::new(Cell::new(false));

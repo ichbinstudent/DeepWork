@@ -58,10 +58,7 @@ pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
     content.append(&group);
     let error = FormError::unbound();
     content.append(error.widget());
-    {
-        let error = error.clone();
-        mins.connect_value_notify(move |_| error.clear());
-    }
+    mins.connect_value_notify(with!([error], move |_| error.clear()));
     let go = big_button("Start Break", "suggested-action");
     content.append(&go);
     let dialog = dialog_shell("Take a break", 420, &content);
@@ -106,12 +103,11 @@ pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
                     ..
                 }) => {
                     d2.close();
-                    let id_op = id_cd.clone();
                     let ctx_done = ctx3.clone();
                     let name_done = name_cd.clone();
                     confirm_action_with_cooldown(
                         &ctx3,
-                        id_cd,
+                        id_cd.clone(),
                         CooldownDialogSpec {
                             action: ExitCooldownAction::Break,
                             window_title: "Take a break".into(),
@@ -126,7 +122,7 @@ pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
                             destructive: true,
                             arm_on_open: false,
                         },
-                        Arc::new(move |c| c.take_break(&id_op, m)),
+                        Arc::new(with!([id_op = id_cd], move |c| c.take_break(&id_op, m))),
                         move || ctx_done.toast(&format!("Break started for “{name_done}”")),
                     );
                 }

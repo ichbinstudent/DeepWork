@@ -1681,7 +1681,6 @@ fn choose_app_shows_empty_placeholder_syncs_tabs_and_respects_locks() {
         ];
 
         let state = Rc::new(std::cell::RefCell::new(vec!["steam".to_string()]));
-        let state_cb = state.clone();
         let dialog = crate::dialogs::choose_app_with_lists(
             &ctx,
             &installed,
@@ -1689,8 +1688,8 @@ fn choose_app_shows_empty_placeholder_syncs_tabs_and_respects_locks() {
             deepwork_core::model::AppMode::Block,
             vec!["steam".into()],
             vec!["steam".into()],
-            move |entry, active| {
-                let mut list = state_cb.borrow_mut();
+            with!([state], move |entry, active| {
+                let mut list = state.borrow_mut();
                 if active {
                     for r in &entry.rules {
                         if !list.iter().any(|x| x.eq_ignore_ascii_case(r)) {
@@ -1701,7 +1700,7 @@ fn choose_app_shows_empty_placeholder_syncs_tabs_and_respects_locks() {
                     list.retain(|x| !entry.rules.iter().any(|r| x.eq_ignore_ascii_case(r)));
                 }
                 Ok(list.clone())
-            },
+            }),
         );
 
         let search = dialog.get(|_: &gtk::SearchEntry| true);
@@ -1834,20 +1833,19 @@ fn state_recovery_banner_shows_announces_and_dismisses() {
         let recovery = Arc::new(Mutex::new(Some(notice.clone())));
         let recovery_bg = recovery.clone();
         let dismissed = Arc::new(AtomicBool::new(false));
-        let dismissed_bg = dismissed.clone();
-        let daemon = MockDaemon::start(move |req| match req {
+        let daemon = MockDaemon::start(with!([dismissed], move |req| match req {
             Request::Status { .. } => {
                 let mut status = make_status(1, vec![]);
                 status.state_recovery = recovery_bg.lock().unwrap().clone();
                 Response::ok(status)
             }
             Request::DismissStateRecovery => {
-                dismissed_bg.store(true, Ordering::SeqCst);
+                dismissed.store(true, Ordering::SeqCst);
                 *recovery_bg.lock().unwrap() = None;
                 Response::ok(())
             }
             _ => Response::err("unexpected request"),
-        });
+        }));
 
         let app = test_app();
         let store = Rc::new(Store::with_client(daemon.client()));
@@ -2341,13 +2339,12 @@ fn standalone_unlock_emits_non_blocking_toast_without_alert_dialog() {
     run_on_gtk_thread(|| {
         let initial = make_locked_block("blk-pw", "Deep Focus", LockKind::Password, true);
         let state = Arc::new(Mutex::new(initial.clone()));
-        let state_bg = state.clone();
-        let daemon = MockDaemon::start(move |req| match req {
+        let daemon = MockDaemon::start(with!([state], move |req| match req {
             Request::Status { .. } => {
-                Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
+                Response::ok(make_status(2, vec![state.lock().unwrap().clone()]))
             }
             Request::Unlock { scope, .. } => {
-                let mut b = state_bg.lock().unwrap();
+                let mut b = state.lock().unwrap();
                 match scope {
                     UnlockScope::Session => b.session_locked = false,
                     UnlockScope::Settings => b.settings_locked = false,
@@ -2356,7 +2353,7 @@ fn standalone_unlock_emits_non_blocking_toast_without_alert_dialog() {
                 Response::ok(())
             }
             _ => Response::err("unexpected request"),
-        });
+        }));
 
         let app = test_app();
         let store = Rc::new(Store::with_client(daemon.client()));
@@ -2410,13 +2407,12 @@ fn pause_schedule_unlock_opens_pause_dialog_for_password_and_cooldown() {
                 initial.cooldown_claim_until = deepwork_core::now() + 240.0;
             }
             let state = Arc::new(Mutex::new(initial.clone()));
-            let state_bg = state.clone();
-            let daemon = MockDaemon::start(move |req| match req {
+            let daemon = MockDaemon::start(with!([state], move |req| match req {
                 Request::Status { .. } => {
-                    Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
+                    Response::ok(make_status(2, vec![state.lock().unwrap().clone()]))
                 }
                 Request::Unlock { scope, .. } => {
-                    let mut b = state_bg.lock().unwrap();
+                    let mut b = state.lock().unwrap();
                     match scope {
                         UnlockScope::Session => b.session_locked = false,
                         UnlockScope::Settings => b.settings_locked = false,
@@ -2426,7 +2422,7 @@ fn pause_schedule_unlock_opens_pause_dialog_for_password_and_cooldown() {
                     Response::ok(())
                 }
                 _ => Response::err("unexpected request"),
-            });
+            }));
 
             let app = test_app();
             let store = Rc::new(Store::with_client(daemon.client()));
@@ -2492,8 +2488,7 @@ fn skip_next_schedule_unlock_avoids_alert_and_preserves_outcome_toast_order() {
             let state = Arc::new(Mutex::new(initial.clone()));
             let state_bg = state.clone();
             let skipped = Arc::new(AtomicBool::new(false));
-            let skipped_bg = skipped.clone();
-            let daemon = MockDaemon::start(move |req| match req {
+            let daemon = MockDaemon::start(with!([skipped], move |req| match req {
                 Request::Status { .. } => {
                     Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
                 }
@@ -2507,11 +2502,11 @@ fn skip_next_schedule_unlock_avoids_alert_and_preserves_outcome_toast_order() {
                     Response::ok(())
                 }
                 Request::SkipNextSchedule { .. } => {
-                    skipped_bg.store(true, Ordering::SeqCst);
+                    skipped.store(true, Ordering::SeqCst);
                     Response::ok(())
                 }
                 _ => Response::err("unexpected request"),
-            });
+            }));
 
             let app = test_app();
             let store = Rc::new(Store::with_client(daemon.client()));
@@ -2561,13 +2556,12 @@ fn skip_next_schedule_unlock_avoids_alert_and_preserves_outcome_toast_order() {
         {
             let initial = make_locked_block("blk-skip-cd", "Deep Focus", LockKind::Password, true);
             let state = Arc::new(Mutex::new(initial.clone()));
-            let state_bg = state.clone();
-            let daemon = MockDaemon::start(move |req| match req {
+            let daemon = MockDaemon::start(with!([state], move |req| match req {
                 Request::Status { .. } => {
-                    Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
+                    Response::ok(make_status(2, vec![state.lock().unwrap().clone()]))
                 }
                 Request::Unlock { scope, .. } => {
-                    let mut b = state_bg.lock().unwrap();
+                    let mut b = state.lock().unwrap();
                     match scope {
                         UnlockScope::Session => b.session_locked = false,
                         UnlockScope::Settings => b.settings_locked = false,
@@ -2579,7 +2573,7 @@ fn skip_next_schedule_unlock_avoids_alert_and_preserves_outcome_toast_order() {
                     Response::refusal(Some(ErrorCode::Cooldown), "Cooldown required")
                 }
                 _ => Response::ok(()),
-            });
+            }));
 
             let app = test_app();
             let store = Rc::new(Store::with_client(daemon.client()));
@@ -2619,13 +2613,12 @@ fn locked_banner_unlock_reopens_editor_with_preserved_draft_and_no_alert() {
     run_on_gtk_thread(|| {
         let initial = make_locked_block("blk-ed", "Deep Focus", LockKind::Password, false);
         let state = Arc::new(Mutex::new(initial.clone()));
-        let state_bg = state.clone();
-        let daemon = MockDaemon::start(move |req| match req {
+        let daemon = MockDaemon::start(with!([state], move |req| match req {
             Request::Status { .. } => {
-                Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
+                Response::ok(make_status(2, vec![state.lock().unwrap().clone()]))
             }
             Request::Unlock { scope, .. } => {
-                let mut b = state_bg.lock().unwrap();
+                let mut b = state.lock().unwrap();
                 match scope {
                     UnlockScope::Session => b.session_locked = false,
                     UnlockScope::Settings => b.settings_locked = false,
@@ -2634,7 +2627,7 @@ fn locked_banner_unlock_reopens_editor_with_preserved_draft_and_no_alert() {
                 Response::ok(())
             }
             _ => Response::err("unexpected request"),
-        });
+        }));
 
         let app = test_app();
         let store = Rc::new(Store::with_client(daemon.client()));
@@ -2830,7 +2823,6 @@ fn choose_app_paginates_500_entries_defers_icons_and_preserves_sync() {
 
         // Rule `app-000` is in both `fixed` and `selected` (locked).
         let state = Rc::new(std::cell::RefCell::new(vec!["app-000".to_string()]));
-        let state_cb = state.clone();
         let dialog = crate::dialogs::choose_app_with_lists(
             &ctx,
             &installed,
@@ -2838,8 +2830,8 @@ fn choose_app_paginates_500_entries_defers_icons_and_preserves_sync() {
             deepwork_core::model::AppMode::Block,
             vec!["app-000".into()],
             vec!["app-000".into()],
-            move |entry, active| {
-                let mut list = state_cb.borrow_mut();
+            with!([state], move |entry, active| {
+                let mut list = state.borrow_mut();
                 if active {
                     for r in &entry.rules {
                         if !list.iter().any(|x| x.eq_ignore_ascii_case(r)) {
@@ -2850,7 +2842,7 @@ fn choose_app_paginates_500_entries_defers_icons_and_preserves_sync() {
                     list.retain(|x| !entry.rules.iter().any(|r| x.eq_ignore_ascii_case(r)));
                 }
                 Ok(list.clone())
-            },
+            }),
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !dialog.is_mapped() && std::time::Instant::now() < deadline {
@@ -3702,27 +3694,26 @@ fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
             let state = Arc::new(Mutex::new(initial.clone()));
             let state_bg = state.clone();
             let calls = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-            let calls_bg = calls.clone();
-            let daemon = MockDaemon::start(move |req| match req {
+            let daemon = MockDaemon::start(with!([calls], move |req| match req {
                 Request::Status { .. } => {
                     Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
                 }
                 Request::CancelExit { .. } => {
-                    calls_bg.lock().unwrap().push("cancel_exit");
+                    calls.lock().unwrap().push("cancel_exit");
                     let mut b = state_bg.lock().unwrap();
                     b.exit_cooldown_until = 0.0;
                     b.exit_cooldown_action = None;
                     Response::ok(())
                 }
                 Request::StopBlock { .. } => {
-                    calls_bg.lock().unwrap().push("stop_block");
+                    calls.lock().unwrap().push("stop_block");
                     let mut b = state_bg.lock().unwrap();
                     b.exit_cooldown_until = deepwork_core::now() + 30.0;
                     b.exit_cooldown_action = Some(ExitCooldownAction::Stop);
                     Response::refusal(Some(ErrorCode::Cooldown), "Cooldown required")
                 }
                 _ => Response::ok(()),
-            });
+            }));
 
             let app = test_app();
             let store = Rc::new(Store::with_client(daemon.client()));
@@ -3787,8 +3778,7 @@ fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
             let state = Arc::new(Mutex::new(initial.clone()));
             let state_bg = state.clone();
             let fail_next = Arc::new(AtomicBool::new(true));
-            let fail_bg = fail_next.clone();
-            let daemon = MockDaemon::start(move |req| match req {
+            let daemon = MockDaemon::start(with!([fail_bg = fail_next], move |req| match req {
                 Request::Status { .. } => {
                     Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
                 }
@@ -3807,7 +3797,7 @@ fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
                     }
                 }
                 _ => Response::ok(()),
-            });
+            }));
 
             let app = test_app();
             let store = Rc::new(Store::with_client(daemon.client()));
@@ -3822,7 +3812,6 @@ fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
 
             let succeeded = Rc::new(Cell::new(false));
             let succeeded_cb = Rc::clone(&succeeded);
-            let id_op = initial.id.clone();
             crate::dialogs::confirm_action_with_cooldown(
                 &ctx,
                 initial.id.clone(),
@@ -3836,7 +3825,7 @@ fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
                     destructive: true,
                     arm_on_open: true,
                 },
-                Arc::new(move |c| c.stop_block(&id_op)),
+                Arc::new(with!([id_op = initial.id], move |c| c.stop_block(&id_op))),
                 move || succeeded_cb.set(true),
             );
             assert!(pump_until(
@@ -3888,8 +3877,7 @@ fn unlock_cooldown_zero_crossing_before_poll_confirms_unlock_without_idle_flash(
         let state = Arc::new(Mutex::new(initial.clone()));
         let state_bg = state.clone();
         let seen_requests = Arc::new(Mutex::new(Vec::<String>::new()));
-        let seen_bg = seen_requests.clone();
-        let daemon = MockDaemon::start(move |req| match req {
+        let daemon = MockDaemon::start(with!([seen_bg = seen_requests], move |req| match req {
             Request::Status { .. } => {
                 Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
             }
@@ -3909,7 +3897,7 @@ fn unlock_cooldown_zero_crossing_before_poll_confirms_unlock_without_idle_flash(
                 Response::ok(deepwork_core::now() + 300.0)
             }
             _ => Response::err("unexpected request"),
-        });
+        }));
 
         let app = test_app();
         let store = Rc::new(Store::with_client(daemon.client()));
@@ -3953,16 +3941,15 @@ fn unlock_cooldown_start_and_cancel_errors_render_inline_without_window_toast() 
                 make_locked_block("blk-cd-start-err", "Deep Focus", LockKind::Cooldown, true);
             initial.config.cooldown_minutes = 5;
             let state = Arc::new(Mutex::new(initial.clone()));
-            let state_bg = state.clone();
-            let daemon = MockDaemon::start(move |req| match req {
+            let daemon = MockDaemon::start(with!([state], move |req| match req {
                 Request::Status { .. } => {
-                    Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
+                    Response::ok(make_status(2, vec![state.lock().unwrap().clone()]))
                 }
                 Request::RequestCooldownUnlock { .. } => {
                     Response::err("Cannot start cooldown while frozen")
                 }
                 _ => Response::err("unexpected request"),
-            });
+            }));
 
             let app = test_app();
             let store = Rc::new(Store::with_client(daemon.client()));
@@ -4021,16 +4008,15 @@ fn unlock_cooldown_start_and_cancel_errors_render_inline_without_window_toast() 
             initial.config.cooldown_minutes = 5;
             initial.cooldown_unlock_at = deepwork_core::now() + 300.0;
             let state = Arc::new(Mutex::new(initial.clone()));
-            let state_bg = state.clone();
-            let daemon = MockDaemon::start(move |req| match req {
+            let daemon = MockDaemon::start(with!([state], move |req| match req {
                 Request::Status { .. } => {
-                    Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
+                    Response::ok(make_status(2, vec![state.lock().unwrap().clone()]))
                 }
                 Request::CancelCooldownUnlock { .. } => {
                     Response::err("Cannot cancel cooldown right now")
                 }
                 _ => Response::err("unexpected request"),
-            });
+            }));
 
             let app = test_app();
             let store = Rc::new(Store::with_client(daemon.client()));
@@ -4127,7 +4113,6 @@ fn choose_app_linux_allow_mode_partitions_incompatible_apps_and_auto_expands_on_
         ];
 
         let state = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
-        let state_cb = state.clone();
         let dialog = crate::dialogs::choose_app_with_lists(
             &ctx,
             &installed,
@@ -4135,8 +4120,8 @@ fn choose_app_linux_allow_mode_partitions_incompatible_apps_and_auto_expands_on_
             deepwork_core::model::AppMode::Allow,
             vec![],
             vec![],
-            move |entry, active| {
-                let mut list = state_cb.borrow_mut();
+            with!([state], move |entry, active| {
+                let mut list = state.borrow_mut();
                 let path = entry
                     .allow_path
                     .clone()
@@ -4149,7 +4134,7 @@ fn choose_app_linux_allow_mode_partitions_incompatible_apps_and_auto_expands_on_
                     list.retain(|x| x != &path);
                 }
                 Ok(list.clone())
-            },
+            }),
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !dialog.is_mapped() && std::time::Instant::now() < deadline {

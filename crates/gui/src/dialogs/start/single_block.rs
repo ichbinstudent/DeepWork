@@ -254,10 +254,9 @@ impl SingleBlockDialog {
                         &format!("for {dur_text}"),
                         &format!("from {start_text} to {end_text}"),
                     );
-                    let ctx = self.ctx.clone();
-                    self.debounce.schedule(move || {
+                    self.debounce.schedule(with!([ctx = self.ctx], move || {
                         ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
-                    });
+                    }));
                 }
             }
             Err(err) => {
@@ -331,41 +330,36 @@ impl SingleBlockDialog {
             };
         self.in_flight.set(true);
         btn.set_sensitive(false);
-        let run_schedule = {
-            let ctrl = self.clone();
-            let focus_guard = focus_guard.clone();
-            move || {
-                let id_rpc = ctrl.block.id.clone();
-                let ctrl_done = ctrl.clone();
-                let focus_done = focus_guard.clone();
-                ctrl.ctx.act(
-                    move |c| c.schedule_session(&id_rpc, start_ts, end_ts),
-                    move |res| {
-                        if res.is_some() {
-                            ctrl_done.in_flight.set(false);
-                            ctrl_done.dialog.close();
-                            ctrl_done.ctx.toast(&format!(
-                                "Scheduled “{}” for {} – {}",
-                                ctrl_done.block.config.name,
-                                format_time(start_ts),
-                                format_time(end_ts)
-                            ));
-                        } else {
-                            ctrl_done.finish_failed(&focus_done);
-                        }
-                    },
-                );
-            }
-        };
+        let run_schedule = with!([ctrl = self, focus_guard], move || {
+            let ctrl_done = ctrl.clone();
+            let focus_done = focus_guard.clone();
+            ctrl.ctx.act(
+                with!([id_rpc = ctrl.block.id], move |c| c
+                    .schedule_session(&id_rpc, start_ts, end_ts)),
+                move |res| {
+                    if res.is_some() {
+                        ctrl_done.in_flight.set(false);
+                        ctrl_done.dialog.close();
+                        ctrl_done.ctx.toast(&format!(
+                            "Scheduled “{}” for {} – {}",
+                            ctrl_done.block.config.name,
+                            format_time(start_ts),
+                            format_time(end_ts)
+                        ));
+                    } else {
+                        ctrl_done.finish_failed(&focus_done);
+                    }
+                },
+            );
+        });
         if current.config.lock.is_strict() {
-            let ctrl = self.clone();
             confirm_strict_schedule(
                 &self.ctx,
                 current,
                 start_ts,
                 end_ts,
                 run_schedule,
-                move || ctrl.finish_failed(&focus_guard),
+                with!([ctrl = self], move || ctrl.finish_failed(&focus_guard)),
             );
         } else {
             run_schedule();
@@ -398,63 +392,61 @@ impl SingleBlockDialog {
         };
         self.in_flight.set(true);
         btn.set_sensitive(false);
-        let run_start = {
-            let ctrl = self.clone();
-            let focus_guard = focus_guard.clone();
-            move || {
-                let id_rpc = ctrl.block.id.clone();
-                let ctrl_done = ctrl.clone();
-                let focus_done = focus_guard.clone();
-                ctrl.ctx.store.run_and_refresh(
-                    move |c| c.start_block(&id_rpc, minutes, pomo_override),
-                    move |res| match res {
-                        Ok(()) => {
-                            ctrl_done.in_flight.set(false);
-                            if let Some(chosen) = pref_minutes {
-                                crate::prefs::save_last_start(&ctrl_done.block.id, chosen);
-                            }
-                            ctrl_done.dialog.close();
-                            let until = ctrl_done
-                                .ctx
-                                .store
-                                .block(&ctrl_done.block.id)
-                                .and_then(|b| b.window_end)
-                                .map(format_time)
-                                .unwrap_or_default();
-                            ctrl_done.ctx.toast(&format!(
-                                "“{}” is on until {until}",
-                                ctrl_done.block.config.name
-                            ));
+        let run_start = with!([ctrl = self, focus_guard], move || {
+            let ctrl_done = ctrl.clone();
+            let focus_done = focus_guard.clone();
+            ctrl.ctx.store.run_and_refresh(
+                with!([id_rpc = ctrl.block.id], move |c| c.start_block(
+                    &id_rpc,
+                    minutes,
+                    pomo_override
+                )),
+                move |res| match res {
+                    Ok(()) => {
+                        ctrl_done.in_flight.set(false);
+                        if let Some(chosen) = pref_minutes {
+                            crate::prefs::save_last_start(&ctrl_done.block.id, chosen);
                         }
-                        Err(
-                            e @ ClientError::Refused {
-                                code: Some(ErrorCode::Cooldown),
-                                ..
-                            },
-                        ) => {
-                            let msg = crate::util::log_and_format_client_error(&e);
-                            ctrl_done.submit_error.set(&msg);
-                            ctrl_done.finish_failed(&focus_done);
-                        }
-                        Err(e) => {
-                            let msg = crate::util::log_and_format_client_error(&e);
-                            ctrl_done.submit_error.set(&msg);
-                            ctrl_done.ctx.toast_error(&msg);
-                            ctrl_done.finish_failed(&focus_done);
-                        }
-                    },
-                );
-            }
-        };
+                        ctrl_done.dialog.close();
+                        let until = ctrl_done
+                            .ctx
+                            .store
+                            .block(&ctrl_done.block.id)
+                            .and_then(|b| b.window_end)
+                            .map(format_time)
+                            .unwrap_or_default();
+                        ctrl_done.ctx.toast(&format!(
+                            "“{}” is on until {until}",
+                            ctrl_done.block.config.name
+                        ));
+                    }
+                    Err(
+                        e @ ClientError::Refused {
+                            code: Some(ErrorCode::Cooldown),
+                            ..
+                        },
+                    ) => {
+                        let msg = crate::util::log_and_format_client_error(&e);
+                        ctrl_done.submit_error.set(&msg);
+                        ctrl_done.finish_failed(&focus_done);
+                    }
+                    Err(e) => {
+                        let msg = crate::util::log_and_format_client_error(&e);
+                        ctrl_done.submit_error.set(&msg);
+                        ctrl_done.ctx.toast_error(&msg);
+                        ctrl_done.finish_failed(&focus_done);
+                    }
+                },
+            );
+        });
         if current.config.lock.is_strict() {
-            let ctrl = self.clone();
             confirm_strict_start(
                 &self.ctx,
                 current,
                 minutes,
                 self.extending,
                 run_start,
-                move || ctrl.finish_failed(&focus_guard),
+                with!([ctrl = self], move || ctrl.finish_failed(&focus_guard)),
             );
         } else {
             run_start();
@@ -484,46 +476,28 @@ fn build_later_controls(init_now: f64) -> (UntilPicker, ModeSwitch) {
 }
 
 fn connect_signals(ctrl: &Rc<SingleBlockDialog>, later_end_switch: &ModeSwitch) {
-    let on_refresh: Rc<dyn Fn(bool)> = {
-        let ctrl = ctrl.clone();
-        Rc::new(move |announce| ctrl.refresh(announce))
-    };
-    let on_duration_edit: Rc<dyn Fn()> = {
-        let pomo = ctrl.pomo.clone();
-        Rc::new(move || pomo.reset_rounds())
-    };
+    let on_refresh: Rc<dyn Fn(bool)> =
+        Rc::new(with!([ctrl], move |announce| ctrl.refresh(announce)));
+    let on_duration_edit: Rc<dyn Fn()> =
+        Rc::new(with!([pomo = ctrl.pomo], move || pomo.reset_rounds()));
     ctrl.timer
         .connect_inputs(Some(on_duration_edit), on_refresh);
-    {
-        let c = ctrl.clone();
-        ctrl.timer
-            .connect_mode_changed(move |next_mode| c.on_mode_changed(next_mode));
-    }
-    {
-        let c = ctrl.clone();
-        later_end_switch
-            .connect_changed(move |next_end_mode| c.on_later_end_mode_changed(next_end_mode));
-    }
-    {
-        let c = ctrl.clone();
-        ctrl.pomo.connect_signals(
-            &ctrl.timer,
-            Rc::new(move |m| {
-                c.timer.set_total(m, false);
-                c.refresh(true);
-            }),
-        );
-    }
-    {
-        let c = ctrl.clone();
-        ctrl.later_picker.connect_changed(move || {
-            c.refresh(true);
-        });
-    }
-    {
-        let c = ctrl.clone();
-        ctrl.go.connect_clicked(move |btn| c.on_submit(btn));
-    }
+    ctrl.timer
+        .connect_mode_changed(with!([ctrl], move |next_mode| ctrl.on_mode_changed(next_mode)));
+    later_end_switch.connect_changed(with!([ctrl], move |next_end_mode| ctrl
+        .on_later_end_mode_changed(next_end_mode)));
+    ctrl.pomo.connect_signals(
+        &ctrl.timer,
+        Rc::new(with!([ctrl], move |m| {
+            ctrl.timer.set_total(m, false);
+            ctrl.refresh(true);
+        })),
+    );
+    ctrl.later_picker.connect_changed(with!([ctrl], move || {
+        ctrl.refresh(true);
+    }));
+    ctrl.go
+        .connect_clicked(with!([ctrl], move |btn| ctrl.on_submit(btn)));
 }
 
 pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {

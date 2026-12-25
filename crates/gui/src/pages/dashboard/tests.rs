@@ -1075,10 +1075,12 @@ fn schedule_menu_button_exposes_labeled_actions_and_dispatches_callbacks() {
         let unpaused = scheduled_block("work", "Deep Work", true);
         let unpaused_state = derive_schedule_controls(&unpaused, now).unwrap();
         let fired = Rc::new(RefCell::new(Vec::<ScheduleMenuAction>::new()));
-        let fired_cb = fired.clone();
-        let btn = build_schedule_menu_button(&unpaused_state, move |a| {
-            fired_cb.borrow_mut().push(a);
-        });
+        let btn = build_schedule_menu_button(
+            &unpaused_state,
+            with!([fired], move |a| {
+                fired.borrow_mut().push(a);
+            }),
+        );
 
         assert_eq!(btn.label().as_deref(), Some("Schedule"));
         assert!(btn.has_css_class("flat"));
@@ -1115,10 +1117,12 @@ fn schedule_menu_button_exposes_labeled_actions_and_dispatches_callbacks() {
         paused.schedule_paused_until = now + 7200.0;
         let paused_state = derive_schedule_controls(&paused, now).unwrap();
         let paused_fired = Rc::new(RefCell::new(Vec::<ScheduleMenuAction>::new()));
-        let paused_fired_cb = paused_fired.clone();
-        let paused_btn = build_schedule_menu_button(&paused_state, move |a| {
-            paused_fired_cb.borrow_mut().push(a);
-        });
+        let paused_btn = build_schedule_menu_button(
+            &paused_state,
+            with!([paused_fired], move |a| {
+                paused_fired.borrow_mut().push(a);
+            }),
+        );
 
         let paused_model = paused_btn.menu_model().unwrap();
         assert_eq!(paused_model.n_items(), 2);

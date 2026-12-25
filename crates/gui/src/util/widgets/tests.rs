@@ -109,10 +109,7 @@ fn action_button_row_avoids_duplicate_tab_stops_and_wires_single_activation() {
 
         // Both clicking the button and activating the row invoke the single callback once each.
         let calls = std::rc::Rc::new(std::cell::Cell::new(0u32));
-        {
-            let calls = calls.clone();
-            button.connect_clicked(move |_| calls.set(calls.get() + 1));
-        }
+        button.connect_clicked(with!([calls], move |_| calls.set(calls.get() + 1)));
 
         let group = adw::PreferencesGroup::new();
         group.add(&row);
@@ -181,12 +178,9 @@ fn wrapping_action_row_exposes_a11y_relations_and_triggers_activation() {
         list.append(&wrap_row.row);
 
         let activated = std::rc::Rc::new(std::cell::Cell::new(0u32));
-        {
-            let activated = activated.clone();
-            list.connect_row_activated(move |_, _| {
-                activated.set(activated.get() + 1);
-            });
-        }
+        list.connect_row_activated(with!([activated], move |_, _| {
+            activated.set(activated.get() + 1);
+        }));
         wrap_row.row.emit_activate();
         assert_eq!(activated.get(), 1);
 
@@ -206,10 +200,7 @@ fn mode_switch_starts_on_the_first_mode_and_reports_changes() {
         assert_eq!(switch.widget.active(), 0);
 
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        switch.connect_changed({
-            let seen = seen.clone();
-            move |mode| seen.borrow_mut().push(mode)
-        });
+        switch.connect_changed(with!([seen], move |mode| seen.borrow_mut().push(mode)));
         switch.widget.set_active(1);
         switch.widget.set_active(0);
         assert_eq!(*seen.borrow(), [3, 7]);
@@ -238,8 +229,10 @@ fn escape_clears_a_search_before_it_closes() {
     run_on_gtk_thread(|| {
         let search = gtk::SearchEntry::new();
         let closed = std::rc::Rc::new(std::cell::Cell::new(0));
-        let count = closed.clone();
-        wire_search_escape(&search, move || count.set(count.get() + 1));
+        wire_search_escape(
+            &search,
+            with!([count = closed], move || count.set(count.get() + 1)),
+        );
         search.set_text("steam");
         search.emit_stop_search();
         assert_eq!((search.text().as_str(), closed.get()), ("", 0));

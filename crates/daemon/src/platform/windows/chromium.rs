@@ -9,6 +9,7 @@
 //! websites are blocked any more; existing blocklist entries are kept, and
 //! keys DeepWork created are only removed when nothing else was put in them.
 
+use deepwork_core::Held;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::c_void;
 use std::fs;
@@ -551,7 +552,7 @@ impl RegistryPolicies {
         allowed: Option<&[String]>,
         exceptions: &[String],
     ) -> io::Result<bool> {
-        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.cache.lock().held();
         let cache = &mut *guard;
         if domains.is_empty() && allowed.is_none() {
             return self.restore_locked(cache);

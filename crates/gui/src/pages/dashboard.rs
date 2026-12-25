@@ -481,14 +481,12 @@ impl HeroWidgets {
             "orientation",
             Some(&gtk::Orientation::Vertical.to_value()),
         );
-        let ring_apply = ring.clone();
-        ctx.compact.connect_apply(move |_| {
-            ring_apply.set_max_diameter(Some(COMPACT_MAX_DIAMETER));
-        });
-        let ring_unapply = ring.clone();
-        ctx.compact.connect_unapply(move |_| {
-            ring_unapply.set_max_diameter(None);
-        });
+        ctx.compact.connect_apply(with!([ring], move |_| {
+            ring.set_max_diameter(Some(COMPACT_MAX_DIAMETER));
+        }));
+        ctx.compact.connect_unapply(with!([ring], move |_| {
+            ring.set_max_diameter(None);
+        }));
 
         Self {
             hero,
@@ -790,8 +788,7 @@ fn build_create_button(ctx: &Rc<Ctx>) -> gtk::Button {
         lbl.set_justify(gtk::Justification::Center);
     }
     create_btn.set_halign(gtk::Align::Start);
-    let ctx = ctx.clone();
-    create_btn.connect_clicked(move |_| editor::open(&ctx, None));
+    create_btn.connect_clicked(with!([ctx], move |_| editor::open(&ctx, None)));
     create_btn
 }
 
@@ -803,8 +800,7 @@ fn build_import_button(ctx: &Rc<Ctx>) -> gtk::Button {
         lbl.set_justify(gtk::Justification::Center);
     }
     import_btn.set_halign(gtk::Align::Start);
-    let ctx = ctx.clone();
-    import_btn.connect_clicked(move |_| backup::import_dialog(&ctx));
+    import_btn.connect_clicked(with!([ctx], move |_| backup::import_dialog(&ctx)));
     import_btn
 }
 
@@ -894,15 +890,11 @@ fn build_audio_header_button(ctx: &Rc<Ctx>) -> gtk::MenuButton {
             btn.set_group(Some(first));
         }
         btn.set_active(sound == initial.ambient_sound);
-        {
-            let audio = ctx.audio.clone();
-            let syncing = syncing.clone();
-            btn.connect_toggled(move |b| {
-                if !syncing.get() && b.is_active() {
-                    audio.set_ambient_sound(sound);
-                }
-            });
-        }
+        btn.connect_toggled(with!([audio = ctx.audio, syncing], move |b| {
+            if !syncing.get() && b.is_active() {
+                audio.set_ambient_sound(sound);
+            }
+        }));
         sound_group.append(&btn);
         sound_buttons.push((sound, btn));
     }
@@ -984,47 +976,36 @@ fn build_audio_header_button(ctx: &Rc<Ctx>) -> gtk::MenuButton {
     a11y::set_label(&menu_btn, &initial_tip);
     set_control_name(&menu_btn, "ambient-sound-toggle");
 
-    {
-        let audio = ctx.audio.clone();
-        let syncing = syncing.clone();
-        play_switch.connect_active_notify(move |s| {
-            if !syncing.get() {
-                audio.set_ambient_playing(s.is_active());
-            }
-        });
-    }
-    {
-        let audio = ctx.audio.clone();
-        let syncing = syncing.clone();
-        let vol_pct = vol_pct.clone();
-        vol_scale.connect_value_changed(move |scale| {
-            let vol = scale.value().round() as u8;
-            let text = format!("{vol}%");
-            vol_pct.set_label(&text);
-            a11y::set_value_text(scale, &text);
-            if !syncing.get() {
-                audio.set_ambient_volume(vol);
-            }
-        });
-    }
-    {
-        let audio = ctx.audio.clone();
-        let syncing = syncing.clone();
-        mute_switch.connect_active_notify(move |s| {
-            if !syncing.get() {
-                audio.set_muted(s.is_active());
-            }
-        });
-    }
-    {
-        let audio = ctx.audio.clone();
-        let syncing = syncing.clone();
-        let menu_btn = menu_btn.clone();
-        let play_switch = play_switch.clone();
-        let vol_scale = vol_scale.clone();
-        let vol_pct = vol_pct.clone();
-        let mute_switch = mute_switch.clone();
-        ctx.audio.subscribe(move || {
+    play_switch.connect_active_notify(with!([audio = ctx.audio, syncing], move |s| {
+        if !syncing.get() {
+            audio.set_ambient_playing(s.is_active());
+        }
+    }));
+    vol_scale.connect_value_changed(with!([audio = ctx.audio, syncing, vol_pct], move |scale| {
+        let vol = scale.value().round() as u8;
+        let text = format!("{vol}%");
+        vol_pct.set_label(&text);
+        a11y::set_value_text(scale, &text);
+        if !syncing.get() {
+            audio.set_ambient_volume(vol);
+        }
+    }));
+    mute_switch.connect_active_notify(with!([audio = ctx.audio, syncing], move |s| {
+        if !syncing.get() {
+            audio.set_muted(s.is_active());
+        }
+    }));
+    ctx.audio.subscribe(with!(
+        [
+            audio = ctx.audio,
+            syncing,
+            menu_btn,
+            play_switch,
+            vol_scale,
+            vol_pct,
+            mute_switch
+        ],
+        move || {
             let p = audio.prefs();
             let playing = audio.is_ambient_playing();
             syncing.set(true);
@@ -1056,8 +1037,8 @@ fn build_audio_header_button(ctx: &Rc<Ctx>) -> gtk::MenuButton {
                 mute_switch.set_active(p.muted);
             }
             syncing.set(false);
-        });
-    }
+        }
+    ));
 
     menu_btn
 }
@@ -1065,10 +1046,7 @@ fn build_audio_header_button(ctx: &Rc<Ctx>) -> gtk::MenuButton {
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let header = adw::HeaderBar::new();
     let new_btn = icon_button("list-add-symbolic", "New block");
-    {
-        let ctx = ctx.clone();
-        new_btn.connect_clicked(move |_| editor::open(&ctx, None));
-    }
+    new_btn.connect_clicked(with!([ctx], move |_| editor::open(&ctx, None)));
     header.pack_start(&new_btn);
 
     let search = SearchController::new();
@@ -1082,28 +1060,26 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     a11y::set_label(&mini_timer_btn, "Toggle floating mini-timer");
     set_control_name(&mini_timer_btn, "mini-timer-toggle");
     let syncing_mini_timer = Rc::new(std::cell::Cell::new(false));
-    {
-        let ctx = ctx.clone();
-        let syncing = syncing_mini_timer.clone();
-        mini_timer_btn.connect_toggled(move |_| {
-            if !syncing.get() {
-                ctx.toggle_mini_timer();
-            }
-        });
-    }
-    {
-        let btn = mini_timer_btn.clone();
-        let store = ctx.store.clone();
-        let syncing = syncing_mini_timer.clone();
-        ctx.store.subscribe_ui(move || {
+    mini_timer_btn.connect_toggled(with!([ctx, syncing = syncing_mini_timer], move |_| {
+        if !syncing.get() {
+            ctx.toggle_mini_timer();
+        }
+    }));
+    ctx.store.subscribe_ui(with!(
+        [
+            btn = mini_timer_btn,
+            store = ctx.store,
+            syncing = syncing_mini_timer
+        ],
+        move || {
             let visible = store.mini_timer_visible();
             if btn.is_active() != visible {
                 syncing.set(true);
                 btn.set_active(visible);
                 syncing.set(false);
             }
-        });
-    }
+        }
+    ));
     let audio_btn = build_audio_header_button(ctx);
     header.pack_end(&mini_timer_btn);
     header.pack_end(&audio_btn);
@@ -1139,16 +1115,13 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .build();
     running_list.add_css_class("boxed-list");
     a11y::set_label(&running_list, "Running now");
-    {
-        let ctx = ctx.clone();
-        running_list.connect_row_activated(move |_, row| {
-            if let Some(id) = row_key(row)
-                && let Some(b) = ctx.store.block(&id)
-            {
-                editor::open(&ctx, Some(&b));
-            }
-        });
-    }
+    running_list.connect_row_activated(with!([ctx], move |_, row| {
+        if let Some(id) = row_key(row)
+            && let Some(b) = ctx.store.block(&id)
+        {
+            editor::open(&ctx, Some(&b));
+        }
+    }));
     running.add(&running_list);
     content.append(&running);
 
@@ -1163,16 +1136,13 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .build();
     others_list.add_css_class("boxed-list");
     a11y::set_label(&others_list, "Your blocks");
-    {
-        let ctx = ctx.clone();
-        others_list.connect_row_activated(move |_, row| {
-            if let Some(id) = row_key(row)
-                && let Some(b) = ctx.store.block(&id)
-            {
-                editor::open(&ctx, Some(&b));
-            }
-        });
-    }
+    others_list.connect_row_activated(with!([ctx], move |_, row| {
+        if let Some(id) = row_key(row)
+            && let Some(b) = ctx.store.block(&id)
+        {
+            editor::open(&ctx, Some(&b));
+        }
+    }));
 
     others.add(&others_list);
     content.append(&others);
@@ -1217,17 +1187,16 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         live_rows: RefCell::default(),
     });
 
-    {
-        let lw_search = list_widgets.clone();
-        search.connect_signals(
-            ctx,
-            &list_widgets.others_list,
-            &list_widgets.running_list,
-            &list_widgets.create_btn,
-            &list_widgets.new_btn,
-            move |ctx, active, idle, now| lw_search.rebuild_filtered(ctx, active, idle, now),
-        );
-    }
+    search.connect_signals(
+        ctx,
+        &list_widgets.others_list,
+        &list_widgets.running_list,
+        &list_widgets.create_btn,
+        &list_widgets.new_btn,
+        with!([lw_search = list_widgets], move |ctx, active, idle, now| {
+            lw_search.rebuild_filtered(ctx, active, idle, now)
+        }),
+    );
 
     let updater = DashboardUpdater::new(
         ctx.clone(),

@@ -76,10 +76,10 @@ impl FormError {
             .child(&self.container)
             .css_classes(["form-error-row"])
             .build();
-        let row_ref = row.clone();
-        self.container.connect_visible_notify(move |c| {
-            row_ref.set_visible(c.get_visible());
-        });
+        self.container
+            .connect_visible_notify(with!([row], move |c| {
+                row.set_visible(c.get_visible());
+            }));
         row
     }
 
@@ -151,8 +151,7 @@ impl FormError {
 
     /// Automatically clear the error whenever `editable`'s text changes.
     pub fn clear_on_changed(&self, editable: &impl IsA<gtk::Editable>) {
-        let error = self.clone();
-        editable.connect_changed(move |_| error.clear());
+        editable.connect_changed(with!([error = self], move |_| error.clear()));
     }
 }
 
@@ -207,17 +206,13 @@ impl FormStatus {
             label,
             dismiss_focus_fallback: Rc::new(RefCell::new(None)),
         };
-        {
-            let status = status.clone();
-            dismiss.connect_clicked(move |_| {
-                let had_focus = has_focus_within(&status.container);
-                status.clear();
-                if had_focus && let Some(fallback) = status.dismiss_focus_fallback.borrow().as_ref()
-                {
-                    focus_widget(fallback);
-                }
-            });
-        }
+        dismiss.connect_clicked(with!([status], move |_| {
+            let had_focus = has_focus_within(&status.container);
+            status.clear();
+            if had_focus && let Some(fallback) = status.dismiss_focus_fallback.borrow().as_ref() {
+                focus_widget(fallback);
+            }
+        }));
         status
     }
 

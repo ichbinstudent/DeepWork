@@ -22,14 +22,8 @@ pub fn drawing_area(role: gtk::AccessibleRole) -> gtk::DrawingArea {
         .focusable(true)
         .build();
     let focus = gtk::EventControllerFocus::new();
-    {
-        let area = area.clone();
-        focus.connect_enter(move |_| area.queue_draw());
-    }
-    {
-        let area = area.clone();
-        focus.connect_leave(move |_| area.queue_draw());
-    }
+    focus.connect_enter(with!([area], move |_| area.queue_draw()));
+    focus.connect_leave(with!([area], move |_| area.queue_draw()));
     area.add_controller(focus);
     area
 }

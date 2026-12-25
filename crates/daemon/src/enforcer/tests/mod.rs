@@ -1,3 +1,4 @@
+use deepwork_core::Held;
 use std::collections::BTreeSet;
 use std::fs;
 use std::net::IpAddr;
@@ -175,14 +176,14 @@ impl Gate {
     }
 
     pub(super) fn wait(&self) {
-        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let mut open = self.open.lock().held();
         while !*open {
-            open = self.cvar.wait(open).unwrap_or_else(|e| e.into_inner());
+            open = self.cvar.wait(open).held();
         }
     }
 
     pub(super) fn release(&self) {
-        *self.open.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *self.open.lock().held() = true;
         self.cvar.notify_all();
     }
 }

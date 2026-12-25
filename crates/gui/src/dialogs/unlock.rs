@@ -41,11 +41,10 @@ fn complete_unlock(
 /// Find the `GtkText` inside an entry so we can intercept pastes.
 fn block_paste(entry: &impl IsA<gtk::Widget>, on_paste: Rc<dyn Fn()>) {
     for_each_text_descendant(entry.upcast_ref(), &mut |text| {
-        let on_paste = on_paste.clone();
-        text.connect_paste_clipboard(move |t| {
+        text.connect_paste_clipboard(with!([on_paste], move |t| {
             t.stop_signal_emission_by_name("paste-clipboard");
             on_paste();
-        });
+        }));
     });
 }
 
@@ -379,9 +378,7 @@ impl RandomChallengeController {
         ctx.store.run_and_refresh(
             move |c| c.unlock_challenge(&id_refresh, scope),
             move |refresh_res| {
-                let Some(ctrl) = weak.upgrade() else {
-                    return;
-                };
+                let Some(ctrl) = weak.upgrade() else { return };
                 if let Ok(next_challenge) = refresh_res {
                     ctrl.reset_for_challenge(next_challenge);
                 } else {
@@ -458,17 +455,13 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
     a11y::set_label(&entry, "Challenge text");
     entry.add_css_class("monospace");
     let entry_error = FormError::new(&entry);
-    {
-        let entry_ref = entry.clone();
-        let entry_error = entry_error.clone();
-        block_paste(
-            &entry,
-            Rc::new(move || {
-                entry_ref.error_bell();
-                entry_error.set(PASTE_DISABLED_MSG);
-            }),
-        );
-    }
+    block_paste(
+        &entry,
+        Rc::new(with!([entry, entry_error], move || {
+            entry.error_bell();
+            entry_error.set(PASTE_DISABLED_MSG);
+        })),
+    );
     content.append(&entry);
     content.append(entry_error.widget());
     let progress = gtk::Label::builder()
@@ -494,22 +487,18 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
     let closed = Rc::new(Cell::new(false));
     let controller_slot: Rc<RefCell<Option<Rc<RandomChallengeController>>>> =
         Rc::new(RefCell::new(None));
-    {
-        let closed = closed.clone();
-        let controller_slot = controller_slot.clone();
-        dialog.connect_closed(move |_| {
-            closed.set(true);
-            controller_slot.borrow_mut().take();
-        });
-    }
+    dialog.connect_closed(with!([closed, controller_slot], move |_| {
+        closed.set(true);
+        controller_slot.borrow_mut().take();
+    }));
     present_dialog_with_focus(&dialog, &ctx.window, None::<&gtk::Widget>);
 
-    let id_rpc = block.id.clone();
     let id = block.id.clone();
     let name = block.config.name.clone();
     let ctx2 = ctx.clone();
     ctx.act(
-        move |c| c.unlock_challenge(&id_rpc, scope),
+        with!([id_rpc = block.id], move |c| c
+            .unlock_challenge(&id_rpc, scope)),
         move |res| {
             let Some(challenge) = res else {
                 dialog.close();
@@ -587,18 +576,17 @@ fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then:
         let (submitter, pw) = (submitter, pw.clone());
         Rc::new(move || {
             let text = pw.text().to_string();
-            let submitter2 = submitter.clone();
-            submitter.run(text, move |_, focus_guard| {
-                submitter2.finish_error();
-                submitter2.go.set_sensitive(true);
-                focus_guard.restore();
-            });
+            submitter.run(
+                text,
+                with!([submitter], move |_, focus_guard| {
+                    submitter.finish_error();
+                    submitter.go.set_sensitive(true);
+                    focus_guard.restore();
+                }),
+            );
         })
     };
-    {
-        let submit = submit.clone();
-        go.connect_clicked(move |_| submit());
-    }
+    go.connect_clicked(with!([submit], move |_| submit()));
     pw.connect_entry_activated(move |_| submit());
     present_dialog_with_focus(&dialog, &ctx.window, Some(&pw));
 }

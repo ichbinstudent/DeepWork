@@ -236,10 +236,9 @@ fn session_checklist_preserves_focus_and_announces_selection_updates() {
             .default_height(480)
             .content(&container)
             .build();
-        {
-            let cl = checklist.clone();
-            checklist.connect_selection(Rc::new(move || cl.update_controls(true)));
-        }
+        checklist.connect_selection(Rc::new(
+            with!([cl = checklist], move || cl.update_controls(true))
+        ));
         checklist.update_controls(false);
         win.present();
         pump_events();

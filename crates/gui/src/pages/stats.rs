@@ -532,9 +532,7 @@ fn spawn_installed_apps_scan(
         let _ = tx.send_blocking(scanned);
     });
     gtk::glib::spawn_future_local(async move {
-        let Ok(scanned) = rx.recv().await else {
-            return;
-        };
+        let Ok(scanned) = rx.recv().await else { return };
         if top_weak.upgrade().is_none() {
             return;
         }
@@ -552,38 +550,35 @@ fn wire_refresh_button(
     last_render_key: Rc<RefCell<Option<StatsRenderKey>>>,
     update: Rc<dyn Fn()>,
 ) {
-    let ctx = ctx.clone();
-    refresh.connect_clicked(move |btn| {
+    refresh.connect_clicked(with!([ctx], move |btn| {
         let focus_guard = AsyncFocusGuard::capture(btn);
         btn.set_sensitive(false);
-        let btn = btn.clone();
-        let ctx2 = ctx.clone();
-        let last_history_key = last_history_key.clone();
-        let last_render_key = last_render_key.clone();
-        let update = update.clone();
-        ctx.store.refresh_stats_then(move |res| {
-            btn.set_sensitive(true);
-            focus_guard.restore();
-            match res {
-                Ok(()) => {
-                    *last_history_key.borrow_mut() = None;
-                    *last_render_key.borrow_mut() = None;
-                    update();
-                    ctx2.announce(
-                        "Statistics refreshed.",
-                        gtk::AccessibleAnnouncementPriority::Medium,
-                    );
-                }
-                Err(e) => {
-                    let msg = format!(
-                        "Couldn't refresh statistics. {}",
-                        crate::util::log_and_format_client_error(&e)
-                    );
-                    ctx2.toast_error(&msg);
+        ctx.store.refresh_stats_then(with!(
+            [btn, ctx, last_history_key, last_render_key, update],
+            move |res| {
+                btn.set_sensitive(true);
+                focus_guard.restore();
+                match res {
+                    Ok(()) => {
+                        *last_history_key.borrow_mut() = None;
+                        *last_render_key.borrow_mut() = None;
+                        update();
+                        ctx.announce(
+                            "Statistics refreshed.",
+                            gtk::AccessibleAnnouncementPriority::Medium,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = format!(
+                            "Couldn't refresh statistics. {}",
+                            crate::util::log_and_format_client_error(&e)
+                        );
+                        ctx.toast_error(&msg);
+                    }
                 }
             }
-        });
-    });
+        ));
+    }));
 }
 
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
@@ -617,15 +612,17 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let last_history_key: Rc<RefCell<Option<HistoryReloadKey>>> = Rc::default();
     let top_weak = top_blocked.apps_list_weak();
 
-    let update: Rc<dyn Fn()> = {
-        let ctx = ctx.clone();
-        let refresh = refresh.clone();
-        let installed = installed.clone();
-        let last_render_key = last_render_key.clone();
-        let last_history_key = last_history_key.clone();
-        let filter_bar = filter_bar.clone();
-        let history_section = history_section.clone();
-        Rc::new(move || {
+    let update: Rc<dyn Fn()> = Rc::new(with!(
+        [
+            ctx,
+            refresh,
+            installed,
+            last_render_key,
+            last_history_key,
+            filter_bar,
+            history_section
+        ],
+        move || {
             let now = deepwork_core::now();
             let stats_version = ctx.store.stats_version();
             let caps = ctx.store.capabilities();
@@ -700,44 +697,35 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 &installed_ref,
                 refresh.upcast_ref(),
             );
-        })
-    };
+        }
+    ));
 
     // Learn deleted block names from loaded session history records.
-    {
-        let filter_bar = filter_bar.clone();
-        let update = update.clone();
-        history_section.set_on_loaded(move |sessions: &[SessionRecord]| {
+    history_section.set_on_loaded(with!(
+        [filter_bar, update],
+        move |sessions: &[SessionRecord]| {
             if filter_bar.record_session_names(sessions) {
                 update();
             }
-        });
-    }
+        }
+    ));
 
     filter_bar.connect_changed(update.clone());
 
     update();
-    {
-        let update = update.clone();
-        ctx.store.subscribe_ui(move || update());
-    }
+    ctx.store.subscribe_ui(with!([update], move || update()));
 
     // Discover installed apps off the GTK main thread so "Most blocked apps"
     // resolves friendly names and icons without stalling UI rendering.
     spawn_installed_apps_scan(top_weak, installed, last_render_key.clone(), update.clone());
 
-    {
-        let ctx = ctx.clone();
-        let filter_bar = filter_bar.clone();
-        let history_section = history_section.clone();
-        export.connect_clicked(move |btn| {
-            show_export_dialog(
-                &ctx,
-                filter_bar.export_context(deepwork_core::now(), history_section.active_query()),
-                btn.upcast_ref(),
-            );
-        });
-    }
+    export.connect_clicked(with!([ctx, filter_bar, history_section], move |btn| {
+        show_export_dialog(
+            &ctx,
+            filter_bar.export_context(deepwork_core::now(), history_section.active_query()),
+            btn.upcast_ref(),
+        );
+    }));
     wire_refresh_button(&refresh, ctx, last_history_key, last_render_key, update);
 
     crate::pages::page_shell(&content, &header).upcast()

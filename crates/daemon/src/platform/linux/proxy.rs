@@ -26,8 +26,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use deepwork_core::Held;
 use deepwork_core::doh::is_doh_host;
-use deepwork_core::lock;
 use socket2::SockRef;
 
 use self::lookup::LookupPool;
@@ -242,36 +242,33 @@ impl Shared {
     }
 
     fn blocked(&self) -> Arc<BlockedState> {
-        self.blocked
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.blocked.read().held().clone()
     }
 
     fn metered(&self) -> Arc<HashMap<String, WebRules>> {
-        self.metered
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.metered.read().held().clone()
     }
 
     fn set_metered(&self, rules: HashMap<String, WebRules>) {
-        lock(&self.metered_activity).retain(|id, _| rules.contains_key(id));
-        *self.metered.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
+        self.metered_activity
+            .lock()
+            .held()
+            .retain(|id, _| rules.contains_key(id));
+        *self.metered.write().held() = Arc::new(rules);
     }
 
     /// Note the use of `hosts` for the blocks that measure it.
     fn record_metered(&self, hosts: &[impl AsRef<str>], now: Instant) {
         for (id, rules) in self.metered().iter() {
             if hosts.iter().any(|h| rules.is_blocked(h.as_ref())) {
-                lock(&self.metered_activity).insert(id.clone(), now);
+                self.metered_activity.lock().held().insert(id.clone(), now);
             }
         }
     }
 
     fn active_metered_blocks_at(&self, now: Instant, timeout: Duration) -> HashSet<String> {
         let metered = self.metered();
-        let mut activity = lock(&self.metered_activity);
+        let mut activity = self.metered_activity.lock().held();
         activity.retain(|id, last| {
             metered.contains_key(id) && now.saturating_duration_since(*last) <= timeout
         });
@@ -279,11 +276,14 @@ impl Shared {
     }
 
     fn record_refusal(&self, host: &str, rule: &str, meta: Option<BlockMeta>) {
-        lock(&self.refusals).record_at(Instant::now(), rule, host, meta);
+        self.refusals
+            .lock()
+            .held()
+            .record_at(Instant::now(), rule, host, meta);
     }
 
     fn drain_refusals(&self) -> Vec<SiteBlockEvent> {
-        lock(&self.refusals).drain()
+        self.refusals.lock().held().drain()
     }
 
     fn record_blocked(&self, domain: &str, block_id: Option<&str>) {
@@ -292,7 +292,7 @@ impl Shared {
         }
         let block_id = block_id.filter(|id| !id.is_empty()).map(str::to_string);
         let key = (domain.to_string(), block_id.clone());
-        let counts = &mut *lock(&self.blocked_counts);
+        let counts = &mut *self.blocked_counts.lock().held();
         if !count(&mut counts.domains, key) {
             counts.overflow = counts.overflow.saturating_add(1);
             if let Some(id) = block_id {
@@ -313,7 +313,7 @@ impl Shared {
     }
 
     fn drain_blocked_counts_attributed(&self) -> AttributedBlockedWebsiteCounts {
-        std::mem::take(&mut *lock(&self.blocked_counts))
+        std::mem::take(&mut *self.blocked_counts.lock().held())
     }
 
     fn drain_blocked_counts(&self) -> BlockedWebsiteCounts {
@@ -352,22 +352,25 @@ impl Shared {
     }
 
     fn register_reactor(&self, wake: Arc<EventFd>) {
-        lock(&self.reactors).push(wake);
+        self.reactors.lock().held().push(wake);
     }
 
     fn unregister_reactor(&self, wake: &Arc<EventFd>) {
-        lock(&self.reactors).retain(|w| !Arc::ptr_eq(w, wake));
+        self.reactors
+            .lock()
+            .held()
+            .retain(|w| !Arc::ptr_eq(w, wake));
     }
 
     fn wake_reactors(&self) {
-        let wakes: Vec<Arc<EventFd>> = lock(&self.reactors).clone();
+        let wakes: Vec<Arc<EventFd>> = self.reactors.lock().held().clone();
         for w in wakes {
             w.notify();
         }
     }
 
     fn set_lookup_pool(&self, pool: Arc<LookupPool>) {
-        *lock(&self.lookup) = Some(pool);
+        *self.lookup.lock().held() = Some(pool);
     }
 
     fn is_shutdown(&self) -> bool {
@@ -376,7 +379,7 @@ impl Shared {
 
     fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
-        if let Some(pool) = lock(&self.lookup).take() {
+        if let Some(pool) = self.lookup.lock().held().take() {
             pool.shutdown();
         }
         self.wake_reactors();
@@ -481,11 +484,7 @@ impl Proxy {
     /// Also closes the connections being relayed for sites that are
     /// blocked now: cutting connections by address can miss some.
     pub fn set_blocked(&self, rules: WebRules, meta: HashMap<String, BlockMeta>) {
-        *self
-            .shared
-            .blocked
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Arc::new(BlockedState { rules, meta });
+        *self.shared.blocked.write().held() = Arc::new(BlockedState { rules, meta });
         self.shared.blocked_gen.fetch_add(1, Ordering::Release);
         self.shared.wake_reactors();
     }
@@ -526,7 +525,7 @@ struct Slot {
 impl Slot {
     /// Reserve a global slot before spawning a worker thread.
     fn take_global(shared: &Arc<Shared>) -> Option<Slot> {
-        let mut slots = lock(&shared.slots);
+        let mut slots = shared.slots.lock().held();
         if slots.total >= shared.max {
             return None;
         }
@@ -543,7 +542,7 @@ impl Slot {
         if self.uid.is_some() {
             return false;
         }
-        let mut slots = lock(&self.shared.slots);
+        let mut slots = self.shared.slots.lock().held();
         let mine = slots.per_user.get(&uid).copied().unwrap_or(0);
         if mine >= self.shared.per_user() {
             return false;
@@ -562,7 +561,7 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut slots = lock(&self.shared.slots);
+        let mut slots = self.shared.slots.lock().held();
         slots.total -= 1;
         if let Some(uid) = self.uid
             && let Some(n) = slots.per_user.get_mut(&uid)

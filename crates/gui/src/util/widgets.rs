@@ -415,12 +415,12 @@ impl ModeSwitch {
     }
 
     pub fn connect_changed(&self, f: impl Fn(u32) + 'static) {
-        let modes = self.modes.clone();
-        self.widget.connect_active_notify(move |group| {
-            if let Some(mode) = modes.get(group.active() as usize) {
-                f(*mode);
-            }
-        });
+        self.widget
+            .connect_active_notify(with!([modes = self.modes], move |group| {
+                if let Some(mode) = modes.get(group.active() as usize) {
+                    f(*mode);
+                }
+            }));
     }
 }
 

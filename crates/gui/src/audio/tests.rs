@@ -172,10 +172,8 @@ fn controller_auto_plays_and_pauses_ambient_across_focus_and_break_events() {
 fn controller_notifies_subscribers_on_mute_and_ambient_changes() {
     let controller = AudioController::new_for_test(AudioPrefs::default());
     let notifications = Rc::new(Cell::new(0usize));
-    {
-        let n = notifications.clone();
-        controller.subscribe(move || n.set(n.get() + 1));
-    }
+    controller.subscribe(with!([notifications], move || notifications
+        .set(notifications.get() + 1)));
 
     assert!(!controller.is_muted());
     assert!(controller.toggle_muted());

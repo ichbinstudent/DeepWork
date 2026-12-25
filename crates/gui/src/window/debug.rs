@@ -97,10 +97,12 @@ fn parse_debug_size() -> Option<(i32, i32)> {
 }
 
 fn schedule_debug_open(ctx: &Rc<Ctx>) {
-    let ctx2 = ctx.clone();
-    glib::timeout_add_local_once(Duration::from_millis(600), move || {
-        open_debug_target(&ctx2);
-    });
+    glib::timeout_add_local_once(
+        Duration::from_millis(600),
+        with!([ctx], move || {
+            open_debug_target(&ctx);
+        }),
+    );
 }
 
 fn open_debug_target(ctx: &Rc<Ctx>) {
@@ -191,10 +193,12 @@ fn schedule_debug_scroll(window: &adw::ApplicationWindow) {
     else {
         return;
     };
-    let win = window.clone();
-    glib::timeout_add_local_once(Duration::from_millis(1800), move || {
-        scroll_mapped_windows(win.upcast_ref(), frac);
-    });
+    glib::timeout_add_local_once(
+        Duration::from_millis(1800),
+        with!([win = window], move || {
+            scroll_mapped_windows(win.upcast_ref(), frac);
+        }),
+    );
 }
 
 fn scroll_mapped_windows(widget: &gtk::Widget, frac: f64) {

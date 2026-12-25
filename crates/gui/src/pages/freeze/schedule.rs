@@ -361,37 +361,45 @@ impl ScheduleSection {
         }
         let weak_box = self.cooldown_box.downgrade();
         let weak_label = self.cooldown_label.downgrade();
-        let cooldown_until = self.cooldown_until.clone();
-        let cooldown_timer = self.cooldown_timer.clone();
-        let cooldown_announcer = self.cooldown_announcer.clone();
-        let id = gtk::glib::timeout_add_local(Duration::from_secs(1), move || {
-            let (Some(cbox), Some(label)) = (weak_box.upgrade(), weak_label.upgrade()) else {
-                cooldown_timer.borrow_mut().take();
-                return gtk::glib::ControlFlow::Break;
-            };
-            let until = cooldown_until.get();
-            if let Some(display) = freeze_cooldown_display(until, deepwork_core::now()) {
-                label.set_label(&display.message);
-                cbox.set_visible(true);
-                gtk::glib::ControlFlow::Continue
-            } else {
-                cooldown_until.set(0.0);
-                if cooldown_announcer.borrow_mut().check_change(
-                    COOLDOWN_ANNOUNCE_KEY,
-                    "inactive",
-                    false,
-                ) {
-                    announce_widget(
-                        &cbox,
-                        COOLDOWN_ENDED_ANNOUNCEMENT,
-                        gtk::AccessibleAnnouncementPriority::Medium,
-                    );
+        let id = gtk::glib::timeout_add_local(
+            Duration::from_secs(1),
+            with!(
+                [
+                    cooldown_until = self.cooldown_until,
+                    cooldown_timer = self.cooldown_timer,
+                    cooldown_announcer = self.cooldown_announcer
+                ],
+                move || {
+                    let (Some(cbox), Some(label)) = (weak_box.upgrade(), weak_label.upgrade())
+                    else {
+                        cooldown_timer.borrow_mut().take();
+                        return gtk::glib::ControlFlow::Break;
+                    };
+                    let until = cooldown_until.get();
+                    if let Some(display) = freeze_cooldown_display(until, deepwork_core::now()) {
+                        label.set_label(&display.message);
+                        cbox.set_visible(true);
+                        gtk::glib::ControlFlow::Continue
+                    } else {
+                        cooldown_until.set(0.0);
+                        if cooldown_announcer.borrow_mut().check_change(
+                            COOLDOWN_ANNOUNCE_KEY,
+                            "inactive",
+                            false,
+                        ) {
+                            announce_widget(
+                                &cbox,
+                                COOLDOWN_ENDED_ANNOUNCEMENT,
+                                gtk::AccessibleAnnouncementPriority::Medium,
+                            );
+                        }
+                        cbox.set_visible(false);
+                        cooldown_timer.borrow_mut().take();
+                        gtk::glib::ControlFlow::Break
+                    }
                 }
-                cbox.set_visible(false);
-                cooldown_timer.borrow_mut().take();
-                gtk::glib::ControlFlow::Break
-            }
-        });
+            ),
+        );
         *self.cooldown_timer.borrow_mut() = Some(id);
     }
 
@@ -878,12 +886,13 @@ impl ScheduleSection {
             *s.undo_toast.borrow_mut() = Some(toast.downgrade());
         });
 
-        let undo_toast = self.undo_toast.clone();
-        self.grid.widget.connect_unmap(move |_| {
-            if let Some(toast) = undo_toast.borrow_mut().take().and_then(|w| w.upgrade()) {
-                toast.dismiss();
-            }
-        });
+        self.grid
+            .widget
+            .connect_unmap(with!([undo_toast = self.undo_toast], move |_| {
+                if let Some(toast) = undo_toast.borrow_mut().take().and_then(|w| w.upgrade()) {
+                    toast.dismiss();
+                }
+            }));
 
         let s = self.clone();
         self.sched_switch.connect_active_notify(move |sw| {

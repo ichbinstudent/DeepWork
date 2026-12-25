@@ -56,12 +56,9 @@ fn until_picker_spin_change_notifies_and_calendar_pins_date() {
         let picker = UntilPicker::new("Target date", None, now, init);
 
         let changes = Rc::new(Cell::new(0u32));
-        {
-            let changes = changes.clone();
-            picker.connect_changed(move || {
-                changes.set(changes.get() + 1);
-            });
-        }
+        picker.connect_changed(with!([changes], move || {
+            changes.set(changes.get() + 1);
+        }));
 
         // Changing the hour spin row fires connect_changed and updates target().
         let next_hour = (init.hour + 1) % 24;
@@ -150,12 +147,9 @@ fn until_picker_calendar_navigation_stays_open_and_confirms_via_done_enter_or_es
         picker.set_visible(true);
 
         let changes = Rc::new(Cell::new(0u32));
-        {
-            let changes = changes.clone();
-            picker.connect_changed(move || {
-                changes.set(changes.get() + 1);
-            });
-        }
+        picker.connect_changed(with!([changes], move || {
+            changes.set(changes.get() + 1);
+        }));
 
         let win = adw::Window::builder()
             .default_width(500)

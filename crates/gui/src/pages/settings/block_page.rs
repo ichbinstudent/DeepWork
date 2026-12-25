@@ -178,44 +178,47 @@ impl SyncedTextField {
         apply_setting: fn(&mut Settings, String),
         read_setting: fn(&Settings) -> &str,
     ) {
-        let ctx = ctx.clone();
-        let error = self.error.clone();
-        let in_flight = in_flight.clone();
-        let last_synced = self.last_synced.clone();
-        self.row.connect_apply(move |row| {
-            if in_flight.get() {
-                return;
-            }
-            error.clear();
-            let validated = match validate(&row.text()) {
-                Ok(v) => v,
-                Err(e) => {
-                    error.set(&e.0);
+        self.row.connect_apply(with!(
+            [
+                ctx,
+                error = self.error,
+                in_flight,
+                last_synced = self.last_synced
+            ],
+            move |row| {
+                if in_flight.get() {
                     return;
                 }
-            };
-            let row_pre = row.clone();
-            let row_post = row.clone();
-            let synced_post = last_synced.clone();
-            save_settings(
-                &ctx,
-                &in_flight,
-                row,
-                &error,
-                move || row_pre.set_sensitive(false),
-                move |settings| apply_setting(settings, validated),
-                move |_ctx, status| {
-                    row_post.set_sensitive(true);
-                    if let Some(s) = status {
-                        let current = read_setting(&s.settings);
-                        if row_post.text().as_str() != current {
-                            row_post.set_text(current);
-                        }
-                        *synced_post.borrow_mut() = Some(current.to_owned());
+                error.clear();
+                let validated = match validate(&row.text()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        error.set(&e.0);
+                        return;
                     }
-                },
-            );
-        });
+                };
+                let row_post = row.clone();
+                let synced_post = last_synced.clone();
+                save_settings(
+                    &ctx,
+                    &in_flight,
+                    row,
+                    &error,
+                    with!([row], move || row.set_sensitive(false)),
+                    move |settings| apply_setting(settings, validated),
+                    move |_ctx, status| {
+                        row_post.set_sensitive(true);
+                        if let Some(s) = status {
+                            let current = read_setting(&s.settings);
+                            if row_post.text().as_str() != current {
+                                row_post.set_text(current);
+                            }
+                            *synced_post.borrow_mut() = Some(current.to_owned());
+                        }
+                    },
+                );
+            }
+        ));
     }
 
     fn sync_from_status(&self, incoming: &str) {
@@ -277,8 +280,7 @@ impl QuotesController {
             last_synced: Rc::new(RefCell::new(None)),
         };
 
-        let ctrl = controller.clone();
-        add_row.connect_apply(move |row| {
+        add_row.connect_apply(with!([ctrl = controller], move |row| {
             if ctrl.in_flight.get() {
                 return;
             }
@@ -301,7 +303,7 @@ impl QuotesController {
                 move |quotes| quotes.push(quote),
                 |row| row.set_text(""),
             );
-        });
+        }));
 
         (add_row, controller)
     }
@@ -323,7 +325,6 @@ impl QuotesController {
         W: IsA<gtk::Widget> + Clone + 'static,
     {
         let focus_guard = AsyncFocusGuard::capture(target);
-        let target_pre = target.clone();
         let target_post = target.clone();
         let ctrl = self.clone();
         save_settings(
@@ -331,7 +332,7 @@ impl QuotesController {
             &self.in_flight,
             target,
             &self.error,
-            move || target_pre.set_sensitive(false),
+            with!([target], move || target.set_sensitive(false)),
             move |settings| mutate(&mut settings.block_quotes),
             move |_ctx, status| {
                 target_post.set_sensitive(true);
@@ -361,16 +362,14 @@ impl QuotesController {
                     &format_remove_quote_a11y_label(quote),
                 );
                 set_control_name(&remove, "remove");
-                let ctrl = self.clone();
-                let quote_to_remove = quote.clone();
-                remove.connect_clicked(move |btn| {
-                    let q = quote_to_remove.clone();
+                remove.connect_clicked(with!([ctrl = self, quote], move |btn| {
                     ctrl.save_quotes(
                         btn,
-                        move |quotes| quotes.retain(|existing| existing != &q),
+                        with!([quote], move |quotes| quotes
+                            .retain(|existing| existing != &quote)),
                         |_| {},
                     );
-                });
+                }));
                 row.add_suffix(&remove);
                 list.append(&row);
             }

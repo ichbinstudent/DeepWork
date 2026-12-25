@@ -164,20 +164,16 @@ impl SessionChecklist {
             checklist.append(&row);
         }
 
-        {
-            let blocks_filter = blocks.clone();
-            let query_filter = filter_query.clone();
-            checklist.set_filter_func(move |row| {
-                let Some(id) = row_key(row) else {
-                    return true;
-                };
-                let q = query_filter.borrow();
-                blocks_filter
-                    .iter()
-                    .find(|b| b.id == id)
-                    .is_none_or(|b| block_matches_search(&b.config, &q))
-            });
-        }
+        checklist.set_filter_func(with!([blocks, query_filter = filter_query], move |row| {
+            let Some(id) = row_key(row) else {
+                return true;
+            };
+            let q = query_filter.borrow();
+            blocks
+                .iter()
+                .find(|b| b.id == id)
+                .is_none_or(|b| block_matches_search(&b.config, &q))
+        }));
 
         let visible_rows = blocks.len().clamp(2, 4) as i32;
         let scroller = gtk::ScrolledWindow::builder()
@@ -437,41 +433,42 @@ impl SessionDialog {
             .iter()
             .map(|b| b.config.name.clone())
             .collect();
-        let run_start = {
-            let ctrl = self.clone();
-            let focus_guard = focus_guard.clone();
-            move || {
-                let ids_rpc = ids.clone();
-                let ids_done = ids.clone();
-                let names_done = names.clone();
-                let ctrl_done = ctrl.clone();
-                let focus_done = focus_guard.clone();
-                ctrl.ctx.act(
-                    move |c| c.start_blocks(&ids_rpc, minutes),
-                    move |res| {
-                        if res.is_some() {
-                            ctrl_done.in_flight.set(false);
-                            if let Some(chosen) = pref_minutes
-                                && let Some(first_id) = ids_done.first()
-                            {
-                                crate::prefs::save_last_start(first_id, chosen);
-                            }
-                            ctrl_done.dialog.close();
-                            ctrl_done.toast_started(&ids_done, &names_done, minutes);
-                        } else {
-                            ctrl_done.finish_failed(&focus_done);
+        let run_start = with!([ctrl = self, focus_guard], move || {
+            let ids_done = ids.clone();
+            let names_done = names.clone();
+            let ctrl_done = ctrl.clone();
+            let focus_done = focus_guard.clone();
+            ctrl.ctx.act(
+                with!([ids], move |c| c.start_blocks(&ids, minutes)),
+                move |res| {
+                    if res.is_some() {
+                        ctrl_done.in_flight.set(false);
+                        if let Some(chosen) = pref_minutes
+                            && let Some(first_id) = ids_done.first()
+                        {
+                            crate::prefs::save_last_start(first_id, chosen);
                         }
-                    },
-                );
-            }
-        };
+                        ctrl_done.dialog.close();
+                        ctrl_done.toast_started(&ids_done, &names_done, minutes);
+                    } else {
+                        ctrl_done.finish_failed(&focus_done);
+                    }
+                },
+            );
+        });
 
         let refs: Vec<&BlockStatus> = current_blocks.iter().collect();
         if refs.iter().any(|b| b.config.lock.is_strict()) {
-            let ctrl = self.clone();
-            confirm_strict_start_blocks(&self.ctx, &refs, minutes, false, run_start, move || {
-                ctrl.finish_failed(&focus_guard);
-            });
+            confirm_strict_start_blocks(
+                &self.ctx,
+                &refs,
+                minutes,
+                false,
+                run_start,
+                with!([ctrl = self], move || {
+                    ctrl.finish_failed(&focus_guard);
+                }),
+            );
         } else {
             run_start();
         }
@@ -551,24 +548,16 @@ pub fn start_session(ctx: &Rc<Ctx>, blocks: &[BlockStatus]) {
         in_flight: Cell::new(false),
     });
 
-    let on_refresh: Rc<dyn Fn(bool)> = {
-        let ctrl = ctrl.clone();
-        Rc::new(move |announce| ctrl.refresh(announce, false))
-    };
-    {
-        let c = ctrl.clone();
-        ctrl.checklist
-            .connect_selection(Rc::new(move || c.refresh(false, true)));
-    }
+    let on_refresh: Rc<dyn Fn(bool)> =
+        Rc::new(with!([ctrl], move |announce| ctrl.refresh(announce, false)));
+    ctrl.checklist
+        .connect_selection(Rc::new(with!([ctrl], move || ctrl.refresh(false, true))));
     ctrl.timer.connect_signals(Rc::new(|_| None), on_refresh);
     ctrl.timer.set_total(initial, false);
     ctrl.refresh(false, false);
 
-    {
-        let c = ctrl.clone();
-        ctrl.go
-            .connect_clicked(move |btn| c.submit_session_start(btn));
-    }
+    ctrl.go
+        .connect_clicked(with!([ctrl], move |btn| ctrl.submit_session_start(btn)));
 
     ctrl.timer.bind_activate(&ctrl.go);
     dialog.set_default_widget(Some(&ctrl.go));

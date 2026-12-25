@@ -77,8 +77,10 @@ pub fn watch(window: &impl IsA<gtk::Window>, save: impl Fn(WindowPrefs) + 'stati
     };
     let window = window.upcast_ref::<gtk::Window>();
     for property in ["default-width", "default-height", "maximized"] {
-        let changed = changed.clone();
-        window.connect_notify_local(Some(property), move |window, _| changed(window));
+        window.connect_notify_local(
+            Some(property),
+            with!([changed], move |window, _| changed(window)),
+        );
     }
 }
 

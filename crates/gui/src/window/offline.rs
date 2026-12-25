@@ -180,19 +180,15 @@ pub(super) fn offline_page(ctx: &Rc<Ctx>) -> OfflinePage {
         .label("Copy command")
         .valign(gtk::Align::Center)
         .build();
-    {
-        let ctx = ctx.clone();
-        let cmd = cmd.clone();
-        copy_cmd.connect_clicked(move |_| {
-            let text = cmd.label();
-            if !text.is_empty() {
-                gtk::prelude::WidgetExt::display(&ctx.window)
-                    .clipboard()
-                    .set_text(text.as_str());
-                ctx.toast("Command copied to clipboard");
-            }
-        });
-    }
+    copy_cmd.connect_clicked(with!([ctx, cmd], move |_| {
+        let text = cmd.label();
+        if !text.is_empty() {
+            gtk::prelude::WidgetExt::display(&ctx.window)
+                .clipboard()
+                .set_text(text.as_str());
+            ctx.toast("Command copied to clipboard");
+        }
+    }));
     let cmd_row = adw::WrapBox::builder()
         .child_spacing(8)
         .line_spacing(8)
@@ -202,24 +198,21 @@ pub(super) fn offline_page(ctx: &Rc<Ctx>) -> OfflinePage {
         .build();
     cmd_row.append(&cmd);
     cmd_row.append(&copy_cmd);
-    {
-        let ctx = ctx.clone();
-        copy_diag.connect_clicked(move |_| {
-            let status = ctx.store.status();
-            let caps = ctx.store.capabilities();
-            let err = ctx.store.error();
-            let report = deepwork_core::diagnostics::format_diagnostics(
-                status.as_deref(),
-                &caps,
-                err.as_ref(),
-                deepwork_core::VERSION,
-            );
-            gtk::prelude::WidgetExt::display(&ctx.window)
-                .clipboard()
-                .set_text(&report);
-            ctx.toast("Diagnostics copied to clipboard");
-        });
-    }
+    copy_diag.connect_clicked(with!([ctx], move |_| {
+        let status = ctx.store.status();
+        let caps = ctx.store.capabilities();
+        let err = ctx.store.error();
+        let report = deepwork_core::diagnostics::format_diagnostics(
+            status.as_deref(),
+            &caps,
+            err.as_ref(),
+            deepwork_core::VERSION,
+        );
+        gtk::prelude::WidgetExt::display(&ctx.window)
+            .clipboard()
+            .set_text(&report);
+        ctx.toast("Diagnostics copied to clipboard");
+    }));
     let retry_status = gtk::Label::builder()
         .wrap(true)
         .justify(gtk::Justification::Center)
@@ -263,19 +256,15 @@ pub(super) fn offline_page(ctx: &Rc<Ctx>) -> OfflinePage {
 }
 
 fn connect_retry_button(ctx: &Rc<Ctx>, retry: &gtk::Button, retry_status: &gtk::Label) {
-    let ctx = ctx.clone();
-    let retry_status = retry_status.clone();
-    retry.connect_clicked(move |btn| {
+    retry.connect_clicked(with!([ctx, retry_status], move |btn| {
         let focus_guard = AsyncFocusGuard::capture(btn);
         btn.set_sensitive(false);
-        let btn = btn.clone();
         let ctx = ctx.clone();
         let store = ctx.store.clone();
-        let retry_status = retry_status.clone();
-        store.refresh_then(move || {
+        store.refresh_then(with!([btn, retry_status], move || {
             handle_retry_result(&ctx, &btn, &retry_status, &focus_guard);
-        });
-    });
+        }));
+    }));
 }
 
 fn handle_retry_result(

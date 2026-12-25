@@ -335,11 +335,10 @@ pub(super) fn import_sites(ed: &Rc<Editor>) {
 
     let ed_weak = Rc::downgrade(ed);
     let sites_weak = ed.sites.downgrade();
-    let cancellable_cb = cancellable.clone();
     dialog.open(
         Some(&ed.ctx.window.clone()),
         Some(&cancellable),
-        move |res| {
+        with!([cancellable_cb = cancellable], move |res| {
             let Ok(file) = res else {
                 if !cancellable_cb.is_cancelled()
                     && let Some(ed) = ed_weak.upgrade()
@@ -362,6 +361,6 @@ pub(super) fn import_sites(ed: &Rc<Editor>) {
                 };
                 handle_import_result(&ed, result, &cancellable, &focus_guard);
             });
-        },
+        }),
     );
 }

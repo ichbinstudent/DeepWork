@@ -167,17 +167,14 @@ impl NavShell {
     }
 
     fn wire_navigation(&self, ctx: &Rc<Ctx>) {
-        let nav_activate = self.clone();
-        let ctx_activate = ctx.clone();
-        self.list.connect_row_activated(move |_, row| {
-            nav_activate.navigate(&ctx_activate, row.widget_name().as_str());
-        });
+        self.list
+            .connect_row_activated(with!([nav_activate = self, ctx], move |_, row| {
+                nav_activate.navigate(&ctx, row.widget_name().as_str());
+            }));
 
-        let nav_go = self.clone();
-        let ctx_go = ctx.clone();
-        ctx.set_go_to(Box::new(move |name: &str| {
-            nav_go.navigate(&ctx_go, name);
-        }));
+        ctx.set_go_to(Box::new(with!([nav_go = self, ctx], move |name: &str| {
+            nav_go.navigate(&ctx, name);
+        })));
     }
 
     pub(super) fn navigate(&self, ctx: &Ctx, name: &str) {
@@ -305,14 +302,13 @@ fn build_sidebar_page(list: &gtk::ListBox, service: &gtk::Box) -> adw::Navigatio
 
 pub(super) fn register_actions(ctx: &Rc<Ctx>) {
     let mut actions = Vec::with_capacity(NAV.len() + 1);
-    let ctx_new = ctx.clone();
     actions.push(
         gio::ActionEntry::builder("new-block")
-            .activate(move |_, _, _| {
-                if ctx_new.store.online() {
-                    crate::editor::open(&ctx_new, None);
+            .activate(with!([ctx], move |_, _, _| {
+                if ctx.store.online() {
+                    crate::editor::open(&ctx, None);
                 }
-            })
+            }))
             .build(),
     );
     for item in NAV {

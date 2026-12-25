@@ -203,16 +203,15 @@ impl SearchController {
     where
         F: Fn(&Rc<Ctx>, &[&BlockStatus], &[&BlockStatus], f64) + 'static,
     {
-        let ctx_search = ctx.clone();
-        self.search_entry.connect_changed(move |_| {
-            let Some(s) = ctx_search.store.status() else {
+        self.search_entry.connect_changed(with!([ctx], move |_| {
+            let Some(s) = ctx.store.status() else {
                 return;
             };
             let now = deepwork_core::now();
             let active: Vec<&BlockStatus> = s.blocks.iter().filter(|b| b.active).collect();
             let idle: Vec<&BlockStatus> = s.blocks.iter().filter(|b| !b.active).collect();
-            on_query_changed(&ctx_search, &active, &idle, now);
-        });
+            on_query_changed(&ctx, &active, &idle, now);
+        }));
     }
 
     fn connect_search_mode_notify(
@@ -222,13 +221,15 @@ impl SearchController {
         create_btn: &gtk::Button,
         new_btn: &gtk::Button,
     ) {
-        let search = self.clone();
-        let others_list = others_list.clone();
-        let running_list = running_list.clone();
-        let create_btn = create_btn.clone();
-        let new_btn = new_btn.clone();
-        self.search_bar
-            .connect_search_mode_enabled_notify(move |bar| {
+        self.search_bar.connect_search_mode_enabled_notify(with!(
+            [
+                search = self,
+                others_list,
+                running_list,
+                create_btn,
+                new_btn
+            ],
+            move |bar| {
                 if bar.is_search_mode() {
                     search.search_entry.grab_focus();
                 } else {
@@ -247,7 +248,8 @@ impl SearchController {
                         focus_listbox(&others_list, None, 0, &fallbacks);
                     }
                 }
-            });
+            }
+        ));
     }
 
     fn connect_clear_button(
@@ -257,34 +259,37 @@ impl SearchController {
         create_btn: &gtk::Button,
         new_btn: &gtk::Button,
     ) {
-        let search = self.clone();
-        let others_list = others_list.clone();
-        let running_list = running_list.clone();
-        let create_btn = create_btn.clone();
-        let new_btn = new_btn.clone();
-        self.clear_search_btn.connect_clicked(move |_| {
-            search.search_entry.set_text("");
-            search.search_bar.set_search_mode(false);
-            let fallbacks: [&gtk::Widget; 4] = [
-                running_list.upcast_ref(),
-                search.search_btn.upcast_ref(),
-                create_btn.upcast_ref(),
-                new_btn.upcast_ref(),
-            ];
-            focus_listbox(&others_list, None, 0, &fallbacks);
-        });
+        self.clear_search_btn.connect_clicked(with!(
+            [
+                search = self,
+                others_list,
+                running_list,
+                create_btn,
+                new_btn
+            ],
+            move |_| {
+                search.search_entry.set_text("");
+                search.search_bar.set_search_mode(false);
+                let fallbacks: [&gtk::Widget; 4] = [
+                    running_list.upcast_ref(),
+                    search.search_btn.upcast_ref(),
+                    create_btn.upcast_ref(),
+                    new_btn.upcast_ref(),
+                ];
+                focus_listbox(&others_list, None, 0, &fallbacks);
+            }
+        ));
     }
 
     fn register_focus_search_action(&self, ctx: &Rc<Ctx>) {
-        let ctx_action = ctx.clone();
         let search = self.clone();
         let focus_search = gtk::gio::ActionEntry::builder("focus-search")
-            .activate(move |_, _, _| {
-                let nav_page = ctx_action.blocks_nav.visible_page();
+            .activate(with!([ctx], move |_, _, _| {
+                let nav_page = ctx.blocks_nav.visible_page();
                 let nav_tag = nav_page.as_ref().and_then(|p| p.tag());
                 if !can_activate_focus_search(
-                    ctx_action.store.online(),
-                    &ctx_action.current_page(),
+                    ctx.store.online(),
+                    &ctx.current_page(),
                     nav_tag.as_deref(),
                     search.search_btn.get_visible(),
                 ) {
@@ -293,7 +298,7 @@ impl SearchController {
                 search.search_bar.set_search_mode(true);
                 search.search_entry.grab_focus();
                 search.search_entry.select_region(0, -1);
-            })
+            }))
             .build();
         ctx.window.add_action_entries([focus_search]);
     }

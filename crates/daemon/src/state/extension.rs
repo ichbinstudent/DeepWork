@@ -1,3 +1,4 @@
+use deepwork_core::Held;
 use std::collections::{BTreeMap, HashMap};
 
 use deepwork_core::protocol::{
@@ -173,17 +174,11 @@ impl ExtensionTracker {
 
 impl Daemon {
     pub(super) fn defers_firefox_url_filter(&self, now: f64) -> bool {
-        self.extension
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .defers_firefox_url_filter(now)
+        self.extension.lock().held().defers_firefox_url_filter(now)
     }
 
     pub(super) fn extension_status(&self, now: f64) -> ExtensionStatus {
-        self.extension
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .status(now)
+        self.extension.lock().held().status(now)
     }
 
     pub(super) fn record_extension_block_rendered(
@@ -195,15 +190,12 @@ impl Daemon {
     ) {
         self.extension
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .held()
             .record_block_rendered(host, browser, version, now);
     }
 
     pub(super) fn was_rendered_by_extension(&self, host: &str, now: f64) -> bool {
-        self.extension
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .was_rendered(host, now)
+        self.extension.lock().held().was_rendered(host, now)
     }
 
     pub(super) fn extension_state(
@@ -214,7 +206,7 @@ impl Daemon {
     ) -> ExtensionState {
         self.extension
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .held()
             .record_heartbeat(browser, version, now);
 
         let Some(plan) = self.cached_plan.as_ref() else {

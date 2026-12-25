@@ -29,8 +29,7 @@ pub(super) fn build_start_session_button(ctx: &Rc<Ctx>) -> gtk::Button {
     );
     start_session_btn.set_visible(false);
     set_control_name(&start_session_btn, "start-session");
-    let ctx = ctx.clone();
-    start_session_btn.connect_clicked(move |_| {
+    start_session_btn.connect_clicked(with!([ctx], move |_| {
         let Some(status) = ctx.store.status() else {
             return;
         };
@@ -43,7 +42,7 @@ pub(super) fn build_start_session_button(ctx: &Rc<Ctx>) -> gtk::Button {
         if idle.len() >= 2 {
             dialogs::start_session(&ctx, &idle);
         }
-    });
+    }));
     start_session_btn
 }
 
@@ -82,68 +81,72 @@ impl QuickStartController {
         create_btn: &gtk::Button,
         new_btn: &gtk::Button,
     ) {
-        let ctx = ctx.clone();
-        let target_cell = self.target.clone();
-        let in_flight = self.in_flight.clone();
-        let running_list_qs = running_list.clone();
-        let others_list_qs = others_list.clone();
-        let create_btn_qs = create_btn.clone();
-        let new_btn_qs = new_btn.clone();
-        self.button.connect_clicked(move |btn| {
-            if in_flight.get() {
-                return;
+        self.button.connect_clicked(with!(
+            [
+                ctx,
+                target_cell = self.target,
+                in_flight = self.in_flight,
+                running_list_qs = running_list,
+                others_list_qs = others_list,
+                create_btn_qs = create_btn,
+                new_btn_qs = new_btn
+            ],
+            move |btn| {
+                if in_flight.get() {
+                    return;
+                }
+                let Some(target) = target_cell.borrow().clone() else {
+                    return;
+                };
+                let Some(block) = ctx.store.block(&target.block_id) else {
+                    return;
+                };
+                if quick_start_requires_dialog(&block) {
+                    dialogs::start(&ctx, &block, Some(target.duration_minutes));
+                    return;
+                }
+                let focus_guard = AsyncFocusGuard::capture(btn);
+                in_flight.set(true);
+                btn.set_sensitive(false);
+                let id_rpc = block.id.clone();
+                let id_done = block.id.clone();
+                let name = block.config.name.clone();
+                let minutes = target.duration_minutes;
+                let (ctx2, btn, in_flight, running_list, others_list, create_btn, new_btn) = (
+                    ctx.clone(),
+                    btn.clone(),
+                    in_flight.clone(),
+                    running_list_qs.clone(),
+                    others_list_qs.clone(),
+                    create_btn_qs.clone(),
+                    new_btn_qs.clone(),
+                );
+                ctx.act(
+                    move |c| c.start_block(&id_rpc, minutes, None),
+                    move |res| {
+                        in_flight.set(false);
+                        btn.set_sensitive(true);
+                        if res.is_some() {
+                            prefs::save_last_start(&id_done, minutes);
+                            let until = ctx2
+                                .store
+                                .block(&id_done)
+                                .and_then(|b| b.window_end)
+                                .map(format_time)
+                                .unwrap_or_default();
+                            ctx2.toast(&format!("“{name}” is on until {until}"));
+                        }
+                        let fallbacks: [&gtk::Widget; 4] = [
+                            running_list.upcast_ref(),
+                            others_list.upcast_ref(),
+                            create_btn.upcast_ref(),
+                            new_btn.upcast_ref(),
+                        ];
+                        focus_guard.restore_or_fallback(&fallbacks);
+                    },
+                );
             }
-            let Some(target) = target_cell.borrow().clone() else {
-                return;
-            };
-            let Some(block) = ctx.store.block(&target.block_id) else {
-                return;
-            };
-            if quick_start_requires_dialog(&block) {
-                dialogs::start(&ctx, &block, Some(target.duration_minutes));
-                return;
-            }
-            let focus_guard = AsyncFocusGuard::capture(btn);
-            in_flight.set(true);
-            btn.set_sensitive(false);
-            let id_rpc = block.id.clone();
-            let id_done = block.id.clone();
-            let name = block.config.name.clone();
-            let minutes = target.duration_minutes;
-            let (ctx2, btn, in_flight, running_list, others_list, create_btn, new_btn) = (
-                ctx.clone(),
-                btn.clone(),
-                in_flight.clone(),
-                running_list_qs.clone(),
-                others_list_qs.clone(),
-                create_btn_qs.clone(),
-                new_btn_qs.clone(),
-            );
-            ctx.act(
-                move |c| c.start_block(&id_rpc, minutes, None),
-                move |res| {
-                    in_flight.set(false);
-                    btn.set_sensitive(true);
-                    if res.is_some() {
-                        prefs::save_last_start(&id_done, minutes);
-                        let until = ctx2
-                            .store
-                            .block(&id_done)
-                            .and_then(|b| b.window_end)
-                            .map(format_time)
-                            .unwrap_or_default();
-                        ctx2.toast(&format!("“{name}” is on until {until}"));
-                    }
-                    let fallbacks: [&gtk::Widget; 4] = [
-                        running_list.upcast_ref(),
-                        others_list.upcast_ref(),
-                        create_btn.upcast_ref(),
-                        new_btn.upcast_ref(),
-                    ];
-                    focus_guard.restore_or_fallback(&fallbacks);
-                },
-            );
-        });
+        ));
     }
 
     pub(super) fn sync(

@@ -5,6 +5,7 @@
 //!   runtime timers, freeze/hardcore timers, password guess backoff, and stats.
 //! - Legacy single-file (`state.json` + `state.json.bak`) fallback on load.
 
+use deepwork_core::Held;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -569,7 +570,7 @@ fn remark_dirty_flags(
     if !config && !runtime && !stats && !sessions {
         return;
     }
-    let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+    let mut d = daemon.write().held();
     if config {
         d.config_dirty = true;
     }
@@ -649,7 +650,7 @@ fn capture_snapshot(
 
 fn take_snapshot(daemon: &RwLock<Daemon>, last_save: Instant, force: bool) -> Option<Snapshot> {
     {
-        let d = daemon.read().unwrap_or_else(|e| e.into_inner());
+        let d = daemon.read().held();
         let want_config = d.config_dirty;
         let want_runtime = d.runtime_dirty
             || (d.stats_dirty && (force || last_save.elapsed() > STATS_SAVE_INTERVAL));
@@ -658,7 +659,7 @@ fn take_snapshot(daemon: &RwLock<Daemon>, last_save: Instant, force: bool) -> Op
             return None;
         }
     }
-    let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+    let mut d = daemon.write().held();
     let want_config = d.config_dirty;
     let want_runtime =
         d.runtime_dirty || (d.stats_dirty && (force || last_save.elapsed() > STATS_SAVE_INTERVAL));
@@ -864,9 +865,7 @@ impl PersistWorker {
         any_runtime_dirty: bool,
         any_stats_dirty: bool,
     ) {
-        let Some((seq, rt)) = runtime else {
-            return;
-        };
+        let Some((seq, rt)) = runtime else { return };
         if seq <= self.last_written_runtime_seq {
             return;
         }
@@ -902,9 +901,7 @@ impl PersistWorker {
     }
 
     fn commit_sessions(&mut self, sessions: Option<(u64, PersistedSessions)>) {
-        let Some((seq, sess)) = sessions else {
-            return;
-        };
+        let Some((seq, sess)) = sessions else { return };
         if seq <= self.last_written_sessions_seq {
             return;
         }
@@ -998,17 +995,17 @@ impl Saver {
     }
 
     pub fn save_if_needed(&self, daemon: &RwLock<Daemon>) {
-        let last_save = *self.last_save.lock().unwrap_or_else(|e| e.into_inner());
+        let last_save = *self.last_save.lock().held();
         let Some(snapshot) = take_snapshot(daemon, last_save, false) else {
             return;
         };
         let has_runtime = snapshot.runtime.is_some();
-        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let tx = self.tx.lock().held().clone();
         match tx {
             Some(tx) => match tx.try_send(SaveMsg::Async(snapshot)) {
                 Ok(()) => {
                     if has_runtime {
-                        *self.last_save.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                        *self.last_save.lock().held() = Instant::now();
                     }
                 }
                 Err(mpsc::TrySendError::Full(SaveMsg::Async(snap)))
@@ -1030,7 +1027,7 @@ impl Saver {
     /// worker outside the daemon lock.
     pub fn save_sync(&self, daemon: &RwLock<Daemon>) -> io::Result<()> {
         {
-            let d = daemon.read().unwrap_or_else(|e| e.into_inner());
+            let d = daemon.read().held();
             let cfg_done = !d.config_dirty
                 && self.written_config_seq.load(Ordering::Acquire) >= d.config_save_seq;
             let rt_done = !d.runtime_dirty
@@ -1042,7 +1039,7 @@ impl Saver {
             }
         }
         let (target_config_seq, target_runtime_seq, target_sessions_seq, snapshot) = {
-            let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+            let mut d = daemon.write().held();
             let want_config = d.config_dirty;
             let want_runtime = d.runtime_dirty;
             let want_sessions = d.sessions_dirty;
@@ -1061,7 +1058,7 @@ impl Saver {
         };
 
         let has_runtime = snapshot.runtime.is_some();
-        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let tx = self.tx.lock().held().clone();
         let Some(tx) = tx else {
             snapshot.remark_dirty(daemon);
             return Err(io::Error::other("persistence worker stopped"));
@@ -1083,7 +1080,7 @@ impl Saver {
             .recv()
             .unwrap_or_else(|_| Err(io::Error::other("persistence worker stopped")));
         if res.is_ok() && has_runtime {
-            *self.last_save.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            *self.last_save.lock().held() = Instant::now();
         }
         res
     }
@@ -1091,17 +1088,17 @@ impl Saver {
     /// Flush any pending dirty or stats-dirty state and wait for the background
     /// persistence thread to finish writing before process exit.
     pub fn flush(&self, daemon: &RwLock<Daemon>) {
-        let last_save = *self.last_save.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let last_save = *self.last_save.lock().held();
+        let tx = self.tx.lock().held().take();
         if let Some(tx) = tx
             && let Some(snapshot) = take_snapshot(daemon, last_save, true)
         {
             let has_runtime = snapshot.runtime.is_some();
             if tx.send(SaveMsg::Async(snapshot)).is_ok() && has_runtime {
-                *self.last_save.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                *self.last_save.lock().held() = Instant::now();
             }
         }
-        if let Some(handle) = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(handle) = self.handle.lock().held().take() {
             let _ = handle.join();
         }
     }
@@ -1109,8 +1106,8 @@ impl Saver {
 
 impl Drop for Saver {
     fn drop(&mut self) {
-        self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(handle) = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        self.tx.lock().held().take();
+        if let Some(handle) = self.handle.lock().held().take() {
             let _ = handle.join();
         }
     }

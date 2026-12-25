@@ -229,9 +229,8 @@ fn release_script_validates_sudoers_with_visudo_and_replaces_atomically() {
     assert!(!dir.join("etc/doas.conf.deepwork-release").exists());
 
     // Now test visudo rejection: /etc/sudoers must remain intact and failure logged.
-    {
-        fs::set_permissions(&sudoers, fs::Permissions::from_mode(0o644)).unwrap();
-    }
+    fs::set_permissions(&sudoers, fs::Permissions::from_mode(0o644)).unwrap();
+
     fs::write(&sudoers, &locked_sudoers).unwrap();
     let bin_fail = dir.join("bin_fail");
     fs::create_dir_all(&bin_fail).unwrap();

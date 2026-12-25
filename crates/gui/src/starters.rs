@@ -172,28 +172,24 @@ fn starter_card(
     let add_btn = text_button("Add", &["suggested-action"]);
     add_btn.set_tooltip_text(Some(&format!("Create {} block", template.name)));
     a11y::set_label(&add_btn, &format!("Add {} block", template.name));
-    {
-        let ctx = ctx.clone();
-        let fallbacks = fallbacks.clone();
-        add_btn.connect_clicked(move |btn| {
-            let focus_guard = AsyncFocusGuard::capture(btn);
-            btn.set_sensitive(false);
-            let cfg = template.to_block_config();
-            let (ctx2, btn2, fallbacks) = (ctx.clone(), btn.clone(), fallbacks.clone());
-            ctx.act(
-                move |c| c.create_block(cfg, None),
-                move |res| {
-                    btn2.set_sensitive(true);
-                    if res.is_some() {
-                        ctx2.toast(&format!("Added “{}” block", template.name));
-                    }
-                    let fbs = fallbacks.borrow();
-                    let refs: Vec<&gtk::Widget> = fbs.iter().collect();
-                    focus_guard.restore_or_fallback(&refs);
-                },
-            );
-        });
-    }
+    add_btn.connect_clicked(with!([ctx, fallbacks], move |btn| {
+        let focus_guard = AsyncFocusGuard::capture(btn);
+        btn.set_sensitive(false);
+        let cfg = template.to_block_config();
+        let (ctx2, btn2, fallbacks) = (ctx.clone(), btn.clone(), fallbacks.clone());
+        ctx.act(
+            move |c| c.create_block(cfg, None),
+            move |res| {
+                btn2.set_sensitive(true);
+                if res.is_some() {
+                    ctx2.toast(&format!("Added “{}” block", template.name));
+                }
+                let fbs = fallbacks.borrow();
+                let refs: Vec<&gtk::Widget> = fbs.iter().collect();
+                focus_guard.restore_or_fallback(&refs);
+            },
+        );
+    }));
 
     let customize_btn = text_button("Customize", &[]);
     customize_btn.set_tooltip_text(Some(&format!("Customize {} before saving", template.name)));
@@ -201,12 +197,9 @@ fn starter_card(
         &customize_btn,
         &format!("Customize {} block", template.name),
     );
-    {
-        let ctx = ctx.clone();
-        customize_btn.connect_clicked(move |_| {
-            editor::open_draft(&ctx, template.to_block_config());
-        });
-    }
+    customize_btn.connect_clicked(with!([ctx], move |_| {
+        editor::open_draft(&ctx, template.to_block_config());
+    }));
 
     actions.append(&add_btn);
     actions.append(&customize_btn);

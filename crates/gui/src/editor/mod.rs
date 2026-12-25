@@ -379,9 +379,7 @@ fn attach_async_app_refresh(
     let page_weak = page.downgrade();
     let ed_weak = Rc::downgrade(ed);
     glib::spawn_future_local(async move {
-        let Ok(scanned) = rx.recv().await else {
-            return;
-        };
+        let Ok(scanned) = rx.recv().await else { return };
         let (Some(_page), Some(ed)) = (page_weak.upgrade(), ed_weak.upgrade()) else {
             return;
         };
@@ -402,19 +400,18 @@ fn replace_or_open(
         open_fn(ctx, Some(invoked_target));
         return;
     }
-    let ctx_replace = ctx.clone();
-    ctx.confirm_discard_editor(Rc::new(move || {
+    ctx.confirm_discard_editor(Rc::new(with!([ctx], move || {
         // Clear return target before popping so `blocks_nav.connect_popped`
         // does not consume it mid-replacement.
-        let prev_return_target = ctx_replace.take_editor_return_target();
-        ctx_replace.blocks_nav.pop_to_tag("list");
+        let prev_return_target = ctx.take_editor_return_target();
+        ctx.blocks_nav.pop_to_tag("list");
         let return_target = if existing_is_some {
             Some(invoked_target.clone())
         } else {
             prev_return_target.or_else(|| Some(invoked_target.clone()))
         };
-        open_fn(&ctx_replace, return_target);
-    }));
+        open_fn(&ctx, return_target);
+    })));
 }
 
 pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
@@ -625,23 +622,20 @@ fn open_inner(ctx: &Rc<Ctx>, req: OpenRequest<'_>) {
         block_page,
     );
 
-    let focus_editor: Rc<dyn Fn()> = {
-        let name = name.clone();
-        Rc::new(move || {
-            let _ = name.grab_focus();
-            let name_weak = name.downgrade();
-            glib::idle_add_local_once(move || {
-                if let Some(name) = name_weak.upgrade()
-                    && name.is_visible()
-                    && name.is_sensitive()
-                    && name.is_mapped()
-                    && !has_focus_within(&name)
-                {
-                    let _ = name.grab_focus();
-                }
-            });
-        })
-    };
+    let focus_editor: Rc<dyn Fn()> = Rc::new(with!([name], move || {
+        let _ = name.grab_focus();
+        let name_weak = name.downgrade();
+        glib::idle_add_local_once(move || {
+            if let Some(name) = name_weak.upgrade()
+                && name.is_visible()
+                && name.is_sensitive()
+                && name.is_mapped()
+                && !has_focus_within(&name)
+            {
+                let _ = name.grab_focus();
+            }
+        });
+    }));
 
     ctx.set_editor_return_target(return_target);
     ctx.set_active_editor(&page, target, focus_editor.clone());

@@ -210,54 +210,58 @@ pub fn present_alert_dialog_with_focus(
     let pending_resp: std::rc::Rc<std::cell::RefCell<Option<String>>> =
         std::rc::Rc::new(std::cell::RefCell::new(None));
 
-    {
-        let pending_resp = pending_resp.clone();
-        dialog.connect_response(None, move |_, resp| {
+    dialog.connect_response(
+        None,
+        with!([pending_resp], move |_, resp| {
             *pending_resp.borrow_mut() = Some(resp.to_string());
-        });
-    }
+        }),
+    );
 
     dialog.connect_closed(move |d| {
         let close_response = d.close_response().to_string();
-        let pending_resp = pending_resp.clone();
-        let parent_weak = parent_weak.clone();
-        let trigger_weak = trigger_weak.clone();
-        let fallback_weaks = fallback_weaks.clone();
-        let on_response = on_response.clone();
-        gtk::glib::idle_add_local_once(move || {
-            // libadwaita closes the dialog before it emits `response`. When
-            // animations are off (GTK follows the Windows setting), `closed`
-            // runs right away, so only now is the response sure to be known.
-            let resp = pending_resp.borrow_mut().take().unwrap_or(close_response);
-            on_response(&resp);
+        gtk::glib::idle_add_local_once(with!(
+            [
+                pending_resp,
+                parent_weak,
+                trigger_weak,
+                fallback_weaks,
+                on_response
+            ],
+            move || {
+                // libadwaita closes the dialog before it emits `response`. When
+                // animations are off (GTK follows the Windows setting), `closed`
+                // runs right away, so only now is the response sure to be known.
+                let resp = pending_resp.borrow_mut().take().unwrap_or(close_response);
+                on_response(&resp);
 
-            let root_focus = parent_weak
-                .upgrade()
-                .and_then(|p| p.root())
-                .and_then(|r| r.focus());
-            let has_valid_focus = root_focus
-                .as_ref()
-                .is_some_and(|w| w.is_visible() && w.is_sensitive() && w.is_mapped());
-            if has_valid_focus {
-                return;
-            }
-            if let Some(trigger) = trigger_weak.and_then(|w| w.upgrade())
-                && trigger.is_visible()
-                && trigger.is_sensitive()
-                && trigger.is_mapped()
-                && trigger.grab_focus()
-            {
-                return;
-            }
-            for fb_weak in fallback_weaks {
-                if let Some(fb) = fb_weak.upgrade()
-                    && fb.is_mapped()
-                    && focus_fallback(&fb)
+                let root_focus = parent_weak
+                    .upgrade()
+                    .and_then(|p| p.root())
+                    .and_then(|r| r.focus());
+                let has_valid_focus = root_focus
+                    .as_ref()
+                    .is_some_and(|w| w.is_visible() && w.is_sensitive() && w.is_mapped());
+                if has_valid_focus {
+                    return;
+                }
+                if let Some(trigger) = trigger_weak.and_then(|w| w.upgrade())
+                    && trigger.is_visible()
+                    && trigger.is_sensitive()
+                    && trigger.is_mapped()
+                    && trigger.grab_focus()
                 {
                     return;
                 }
+                for fb_weak in fallback_weaks {
+                    if let Some(fb) = fb_weak.upgrade()
+                        && fb.is_mapped()
+                        && focus_fallback(&fb)
+                    {
+                        return;
+                    }
+                }
             }
-        });
+        ));
     });
 
     dialog.present(Some(parent_widget));
@@ -283,8 +287,7 @@ pub fn present_dialog_with_focus(
 
     if let Some(trigger_weak) = trigger_weak {
         dialog.connect_closed(move |_| {
-            let trigger_weak = trigger_weak.clone();
-            gtk::glib::idle_add_local_once(move || {
+            gtk::glib::idle_add_local_once(with!([trigger_weak], move || {
                 if let Some(trigger) = trigger_weak.upgrade()
                     && trigger.is_visible()
                     && trigger.is_sensitive()
@@ -298,7 +301,7 @@ pub fn present_dialog_with_focus(
                         let _ = trigger.grab_focus();
                     }
                 }
-            });
+            }));
         });
     }
 

@@ -307,33 +307,37 @@ fn confirm_locked_merge(
     d.set_response_appearance("merge", adw::ResponseAppearance::Suggested);
     d.set_default_response(Some("merge"));
     d.set_close_response("cancel");
-    let ctx2 = ctx.clone();
-    present_alert_dialog_with_focus(&d, &ctx.window, &[], move |resp| {
-        if resp != "merge" {
-            on_settled();
-            return;
-        }
-        let id = list_id.clone();
-        let list = updated.clone();
-        let name = list.name.clone();
-        let ctx3 = ctx2.clone();
-        let on_saved2 = on_saved.clone();
-        let on_settled2 = on_settled.clone();
-        ctx2.store.run_and_refresh(
-            move |c| c.update_custom_list(&id, list, true),
-            move |res| match res {
-                Ok(()) => {
-                    on_settled2();
-                    ctx3.toast(&format!("Merged new websites into “{name}”"));
-                    on_saved2();
-                }
-                Err(e) => {
-                    on_settled2();
-                    explain(&ctx3, "Couldn't update custom list", &e.to_string());
-                }
-            },
-        );
-    });
+    present_alert_dialog_with_focus(
+        &d,
+        &ctx.window,
+        &[],
+        with!([ctx], move |resp| {
+            if resp != "merge" {
+                on_settled();
+                return;
+            }
+            let list = updated.clone();
+            let name = list.name.clone();
+            let ctx3 = ctx.clone();
+            let on_saved2 = on_saved.clone();
+            let on_settled2 = on_settled.clone();
+            ctx.store.run_and_refresh(
+                with!([id = list_id], move |c| c
+                    .update_custom_list(&id, list, true)),
+                move |res| match res {
+                    Ok(()) => {
+                        on_settled2();
+                        ctx3.toast(&format!("Merged new websites into “{name}”"));
+                        on_saved2();
+                    }
+                    Err(e) => {
+                        on_settled2();
+                        explain(&ctx3, "Couldn't update custom list", &e.to_string());
+                    }
+                },
+            );
+        }),
+    );
 }
 
 /// Fetch a custom list's HTTPS source URL off the GTK main thread via
@@ -350,15 +354,10 @@ pub fn refresh_custom_list(ctx: &Rc<Ctx>, list: CustomList, on_done: impl Fn() +
     let ctx2 = ctx.clone();
     let on_done: Rc<dyn Fn()> = Rc::new(on_done);
     on_done();
-    let finish: Rc<dyn Fn()> = {
-        let ctx_f = ctx.clone();
-        let id_f = list.id.clone();
-        let on_done_f = on_done.clone();
-        Rc::new(move || {
-            ctx_f.finish_custom_list_refresh(&id_f);
-            on_done_f();
-        })
-    };
+    let finish: Rc<dyn Fn()> = Rc::new(with!([ctx, id_f = list.id, on_done], move || {
+        ctx.finish_custom_list_refresh(&id_f);
+        on_done();
+    }));
     spawn_remote_list_fetch(url.clone(), move |res| {
         let Some(res) = res else {
             finish();
@@ -377,14 +376,13 @@ pub fn refresh_custom_list(ctx: &Rc<Ctx>, list: CustomList, on_done: impl Fn() +
                     source_url: Some(url),
                     last_refreshed: Some(deepwork_core::now()),
                 };
-                let id = list.id.clone();
                 let name = list.name.clone();
-                let updated_for_rpc = updated.clone();
                 let ctx3 = ctx2.clone();
                 let finish2 = finish.clone();
                 let on_done2 = on_done.clone();
                 ctx2.store.run_and_refresh(
-                    move |c| c.update_custom_list(&id, updated_for_rpc, false),
+                    with!([id = list.id, updated], move |c| c
+                        .update_custom_list(&id, updated, false)),
                     move |rpc_res| match rpc_res {
                         Ok(()) => {
                             finish2();
@@ -401,8 +399,6 @@ pub fn refresh_custom_list(ctx: &Rc<Ctx>, list: CustomList, on_done: impl Fn() +
                             if block_ids.is_empty() {
                                 explain(&ctx3, "Cooldown required", &message);
                             } else {
-                                let id_op = list.id.clone();
-                                let updated_op = updated.clone();
                                 let ctx_done = ctx3.clone();
                                 let name_done = name.clone();
                                 let on_done3 = on_done2.clone();
@@ -427,9 +423,9 @@ pub fn refresh_custom_list(ctx: &Rc<Ctx>, list: CustomList, on_done: impl Fn() +
                                         destructive: false,
                                         arm_on_open: false,
                                     },
-                                    Arc::new(move |c| {
-                                        c.update_custom_list(&id_op, updated_op.clone(), false)
-                                    }),
+                                    Arc::new(with!([id_op = list.id, updated], move |c| {
+                                        c.update_custom_list(&id_op, updated.clone(), false)
+                                    })),
                                     move || {
                                         ctx_done.toast(&format_refresh_toast(
                                             &name_done, count, truncated, skipped,
@@ -526,12 +522,11 @@ impl CustomListFeedback {
         let url_error = FormError::new(url_entry);
         url_error.clear_on_changed(url_entry);
         let websites_error = FormError::new(text_view);
-        {
-            let websites_error = websites_error.clone();
-            text_view.buffer().connect_changed(move |_| {
+        text_view
+            .buffer()
+            .connect_changed(with!([websites_error], move |_| {
                 websites_error.clear();
-            });
-        }
+            }));
         let save_error = FormError::unbound();
         let fetch_status = FormStatus::new();
         fetch_status.set_dismiss_focus_fallback(url_entry);
@@ -577,57 +572,54 @@ fn connect_fetch_url_button(
     last_refreshed: &Rc<RefCell<Option<f64>>>,
 ) {
     let fetching = Rc::new(Cell::new(false));
-    let ctx = ctx.clone();
-    let url_entry = url_entry.clone();
-    let buffer = buffer.clone();
-    let feedback = feedback.clone();
-    let last_refreshed = last_refreshed.clone();
-    let fetch_btn_cb = fetch_btn.clone();
-    fetch_btn.connect_clicked(move |_| {
-        if fetching.get() {
-            return;
-        }
-        feedback.clear_all();
-        let raw_url = url_entry.text().to_string();
-        if let Err(e) = validate_remote_list_url(&raw_url) {
-            feedback.url_error.set(&e);
-            url_entry.grab_focus();
-            return;
-        }
-        fetching.set(true);
-        let focus_guard = AsyncFocusGuard::capture(&fetch_btn_cb);
-        fetch_btn_cb.set_sensitive(false);
-        set_fetch_status(&ctx, &feedback.fetch_status, "Fetching remote list…");
-
-        let fetching2 = fetching.clone();
-        let fetch_btn2 = fetch_btn_cb.clone();
-        let buffer2 = buffer.clone();
-        let feedback2 = feedback.clone();
-        let ctx2 = ctx.clone();
-        let last_refreshed2 = last_refreshed.clone();
-        spawn_remote_list_fetch(raw_url, move |res| {
-            fetching2.set(false);
-            fetch_btn2.set_sensitive(true);
-            focus_guard.restore();
-            match res {
-                Some(Ok(fetched)) => {
-                    let preview = prepare_fetched_preview(fetched);
-                    buffer2.set_text(&preview.domains.join("\n"));
-                    *last_refreshed2.borrow_mut() = Some(deepwork_core::now());
-                    feedback2.url_error.clear();
-                    set_fetch_status(&ctx2, &feedback2.fetch_status, &preview.summary);
-                }
-                Some(Err(e)) => {
-                    feedback2.fetch_status.clear();
-                    feedback2.url_error.set(&e);
-                }
-                None => {
-                    feedback2.fetch_status.clear();
-                    feedback2.url_error.set("Fetch cancelled");
-                }
+    fetch_btn.connect_clicked(with!(
+        [ctx, url_entry, buffer, feedback, last_refreshed, fetch_btn],
+        move |_| {
+            if fetching.get() {
+                return;
             }
-        });
-    });
+            feedback.clear_all();
+            let raw_url = url_entry.text().to_string();
+            if let Err(e) = validate_remote_list_url(&raw_url) {
+                feedback.url_error.set(&e);
+                url_entry.grab_focus();
+                return;
+            }
+            fetching.set(true);
+            let focus_guard = AsyncFocusGuard::capture(&fetch_btn);
+            fetch_btn.set_sensitive(false);
+            set_fetch_status(&ctx, &feedback.fetch_status, "Fetching remote list…");
+
+            spawn_remote_list_fetch(
+                raw_url,
+                with!(
+                    [fetching, fetch_btn, buffer, feedback, ctx, last_refreshed],
+                    move |res| {
+                        fetching.set(false);
+                        fetch_btn.set_sensitive(true);
+                        focus_guard.restore();
+                        match res {
+                            Some(Ok(fetched)) => {
+                                let preview = prepare_fetched_preview(fetched);
+                                buffer.set_text(&preview.domains.join("\n"));
+                                *last_refreshed.borrow_mut() = Some(deepwork_core::now());
+                                feedback.url_error.clear();
+                                set_fetch_status(&ctx, &feedback.fetch_status, &preview.summary);
+                            }
+                            Some(Err(e)) => {
+                                feedback.fetch_status.clear();
+                                feedback.url_error.set(&e);
+                            }
+                            None => {
+                                feedback.fetch_status.clear();
+                                feedback.url_error.set("Fetch cancelled");
+                            }
+                        }
+                    }
+                ),
+            );
+        }
+    ));
 }
 
 fn submit_custom_list(
@@ -647,9 +639,8 @@ fn submit_custom_list(
 
     if let Some(id) = existing_id {
         let list_for_merge = list.clone();
-        let id_for_rpc = id.clone();
         submit.ctx.store.run_and_refresh(
-            move |c| c.update_custom_list(&id_for_rpc, list, false),
+            with!([id], move |c| c.update_custom_list(&id, list, false)),
             move |res| {
                 save_btn2.set_sensitive(true);
                 match res {
@@ -669,9 +660,7 @@ fn submit_custom_list(
                             save_error2.set(&message);
                             focus_guard.restore();
                         } else {
-                            let id_op = id.clone();
                             let id_done = id.clone();
-                            let list_op = list_for_merge.clone();
                             let dialog3 = dialog2.clone();
                             let ctx_done = ctx2.clone();
                             let name_done = name.clone();
@@ -694,9 +683,9 @@ fn submit_custom_list(
                                     destructive: false,
                                     arm_on_open: false,
                                 },
-                                Arc::new(move |c| {
-                                    c.update_custom_list(&id_op, list_op.clone(), false)
-                                }),
+                                Arc::new(with!([id, list_op = list_for_merge], move |c| {
+                                    c.update_custom_list(&id, list_op.clone(), false)
+                                })),
                                 move || {
                                     dialog3.close();
                                     ctx_done.toast(&format_save_custom_list_toast(
@@ -711,17 +700,15 @@ fn submit_custom_list(
                         code: Some(ErrorCode::Locked),
                         message,
                     }) => {
-                        let id_done = id.clone();
-                        let dialog3 = dialog2.clone();
                         confirm_locked_merge(
                             &ctx2,
-                            id,
+                            id.clone(),
                             list_for_merge,
                             message,
-                            Rc::new(move || {
+                            Rc::new(with!([id, dialog3 = dialog2], move || {
                                 dialog3.close();
-                                on_saved2(id_done.clone());
-                            }),
+                                on_saved2(id.clone());
+                            })),
                             Rc::new(|| {}),
                         );
                     }
@@ -845,17 +832,19 @@ pub fn edit_custom_list(
         &last_refreshed,
     );
 
-    {
-        let ctx = ctx.clone();
-        let dialog_ref = dialog.clone();
-        let name_entry = name_entry.clone();
-        let url_entry = url_entry.clone();
-        let text_view = text_view.clone();
-        let buffer = buffer.clone();
-        let feedback = feedback.clone();
-        let last_refreshed = last_refreshed.clone();
-        let save_btn_cb = save_btn.clone();
-        save_btn.connect_clicked(move |_| {
+    save_btn.connect_clicked(with!(
+        [
+            ctx,
+            dialog,
+            name_entry,
+            url_entry,
+            text_view,
+            buffer,
+            feedback,
+            last_refreshed,
+            save_btn
+        ],
+        move |_| {
             feedback.clear_all();
             let (start, end) = buffer.bounds();
             let raw_text = buffer.text(&start, &end, false);
@@ -888,16 +877,16 @@ pub fn edit_custom_list(
             submit_custom_list(
                 CustomListSubmitCtx {
                     ctx: ctx.clone(),
-                    dialog: dialog_ref.clone(),
+                    dialog: dialog.clone(),
                     save_error: feedback.save_error.clone(),
-                    save_btn: save_btn_cb.clone(),
+                    save_btn: save_btn.clone(),
                     on_saved: on_saved.clone(),
                 },
                 existing_id.clone(),
                 validated,
             );
-        });
-    }
+        }
+    ));
 
     present_dialog_with_focus(&dialog, &ctx.window, Some(&name_entry));
 }
@@ -998,14 +987,15 @@ impl ListPickerState {
             let refresh_btn =
                 custom_list_refresh_button(&cl.name, self.ctx.is_custom_list_refreshing(&cl.id));
             set_control_name(&refresh_btn, "refresh");
-            let state = self.clone();
-            let cl_r = cl.clone();
-            refresh_btn.connect_clicked(move |_| {
-                let state2 = state.clone();
-                refresh_custom_list(&state.ctx, cl_r.clone(), move || {
-                    state2.rebuild_custom_rows();
-                });
-            });
+            refresh_btn.connect_clicked(with!([state = self, cl], move |_| {
+                refresh_custom_list(
+                    &state.ctx,
+                    cl.clone(),
+                    with!([state], move || {
+                        state.rebuild_custom_rows();
+                    }),
+                );
+            }));
             row.add_suffix(&refresh_btn);
         }
 
@@ -1015,16 +1005,15 @@ impl ListPickerState {
             &format!("Edit custom list {}", cl.name),
         );
         set_control_name(&edit_btn, "edit");
-        {
-            let state = self.clone();
-            let cl_e = cl.clone();
-            edit_btn.connect_clicked(move |_| {
-                let state2 = state.clone();
-                edit_custom_list(&state.ctx, Some(cl_e.clone()), move |_| {
-                    state2.rebuild_custom_rows();
-                });
-            });
-        }
+        edit_btn.connect_clicked(with!([state = self, cl], move |_| {
+            edit_custom_list(
+                &state.ctx,
+                Some(cl.clone()),
+                with!([state], move |_| {
+                    state.rebuild_custom_rows();
+                }),
+            );
+        }));
         row.add_suffix(&edit_btn);
 
         let is_fixed = self.is_fixed(&cl.id);
@@ -1035,14 +1024,12 @@ impl ListPickerState {
         );
         set_control_name(&del_btn, "delete");
         del_btn.set_sensitive(!is_fixed);
-        {
-            let state = self.clone();
-            let id_d = cl.id.clone();
-            let name_d = cl.name.clone();
-            del_btn.connect_clicked(move |_| {
+        del_btn.connect_clicked(with!(
+            [state = self, id_d = cl.id, name_d = cl.name],
+            move |_| {
                 state.confirm_delete_custom_list(id_d.clone(), name_d.clone());
-            });
-        }
+            }
+        ));
         row.add_suffix(&del_btn);
 
         let check = gtk::CheckButton::builder()
@@ -1058,11 +1045,9 @@ impl ListPickerState {
         row.set_activatable_widget(Some(&check));
         a11y::set_label(&check, &format!("Select custom list {}", cl.name));
 
-        let state = self.clone();
-        let id_t = cl.id.clone();
-        check.connect_toggled(move |c| {
+        check.connect_toggled(with!([state = self, id_t = cl.id], move |c| {
             state.set_list_selected(&id_t, c.is_active());
-        });
+        }));
         row
     }
 
@@ -1079,19 +1064,22 @@ impl ListPickerState {
         d.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
         d.set_default_response(Some("cancel"));
         d.set_close_response("cancel");
-        let state = self.clone();
-        present_alert_dialog_with_focus(&d, &self.ctx.window, &[], move |resp| {
-            if resp == "delete" {
-                state.delete_custom_list_rpc(list_id.clone(), list_name.clone());
-            }
-        });
+        present_alert_dialog_with_focus(
+            &d,
+            &self.ctx.window,
+            &[],
+            with!([state = self], move |resp| {
+                if resp == "delete" {
+                    state.delete_custom_list_rpc(list_id.clone(), list_name.clone());
+                }
+            }),
+        );
     }
 
     fn delete_custom_list_rpc(&self, list_id: String, list_name: String) {
         let state = self.clone();
-        let id_rpc = list_id.clone();
         self.ctx.store.run_and_refresh(
-            move |c| c.delete_custom_list(&id_rpc),
+            with!([id_rpc = list_id], move |c| c.delete_custom_list(&id_rpc)),
             move |res| match res {
                 Ok(()) => {
                     state.remove_deleted_list(&list_id);
@@ -1108,7 +1096,6 @@ impl ListPickerState {
                     if block_ids.is_empty() {
                         explain(&state.ctx, "Cooldown required", &message);
                     } else {
-                        let id_op = list_id.clone();
                         let id_done = list_id.clone();
                         let name_done = list_name.clone();
                         let state_done = state.clone();
@@ -1131,7 +1118,9 @@ impl ListPickerState {
                                 destructive: true,
                                 arm_on_open: false,
                             },
-                            Arc::new(move |c| c.delete_custom_list(&id_op)),
+                            Arc::new(
+                                with!([id_op = list_id], move |c| c.delete_custom_list(&id_op))
+                            ),
                             move || {
                                 state_done.remove_deleted_list(&id_done);
                                 state_done.ctx.toast(&format!("Deleted “{name_done}”"));
@@ -1219,16 +1208,16 @@ pub fn choose_lists(
     };
     state.rebuild_custom_rows();
 
-    {
-        let state = state.clone();
-        new_custom_btn.connect_clicked(move |_| {
-            let state2 = state.clone();
-            edit_custom_list(&state.ctx, None, move |new_id| {
-                state2.set_list_selected(&new_id, true);
-                state2.rebuild_custom_rows();
-            });
-        });
-    }
+    new_custom_btn.connect_clicked(with!([state], move |_| {
+        edit_custom_list(
+            &state.ctx,
+            None,
+            with!([state], move |new_id| {
+                state.set_list_selected(&new_id, true);
+                state.rebuild_custom_rows();
+            }),
+        );
+    }));
 
     let (custom_heading, builtin_heading) = build_choose_lists_headings();
 

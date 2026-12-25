@@ -276,55 +276,66 @@ impl MiniTimer {
     }
 
     fn wire_signals(self: &Rc<Self>, callbacks: MiniTimerCallbacks) {
+        self.restore_btn
+            .connect_clicked(with!([on_restore = callbacks.on_restore], move |_| {
+                on_restore()
+            }));
         {
-            let on_restore = callbacks.on_restore.clone();
-            self.restore_btn.connect_clicked(move |_| on_restore());
+            let mini = Rc::downgrade(self);
+            self.close_btn
+                .connect_clicked(with!([on_closed = callbacks.on_closed], move |_| {
+                    if let Some(mini) = mini.upgrade() {
+                        mini.hide_by_user(&on_closed);
+                    }
+                }));
         }
         {
             let mini = Rc::downgrade(self);
-            let on_closed = callbacks.on_closed.clone();
-            self.close_btn.connect_clicked(move |_| {
-                if let Some(mini) = mini.upgrade() {
-                    mini.hide_by_user(&on_closed);
+            self.window.connect_close_request(with!(
+                [on_closed = callbacks.on_closed],
+                move |_| {
+                    if let Some(mini) = mini.upgrade() {
+                        mini.hide_by_user(&on_closed);
+                    }
+                    glib::Propagation::Stop
                 }
-            });
+            ));
         }
         {
             let mini = Rc::downgrade(self);
-            let on_closed = callbacks.on_closed.clone();
-            self.window.connect_close_request(move |_| {
-                if let Some(mini) = mini.upgrade() {
-                    mini.hide_by_user(&on_closed);
+            self.break_btn.connect_clicked(with!(
+                [
+                    on_take_break = callbacks.on_take_break,
+                    on_error = callbacks.on_error
+                ],
+                move |btn| {
+                    let Some(mini) = mini.upgrade() else { return };
+                    mini.handle_break_click(btn, &on_take_break, &on_error);
                 }
-                glib::Propagation::Stop
-            });
+            ));
         }
         {
             let mini = Rc::downgrade(self);
-            let on_take_break = callbacks.on_take_break.clone();
-            let on_error = callbacks.on_error.clone();
-            self.break_btn.connect_clicked(move |btn| {
-                let Some(mini) = mini.upgrade() else { return };
-                mini.handle_break_click(btn, &on_take_break, &on_error);
-            });
+            self.add_time_btn.connect_clicked(with!(
+                [
+                    on_add_time_confirm = callbacks.on_add_time_confirm,
+                    on_error = callbacks.on_error
+                ],
+                move |btn| {
+                    let Some(mini) = mini.upgrade() else { return };
+                    mini.handle_add_time_click(btn, &on_add_time_confirm, &on_error);
+                }
+            ));
         }
         {
             let mini = Rc::downgrade(self);
-            let on_add_time_confirm = callbacks.on_add_time_confirm.clone();
-            let on_error = callbacks.on_error.clone();
-            self.add_time_btn.connect_clicked(move |btn| {
-                let Some(mini) = mini.upgrade() else { return };
-                mini.handle_add_time_click(btn, &on_add_time_confirm, &on_error);
-            });
-        }
-        {
-            let mini = Rc::downgrade(self);
-            let on_stop = callbacks.on_stop.clone();
-            let on_unlock = callbacks.on_unlock.clone();
-            self.stop_btn.connect_clicked(move |_| {
-                let Some(mini) = mini.upgrade() else { return };
-                mini.handle_stop_click(&on_stop, &on_unlock);
-            });
+            self.stop_btn.connect_clicked(with!(
+                [on_stop = callbacks.on_stop, on_unlock = callbacks.on_unlock],
+                move |_| {
+                    let Some(mini) = mini.upgrade() else { return };
+                    mini.handle_stop_click(&on_stop, &on_unlock);
+                }
+            ));
         }
         {
             let mini = Rc::downgrade(self);

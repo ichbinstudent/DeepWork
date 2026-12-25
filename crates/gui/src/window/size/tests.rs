@@ -52,8 +52,10 @@ fn only_the_last_size_of_a_resize_is_saved() {
     run_on_gtk_thread(|| {
         let window = gtk::Window::new();
         let saves: Rc<RefCell<Vec<WindowPrefs>>> = Rc::default();
-        let log = saves.clone();
-        watch(&window, move |size| log.borrow_mut().push(size));
+        watch(
+            &window,
+            with!([log = saves], move |size| log.borrow_mut().push(size)),
+        );
         for width in [800, 820, 840] {
             window.set_default_size(width, 600);
         }

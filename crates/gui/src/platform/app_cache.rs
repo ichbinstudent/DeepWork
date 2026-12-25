@@ -1,5 +1,6 @@
 //! Shared TTL cache state machine for installed-app discovery on Linux and Windows.
 
+use deepwork_core::Held;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -75,7 +76,7 @@ struct RefreshGuard<'a, T> {
 
 impl<T> RefreshGuard<'_, T> {
     fn finish(mut self, entries: Vec<T>, now: Instant) {
-        let mut guard = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.cache.state.lock().held();
         guard.store(entries, now);
         self.completed = true;
         self.cache.ready.notify_all();
@@ -85,7 +86,7 @@ impl<T> RefreshGuard<'_, T> {
 impl<T> Drop for RefreshGuard<'_, T> {
     fn drop(&mut self) {
         if !self.completed {
-            let mut guard = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.cache.state.lock().held();
             guard.refreshing = false;
             self.cache.ready.notify_all();
         }
@@ -101,10 +102,7 @@ impl<T> SyncedAppCache<T> {
     }
 
     pub(crate) fn is_cached(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_cached()
+        self.state.lock().held().is_cached()
     }
 }
 
@@ -113,7 +111,7 @@ impl<T: Clone + Send + 'static> SyncedAppCache<T> {
     /// and the cache is empty or stale.
     pub(crate) fn preload(&'static self, scan: impl FnOnce() -> Vec<T> + Send + 'static) {
         let should_spawn = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock().held();
             guard.begin_refresh(Instant::now(), CACHE_TTL)
         };
         if !should_spawn {
@@ -135,7 +133,7 @@ impl<T: Clone> SyncedAppCache<T> {
     /// `on_stale` if the cache is older than [`CACHE_TTL`]), or `None` when cold.
     pub(crate) fn cached_installed(&self, on_stale: impl FnOnce()) -> Option<Vec<T>> {
         let cached = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.state.lock().held();
             guard.get_cached(Instant::now(), CACHE_TTL)
         };
         let (entries, stale) = cached?;
@@ -152,7 +150,7 @@ impl<T: Clone> SyncedAppCache<T> {
         scan: impl FnOnce() -> Vec<T>,
         on_stale: impl FnOnce(),
     ) -> Vec<T> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock().held();
         loop {
             if let Some((entries, stale)) = guard.get_cached(Instant::now(), CACHE_TTL) {
                 drop(guard);
@@ -162,7 +160,7 @@ impl<T: Clone> SyncedAppCache<T> {
                 return entries;
             }
             if guard.refreshing {
-                guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+                guard = self.ready.wait(guard).held();
                 continue;
             }
             guard.refreshing = true;

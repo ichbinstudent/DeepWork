@@ -150,20 +150,16 @@ fn focus_preservation_and_transitions_gtk() {
         spin.set_title("Minutes");
         let go = gtk::Button::with_label("Start");
         let clicks = Rc::new(Cell::new(0u32));
-        {
-            let clicks = clicks.clone();
-            go.connect_clicked(move |_| clicks.set(clicks.get() + 1));
-        }
+        go.connect_clicked(with!([clicks], move |_| clicks.set(clicks.get() + 1)));
         fn bind_spin_activate(w: &gtk::Widget, btn: &gtk::Button) {
             let mut c = w.first_child();
             while let Some(ch) = c {
                 if let Ok(t) = ch.clone().downcast::<gtk::Text>() {
-                    let btn = btn.clone();
-                    t.connect_activate(move |_| {
+                    t.connect_activate(with!([btn], move |_| {
                         if btn.is_sensitive() {
                             btn.emit_clicked();
                         }
-                    });
+                    }));
                 } else {
                     bind_spin_activate(&ch, btn);
                 }

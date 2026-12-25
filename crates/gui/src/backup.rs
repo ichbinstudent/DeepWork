@@ -153,11 +153,10 @@ pub fn export_dialog(ctx: &Rc<Ctx>, include_stats: bool, default_name: &str) {
         .initial_name(default_name)
         .filters(&json_filters())
         .build();
-    let ctx = ctx.clone();
     dialog.save(
         Some(&ctx.window.clone()),
         gio::Cancellable::NONE,
-        move |res| {
+        with!([ctx], move |res| {
             let Ok(file) = res else { return };
             let ctx2 = ctx.clone();
             ctx.act(
@@ -174,7 +173,7 @@ pub fn export_dialog(ctx: &Rc<Ctx>, include_stats: bool, default_name: &str) {
                     });
                 },
             );
-        },
+        }),
     );
 }
 
@@ -187,11 +186,10 @@ pub fn import_dialog(ctx: &Rc<Ctx>) {
         .modal(true)
         .filters(&import_filters())
         .build();
-    let ctx = ctx.clone();
     dialog.open(
         Some(&ctx.window.clone()),
         gio::Cancellable::NONE,
-        move |res| {
+        with!([ctx], move |res| {
             let Ok(file) = res else { return };
             let ctx = ctx.clone();
             glib::spawn_future_local(async move {
@@ -201,7 +199,7 @@ pub fn import_dialog(ctx: &Rc<Ctx>) {
                     Err(BackupLoadError::Message(msg)) => ctx.toast_error(&msg),
                 }
             });
-        },
+        }),
     );
 }
 

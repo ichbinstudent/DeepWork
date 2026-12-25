@@ -7,6 +7,9 @@
 #[macro_use(make)]
 extern crate deepwork_core;
 
+#[macro_use]
+mod with;
+
 mod a11y;
 mod announce;
 mod apps;
@@ -593,10 +596,9 @@ impl App {
             && ctx.has_unsaved_editor_changes()
         {
             ctx.window.present();
-            let gapp = self.app.clone();
-            ctx.confirm_discard_editor(Rc::new(move || {
+            ctx.confirm_discard_editor(Rc::new(with!([gapp = self.app], move || {
                 gapp.quit();
-            }));
+            })));
             return;
         }
         self.app.quit();
@@ -611,9 +613,8 @@ impl App {
                 dialogs::start(&self.show(Some("focus")), &b, Some(m));
             }
             TrayStartDecision::Execute(m) => {
-                let id_rpc = id.clone();
                 self.report_on_ok(
-                    move |c| c.start_block(&id_rpc, m, None),
+                    with!([id], move |c| c.start_block(&id, m, None)),
                     move |_| prefs::save_last_start(&id, m),
                 );
             }
@@ -644,16 +645,11 @@ impl App {
             }
             TraySkipScheduleDecision::Execute => {
                 let app = Rc::downgrade(self);
-                let id_rpc = id.clone();
                 self.store.run_and_refresh(
-                    move |c| c.skip_next_schedule(&id_rpc),
+                    with!([id], move |c| c.skip_next_schedule(&id)),
                     move |r| {
-                        let Err(e) = r else {
-                            return;
-                        };
-                        let Some(app) = app.upgrade() else {
-                            return;
-                        };
+                        let Err(e) = r else { return };
+                        let Some(app) = app.upgrade() else { return };
                         if is_cooldown_error(&e) {
                             if let Some(b) = app.store.block(&id) {
                                 dialogs::skip_next_schedule(&app.show(Some("focus")), &b);
@@ -839,9 +835,11 @@ fn register_app_actions(gapp: &adw::Application, app: &Rc<App>) {
     let about = gio::ActionEntry::builder("about")
         .activate(|gapp: &adw::Application, _, _| present_about_dialog(gapp))
         .build();
-    let quit_app = app.clone();
     let quit = gio::ActionEntry::builder("quit")
-        .activate(move |_: &adw::Application, _, _| quit_app.request_quit())
+        .activate(with!(
+            [quit_app = app],
+            move |_: &adw::Application, _, _| quit_app.request_quit()
+        ))
         .build();
     let open_focus = {
         let app = Rc::downgrade(app);
@@ -916,8 +914,7 @@ fn start_background_services(gapp: &adw::Application, app: &Rc<App>) {
     match tray {
         Ok(tray) => {
             tray.update(&store);
-            let s = store.clone();
-            store.subscribe(move || tray.update(&s));
+            store.subscribe(with!([store], move || tray.update(&store)));
         }
         Err(e) => eprintln!("deepwork: no tray icon: {e}"),
     }
@@ -938,11 +935,13 @@ fn start_background_services(gapp: &adw::Application, app: &Rc<App>) {
     // Signing out or Ctrl+C: quit properly, which turns notifications back on.
     #[cfg(unix)]
     for signal in [1, 2, 15] {
-        let gapp = gapp.clone();
-        glib_unix::unix_signal_add_local(signal, move || {
-            gapp.quit();
-            glib::ControlFlow::Break
-        });
+        glib_unix::unix_signal_add_local(
+            signal,
+            with!([gapp], move || {
+                gapp.quit();
+                glib::ControlFlow::Break
+            }),
+        );
     }
 
     let weak_app = Rc::downgrade(app);
@@ -961,23 +960,25 @@ fn start_background_services(gapp: &adw::Application, app: &Rc<App>) {
     {
         mini.show(false);
         let win = mini.window().clone();
-        let gapp = gapp.clone();
-        glib::timeout_add_local_once(std::time::Duration::from_millis(2500), move || {
-            let paintable = gtk::WidgetPaintable::new(Some(&win));
-            let w = win.width().max(1);
-            let h = win.height().max(1);
-            let snapshot = gtk::Snapshot::new();
-            paintable.snapshot(&snapshot, w as f64, h as f64);
-            if let Some(node) = snapshot.to_node()
-                && let Some(renderer) = win.native().and_then(|n| n.renderer())
-            {
-                let rect = gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
-                let _ = renderer
-                    .render_texture(node, Some(&rect))
-                    .save_to_png(&shot_path);
-            }
-            gapp.quit();
-        });
+        glib::timeout_add_local_once(
+            std::time::Duration::from_millis(2500),
+            with!([gapp], move || {
+                let paintable = gtk::WidgetPaintable::new(Some(&win));
+                let w = win.width().max(1);
+                let h = win.height().max(1);
+                let snapshot = gtk::Snapshot::new();
+                paintable.snapshot(&snapshot, w as f64, h as f64);
+                if let Some(node) = snapshot.to_node()
+                    && let Some(renderer) = win.native().and_then(|n| n.renderer())
+                {
+                    let rect = gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
+                    let _ = renderer
+                        .render_texture(node, Some(&rect))
+                        .save_to_png(&shot_path);
+                }
+                gapp.quit();
+            }),
+        );
     }
 }
 
@@ -1088,30 +1089,24 @@ fn main() -> glib::ExitCode {
     });
     let skip_first_window = Rc::new(Cell::new(background));
 
-    {
-        let app = app.clone();
-        adw_app.connect_startup(move |gapp| {
-            load_style();
-            gtk::Window::set_default_icon_name(APP_ID);
-            if background {
-                // Keep running without a window for the tray and notifications.
-                std::mem::forget(gapp.hold());
-            }
-            register_app_actions(gapp, &app);
-            configure_accelerators(gapp);
-            start_background_services(gapp, &app);
-        });
-    }
+    adw_app.connect_startup(with!([app], move |gapp| {
+        load_style();
+        gtk::Window::set_default_icon_name(APP_ID);
+        if background {
+            // Keep running without a window for the tray and notifications.
+            std::mem::forget(gapp.hold());
+        }
+        register_app_actions(gapp, &app);
+        configure_accelerators(gapp);
+        start_background_services(gapp, &app);
+    }));
 
-    {
-        let app = app.clone();
-        adw_app.connect_activate(move |_| {
-            if skip_first_window.replace(false) {
-                return;
-            }
-            app.show(None);
-        });
-    }
+    adw_app.connect_activate(with!([app], move |_| {
+        if skip_first_window.replace(false) {
+            return;
+        }
+        app.show(None);
+    }));
 
     // GTK doesn't know our flags; keep only the program name.
     adw_app.run_with_args(&["deepwork"])

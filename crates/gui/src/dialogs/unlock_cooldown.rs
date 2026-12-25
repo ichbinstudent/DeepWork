@@ -355,13 +355,11 @@ impl CooldownDialogController {
                     }
                 });
         } else {
-            let id_rpc = self.id.clone();
             self.ctx.store.run_and_refresh(
-                move |c| c.request_cooldown_unlock(&id_rpc),
+                with!([id_rpc = self.id], move |c| c
+                    .request_cooldown_unlock(&id_rpc)),
                 move |res| {
-                    let Some(ctrl) = weak.upgrade() else {
-                        return;
-                    };
+                    let Some(ctrl) = weak.upgrade() else { return };
                     ctrl.in_flight.set(false);
                     match res {
                         Ok(_) => {
@@ -395,9 +393,7 @@ impl CooldownDialogController {
         self.ctx.store.run_and_refresh(
             move |c| c.extend_cooldown_unlock(&id_rpc),
             move |res| {
-                let Some(ctrl) = weak.upgrade() else {
-                    return;
-                };
+                let Some(ctrl) = weak.upgrade() else { return };
                 ctrl.in_flight.set(false);
                 match res {
                     Ok(()) => {
@@ -440,9 +436,7 @@ impl CooldownDialogController {
         self.ctx.store.run_and_refresh(
             move |c| c.cancel_cooldown_unlock(&id_rpc),
             move |res| {
-                let Some(ctrl) = weak.upgrade() else {
-                    return;
-                };
+                let Some(ctrl) = weak.upgrade() else { return };
                 ctrl.in_flight.set(false);
                 match res {
                     Ok(()) => {

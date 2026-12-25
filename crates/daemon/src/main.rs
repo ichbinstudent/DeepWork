@@ -17,6 +17,7 @@ mod server;
 mod state;
 mod webfilter;
 
+use deepwork_core::Held;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -859,7 +860,7 @@ fn run_enforcement_loop(
         let mono_dt = prev_mono.map(|p| (mono - p).max(0.0)).unwrap_or(0.0);
         prev_mono = Some(mono);
         let needs_activity = {
-            let d = daemon.read().unwrap_or_else(|e| e.into_inner());
+            let d = daemon.read().held();
             d.needs_user_activity(wall)
         };
         let activity = if needs_activity {
@@ -868,7 +869,7 @@ fn run_enforcement_loop(
             None
         };
         let (plan, user_active) = {
-            let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+            let mut d = daemon.write().held();
             let active = d.is_user_active(activity);
             let plan = d.tick_clock(wall, mono, active);
             (plan, active)
@@ -878,17 +879,13 @@ fn run_enforcement_loop(
         let website_blocks = enforcer.drain_blocked_websites_attributed();
         let new_caps = (mono - caps_checked >= CAPABILITIES_EVERY).then(|| {
             caps_checked = mono;
-            let mut caps = daemon
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .caps
-                .clone();
+            let mut caps = daemon.read().held().caps.clone();
             enforcer.refresh_session_capabilities(&mut caps);
             caps
         });
 
         {
-            let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+            let mut d = daemon.write().held();
             if !outcome.kills.is_empty() {
                 d.record_kills(wall, outcome.kills);
             }
@@ -924,7 +921,7 @@ fn run_enforcement_loop(
         }
     }
     {
-        let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+        let mut d = daemon.write().held();
         d.finalize_open_sessions(deepwork_core::now());
     }
     saver.flush(daemon);

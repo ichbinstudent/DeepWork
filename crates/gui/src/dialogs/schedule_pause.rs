@@ -242,11 +242,11 @@ impl PauseDialogController {
         }
         let focus_guard = AsyncFocusGuard::capture(btn);
         btn.set_sensitive(false);
-        let id_op = self.block_id.clone();
         let action = CooldownAction {
             block_id: self.block_id.clone(),
             spec: pause_cooldown_spec(&self.block_name),
-            op: Arc::new(move |c| c.pause_schedule(&id_op, ts)),
+            op: Arc::new(with!([id_op = self.block_id], move |c| c
+                .pause_schedule(&id_op, ts))),
             success_toast: format!(
                 "Paused “{}” schedule until {}",
                 self.block_name,
@@ -427,8 +427,7 @@ pub fn skip_next_schedule(ctx: &Rc<Ctx>, block: &BlockStatus) {
 fn run_skip_next(ctx: &Rc<Ctx>, block: &BlockStatus) {
     let id = block.id.clone();
     let name = block.config.name.clone();
-    let id_op = id.clone();
-    let op: CooldownOp = Arc::new(move |c| c.skip_next_schedule(&id_op));
+    let op: CooldownOp = Arc::new(with!([id_op = id], move |c| c.skip_next_schedule(&id_op)));
     let success_toast = format!("Skipped next scheduled window for “{name}”");
     if block.active && block.config.lock == LockKind::None {
         confirm_cooldown_action(
@@ -458,11 +457,10 @@ fn run_skip_next(ctx: &Rc<Ctx>, block: &BlockStatus) {
 
 /// Resume a paused or skipped schedule immediately.
 pub fn resume_schedule(ctx: &Rc<Ctx>, block: &BlockStatus) {
-    let id = block.id.clone();
     let name = block.config.name.clone();
     let ctx2 = ctx.clone();
     ctx.act(
-        move |c| c.resume_schedule(&id),
+        with!([id = block.id], move |c| c.resume_schedule(&id)),
         move |ok| {
             if ok.is_some() {
                 ctx2.toast(&format!("Resumed “{name}” schedule"));
@@ -515,8 +513,8 @@ fn run_cancel_scheduled_session(
 ) {
     let id = block.id.clone();
     let name = block.config.name.clone();
-    let id_op = id.clone();
-    let op: CooldownOp = Arc::new(move |c| c.cancel_scheduled_session(&id_op, start_ts));
+    let op: CooldownOp = Arc::new(with!([id_op = id], move |c| c
+        .cancel_scheduled_session(&id_op, start_ts)));
     let success_toast = format!("Cancelled scheduled session for “{name}”");
     if block.active && block.config.lock == LockKind::None {
         confirm_cooldown_action(

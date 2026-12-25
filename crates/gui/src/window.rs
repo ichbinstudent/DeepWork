@@ -118,10 +118,9 @@ pub fn build_with_controllers(
     updater.update();
     store.subscribe_ui(move || updater.update());
 
-    let store_vis = store.clone();
-    window.connect_visible_notify(move |w| {
-        store_vis.set_ui_visible(w.is_visible());
-    });
+    window.connect_visible_notify(with!([store], move |w| {
+        store.set_ui_visible(w.is_visible());
+    }));
 
     debug::debug_hooks(&ctx);
     connect_close_request(&ctx, keep_running);
@@ -135,10 +134,10 @@ fn build_breakpoints(window: &adw::ApplicationWindow) -> (adw::Breakpoint, adw::
     let compact = adw::Breakpoint::new(
         adw::BreakpointCondition::parse("max-width: 480sp").expect("condition"),
     );
-    let win_apply = window.clone();
-    compact.connect_apply(move |_| win_apply.add_css_class("compact"));
-    let win_unapply = window.clone();
-    compact.connect_unapply(move |_| win_unapply.remove_css_class("compact"));
+    compact.connect_apply(with!([win_apply = window], move |_| win_apply
+        .add_css_class("compact")));
+    compact.connect_unapply(with!([win_unapply = window], move |_| win_unapply
+        .remove_css_class("compact")));
     window.add_breakpoint(narrow.clone());
     window.add_breakpoint(compact.clone());
     (narrow, compact)
@@ -263,25 +262,22 @@ fn log_offline_error(error: Option<&ClientError>, last_offline_error: &RefCell<O
 
 fn connect_close_request(ctx: &Rc<Ctx>, keep_running: Rc<Cell<bool>>) {
     let allow_close = Rc::new(Cell::new(false));
-    let ctx_close = ctx.clone();
-    ctx.window.connect_close_request(move |w| {
-        if keep_running.get() || ctx_close.store.mini_timer_visible() {
+    ctx.window.connect_close_request(with!([ctx], move |w| {
+        if keep_running.get() || ctx.store.mini_timer_visible() {
             w.set_visible(false);
             gtk::glib::Propagation::Stop
         } else if allow_close.get() {
             gtk::glib::Propagation::Proceed
-        } else if ctx_close.has_unsaved_editor_changes() {
-            let w = w.clone();
-            let allow_close = allow_close.clone();
-            ctx_close.confirm_discard_editor(Rc::new(move || {
+        } else if ctx.has_unsaved_editor_changes() {
+            ctx.confirm_discard_editor(Rc::new(with!([w, allow_close], move || {
                 allow_close.set(true);
                 w.close();
-            }));
+            })));
             gtk::glib::Propagation::Stop
         } else {
             gtk::glib::Propagation::Proceed
         }
-    });
+    }));
 }
 
 #[cfg(test)]

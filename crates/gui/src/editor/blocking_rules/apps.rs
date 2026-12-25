@@ -341,45 +341,33 @@ pub(in crate::editor) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
         .sensitive(!locked && (caps.app_allowlist || mode == AppMode::Allow))
         .visible(caps.app_allowlist || mode == AppMode::Allow)
         .build();
-    {
-        let ed = ed.clone();
-        allow_only.connect_active_notify(move |row| {
-            let mode = if row.is_active() {
-                AppMode::Allow
-            } else {
-                AppMode::Block
-            };
-            let mut pending = ed.add_app.text().to_string();
-            let changed = ed.draft.borrow_mut().set_app_mode(mode, &mut pending);
-            if changed {
-                ed.add_app.set_text(&pending);
-                ed.app_error.clear();
-                render_apps(&ed);
-            }
-        });
-    }
+    allow_only.connect_active_notify(with!([ed], move |row| {
+        let mode = if row.is_active() {
+            AppMode::Allow
+        } else {
+            AppMode::Block
+        };
+        let mut pending = ed.add_app.text().to_string();
+        let changed = ed.draft.borrow_mut().set_app_mode(mode, &mut pending);
+        if changed {
+            ed.add_app.set_text(&pending);
+            ed.app_error.clear();
+            render_apps(&ed);
+        }
+    }));
     ed.apps_group.add(&allow_only);
     let add_app = ed.add_app.clone();
     ed.app_error.clear_on_changed(&add_app);
     let choose = ed.choose_app.clone();
     choose.add_css_class("flat");
-    {
-        let ed = ed.clone();
-        choose.connect_clicked(move |_| open_app_chooser(&ed));
-    }
+    choose.connect_clicked(with!([ed], move |_| open_app_chooser(&ed)));
     ed.apps_group.set_header_suffix(Some(&choose));
-    {
-        let ed = ed.clone();
-        add_app.connect_apply(move |_| {
-            commit_pending_app(&ed);
-        });
-    }
-    {
-        let ed = ed.clone();
-        add_app.connect_entry_activated(move |_| {
-            commit_pending_app(&ed);
-        });
-    }
+    add_app.connect_apply(with!([ed], move |_| {
+        commit_pending_app(&ed);
+    }));
+    add_app.connect_entry_activated(with!([ed], move |_| {
+        commit_pending_app(&ed);
+    }));
     ed.apps_group.add(&add_app);
     ed.apps_group.add(ed.app_error.widget());
     ed.apps_group.add(&ed.apps);

@@ -136,29 +136,25 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         bp.add_setter(&switcher_bar, "reveal", Some(&true.to_value()));
     }
 
-    let stack_nav = stack.clone();
-    ctx.set_settings_tab(Rc::new(move |tab| {
-        if stack_nav.child_by_name(tab).is_some() {
-            stack_nav.set_visible_child_name(tab);
+    ctx.set_settings_tab(Rc::new(with!([stack], move |tab| {
+        if stack.child_by_name(tab).is_some() {
+            stack.set_visible_child_name(tab);
         }
-    }));
+    })));
 
-    let update = {
-        let ctx = ctx.clone();
-        move || {
-            let Some(status) = ctx.store.status() else {
-                return;
-            };
-            let caps = ctx.store.capabilities();
-            website_blocking.update(&ctx, &status, &caps);
-            browser_protection.update(&ctx, &status, &caps);
-            block_page.update(&ctx, &status);
-            notifications.update(&status);
-            shortcuts.update(Some(&status));
-            activity.update(&status, &caps);
-            hardcore.update(&ctx, &status);
-        }
-    };
+    let update = with!([ctx], move || {
+        let Some(status) = ctx.store.status() else {
+            return;
+        };
+        let caps = ctx.store.capabilities();
+        website_blocking.update(&ctx, &status, &caps);
+        browser_protection.update(&ctx, &status, &caps);
+        block_page.update(&ctx, &status);
+        notifications.update(&status);
+        shortcuts.update(Some(&status));
+        activity.update(&status, &caps);
+        hardcore.update(&ctx, &status);
+    });
     update();
     ctx.store.subscribe_ui(update);
 

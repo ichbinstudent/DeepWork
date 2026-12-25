@@ -1,6 +1,6 @@
 //! Shared model, rules and protocol for DeepWork.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{LockResult, PoisonError};
 
 #[macro_use]
 pub mod make;
@@ -46,9 +46,15 @@ pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     Some(parse_semver(a)?.cmp(&parse_semver(b)?))
 }
 
-/// Lock `mutex`, also after a panic of a thread that held it.
-pub fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+/// Takes a lock even after another thread panicked while it had it.
+pub trait Held<T> {
+    fn held(self) -> T;
+}
+
+impl<T> Held<T> for LockResult<T> {
+    fn held(self) -> T {
+        self.unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Current wall-clock time in unix seconds.

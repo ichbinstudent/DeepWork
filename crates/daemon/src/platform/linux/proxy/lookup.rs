@@ -4,7 +4,7 @@
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
-use deepwork_core::lock;
+use deepwork_core::Held;
 
 /// Number of lookup threads per filter.
 pub(super) const LOOKUP_WORKERS: usize = 4;
@@ -23,7 +23,7 @@ impl LookupPool {
             let thread = std::thread::Builder::new().name(format!("proxy-lookup-{i}"));
             let _ = thread.stack_size(128 * 1024).spawn(move || {
                 loop {
-                    let job = lock(&next).recv();
+                    let job = next.lock().held().recv();
                     let Ok(job) = job else { return };
                     job();
                 }
@@ -33,12 +33,12 @@ impl LookupPool {
     }
 
     pub(super) fn submit(&self, job: impl FnOnce() + Send + 'static) {
-        if let Some(jobs) = &*lock(&self.0) {
+        if let Some(jobs) = &*self.0.lock().held() {
             let _ = jobs.send(Box::new(job));
         }
     }
 
     pub(super) fn shutdown(&self) {
-        lock(&self.0).take();
+        self.0.lock().held().take();
     }
 }

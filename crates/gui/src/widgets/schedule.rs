@@ -1398,10 +1398,7 @@ impl ScheduleGrid {
         grid.setup_keyboard();
         grid.setup_focus();
         connect_escape_dismiss(&grid.area, grid.callout.clone());
-        {
-            let g = grid.clone();
-            on_font_change(&grid.area, move || g.update_metrics());
-        }
+        on_font_change(&grid.area, with!([grid], move || grid.update_metrics()));
         grid
     }
 
@@ -1617,13 +1614,15 @@ impl ScheduleGrid {
 
     fn setup_motion(&self) {
         let motion = gtk::EventControllerMotion::new();
-        {
-            let drag = self.drag.clone();
-            let hover = self.hover.clone();
-            let callout = self.callout.clone();
-            let area = self.area.clone();
-            let metrics = self.metrics.clone();
-            motion.connect_motion(move |_, x, y| {
+        motion.connect_motion(with!(
+            [
+                drag = self.drag,
+                hover = self.hover,
+                callout = self.callout,
+                area = self.area,
+                metrics = self.metrics
+            ],
+            move |_, x, y| {
                 let current = hover.get();
                 let is_dragging = drag.get().is_some();
                 let next = {
@@ -1642,19 +1641,17 @@ impl ScheduleGrid {
                         .on_target_changed(next.map(ScheduleCalloutTarget::Hover));
                     area.queue_draw();
                 }
-            });
-        }
-        {
-            let hover = self.hover.clone();
-            let callout = self.callout.clone();
-            let area = self.area.clone();
-            motion.connect_leave(move |_| {
+            }
+        ));
+        motion.connect_leave(with!(
+            [hover = self.hover, callout = self.callout, area = self.area],
+            move |_| {
                 if hover.take().is_some() {
                     callout.borrow_mut().clear();
                     area.queue_draw();
                 }
-            });
-        }
+            }
+        ));
         self.area.add_controller(motion);
     }
 

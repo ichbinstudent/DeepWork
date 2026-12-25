@@ -132,14 +132,8 @@ impl ActivitySection {
             }
         };
 
-        {
-            let send = send.clone();
-            idle_timeout.connect_value_notify(move |row| send(row.upcast_ref()));
-        }
-        {
-            let send = send.clone();
-            foreground_apps.connect_active_notify(move |row| send(row.upcast_ref()));
-        }
+        idle_timeout.connect_value_notify(with!([send], move |row| send(row.upcast_ref())));
+        foreground_apps.connect_active_notify(with!([send], move |row| send(row.upcast_ref())));
         streak_goal.connect_value_notify(move |row| send(row.upcast_ref()));
 
         Self {

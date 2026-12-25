@@ -115,18 +115,12 @@ pub(in crate::editor) fn build_window_title_group(ed: &Rc<Editor>, caps: &Capabi
     let add_window_title = ed.add_window_title.clone();
     add_window_title.set_sensitive(caps.window_titles);
     ed.window_title_error.clear_on_changed(&add_window_title);
-    {
-        let ed = ed.clone();
-        add_window_title.connect_apply(move |_| {
-            commit_pending_window_title(&ed);
-        });
-    }
-    {
-        let ed = ed.clone();
-        add_window_title.connect_entry_activated(move |_| {
-            commit_pending_window_title(&ed);
-        });
-    }
+    add_window_title.connect_apply(with!([ed], move |_| {
+        commit_pending_window_title(&ed);
+    }));
+    add_window_title.connect_entry_activated(with!([ed], move |_| {
+        commit_pending_window_title(&ed);
+    }));
     ed.window_titles_group.add(&add_window_title);
     ed.window_titles_group.add(ed.window_title_error.widget());
     ed.window_titles_group.add(&ed.window_titles);

@@ -301,10 +301,14 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         alert.set_default_response(Some("cancel"));
         alert.set_close_response("cancel");
         let got_resp = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
-        let got_resp_cb = got_resp.clone();
-        present_alert_dialog_with_focus(&alert, &win, &[fb_btn.upcast_ref()], move |resp| {
-            *got_resp_cb.borrow_mut() = resp.to_string();
-        });
+        present_alert_dialog_with_focus(
+            &alert,
+            &win,
+            &[fb_btn.upcast_ref()],
+            with!([got_resp], move |resp| {
+                *got_resp.borrow_mut() = resp.to_string();
+            }),
+        );
         pump_events();
         alert.close();
         pump_events();
@@ -317,12 +321,16 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         alert2.add_response("remove", "Remove");
         alert2.set_default_response(Some("cancel"));
         alert2.set_close_response("remove");
-        let btn_a_hide = btn_a.clone();
-        present_alert_dialog_with_focus(&alert2, &win, &[fb_btn.upcast_ref()], move |resp| {
-            if resp == "remove" {
-                btn_a_hide.set_visible(false);
-            }
-        });
+        present_alert_dialog_with_focus(
+            &alert2,
+            &win,
+            &[fb_btn.upcast_ref()],
+            with!([btn_a], move |resp| {
+                if resp == "remove" {
+                    btn_a.set_visible(false);
+                }
+            }),
+        );
         pump_events();
         alert2.close();
         pump_events();
@@ -341,13 +349,17 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         alert3.add_response("confirm", "Start");
         alert3.set_default_response(Some("cancel"));
         alert3.set_close_response("cancel");
-        let btn_a_cancel = btn_a.clone();
-        present_alert_dialog_with_focus(&alert3, &win, &[], move |resp| {
-            if resp != "confirm" {
-                btn_a_cancel.set_sensitive(true);
-                guard.restore();
-            }
-        });
+        present_alert_dialog_with_focus(
+            &alert3,
+            &win,
+            &[],
+            with!([btn_a], move |resp| {
+                if resp != "confirm" {
+                    btn_a.set_sensitive(true);
+                    guard.restore();
+                }
+            }),
+        );
         pump_events();
         alert3.close();
         pump_events();
@@ -362,10 +374,14 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
         alert4.set_default_response(Some("cancel"));
         alert4.set_close_response("cancel");
         let responses = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let responses_cb = responses.clone();
-        present_alert_dialog_with_focus(&alert4, &win, &[], move |resp| {
-            responses_cb.borrow_mut().push(resp.to_string());
-        });
+        present_alert_dialog_with_focus(
+            &alert4,
+            &win,
+            &[],
+            with!([responses], move |resp| {
+                responses.borrow_mut().push(resp.to_string());
+            }),
+        );
         pump_events();
         alert4.button("Start now").emit_clicked();
         pump_events();

@@ -289,14 +289,16 @@ impl Ctx {
         op: impl FnOnce(&client::Client) -> client::Result<T> + Send + 'static,
         on_done: impl FnOnce(Option<T>) + 'static,
     ) {
-        let ctx = self.clone();
-        self.store.run_and_refresh(op, move |r| match r {
-            Ok(v) => on_done(Some(v)),
-            Err(e) => {
-                ctx.toast_error(&crate::util::log_and_format_client_error(&e));
-                on_done(None);
-            }
-        });
+        self.store.run_and_refresh(
+            op,
+            with!([ctx = self], move |r| match r {
+                Ok(v) => on_done(Some(v)),
+                Err(e) => {
+                    ctx.toast_error(&crate::util::log_and_format_client_error(&e));
+                    on_done(None);
+                }
+            }),
+        );
     }
 
     /// Switch to a sidebar page by name.

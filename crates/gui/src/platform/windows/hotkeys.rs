@@ -50,11 +50,10 @@ impl GlobalHotkeys {
 
         this.apply(initial);
 
-        let shutdown_ref = this.clone();
-        app.connect_shutdown(move |_| {
+        app.connect_shutdown(with!([shutdown_ref = this], move |_| {
             shutdown_ref.unregister();
             tray::set_hotkey_handler(None);
-        });
+        }));
 
         this
     }

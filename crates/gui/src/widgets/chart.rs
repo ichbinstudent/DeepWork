@@ -597,28 +597,21 @@ impl BarChart {
             callout: Rc::default(),
             metrics: Rc::new(Cell::new(ChartMetrics::default())),
         };
-        {
-            let draw_state = state.clone();
-            area.set_draw_func(move |area, cr, w, h| {
-                draw_chart(area, cr, w as f64, h as f64, &draw_state);
-            });
-        }
+        area.set_draw_func(with!([draw_state = state], move |area, cr, w, h| {
+            draw_chart(area, cr, w as f64, h as f64, &draw_state);
+        }));
         let chart = Self { area, state };
         chart.setup_motion();
         connect_escape_dismiss(&chart.area, chart.state.callout.clone());
-        {
-            let c = chart.clone();
-            on_font_change(&chart.area, move || c.update_height());
-        }
+        on_font_change(&chart.area, with!([chart], move || chart.update_height()));
         chart
     }
 
     fn setup_motion(&self) {
         let motion = gtk::EventControllerMotion::new();
-        {
-            let state = self.state.clone();
-            let area = self.area.clone();
-            motion.connect_motion(move |_, x, y| {
+        motion.connect_motion(with!(
+            [state = self.state, area = self.area],
+            move |_, x, y| {
                 let current = state.hovered.get();
                 let next = {
                     let callout_state = state.callout.borrow();
@@ -639,21 +632,23 @@ impl BarChart {
                     state.callout.borrow_mut().on_target_changed(next);
                     area.queue_draw();
                 }
-            });
-        }
-        {
-            let hovered = self.state.hovered.clone();
-            let callout = self.state.callout.clone();
-            let area = self.area.clone();
-            motion.connect_leave(move |_| {
+            }
+        ));
+        motion.connect_leave(with!(
+            [
+                hovered = self.state.hovered,
+                callout = self.state.callout,
+                area = self.area
+            ],
+            move |_| {
                 let had_hover = hovered.take().is_some();
                 let had_callout = callout.borrow().is_visible();
                 callout.borrow_mut().clear();
                 if had_hover || had_callout {
                     area.queue_draw();
                 }
-            });
-        }
+            }
+        ));
         self.area.add_controller(motion);
     }
 

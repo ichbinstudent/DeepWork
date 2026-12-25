@@ -94,14 +94,15 @@ pub(super) fn render_lists(ed: &Rc<Editor>) {
                         &cl.name,
                         ed.ctx.is_custom_list_refreshing(&cl.id),
                     );
-                    let ed2 = ed.clone();
-                    let cl2 = cl.clone();
-                    refresh.connect_clicked(move |_| {
-                        let ed3 = ed2.clone();
-                        dialogs::refresh_custom_list(&ed2.ctx, cl2.clone(), move || {
-                            render_lists(&ed3);
-                        });
-                    });
+                    refresh.connect_clicked(with!([ed, cl], move |_| {
+                        dialogs::refresh_custom_list(
+                            &ed.ctx,
+                            cl.clone(),
+                            with!([ed], move || {
+                                render_lists(&ed);
+                            }),
+                        );
+                    }));
                     row.add_suffix(&refresh);
                 }
                 let edit = icon_button_labeled(
@@ -109,16 +110,15 @@ pub(super) fn render_lists(ed: &Rc<Editor>) {
                     "Edit custom list",
                     &format!("Edit custom list {}", cl.name),
                 );
-                {
-                    let ed2 = ed.clone();
-                    let cl2 = cl.clone();
-                    edit.connect_clicked(move |_| {
-                        let ed3 = ed2.clone();
-                        dialogs::edit_custom_list(&ed2.ctx, Some(cl2.clone()), move |_| {
-                            render_lists(&ed3);
-                        });
-                    });
-                }
+                edit.connect_clicked(with!([ed, cl], move |_| {
+                    dialogs::edit_custom_list(
+                        &ed.ctx,
+                        Some(cl.clone()),
+                        with!([ed], move |_| {
+                            render_lists(&ed);
+                        }),
+                    );
+                }));
                 row.add_suffix(&edit);
                 let rm = icon_button_labeled(
                     "user-trash-symbolic",
@@ -166,26 +166,22 @@ pub(super) fn render_lists(ed: &Rc<Editor>) {
 pub(super) fn build_lists_group(ed: &Rc<Editor>) {
     let add_lists = ed.add_lists.clone();
     add_lists.add_css_class("flat");
-    {
-        let ed = ed.clone();
-        add_lists.connect_clicked(move |_| {
-            let fixed = if ed.draft.borrow().locked {
-                ed.draft.borrow().original.lists.clone()
-            } else {
-                vec![]
-            };
-            let ed2 = ed.clone();
-            dialogs::choose_lists(
-                &ed.ctx,
-                ed.draft.borrow().config.lists.clone(),
-                fixed,
-                move |chosen| {
-                    ed2.draft.borrow_mut().config.lists = chosen;
-                    render_lists(&ed2);
-                },
-            );
-        });
-    }
+    add_lists.connect_clicked(with!([ed], move |_| {
+        let fixed = if ed.draft.borrow().locked {
+            ed.draft.borrow().original.lists.clone()
+        } else {
+            vec![]
+        };
+        dialogs::choose_lists(
+            &ed.ctx,
+            ed.draft.borrow().config.lists.clone(),
+            fixed,
+            with!([ed], move |chosen| {
+                ed.draft.borrow_mut().config.lists = chosen;
+                render_lists(&ed);
+            }),
+        );
+    }));
     ed.lists_group.set_header_suffix(Some(&add_lists));
     ed.lists.set_placeholder(Some(
         &gtk::Label::builder()

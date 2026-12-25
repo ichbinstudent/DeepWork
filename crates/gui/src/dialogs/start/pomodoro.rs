@@ -160,11 +160,9 @@ impl PomodoroSection {
         timer: &TimerControls,
         on_rounds_minutes: Rc<dyn Fn(u32)>,
     ) {
-        {
-            let pomo = self.clone();
-            let timer = timer.clone();
-            let on_rounds = on_rounds_minutes.clone();
-            self.switch.connect_active_notify(move |sw| {
+        self.switch.connect_active_notify(with!(
+            [pomo = self, timer, on_rounds = on_rounds_minutes],
+            move |sw| {
                 let active = sw.is_active();
                 pomo.rounds_row
                     .set_visible(active && timer.mode() == MODE_DURATION);
@@ -176,8 +174,8 @@ impl PomodoroSection {
                         on_rounds(pomodoro_rounds_minutes(pomo.session_pomo, r));
                     }
                 }
-            });
-        }
+            }
+        ));
         {
             let timer = timer.clone();
             let session_pomo = self.session_pomo;
