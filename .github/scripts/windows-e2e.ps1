@@ -40,9 +40,9 @@ function Save-Screen([string]$file) {
     $bmp.Save($file)
 }
 function Blocklist {
-    $key = "$chrome\URLBlocklist"
-    if (-not (Test-Path $key)) { return @() }
-    $p = Get-ItemProperty $key
+    # The service can remove the key at any time, so it may not exist.
+    $p = Get-ItemProperty "$chrome\URLBlocklist" -ErrorAction SilentlyContinue
+    if (-not $p) { return @() }
     @($p.PSObject.Properties | Where-Object { $_.Name -match '^\d+$' } | ForEach-Object Value)
 }
 # Names whose lookups Windows refuses because of DeepWork.
