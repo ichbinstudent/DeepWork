@@ -350,13 +350,9 @@ fn reconcile_browser_policies_clears_firefox_restart_after_process_exit() {
         filter_uid_min: 1000,
         filter_ports: (0, 0),
     };
-    let procs_state = Arc::new(Mutex::new(vec![Proc {
-        pid: 4242,
-        start_time: 777,
-        comm: "firefox".into(),
-        exe: "/usr/lib/firefox/firefox".into(),
-        ..Default::default()
-    }]));
+    let procs_state = Arc::new(Mutex::new(vec![make!(
+        Proc, pid: 4242, start_time: 777, comm: "firefox", exe: "/usr/lib/firefox/firefox",
+    )]));
     let list_calls = Arc::new(AtomicUsize::new(0));
     let mut plat = crate::platform::unsupported(&opts);
     plat.browsers = Some(crate::browser::Layout {
@@ -383,13 +379,9 @@ fn reconcile_browser_policies_clears_firefox_restart_after_process_exit() {
     assert_eq!(list_calls.load(Ordering::SeqCst), 1);
 
     // Firefox restarts (old PID exits, new PID starts); next 5s periodic reconciliation clears flag.
-    *procs_state.lock().unwrap() = vec![Proc {
-        pid: 5353,
-        start_time: 999,
-        comm: "firefox".into(),
-        exe: "/usr/lib/firefox/firefox".into(),
-        ..Default::default()
-    }];
+    *procs_state.lock().unwrap() = vec![make!(
+        Proc, pid: 5353, start_time: 999, comm: "firefox", exe: "/usr/lib/firefox/firefox",
+    )];
     enforcer.policies.last_policies_check = Instant::now() - Duration::from_secs(6);
     enforcer.apply(&plan);
     assert!(!enforcer.browser_policy_status().firefox_restart_required);

@@ -9,15 +9,7 @@ use super::session::summarize_checklist_selection;
 use super::single_block::{LaterEndSpec, LaterWindowErrorTarget, resolve_later_window};
 
 fn make_block(id: &str, name: &str, lock: LockKind) -> BlockStatus {
-    BlockStatus {
-        id: id.into(),
-        config: BlockConfig {
-            name: name.into(),
-            lock,
-            ..Default::default()
-        },
-        ..Default::default()
-    }
+    make!(BlockStatus, id: id, config: make!(BlockConfig, name: name, lock: lock))
 }
 
 #[test]

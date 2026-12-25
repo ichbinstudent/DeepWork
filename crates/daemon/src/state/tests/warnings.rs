@@ -12,23 +12,18 @@ fn tick_emits_block_warning_once_per_lead_time_for_scheduled_start() {
 
     // Create a scheduled block with websites, plus an empty scheduled block that must not warn.
     let r = d.handle(
-        Request::create(BlockConfig {
-            name: "Deep Focus".into(),
-            websites: vec!["reddit.com".into()],
-            schedule: vec![[local_mow, local_mow + 60]],
-            schedule_enabled: true,
-            ..Default::default()
-        }),
+        Request::create(make!(
+            BlockConfig, name: "Deep Focus", websites: ["reddit.com"],
+            schedule: [[local_mow, local_mow + 60]], schedule_enabled: true,
+        )),
         start - 600.0,
     );
     assert!(r.ok);
     let r_empty = d.handle(
-        Request::create(BlockConfig {
-            name: "Empty Block".into(),
-            schedule: vec![[local_mow, local_mow + 60]],
+        Request::create(make!(
+            BlockConfig, name: "Empty Block", schedule: [[local_mow, local_mow + 60]],
             schedule_enabled: true,
-            ..Default::default()
-        }),
+        )),
         start - 600.0,
     );
     assert!(r_empty.ok);
@@ -72,13 +67,10 @@ fn tick_skips_warning_when_skip_until_covers_scheduled_start() {
     let start = T + 600.0;
     let local_mow = deepwork_core::model::minute_of_week(start) as u32;
     let (mut d, _) = daemon_with(
-        BlockConfig {
-            name: "Skipped".into(),
-            websites: vec!["reddit.com".into()],
-            schedule: vec![[local_mow, local_mow + 60]],
-            schedule_enabled: true,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "Skipped", websites: ["reddit.com"],
+            schedule: [[local_mow, local_mow + 60]], schedule_enabled: true,
+        ),
         None,
     );
     d.p.blocks[0].rt.skip_until = start + 3600.0;
@@ -91,13 +83,10 @@ fn tick_skips_warning_when_skip_until_covers_scheduled_start() {
 #[test]
 fn tick_emits_block_warning_for_pomodoro_break_end() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Pomodoro".into(),
-            websites: vec!["reddit.com".into()],
-            break_every: 25,
+        make!(
+            BlockConfig, name: "Pomodoro", websites: ["reddit.com"], break_every: 25,
             break_length: 10,
-            ..Default::default()
-        },
+        ),
         None,
     );
     assert!(d.handle(Request::start(&id, 60), T).ok);
@@ -138,12 +127,7 @@ fn tick_emits_block_warning_for_pomodoro_break_end() {
 #[test]
 fn tick_emits_block_warning_for_allowance_break_end() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Allowance".into(),
-            websites: vec!["reddit.com".into()],
-            allowance_minutes: 30,
-            ..Default::default()
-        },
+        make!(BlockConfig, name: "Allowance", websites: ["reddit.com"], allowance_minutes: 30),
         None,
     );
     assert!(d.handle(Request::start(&id, 60), T).ok);
@@ -178,23 +162,14 @@ fn tick_emits_block_warning_for_allowance_break_end() {
 
 #[test]
 fn updating_warning_minutes_allowed_while_locked_and_validates_inputs() {
-    let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Strict,
-            ..sites()
-        },
-        None,
-    );
+    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::Strict), None);
     assert!(d.handle(Request::start(id, 30), T).ok);
     let after_grace = T + STRICT_UNDO_GRACE + 1.0;
     d.tick(after_grace, 1.0, 1.0);
     assert!(d.status(after_grace).blocks[0].locked);
 
     // Updating warning_minutes succeeds while locked, normalizing descending & deduplicated.
-    let updated = Settings {
-        warning_minutes: vec![2, 10, 2],
-        ..d.p.settings.clone()
-    };
+    let updated = make!(Settings, ..d.p.settings.clone(), warning_minutes: [2, 10, 2]);
     assert!(
         d.handle(Request::set_settings(updated), after_grace + 1.0)
             .ok
@@ -205,10 +180,7 @@ fn updating_warning_minutes_allowed_while_locked_and_validates_inputs() {
     );
 
     // Clearing warning_minutes (disabling warnings) also succeeds while locked.
-    let disabled = Settings {
-        warning_minutes: vec![],
-        ..d.p.settings.clone()
-    };
+    let disabled = make!(Settings, ..d.p.settings.clone(), warning_minutes: vec![]);
     assert!(
         d.handle(Request::set_settings(disabled), after_grace + 2.0)
             .ok
@@ -222,10 +194,7 @@ fn updating_warning_minutes_allowed_while_locked_and_validates_inputs() {
 
     // Invalid inputs are rejected with InvalidInput.
     for bad in [vec![0], vec![61], vec![1, 2, 3, 4, 5, 6]] {
-        let s = Settings {
-            warning_minutes: bad,
-            ..d.p.settings.clone()
-        };
+        let s = make!(Settings, ..d.p.settings.clone(), warning_minutes: bad);
         let r = d.handle(Request::set_settings(s), after_grace + 3.0);
         assert!(!r.ok);
         assert_eq!(r.error_code, Some(ErrorCode::InvalidInput));
@@ -236,12 +205,7 @@ fn updating_warning_minutes_allowed_while_locked_and_validates_inputs() {
 fn clock_jump_does_not_trigger_duplicate_or_spurious_warnings() {
     // Part 1: Allowance break warning already fired, then wall clock jumps +1 hour.
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "BreakClock".into(),
-            websites: vec!["reddit.com".into()],
-            allowance_minutes: 30,
-            ..Default::default()
-        },
+        make!(BlockConfig, name: "BreakClock", websites: ["reddit.com"], allowance_minutes: 30),
         None,
     );
     assert!(d.handle(Request::start(&id, 60), T).ok);
@@ -270,13 +234,10 @@ fn clock_jump_does_not_trigger_duplicate_or_spurious_warnings() {
     let start = T + 1800.0;
     let local_mow = deepwork_core::model::minute_of_week(start) as u32;
     let (mut d2, _) = daemon_with(
-        BlockConfig {
-            name: "SchedClock".into(),
-            websites: vec!["reddit.com".into()],
-            schedule: vec![[local_mow, local_mow + 60]],
-            schedule_enabled: true,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "SchedClock", websites: ["reddit.com"],
+            schedule: [[local_mow, local_mow + 60]], schedule_enabled: true,
+        ),
         None,
     );
     d2.tick(start - 600.0, 1.0, 1.0);
@@ -306,15 +267,10 @@ fn persisted_state_without_warning_minutes_loads_with_defaults() {
 #[test]
 fn pomodoro_long_break_emits_break_end_warnings_at_long_break_end() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "LongPomo".into(),
-            websites: vec!["reddit.com".into()],
-            break_every: 25,
-            break_length: 5,
-            long_break_length: 15,
-            long_break_every: 2,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "LongPomo", websites: ["reddit.com"], break_every: 25,
+            break_length: 5, long_break_length: 15, long_break_every: 2,
+        ),
         None,
     );
     assert!(d.handle(Request::start(id, 120), T,).ok);
@@ -347,11 +303,10 @@ fn tick_emits_scheduled_freeze_warning_once_per_lead_time() {
         "boot-1".into(),
         Capabilities::all("test"),
     );
-    let settings = Settings {
-        freeze_schedule: vec![[local_mow, local_mow + 60]],
+    let settings = make!(
+        Settings, ..d.p.settings.clone(), freeze_schedule: [[local_mow, local_mow + 60]],
         freeze_schedule_enabled: true,
-        ..d.p.settings.clone()
-    };
+    );
     assert!(d.handle(Request::set_settings(settings), start - 600.0).ok);
 
     // 10 minutes before freeze -> no warning.
@@ -404,11 +359,10 @@ fn clock_jump_suppresses_scheduled_freeze_warning_without_re_emitting() {
         "boot-1".into(),
         Capabilities::all("test"),
     );
-    let settings = Settings {
-        freeze_schedule: vec![[local_mow, local_mow + 60]],
+    let settings = make!(
+        Settings, ..d.p.settings.clone(), freeze_schedule: [[local_mow, local_mow + 60]],
         freeze_schedule_enabled: true,
-        ..d.p.settings.clone()
-    };
+    );
     assert!(d.handle(Request::set_settings(settings), start - 600.0).ok);
 
     d.tick(start - 600.0, 1.0, 1.0);
@@ -443,14 +397,10 @@ fn pause_extending_past_active_window_warns_only_for_unpaused_next_schedule() {
 
     // Case 1: Pause extends past window 1 end (start + 10m) but ends before window 2 start.
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "SplitSched".into(),
-            websites: vec!["reddit.com".into()],
-            schedule: schedule.clone(),
-            schedule_enabled: true,
-            allowance_minutes: 30,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "SplitSched", websites: ["reddit.com"], schedule: schedule.clone(),
+            schedule_enabled: true, allowance_minutes: 30,
+        ),
         None,
     );
     // Enter window 1, then take a 5-minute break at start + 7m -> pause_until = start + 12m.
@@ -466,14 +416,10 @@ fn pause_extending_past_active_window_warns_only_for_unpaused_next_schedule() {
 
     // Case 2: Pause extends past window 2 start as well -> next schedule is covered, no warning.
     let (mut d2, id2) = daemon_with(
-        BlockConfig {
-            name: "CoveredSched".into(),
-            websites: vec!["reddit.com".into()],
-            schedule,
-            schedule_enabled: true,
-            allowance_minutes: 30,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "CoveredSched", websites: ["reddit.com"], schedule: schedule,
+            schedule_enabled: true, allowance_minutes: 30,
+        ),
         None,
     );
     // Enter window 1, then take a 10-minute break at start + 7m -> pause_until = start + 17m.

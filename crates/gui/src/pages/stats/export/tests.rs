@@ -24,12 +24,10 @@ fn format_and_write_export_async_writes_400_day_stats_json_off_main_thread() {
         let key = format!("2025-{:02}-{:02}", (i / 30) % 12 + 1, (i % 28) + 1);
         stats.insert(
             format!("{key}-{i:03}"),
-            DayStats {
-                focus_seconds: f64::from(i) * 60.0,
-                blocked_apps: i,
+            make!(
+                DayStats, focus_seconds: f64::from(i) * 60.0, blocked_apps: i,
                 blocked_websites: i * 2,
-                ..DayStats::default()
-            },
+            ),
         );
     }
 

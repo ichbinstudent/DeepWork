@@ -398,18 +398,11 @@ fn unlock_cooldown_phase_transitions_announce_once_and_clear_on_close() {
     use deepwork_core::model::{BlockConfig, COOLDOWN_CLAIM_WINDOW, LockKind};
     use deepwork_core::protocol::{BlockStatus, UnlockScope};
 
-    let mut block = BlockStatus {
-        id: "b1".into(),
-        config: BlockConfig {
-            name: "Social Media".into(),
-            lock: LockKind::Cooldown,
-            cooldown_minutes: 5,
-            ..Default::default()
-        },
-        active: true,
-        session_locked: true,
-        ..Default::default()
-    };
+    let mut block = make!(
+        BlockStatus, id: "b1",
+        config: make!( BlockConfig, name: "Social Media", lock: LockKind::Cooldown, cooldown_minutes: 5, ),
+        active: true, session_locked: true,
+    );
 
     let mut announcer = Announcer::new();
     announcer.record(

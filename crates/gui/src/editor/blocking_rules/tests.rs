@@ -228,17 +228,11 @@ fn import_file_async_reports_io_error_for_missing_file() {
 
 /// A platform where only browsers with policies can block all but some websites.
 fn browser_only_caps(os: &str, chromium: bool, firefox: bool) -> Capabilities {
-    Capabilities {
-        os: os.into(),
-        websites: true,
-        website_allowlist: true,
-        website_allowlist_network: false,
-        browser_policies: true,
-        chromium_policies: chromium,
-        firefox_policies: firefox,
-        https_filter: false,
-        ..Default::default()
-    }
+    make!(
+        Capabilities, os: os, websites: true, website_allowlist: true,
+        website_allowlist_network: false, browser_policies: true, chromium_policies: chromium,
+        firefox_policies: firefox, https_filter: false,
+    )
 }
 
 #[test]
@@ -309,10 +303,7 @@ fn browser_scoped_rules_description_discloses_supported_browsers() {
              already open."
         )
     );
-    let none = Capabilities {
-        os: "BSD".into(),
-        ..Default::default()
-    };
+    let none = make!(Capabilities, os: "BSD");
     assert_eq!(
         website_group_description_for_rules(WebsiteMode::Block, &none, true),
         format!("{plain} Entries with a path or * don't work on BSD.")
@@ -437,21 +428,14 @@ fn window_title_copy_explains_plain_substring_and_wildcards_and_visibility_hides
     assert!(should_show_window_titles(&supported, 0));
     assert!(should_show_window_titles(&supported, 2));
 
-    let wayland = Capabilities {
-        window_titles: false,
-        ..Capabilities::all("Linux")
-    };
+    let wayland = make!(Capabilities, ..Capabilities::all("Linux"), window_titles: false);
     let wayland_desc = window_title_group_description(&wayland);
     assert!(wayland_desc.contains("Wayland"));
     assert!(wayland_desc.contains("Existing rules are kept"));
     assert!(!should_show_window_titles(&wayland, 0));
     assert!(should_show_window_titles(&wayland, 1));
 
-    let macos = Capabilities {
-        os: "macOS".into(),
-        window_titles: false,
-        ..Default::default()
-    };
+    let macos = make!(Capabilities, os: "macOS", window_titles: false);
     let macos_desc = window_title_group_description(&macos);
     assert!(macos_desc.contains("macOS"));
     assert!(macos_desc.contains("Existing rules are kept"));

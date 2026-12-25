@@ -22,11 +22,10 @@ fn next_freeze_display_handles_disabled_imminent_and_skipped_states() {
     let m = minute_of_week_in(now, &system_zone()).floor() as u32;
     assert!(m + 240 <= WEEK_MINUTES);
 
-    let settings = Settings {
-        freeze_schedule: vec![[m + 15, m + 75], [m + 180, m + 240]],
+    let settings = make!(
+        Settings, freeze_schedule: [[m + 15, m + 75], [m + 180, m + 240]],
         freeze_schedule_enabled: true,
-        ..Settings::default()
-    };
+    );
 
     // Disabled / unsupported / already frozen -> None.
     assert!(next_freeze_display(&settings, 0.0, now, true, true).is_none());
@@ -277,49 +276,27 @@ fn schedule_draft_reconciles_remote_updates_when_clean_and_when_dirty() {
 
 #[test]
 fn weakening_confirmation_prompts_only_for_disabling_or_shrinking_enabled_schedule() {
-    let base = Settings {
-        freeze_schedule: vec![[60, 180]],
-        freeze_schedule_enabled: true,
-        ..Settings::default()
-    };
+    let base = make!(Settings, freeze_schedule: [[60, 180]], freeze_schedule_enabled: true);
 
     // Disabling an enabled schedule prompts with Disable copy.
-    let disabled = Settings {
-        freeze_schedule_enabled: false,
-        ..base.clone()
-    };
+    let disabled = make!(Settings, ..base.clone(), freeze_schedule_enabled: false);
     let disable_prompt = weakening_confirmation_copy(&base, &disabled).unwrap();
     assert!(disable_prompt.heading.contains("Disable"));
 
     // Shrinking an enabled schedule prompts with Shorten copy.
-    let shrunk = Settings {
-        freeze_schedule: vec![[60, 120]],
-        ..base.clone()
-    };
+    let shrunk = make!(Settings, ..base.clone(), freeze_schedule: [[60, 120]]);
     let shrink_prompt = weakening_confirmation_copy(&base, &shrunk).unwrap();
     assert!(shrink_prompt.heading.contains("Shorten"));
 
     // Expanding/strengthening an enabled schedule does NOT prompt.
-    let expanded = Settings {
-        freeze_schedule: vec![[60, 180], [300, 360]],
-        ..base.clone()
-    };
+    let expanded = make!(Settings, ..base.clone(), freeze_schedule: [[60, 180], [300, 360]]);
     assert!(weakening_confirmation_copy(&base, &expanded).is_none());
 
     // Editing or enabling a disabled schedule does NOT prompt.
-    let off = Settings {
-        freeze_schedule_enabled: false,
-        ..base
-    };
-    let enabled = Settings {
-        freeze_schedule_enabled: true,
-        ..off.clone()
-    };
+    let off = make!(Settings, ..base, freeze_schedule_enabled: false);
+    let enabled = make!(Settings, ..off.clone(), freeze_schedule_enabled: true);
     assert!(weakening_confirmation_copy(&off, &enabled).is_none());
-    let cleared_while_off = Settings {
-        freeze_schedule: vec![],
-        ..off.clone()
-    };
+    let cleared_while_off = make!(Settings, ..off.clone(), freeze_schedule: vec![]);
     assert!(weakening_confirmation_copy(&off, &cleared_while_off).is_none());
 }
 
@@ -483,26 +460,11 @@ fn schedule_section_surfaces_guard_notice_disables_skip_and_shows_restore() {
             vec![[60, 120]]
         };
 
-        let mut status = Status {
-            now,
-            settings: Settings {
-                freeze_schedule: ranges,
-                freeze_schedule_enabled: true,
-                ..Settings::default()
-            },
-            freeze_guard: FreezeGuardStatus {
-                weaken_blocked_by: Some(FreezeBlockGuard {
-                    block_name: "Deep Focus".into(),
-                    reason: FreezeBlockGuardReason::Locked,
-                }),
-                skip_blocked_by: Some(FreezeBlockGuard {
-                    block_name: "Deep Focus".into(),
-                    reason: FreezeBlockGuardReason::Locked,
-                }),
-                imminent_cooldown_required: false,
-            },
-            ..Status::default()
-        };
+        let mut status = make!(
+            Status, now: now,
+            settings: make!(Settings, freeze_schedule: ranges, freeze_schedule_enabled: true),
+            freeze_guard: FreezeGuardStatus { weaken_blocked_by: Some(FreezeBlockGuard { block_name: "Deep Focus".into(), reason: FreezeBlockGuardReason::Locked, }), skip_blocked_by: Some(FreezeBlockGuard { block_name: "Deep Focus".into(), reason: FreezeBlockGuardReason::Locked, }), imminent_cooldown_required: false, },
+        );
 
         section.update(&status, true, false, now);
         assert!(section.root.is_sensitive());

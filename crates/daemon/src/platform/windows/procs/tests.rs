@@ -404,10 +404,7 @@ fn closes_processes() {
         .unwrap();
     assert!(p.comm.eq_ignore_ascii_case("ping.exe"), "{p:?}");
     // Not if it's another process by now.
-    let other = Proc {
-        start_time: 1,
-        ..p.clone()
-    };
+    let other = make!(Proc, ..p.clone(), start_time: 1);
     table.terminate(&[other], true);
     assert!(child.try_wait().unwrap().is_none());
     // It just started, so it is closed without asking.

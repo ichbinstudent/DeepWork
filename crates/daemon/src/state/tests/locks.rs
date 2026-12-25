@@ -5,11 +5,7 @@ use super::*;
 #[test]
 fn random_lock_flow() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Random,
-            random_length: 10,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Random, random_length: 10),
         None,
     );
     d.handle(Request::start(&id, 60), T);
@@ -62,10 +58,7 @@ fn random_lock_flow() {
 fn password_lock_flow() {
     let (password, wrong) = test_password();
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Password,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Password),
         Some(&password),
     );
     d.handle(Request::start(&id, 60), T);
@@ -88,10 +81,7 @@ fn password_lock_flow() {
 fn password_lock_requires_password() {
     let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
     let r = d.handle(
-        Request::create(BlockConfig {
-            lock: LockKind::Password,
-            ..sites()
-        }),
+        Request::create(make!(BlockConfig, ..sites(), lock: LockKind::Password)),
         T,
     );
     assert!(!r.ok);
@@ -99,13 +89,7 @@ fn password_lock_requires_password() {
 
 #[test]
 fn strict_cannot_be_unlocked() {
-    let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Strict,
-            ..sites()
-        },
-        None,
-    );
+    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::Strict), None);
     d.handle(Request::start(&id, 60), T);
     let after_grace = T + STRICT_UNDO_GRACE + 1.0;
     assert!(
@@ -121,13 +105,7 @@ fn strict_cannot_be_unlocked() {
 
 #[test]
 fn restart_lock_survives_until_new_boot() {
-    let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Restart,
-            ..sites()
-        },
-        None,
-    );
+    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::Restart), None);
     d.handle(Request::start(&id, 60), T);
     assert!(!d.handle(Request::stop(&id), T + 1.0).ok);
     // simulate reboot: reload persisted state with a new boot id
@@ -147,10 +125,7 @@ fn restart_lock_persists_across_same_boot_restart_and_unlocks_on_new_boot() {
     caps.restart_lock = true;
     let mut d = Daemon::new(Persisted::default(), "win-boot-42".into(), caps.clone());
     let r = d.handle(
-        Request::create(BlockConfig {
-            lock: LockKind::Restart,
-            ..sites()
-        }),
+        Request::create(make!(BlockConfig, ..sites(), lock: LockKind::Restart)),
         T,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -182,12 +157,10 @@ fn restart_lock_persists_across_same_boot_restart_and_unlocks_on_new_boot() {
 #[test]
 fn restart_lock_manual_start_during_rebooted_schedule_relocks() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Restart,
-            schedule: vec![[0, WEEK_MINUTES]],
+        make!(
+            BlockConfig, ..sites(), lock: LockKind::Restart, schedule: [[0, WEEK_MINUTES]],
             schedule_enabled: true,
-            ..sites()
-        },
+        ),
         None,
     );
     d.tick(T, 1.0, 1.0);
@@ -220,13 +193,7 @@ fn restart_lock_manual_start_during_rebooted_schedule_relocks() {
 
 #[test]
 fn restart_lock_manual_start_relocks_reboot_unlocked_session() {
-    let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Restart,
-            ..sites()
-        },
-        None,
-    );
+    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::Restart), None);
     assert!(d.handle(Request::start(&id, 60), T,).ok);
     assert!(!d.handle(Request::stop(&id), T + 1.0).ok);
 
@@ -260,10 +227,7 @@ fn restart_lock_manual_start_relocks_reboot_unlocked_session() {
 #[test]
 fn guessing_passwords_gets_slow() {
     let (password, wrong) = test_password();
-    let cfg = BlockConfig {
-        lock: LockKind::Password,
-        ..sites()
-    };
+    let cfg = make!(BlockConfig, ..sites(), lock: LockKind::Password);
     let (mut d, id) = daemon_with(cfg, Some(&password));
     let start = Request::start(&id, 600);
     assert!(d.handle(start, T).ok);
@@ -303,10 +267,7 @@ fn guessing_passwords_gets_slow() {
 fn stale_password_verification_is_rejected_if_hash_changed() {
     let (password, _) = test_password();
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Password,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Password),
         Some(&password),
     );
     assert!(d.handle(Request::start(&id, 60), T,).ok);
@@ -325,11 +286,7 @@ fn stale_password_verification_is_rejected_if_hash_changed() {
 #[test]
 fn random_unlock_rejects_instant_and_rotates_on_failure() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Random,
-            random_length: 24,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Random, random_length: 24),
         None,
     );
     assert!(d.handle(Request::start(&id, 30), T).ok);
@@ -380,11 +337,7 @@ fn random_unlock_rejects_instant_and_rotates_on_failure() {
 #[test]
 fn random_unlock_expires_stale_challenge() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Random,
-            random_length: 24,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Random, random_length: 24),
         None,
     );
     assert!(d.handle(Request::start(&id, 60), T).ok);
@@ -432,11 +385,7 @@ fn random_unlock_expires_stale_challenge() {
 #[test]
 fn random_unlock_enforces_exponential_backoff() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Random,
-            random_length: 24,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Random, random_length: 24),
         None,
     );
     assert!(d.handle(Request::start(&id, 60), T).ok);
@@ -529,11 +478,7 @@ fn random_unlock_enforces_exponential_backoff() {
 #[test]
 fn random_unlock_challenge_requests_are_rate_limited() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Random,
-            random_length: 24,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Random, random_length: 24),
         None,
     );
     assert!(d.handle(Request::start(&id, 60), T).ok);
@@ -577,19 +522,13 @@ fn random_unlock_challenge_requests_are_rate_limited() {
 
 #[test]
 fn legacy_short_random_length_persisted_state_loads_and_unlocks() {
-    let mut block = Block::new(BlockConfig {
-        lock: LockKind::Random,
-        random_length: 8,
-        ..sites()
-    });
+    let mut block = Block::new(make!(
+        BlockConfig, ..sites(), lock: LockKind::Random, random_length: 8,
+    ));
     block.rt.session_start = T;
     block.rt.session_until = T + 1800.0;
     let id = block.id.clone();
-    let persisted = Persisted {
-        format: STATE_FORMAT,
-        blocks: vec![block],
-        ..Default::default()
-    };
+    let persisted = make!(Persisted, format: STATE_FORMAT, blocks: [block]);
     let json = serde_json::to_string(&persisted).unwrap();
     let loaded: Persisted = serde_json::from_str(&json).unwrap();
     assert_eq!(loaded.blocks[0].config.random_length, 8);
@@ -624,20 +563,14 @@ fn legacy_short_random_length_persisted_state_loads_and_unlocks() {
 
 #[test]
 fn session_unlock_does_not_allow_weakening_or_deleting_protected_block() {
-    let cfg = BlockConfig {
-        lock: LockKind::Random,
-        random_length: 24,
+    let cfg = make!(
+        BlockConfig, ..sites(), lock: LockKind::Random, random_length: 24,
         protect_until: T + 7.0 * DAY,
-        ..sites()
-    };
+    );
     let (mut d, id) = daemon_with(cfg.clone(), None);
     assert!(
         d.handle(
-            Request::set_settings(Settings {
-                block_doh: true,
-                https_filter: true,
-                ..Settings::default()
-            }),
+            Request::set_settings(make!(Settings, block_doh: true, https_filter: true)),
             T
         )
         .ok
@@ -670,11 +603,7 @@ fn session_unlock_does_not_allow_weakening_or_deleting_protected_block() {
     assert!(!r_del.ok && r_del.error_code == Some(ErrorCode::Locked));
 
     let r_set = d.handle(
-        Request::set_settings(Settings {
-            block_doh: false,
-            https_filter: false,
-            ..Settings::default()
-        }),
+        Request::set_settings(make!(Settings, block_doh: false, https_filter: false)),
         T + 11.0,
     );
     assert!(!r_set.ok && r_set.error_code == Some(ErrorCode::Locked));
@@ -690,12 +619,10 @@ fn session_unlock_does_not_allow_weakening_or_deleting_protected_block() {
 
 #[test]
 fn settings_unlock_does_not_allow_stopping_active_session() {
-    let cfg = BlockConfig {
-        lock: LockKind::Random,
-        random_length: 24,
+    let cfg = make!(
+        BlockConfig, ..sites(), lock: LockKind::Random, random_length: 24,
         protect_until: T + 7.0 * DAY,
-        ..sites()
-    };
+    );
     let (mut d, id) = daemon_with(cfg.clone(), None);
     assert!(d.handle(Request::start(&id, 60), T).ok);
 
@@ -742,11 +669,7 @@ fn settings_unlock_does_not_allow_stopping_active_session() {
 fn unlock_grace_windows_are_capped_on_long_sessions_and_full_week_schedules() {
     // 30-day session with Random lock.
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Random,
-            random_length: 24,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Random, random_length: 24),
         None,
     );
     assert!(d.handle(Request::start(&id, MAX_SESSION_MINUTES), T).ok);
@@ -785,12 +708,10 @@ fn unlock_grace_windows_are_capped_on_long_sessions_and_full_week_schedules() {
     // Full-week schedule with Password lock.
     let (password, _) = test_password();
     let (mut d2, id2) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Password,
-            schedule: vec![[0, WEEK_MINUTES]],
+        make!(
+            BlockConfig, ..sites(), lock: LockKind::Password, schedule: [[0, WEEK_MINUTES]],
             schedule_enabled: true,
-            ..sites()
-        },
+        ),
         Some(&password),
     );
     assert!(
@@ -820,11 +741,7 @@ fn daemon_unlock_grace_matches_core_unlock_scope() {
 fn challenge_scope_isolation_and_cross_scope_password_backoff() {
     // Random challenge issued for Session cannot unlock Settings.
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Random,
-            random_length: 24,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Random, random_length: 24),
         None,
     );
     assert!(d.handle(Request::start(&id, 60), T).ok);
@@ -855,10 +772,7 @@ fn challenge_scope_isolation_and_cross_scope_password_backoff() {
     // Password guess backoff triggered on Session also blocks Settings.
     let (password, wrong) = test_password();
     let (mut d2, id2) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Password,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Password),
         Some(&password),
     );
     assert!(d2.handle(Request::start(&id2, 60), T).ok);
@@ -906,11 +820,7 @@ fn legacy_state_format_1_with_unlocked_until_loads_cleanly() {
 #[test]
 fn cooldown_unlock_persists_across_restart_and_requires_claim_window() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Cooldown,
-            cooldown_minutes: 10,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Cooldown, cooldown_minutes: 10),
         None,
     );
     assert!(d.handle(Request::start(&id, 60), T,).ok);
@@ -984,11 +894,7 @@ fn cooldown_unlock_persists_across_restart_and_requires_claim_window() {
 #[test]
 fn cooldown_claim_window_expiration_cancellation_and_clock_jump() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Cooldown,
-            cooldown_minutes: 5,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Cooldown, cooldown_minutes: 5),
         None,
     );
     assert!(d.handle(Request::start(&id, 120), T,).ok);
@@ -1032,10 +938,7 @@ fn cooldown_claim_window_expiration_cancellation_and_clock_jump() {
 #[test]
 fn freeze_started_mid_password_verification_rejects_finish_password_unlock() {
     let (pw, _) = test_password();
-    let cfg = BlockConfig {
-        lock: LockKind::Password,
-        ..sites()
-    };
+    let cfg = make!(BlockConfig, ..sites(), lock: LockKind::Password);
     let (mut d, id) = daemon_with(cfg, Some(&pw));
     assert!(d.handle(Request::start(&id, 30), T,).ok);
 
@@ -1068,10 +971,7 @@ fn freeze_started_mid_password_verification_rejects_finish_password_unlock() {
 #[test]
 fn failed_password_guess_marks_dirty_and_survives_restart() {
     let (password, wrong) = test_password();
-    let cfg = BlockConfig {
-        lock: LockKind::Password,
-        ..sites()
-    };
+    let cfg = make!(BlockConfig, ..sites(), lock: LockKind::Password);
     let (mut d, id) = daemon_with(cfg, Some(&password));
     assert!(d.handle(Request::start(&id, 60), T).ok);
 
@@ -1127,10 +1027,7 @@ fn failed_password_guess_marks_dirty_and_survives_restart() {
 #[test]
 fn password_guesses_cleared_on_password_change_lock_change_and_delete() {
     let (password, wrong) = test_password();
-    let cfg = BlockConfig {
-        lock: LockKind::Password,
-        ..sites()
-    };
+    let cfg = make!(BlockConfig, ..sites(), lock: LockKind::Password);
     let (mut d, id) = daemon_with(cfg.clone(), Some(&password));
     assert!(d.handle(Request::start(&id, 10), T).ok);
     assert!(
@@ -1162,10 +1059,7 @@ fn password_guesses_cleared_on_password_change_lock_change_and_delete() {
     );
     assert!(d.p.guesses.contains_key(&id));
     let after2 = after + 700.0;
-    let unlocked_cfg = BlockConfig {
-        lock: LockKind::None,
-        ..cfg
-    };
+    let unlocked_cfg = make!(BlockConfig, ..cfg, lock: LockKind::None);
     assert!(d.handle(Request::update(&id, unlocked_cfg), after2).ok);
     assert!(!d.p.guesses.contains_key(&id));
 
@@ -1178,10 +1072,7 @@ fn password_guesses_cleared_on_password_change_lock_change_and_delete() {
 #[test]
 fn startup_clamps_future_guess_deadlines_on_clock_jump() {
     let (password, _) = test_password();
-    let cfg = BlockConfig {
-        lock: LockKind::Password,
-        ..sites()
-    };
+    let cfg = make!(BlockConfig, ..sites(), lock: LockKind::Password);
     let (mut d, id) = daemon_with(cfg, Some(&password));
     d.p.guesses.insert(id.clone(), (10, T + 86_400.0));
     d.p.guesses.insert("deleted-block".into(), (5, T + 100.0));
@@ -1196,11 +1087,7 @@ fn startup_clamps_future_guess_deadlines_on_clock_jump() {
 #[test]
 fn cooldown_ready_emits_once_and_cooldown_expired_resets_unlock_at() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Cooldown,
-            cooldown_minutes: 5,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Cooldown, cooldown_minutes: 5),
         None,
     );
     assert!(d.handle(Request::start(&id, 60), T,).ok);
@@ -1272,11 +1159,7 @@ fn cooldown_ready_emits_once_and_cooldown_expired_resets_unlock_at() {
 fn cooldown_expired_not_emitted_on_cancel_unlock_or_natural_block_end() {
     // 1. Cancel cooldown during claim window -> no cooldown_expired.
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Cooldown,
-            cooldown_minutes: 5,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Cooldown, cooldown_minutes: 5),
         None,
     );
     assert!(d.handle(Request::start(&id, 60), T,).ok);
@@ -1314,11 +1197,7 @@ fn cooldown_expired_not_emitted_on_cancel_unlock_or_natural_block_end() {
 
     // 3. Block session ends naturally while claim window is open -> no cooldown_expired.
     let (mut d2, id2) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Cooldown,
-            cooldown_minutes: 5,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Cooldown, cooldown_minutes: 5),
         None,
     );
     assert!(d2.handle(Request::start(&id2, 7), T,).ok);
@@ -1346,11 +1225,7 @@ fn cooldown_expired_not_emitted_on_cancel_unlock_or_natural_block_end() {
 #[test]
 fn cooldown_ready_is_not_duplicated_across_clock_jump() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Cooldown,
-            cooldown_minutes: 5,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Cooldown, cooldown_minutes: 5),
         None,
     );
     assert!(d.handle(Request::start(&id, 60), T,).ok);
@@ -1385,11 +1260,7 @@ fn extend_cooldown_unlock_extends_claim_window_repeatedly_without_duplicate_even
     use deepwork_core::model::{COOLDOWN_CLAIM_MAX_EXTENSIONS, COOLDOWN_CLAIM_MAX_LIFETIME};
 
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Cooldown,
-            cooldown_minutes: 5,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Cooldown, cooldown_minutes: 5),
         None,
     );
     assert!(d.handle(Request::start(&id, 120), T,).ok);
@@ -1535,11 +1406,7 @@ fn extend_cooldown_unlock_extends_claim_window_repeatedly_without_duplicate_even
 #[test]
 fn extend_cooldown_unlock_rejects_early_expired_non_cooldown_and_frozen() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Cooldown,
-            cooldown_minutes: 5,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Cooldown, cooldown_minutes: 5),
         None,
     );
     assert!(d.handle(Request::start(&id, 60), T,).ok);
@@ -1574,13 +1441,7 @@ fn extend_cooldown_unlock_rejects_early_expired_non_cooldown_and_frozen() {
 
     // 4. Non-Cooldown lock kinds -> ErrorCode::Locked.
     for kind in [LockKind::None, LockKind::Strict, LockKind::Random] {
-        let (mut d2, id2) = daemon_with(
-            BlockConfig {
-                lock: kind,
-                ..sites()
-            },
-            None,
-        );
+        let (mut d2, id2) = daemon_with(make!(BlockConfig, ..sites(), lock: kind), None);
         let resp = d2.handle(Request::extend_cooldown(id2), T + 1.0);
         assert!(!resp.ok);
         assert_eq!(resp.error_code, Some(ErrorCode::Locked));
@@ -1734,11 +1595,7 @@ fn extend_cooldown_unlock_enforces_max_lifetime_bound() {
     use deepwork_core::model::COOLDOWN_CLAIM_MAX_LIFETIME;
 
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Cooldown,
-            cooldown_minutes: 5,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Cooldown, cooldown_minutes: 5),
         None,
     );
     assert!(d.handle(Request::start(&id, 180), T,).ok);
@@ -1774,11 +1631,7 @@ fn freeze_clears_armed_cooldown_unlocks_on_manual_and_scheduled_freeze() {
     use deepwork_core::model::WEEK_MINUTES;
 
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Cooldown,
-            cooldown_minutes: 5,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Cooldown, cooldown_minutes: 5),
         None,
     );
     d.caps.freeze = true;
@@ -1848,11 +1701,7 @@ fn freeze_clears_armed_cooldown_unlocks_on_manual_and_scheduled_freeze() {
 #[test]
 fn clock_jump_shifts_cooldown_first_ready_at_and_preserves_extension_cap() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Cooldown,
-            cooldown_minutes: 5,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Cooldown, cooldown_minutes: 5),
         None,
     );
     assert!(d.handle(Request::start(&id, 240), T,).ok);
@@ -1908,11 +1757,7 @@ fn clock_jump_shifts_cooldown_first_ready_at_and_preserves_extension_cap() {
 #[test]
 fn legacy_runtime_cooldown_unlock_reloads_and_enforces_extension_cap() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Cooldown,
-            cooldown_minutes: 5,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Cooldown, cooldown_minutes: 5),
         None,
     );
     let ready_at = T + 300.0;

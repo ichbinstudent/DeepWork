@@ -3,11 +3,7 @@ use super::*;
 #[test]
 fn allowance_breaks() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            allowance_minutes: 10,
-            lock: LockKind::Strict,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), allowance_minutes: 10, lock: LockKind::Strict),
         None,
     );
     assert!(!d.handle(Request::take_break(&id, 5), T).ok, "not running");
@@ -23,13 +19,7 @@ fn allowance_breaks() {
 
 #[test]
 fn end_break_refunds() {
-    let (mut d, id) = daemon_with(
-        BlockConfig {
-            allowance_minutes: 10,
-            ..sites()
-        },
-        None,
-    );
+    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), allowance_minutes: 10), None);
     d.handle(Request::start(&id, 120), T);
     d.handle(Request::take_break(&id, 10), T);
     d.handle(Request::end_break(&id), T + 60.0);
@@ -68,11 +58,9 @@ fn earlier_schedule_time_keeps_the_break_rhythm() {
     let m = deepwork_core::model::minute_of_week(T) as u32;
     assert!(m >= 60 && m + 60 <= WEEK_MINUTES);
     // 33 minutes into the window: focus.
-    let cfg = pomodoro_block(BlockConfig {
-        schedule: vec![[m - 33, m + 60]],
-        schedule_enabled: true,
-        ..sites()
-    });
+    let cfg = pomodoro_block(make!(
+        BlockConfig, ..sites(), schedule: [[m - 33, m + 60]], schedule_enabled: true,
+    ));
     for tick_first in [true, false] {
         let (mut d, id) = daemon_with(cfg.clone(), None);
         if tick_first {
@@ -95,13 +83,7 @@ fn earlier_schedule_time_keeps_the_break_rhythm() {
 
 #[test]
 fn early_break_end_charges_minimum_minute_and_requires_full_minute_to_start() {
-    let (mut d, id) = daemon_with(
-        BlockConfig {
-            allowance_minutes: 10,
-            ..sites()
-        },
-        None,
-    );
+    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), allowance_minutes: 10), None);
     assert!(d.handle(Request::start(&id, 120), T,).ok);
 
     // Ending a 10-minute break after 2 seconds still charges 60 seconds.
@@ -132,11 +114,7 @@ fn early_break_end_charges_minimum_minute_and_requires_full_minute_to_start() {
 fn break_cooldown_enforced_for_strict_and_hardcore_blocks() {
     for lock in [LockKind::Strict, LockKind::Hardcore] {
         let (mut d, id) = daemon_with(
-            BlockConfig {
-                lock,
-                allowance_minutes: 10,
-                ..sites()
-            },
+            make!(BlockConfig, ..sites(), lock: lock, allowance_minutes: 10),
             None,
         );
         assert!(d.handle(Request::start(&id, 120), T,).ok);
@@ -173,11 +151,7 @@ fn break_cooldown_enforced_for_strict_and_hardcore_blocks() {
     // Unlocked blocks do not get the 5-minute locked break cooldown,
     // though each TakeBreak still requires the 30-second exit cooldown.
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::None,
-            allowance_minutes: 10,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::None, allowance_minutes: 10),
         None,
     );
     assert!(d.handle(Request::start(&id, 120), T,).ok);
@@ -206,13 +180,10 @@ fn break_cooldown_enforced_for_strict_and_hardcore_blocks() {
 #[test]
 fn manual_break_emits_break_events_without_block_ended_or_duplicate_start() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Focus".into(),
-            lock: LockKind::None,
-            websites: vec!["example.com".into()],
+        make!(
+            BlockConfig, name: "Focus", lock: LockKind::None, websites: ["example.com"],
             allowance_minutes: 30,
-            ..Default::default()
-        },
+        ),
         None,
     );
     // Advance break-end warnings are tested separately; keep this test focused on lifecycle events.
@@ -300,13 +271,10 @@ fn manual_break_emits_break_events_without_block_ended_or_duplicate_start() {
 #[test]
 fn pomodoro_break_emits_break_events_and_window_expiry_emits_block_ended() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Pomodoro".into(),
-            websites: vec!["example.com".into()],
-            break_every: 25,
+        make!(
+            BlockConfig, name: "Pomodoro", websites: ["example.com"], break_every: 25,
             break_length: 5,
-            ..Default::default()
-        },
+        ),
         None,
     );
     // Advance break-end warnings are tested separately; keep this test focused on lifecycle events.
@@ -352,13 +320,10 @@ fn pomodoro_break_emits_break_events_and_window_expiry_emits_block_ended() {
 #[test]
 fn stopping_or_expiring_during_break_emits_block_ended() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Work".into(),
-            lock: LockKind::None,
-            websites: vec!["example.com".into()],
+        make!(
+            BlockConfig, name: "Work", lock: LockKind::None, websites: ["example.com"],
             allowance_minutes: 30,
-            ..Default::default()
-        },
+        ),
         None,
     );
     // Advance break-end warnings are tested separately; keep this test focused on lifecycle events.
@@ -417,15 +382,10 @@ fn stopping_or_expiring_during_break_emits_block_ended() {
 #[test]
 fn pomodoro_long_break_enforcement_and_status_detail() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Deep".into(),
-            websites: vec!["reddit.com".into()],
-            break_every: 25,
-            break_length: 5,
-            long_break_length: 15,
-            long_break_every: 2,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "Deep", websites: ["reddit.com"], break_every: 25, break_length: 5,
+            long_break_length: 15, long_break_every: 2,
+        ),
         None,
     );
     assert!(d.handle(Request::start(&id, 120), T,).ok);
@@ -469,12 +429,7 @@ fn pomodoro_long_break_enforcement_and_status_detail() {
 #[test]
 fn start_block_pomodoro_override_is_temporary_and_cleaned_up() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "NoPomo".into(),
-            lock: LockKind::None,
-            websites: vec!["reddit.com".into()],
-            ..Default::default()
-        },
+        make!(BlockConfig, name: "NoPomo", lock: LockKind::None, websites: ["reddit.com"]),
         None,
     );
     let ov = deepwork_core::model::PomodoroOverride {
@@ -521,12 +476,7 @@ fn start_block_pomodoro_override_is_temporary_and_cleaned_up() {
 #[test]
 fn start_block_rejects_weakening_pomodoro_override_on_active_locked_block() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "StrictWork".into(),
-            lock: LockKind::Strict,
-            websites: vec!["reddit.com".into()],
-            ..Default::default()
-        },
+        make!(BlockConfig, name: "StrictWork", lock: LockKind::Strict, websites: ["reddit.com"]),
         None,
     );
     assert!(d.handle(Request::start(&id, 60), T,).ok);
@@ -556,14 +506,10 @@ fn start_block_override_overlapping_schedule_falls_back_to_block_config() {
     // and then overlaps the weekly schedule at T + 30m.
     let local_mow = deepwork_core::model::minute_of_week(T) as u32;
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Scheduled".into(),
-            lock: LockKind::None,
-            websites: vec!["reddit.com".into()],
-            schedule: vec![[local_mow + 30, local_mow + 180]],
-            schedule_enabled: true,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "Scheduled", lock: LockKind::None, websites: ["reddit.com"],
+            schedule: [[local_mow + 30, local_mow + 180]], schedule_enabled: true,
+        ),
         None,
     );
     let ov = deepwork_core::model::PomodoroOverride {
@@ -609,16 +555,10 @@ fn start_block_override_overlapping_schedule_falls_back_to_block_config() {
 #[test]
 fn updating_long_break_fields_resets_cycle_start_on_running_block() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Rhythm".into(),
-            lock: LockKind::None,
-            websites: vec!["reddit.com".into()],
-            break_every: 25,
-            break_length: 5,
-            long_break_length: 15,
-            long_break_every: 4,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "Rhythm", lock: LockKind::None, websites: ["reddit.com"],
+            break_every: 25, break_length: 5, long_break_length: 15, long_break_every: 4,
+        ),
         None,
     );
     assert!(d.handle(Request::start(&id, 120), T,).ok);
@@ -644,14 +584,10 @@ fn prestarted_extreme_pomodoro_override_cannot_suspend_scheduled_one_off_or_usag
 
     // 1. Overlapping weekly schedule on a Strict block (beyond commitment horizon at T).
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "StrictSched".into(),
-            lock: LockKind::Strict,
-            websites: vec!["reddit.com".into()],
-            schedule: vec![[local_mow + 120, local_mow + 240]],
-            schedule_enabled: true,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "StrictSched", lock: LockKind::Strict, websites: ["reddit.com"],
+            schedule: [[local_mow + 120, local_mow + 240]], schedule_enabled: true,
+        ),
         None,
     );
     assert!(
@@ -677,13 +613,10 @@ fn prestarted_extreme_pomodoro_override_cannot_suspend_scheduled_one_off_or_usag
 
     // 2. Overlapping one-off scheduled session.
     let (mut d2, id2) = daemon_with(
-        BlockConfig {
-            name: "OneOffStrict".into(),
-            lock: LockKind::Strict,
-            websites: vec!["reddit.com".into()],
-            one_off_sessions: vec![[T + 120.0 * 60.0, T + 240.0 * 60.0]],
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "OneOffStrict", lock: LockKind::Strict, websites: ["reddit.com"],
+            one_off_sessions: [[T + 120.0 * 60.0, T + 240.0 * 60.0]],
+        ),
         None,
     );
     assert!(
@@ -704,14 +637,10 @@ fn prestarted_extreme_pomodoro_override_cannot_suspend_scheduled_one_off_or_usag
 
     // 3. Overlapping daily-usage-exhausted window.
     let (mut d3, id3) = daemon_with(
-        BlockConfig {
-            name: "UsageStrict".into(),
-            lock: LockKind::Strict,
-            websites: vec!["reddit.com".into()],
-            usage_limit_enabled: true,
-            usage_limit_minutes: 10,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "UsageStrict", lock: LockKind::Strict, websites: ["reddit.com"],
+            usage_limit_enabled: true, usage_limit_minutes: 10,
+        ),
         None,
     );
     assert!(
@@ -747,13 +676,10 @@ fn start_block_rejects_weakening_pomodoro_override_on_idle_protected_metered_and
 
     // 1. Idle block protected by protect_until.
     let (mut d1, id1) = daemon_with(
-        BlockConfig {
-            name: "ProtectedIdle".into(),
-            lock: LockKind::Strict,
-            protect_until: T + 3600.0,
-            websites: vec!["reddit.com".into()],
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "ProtectedIdle", lock: LockKind::Strict, protect_until: T + 3600.0,
+            websites: ["reddit.com"],
+        ),
         None,
     );
     let r1 = d1.handle(
@@ -770,14 +696,10 @@ fn start_block_rejects_weakening_pomodoro_override_on_idle_protected_metered_and
 
     // 2. Idle block with active daily usage metering (usage_metering_protected).
     let (mut d2, id2) = daemon_with(
-        BlockConfig {
-            name: "MeteredIdle".into(),
-            lock: LockKind::Strict,
-            usage_limit_enabled: true,
-            usage_limit_minutes: 30,
-            websites: vec!["reddit.com".into()],
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "MeteredIdle", lock: LockKind::Strict, usage_limit_enabled: true,
+            usage_limit_minutes: 30, websites: ["reddit.com"],
+        ),
         None,
     );
     d2.p.blocks[0]
@@ -799,14 +721,11 @@ fn start_block_rejects_weakening_pomodoro_override_on_idle_protected_metered_and
     // 3. Idle block within commitment horizon before an upcoming scheduled window.
     let local_mow = deepwork_core::model::minute_of_week(T) as u32;
     let (mut d3, id3) = daemon_with(
-        BlockConfig {
-            name: "CommittedIdle".into(),
-            lock: LockKind::Strict,
-            schedule: vec![[local_mow + 3, local_mow + 120]],
-            schedule_enabled: true,
-            websites: vec!["reddit.com".into()],
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "CommittedIdle", lock: LockKind::Strict,
+            schedule: [[local_mow + 3, local_mow + 120]], schedule_enabled: true,
+            websites: ["reddit.com"],
+        ),
         None,
     );
     let r3 = d3.handle(
@@ -824,15 +743,10 @@ fn start_block_rejects_weakening_pomodoro_override_on_idle_protected_metered_and
     // 4. Non-weakening override (disabling breaks on a Pomodoro-configured protected block)
     // is still allowed.
     let (mut d4, id4) = daemon_with(
-        BlockConfig {
-            name: "StricterProtected".into(),
-            lock: LockKind::Strict,
-            protect_until: T + 3600.0,
-            break_every: 25,
-            break_length: 5,
-            websites: vec!["reddit.com".into()],
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "StricterProtected", lock: LockKind::Strict,
+            protect_until: T + 3600.0, break_every: 25, break_length: 5, websites: ["reddit.com"],
+        ),
         None,
     );
     let r4 = d4.handle(
@@ -859,12 +773,7 @@ fn start_block_enforces_exit_cooldown_for_weakening_override_on_active_unlocked_
         long_break_every: 0,
     };
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "UnlockedWork".into(),
-            lock: LockKind::None,
-            websites: vec!["reddit.com".into()],
-            ..Default::default()
-        },
+        make!(BlockConfig, name: "UnlockedWork", lock: LockKind::None, websites: ["reddit.com"]),
         None,
     );
     assert!(d.handle(Request::start(&id, 60), T,).ok);
@@ -918,12 +827,9 @@ fn start_block_enforces_exit_cooldown_for_weakening_override_on_active_unlocked_
 #[test]
 fn chained_start_block_cannot_drift_away_from_saved_pomodoro_config() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "StrictChain".into(),
-            lock: LockKind::Strict,
-            websites: vec!["reddit.com".into()],
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "StrictChain", lock: LockKind::Strict, websites: ["reddit.com"],
+        ),
         None,
     );
     let ov = deepwork_core::model::PomodoroOverride {

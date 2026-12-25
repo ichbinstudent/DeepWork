@@ -63,11 +63,7 @@ fn test_password() -> (String, String) {
 }
 
 fn sites() -> BlockConfig {
-    BlockConfig {
-        name: "Social".into(),
-        websites: vec!["reddit.com".into()],
-        ..Default::default()
-    }
+    make!(BlockConfig, name: "Social", websites: ["reddit.com"])
 }
 
 /// Tick every half hour from `from` to `to`, like the service does
@@ -90,12 +86,7 @@ fn window_around_t() -> Vec<[u32; 2]> {
 }
 
 fn pomodoro_block(cfg: BlockConfig) -> BlockConfig {
-    BlockConfig {
-        break_every: 25,
-        break_length: 5,
-        lock: LockKind::Strict,
-        ..cfg
-    }
+    make!(BlockConfig, ..cfg, break_every: 25, break_length: 5, lock: LockKind::Strict)
 }
 
 fn warning_events(d: &Daemon) -> Vec<&Event> {

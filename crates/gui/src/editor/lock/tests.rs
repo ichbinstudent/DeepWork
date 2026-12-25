@@ -74,11 +74,7 @@ fn confirm_hardcore_cancel_restores_trigger_focus() {
         assert!(trigger.grab_focus());
         crate::util::tests::pump_events();
 
-        let cfg = deepwork_core::model::BlockConfig {
-            name: "Hardcore Block".into(),
-            lock: LockKind::Hardcore,
-            ..Default::default()
-        };
+        let cfg = make!(deepwork_core::model::BlockConfig, name: "Hardcore Block", lock: LockKind::Hardcore);
         let (ed, _) = Editor::new(&ctx, None, cfg.clone(), &cfg, None, true);
         let confirmed = Rc::new(Cell::new(false));
         let confirmed_cb = confirmed.clone();

@@ -2,13 +2,7 @@ use super::*;
 
 #[test]
 fn start_tick_and_plan() {
-    let (mut d, id) = daemon_with(
-        BlockConfig {
-            apps: vec!["steam".into()],
-            ..sites()
-        },
-        None,
-    );
+    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), apps: ["steam"]), None);
     assert!(d.tick(T, 1.0, 1.0).domains.is_empty());
     assert!(d.handle(Request::start(&id, 30), T).ok);
     let plan = d.tick(T + 1.0, 1.0, 1.0);
@@ -24,10 +18,7 @@ fn start_tick_and_plan() {
 
 #[test]
 fn filter_lists_are_enforced() {
-    let cfg = BlockConfig {
-        lists: vec!["games".into()],
-        ..Default::default()
-    };
+    let cfg = make!(BlockConfig, lists: ["games"]);
     let (mut d, id) = daemon_with(cfg, None);
     assert!(
         d.handle(Request::start(id, 10), T).ok,
@@ -40,13 +31,7 @@ fn filter_lists_are_enforced() {
 
 #[test]
 fn network_settings() {
-    let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Strict,
-            ..sites()
-        },
-        None,
-    );
+    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::Strict), None);
     assert!(
         d.p.settings.block_doh,
         "encrypted DNS blocking is on by default"
@@ -54,21 +39,13 @@ fn network_settings() {
     // nothing running: no network measures
     let plan = d.tick(T, 1.0, 1.0);
     assert!(!plan.block_doh && !plan.https_filter);
-    let on = Settings {
-        block_doh: true,
-        https_filter: true,
-        ..Settings::default()
-    };
+    let on = make!(Settings, block_doh: true, https_filter: true);
     assert!(d.handle(Request::set_settings(on), T).ok);
     d.handle(Request::start(id, 30), T);
     let plan = d.tick(T + STRICT_UNDO_GRACE + 1.0, 1.0, 1.0);
     assert!(plan.block_doh && plan.https_filter);
     // locked: can't relax
-    let off = Settings {
-        block_doh: false,
-        https_filter: false,
-        ..Settings::default()
-    };
+    let off = make!(Settings, block_doh: false, https_filter: false);
     let r = d.handle(Request::set_settings(off), T + STRICT_UNDO_GRACE + 2.0);
     assert!(!r.ok);
     assert!(
@@ -87,19 +64,11 @@ fn websites_of_locked_blocks_come_first() {
     // A big unlocked block from before.
     let many: Vec<String> = (0..3000).map(|i| format!("a{i:04}.example")).collect();
     let (mut d, big) = daemon_with(
-        BlockConfig {
-            name: "Imported".into(),
-            websites: many.clone(),
-            lock: LockKind::None,
-            ..Default::default()
-        },
+        make!(BlockConfig, name: "Imported", websites: many.clone(), lock: LockKind::None),
         None,
     );
     let r = d.handle(
-        Request::create(BlockConfig {
-            lock: LockKind::Strict,
-            ..sites()
-        }),
+        Request::create(make!(BlockConfig, ..sites(), lock: LockKind::Strict)),
         T,
     );
     let locked = r.data.as_str().unwrap().to_string();
@@ -144,11 +113,7 @@ fn websites_of_locked_blocks_come_first() {
 #[test]
 fn websites_of_protected_blocks_keep_their_place() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Strict,
-            protect_until: T + 7.0 * DAY,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Strict, protect_until: T + 7.0 * DAY),
         None,
     );
     let mut cfg = (*d.p.blocks[0].config).clone();
@@ -170,16 +135,10 @@ fn websites_of_protected_blocks_keep_their_place() {
 fn lock_order_tracks_dirty_dedup_and_resets_across_updates_and_ticks() {
     let protect_until = T + 7.0 * DAY;
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Strict,
-            protect_until,
-            websites: vec![
-                "reddit.com".into(),
-                "reddit.com".into(),
-                "news.ycombinator.com".into(),
-            ],
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, lock: LockKind::Strict, protect_until: protect_until,
+            websites: ["reddit.com", "reddit.com", "news.ycombinator.com"],
+        ),
         None,
     );
 
@@ -232,13 +191,7 @@ fn lock_order_tracks_dirty_dedup_and_resets_across_updates_and_ticks() {
 
 #[test]
 fn steady_state_tick_reuses_cached_plan() {
-    let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Strict,
-            ..sites()
-        },
-        None,
-    );
+    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::Strict), None);
     assert!(d.handle(Request::start(id, 60), T).ok);
 
     let first = d.tick(T, 1.0, 1.0);
@@ -259,12 +212,10 @@ fn steady_state_tick_reuses_cached_plan() {
 #[test]
 fn plan_rebuilds_on_requests_and_time_transitions() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Random,
-            random_length: 10,
+        make!(
+            BlockConfig, ..sites(), lock: LockKind::Random, random_length: 10,
             allowance_minutes: 10,
-            ..sites()
-        },
+        ),
         None,
     );
 
@@ -358,11 +309,7 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
 
     // CreateBlock -> marks plan dirty and increments generation on next tick.
     let r = d.handle(
-        Request::create(BlockConfig {
-            name: "Second".into(),
-            websites: vec!["example.org".into()],
-            ..Default::default()
-        }),
+        Request::create(make!(BlockConfig, name: "Second", websites: ["example.org"])),
         T + 92.0,
     );
     assert!(r.ok);
@@ -382,13 +329,10 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
         Capabilities::all("test"),
     );
     let r = sched_d.handle(
-        Request::create(BlockConfig {
-            name: "Scheduled".into(),
-            websites: vec!["scheduled.example".into()],
-            schedule: window_around_t(),
-            schedule_enabled: true,
-            ..Default::default()
-        }),
+        Request::create(make!(
+            BlockConfig, name: "Scheduled", websites: ["scheduled.example"],
+            schedule: window_around_t(), schedule_enabled: true,
+        )),
         T - 3700.0,
     );
     assert!(r.ok);
@@ -413,11 +357,7 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
 
     // Pomodoro break transitions (focus -> break -> focus).
     let (mut pomo_d, pomo_id) = daemon_with(
-        BlockConfig {
-            break_every: 25,
-            break_length: 5,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), break_every: 25, break_length: 5),
         None,
     );
     assert!(pomo_d.handle(Request::start(pomo_id, 60), T).ok);
@@ -444,12 +384,10 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
 #[test]
 fn locked_update_places_new_websites_after_existing_in_priority() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Locked".into(),
-            websites: vec!["zeta.example".into(), "middle.example".into()],
+        make!(
+            BlockConfig, name: "Locked", websites: ["zeta.example", "middle.example"],
             lock: LockKind::Strict,
-            ..Default::default()
-        },
+        ),
         None,
     );
     assert!(d.handle(Request::start(&id, 60), T).ok);
@@ -480,24 +418,18 @@ fn locked_update_places_new_websites_after_existing_in_priority() {
 fn build_plan_attaches_block_metadata_per_domain() {
     let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
     let r1 = d.handle(
-        Request::create(BlockConfig {
-            name: "Morning Focus".into(),
-            websites: vec!["reddit.com".into(), "news.ycombinator.com".into()],
-            allowance_minutes: 10,
-            lock: LockKind::None,
-            ..Default::default()
-        }),
+        Request::create(make!(
+            BlockConfig, name: "Morning Focus", websites: ["reddit.com", "news.ycombinator.com"],
+            allowance_minutes: 10, lock: LockKind::None,
+        )),
         T,
     );
     let id1: String = serde_json::from_value(r1.data).unwrap();
     let r2 = d.handle(
-        Request::create(BlockConfig {
-            name: "Deep Sprint".into(),
-            websites: vec!["reddit.com".into()],
-            allowance_minutes: 0,
+        Request::create(make!(
+            BlockConfig, name: "Deep Sprint", websites: ["reddit.com"], allowance_minutes: 0,
             lock: LockKind::Strict,
-            ..Default::default()
-        }),
+        )),
         T,
     );
     let id2: String = serde_json::from_value(r2.data).unwrap();
@@ -534,26 +466,15 @@ fn website_allowlist_plan_intersection_and_network_protections() {
         Capabilities::all("Linux"),
     );
     // Even with settings off, enforcing an allowlist block turns on block_doh and https_filter.
-    d.p.settings = Settings {
-        block_doh: false,
-        https_filter: false,
-        ..Settings::default()
-    };
+    d.p.settings = make!(Settings, block_doh: false, https_filter: false);
 
     // Block 1: Allow docs.rs, rust-lang.org, github.com (locked).
     let id1: String = serde_json::from_value(
         d.handle(
-            Request::create(BlockConfig {
-                name: "Research".into(),
-                website_mode: WebsiteMode::Allow,
-                websites: vec![
-                    "docs.rs".into(),
-                    "rust-lang.org".into(),
-                    "github.com".into(),
-                ],
-                lock: LockKind::Strict,
-                ..Default::default()
-            }),
+            Request::create(make!(
+                BlockConfig, name: "Research", website_mode: WebsiteMode::Allow,
+                websites: ["docs.rs", "rust-lang.org", "github.com"], lock: LockKind::Strict,
+            )),
             T,
         )
         .data,
@@ -562,17 +483,10 @@ fn website_allowlist_plan_intersection_and_network_protections() {
     // Block 2: Allow sub.docs.rs, rust-lang.org, github.com (unlocked).
     let id2: String = serde_json::from_value(
         d.handle(
-            Request::create(BlockConfig {
-                name: "StrictResearch".into(),
-                website_mode: WebsiteMode::Allow,
-                websites: vec![
-                    "sub.docs.rs".into(),
-                    "rust-lang.org".into(),
-                    "github.com".into(),
-                ],
-                lock: LockKind::None,
-                ..Default::default()
-            }),
+            Request::create(make!(
+                BlockConfig, name: "StrictResearch", website_mode: WebsiteMode::Allow,
+                websites: ["sub.docs.rs", "rust-lang.org", "github.com"], lock: LockKind::None,
+            )),
             T,
         )
         .data,
@@ -581,13 +495,10 @@ fn website_allowlist_plan_intersection_and_network_protections() {
     // Block 3: Deny github.com.
     let id3: String = serde_json::from_value(
         d.handle(
-            Request::create(BlockConfig {
-                name: "NoGitHub".into(),
-                website_mode: WebsiteMode::Block,
-                websites: vec!["github.com".into()],
-                lock: LockKind::None,
-                ..Default::default()
-            }),
+            Request::create(make!(
+                BlockConfig, name: "NoGitHub", website_mode: WebsiteMode::Block,
+                websites: ["github.com"], lock: LockKind::None,
+            )),
             T,
         )
         .data,
@@ -635,20 +546,13 @@ fn max_blocks_tick_and_status_wire_do_not_recompile_schedules() {
         .chain([[6 * 1440 + 22 * 60, WEEK_MINUTES], [0, 120]])
         .collect();
     for i in 0..MAX_BLOCKS {
-        let cfg = BlockConfig {
-            name: format!("Block {i}"),
-            websites: vec![format!("site{i}.example.com")],
-            schedule: schedule.clone(),
-            schedule_enabled: true,
-            lock: if i % 3 == 0 {
-                LockKind::Strict
-            } else {
-                LockKind::None
-            },
-            break_every: if i % 2 == 0 { 25 } else { 0 },
-            break_length: if i % 2 == 0 { 5 } else { 0 },
-            ..Default::default()
-        };
+        let cfg = make!(
+            BlockConfig, name: format!("Block {i}"), websites: [format!("site{i}.example.com")],
+            schedule: schedule.clone(), schedule_enabled: true,
+            lock: if i % 3 == 0 {LockKind::Strict } else {LockKind::None },
+            break_every: if i % 2 == 0 {25 } else {0 },
+            break_length: if i % 2 == 0 {5 } else {0 },
+        );
         let r = d.handle(Request::create(cfg), mon_1000);
         assert!(r.ok, "{:?}", r.error);
     }
@@ -706,17 +610,11 @@ fn compiled_schedule_lifecycle_and_break_resume_warnings() {
     let mon_0900 = week_start + 9.0 * 3600.0;
     d.follow_zone_with(system_zone(), mon_0900);
 
-    let cfg = BlockConfig {
-        name: "Deep".into(),
-        websites: vec!["reddit.com".into()],
-        schedule: vec![[9 * 60, 10 * 60], [11 * 60, 12 * 60]],
-        schedule_enabled: true,
-        lock: LockKind::None,
-        allowance_minutes: 60,
-        break_every: 25,
-        break_length: 5,
-        ..Default::default()
-    };
+    let cfg = make!(
+        BlockConfig, name: "Deep", websites: ["reddit.com"],
+        schedule: [[9 * 60, 10 * 60], [11 * 60, 12 * 60]], schedule_enabled: true,
+        lock: LockKind::None, allowance_minutes: 60, break_every: 25, break_length: 5,
+    );
     let id: String =
         serde_json::from_value(d.handle(Request::create(cfg.clone()), mon_0900).data).unwrap();
     assert!(d.compiled_schedules.contains_key(&id));
@@ -747,10 +645,7 @@ fn compiled_schedule_lifecycle_and_break_resume_warnings() {
 
     // Update schedule to 13:00-14:00: weakening an active unlocked block requires
     // the exit cooldown first, then updates the compiled schedule immediately.
-    let updated = BlockConfig {
-        schedule: vec![[13 * 60, 14 * 60]],
-        ..cfg
-    };
+    let updated = make!(BlockConfig, ..cfg, schedule: [[13 * 60, 14 * 60]]);
     let r = d.handle(Request::update(&id, updated.clone()), mon_0925 + 1.0);
     assert!(!r.ok);
     assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
@@ -786,20 +681,13 @@ fn bench_max_blocks_tick_and_status_wire() {
         .chain([[6 * 1440 + 22 * 60, WEEK_MINUTES], [0, 120]])
         .collect();
     for i in 0..MAX_BLOCKS {
-        let cfg = BlockConfig {
-            name: format!("Block {i}"),
-            websites: vec![format!("site{i}.example.com")],
-            schedule: schedule.clone(),
-            schedule_enabled: true,
-            lock: if i % 3 == 0 {
-                LockKind::Strict
-            } else {
-                LockKind::None
-            },
-            break_every: if i % 2 == 0 { 25 } else { 0 },
-            break_length: if i % 2 == 0 { 5 } else { 0 },
-            ..Default::default()
-        };
+        let cfg = make!(
+            BlockConfig, name: format!("Block {i}"), websites: [format!("site{i}.example.com")],
+            schedule: schedule.clone(), schedule_enabled: true,
+            lock: if i % 3 == 0 {LockKind::Strict } else {LockKind::None },
+            break_every: if i % 2 == 0 {25 } else {0 },
+            break_length: if i % 2 == 0 {5 } else {0 },
+        );
         let r = d.handle(Request::create(cfg), T);
         assert!(r.ok, "{:?}", r.error);
     }
@@ -850,55 +738,30 @@ fn visit_effective_websites_matches_effective_websites_across_modes_and_exceptio
     let vpn_domain = deepwork_core::lists::get(HARDCORE_LIST).unwrap().websites[0];
     let cases = [
         // Plain block without exceptions.
-        BlockConfig {
-            websites: vec!["reddit.com".into(), "sub.reddit.com".into()],
-            lists: vec!["social".into()],
-            ..Default::default()
-        },
+        make!(BlockConfig, websites: ["reddit.com", "sub.reddit.com"], lists: ["social"]),
         // Block with exact, subdomain, and non-matching exceptions.
-        BlockConfig {
-            websites: vec![
-                "example.com".into(),
-                "a.b.example.com".into(),
-                "notexample.com".into(),
-                "keep.org".into(),
-            ],
-            lists: vec!["social".into()],
-            website_exceptions: vec!["example.com".into(), "instagram.com".into()],
-            ..Default::default()
-        },
+        make!(
+            BlockConfig,
+            websites: ["example.com", "a.b.example.com", "notexample.com", "keep.org"],
+            lists: ["social"], website_exceptions: ["example.com", "instagram.com"],
+        ),
         // Hardcore block with exceptions targeting both HARDCORE_LIST and non-hardcore domains.
-        BlockConfig {
-            lock: LockKind::Hardcore,
-            websites: vec![
-                "example.com".into(),
-                "sub.example.com".into(),
-                format!("sub.{vpn_domain}"),
-            ],
-            lists: vec!["social".into()],
-            website_exceptions: vec![
-                vpn_domain.into(),
-                "example.com".into(),
-                "instagram.com".into(),
-            ],
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, lock: LockKind::Hardcore,
+            websites: vec![ "example.com".into(), "sub.example.com".into(), format!("sub.{vpn_domain}"), ],
+            lists: ["social"],
+            website_exceptions: vec![ vpn_domain.into(), "example.com".into(), "instagram.com".into(), ],
+        ),
         // Allowlist mode with filter lists and non-empty website_exceptions (ignored in Allow mode).
-        BlockConfig {
-            website_mode: WebsiteMode::Allow,
-            websites: vec!["docs.rs".into()],
-            lists: vec!["social".into()],
-            website_exceptions: vec!["instagram.com".into()],
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, website_mode: WebsiteMode::Allow, websites: ["docs.rs"],
+            lists: ["social"], website_exceptions: ["instagram.com"],
+        ),
         // Hardcore allowlist mode.
-        BlockConfig {
-            lock: LockKind::Hardcore,
-            website_mode: WebsiteMode::Allow,
-            websites: vec!["docs.rs".into()],
-            website_exceptions: vec![vpn_domain.into()],
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, lock: LockKind::Hardcore, website_mode: WebsiteMode::Allow,
+            websites: ["docs.rs"], website_exceptions: vec![vpn_domain.into()],
+        ),
     ];
 
     for (idx, cfg) in cases.iter().enumerate() {
@@ -917,17 +780,10 @@ fn visit_effective_websites_matches_effective_websites_across_modes_and_exceptio
 #[test]
 fn plan_priority_unlocked_empty_lock_order_is_alphabetical() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Unlocked".into(),
-            websites: vec![
-                "z.example".into(),
-                "a.example".into(),
-                "m.example".into(),
-                "b.example".into(),
-            ],
-            lock: LockKind::None,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "Unlocked",
+            websites: ["z.example", "a.example", "m.example", "b.example"], lock: LockKind::None,
+        ),
         None,
     );
     assert!(d.handle(Request::start(id, 60), T).ok);
@@ -947,28 +803,19 @@ fn plan_priority_unlocked_empty_lock_order_is_alphabetical() {
 #[test]
 fn plan_priority_mixed_locked_unlocked_and_boundary_lock_order() {
     let (mut d, locked_id) = daemon_with(
-        BlockConfig {
-            name: "Locked".into(),
-            websites: vec![
-                "z.example".into(),
-                "m.example".into(),
-                "d.example".into(),
-                "b.example".into(),
-                "c.example".into(),
-            ],
+        make!(
+            BlockConfig, name: "Locked",
+            websites: ["z.example", "m.example", "d.example", "b.example", "c.example"],
             lock: LockKind::Strict,
-            ..Default::default()
-        },
+        ),
         None,
     );
     let unlocked_id = d
         .handle(
-            Request::create(BlockConfig {
-                name: "Unlocked".into(),
-                websites: vec!["e.example".into(), "a.example".into()],
+            Request::create(make!(
+                BlockConfig, name: "Unlocked", websites: ["e.example", "a.example"],
                 lock: LockKind::None,
-                ..Default::default()
-            }),
+            )),
             T,
         )
         .data
@@ -1013,13 +860,10 @@ fn plan_priority_mixed_locked_unlocked_and_boundary_lock_order() {
 fn allowed_priority_empty_mixed_and_boundary_lock_order() {
     // 1. Empty lock_order: unlocked allowlist stays alphabetical without sorting.
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "AllowUnlocked".into(),
-            website_mode: WebsiteMode::Allow,
-            websites: vec!["z.example".into(), "a.example".into(), "m.example".into()],
-            lock: LockKind::None,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "AllowUnlocked", website_mode: WebsiteMode::Allow,
+            websites: ["z.example", "a.example", "m.example"], lock: LockKind::None,
+        ),
         None,
     );
     assert!(d.handle(Request::start(id, 60), T).ok);
@@ -1036,20 +880,11 @@ fn allowed_priority_empty_mixed_and_boundary_lock_order() {
 
     // 2. Mixed locked/unlocked allowlist domains with duplicate and u64::MAX keys.
     let (mut d, locked_id) = daemon_with(
-        BlockConfig {
-            name: "AllowLocked".into(),
-            website_mode: WebsiteMode::Allow,
-            websites: vec![
-                "z.example".into(),
-                "m.example".into(),
-                "d.example".into(),
-                "b.example".into(),
-                "c.example".into(),
-                "parent.example".into(),
-            ],
+        make!(
+            BlockConfig, name: "AllowLocked", website_mode: WebsiteMode::Allow,
+            websites: ["z.example", "m.example", "d.example", "b.example", "c.example", "parent.example"],
             lock: LockKind::Strict,
-            ..Default::default()
-        },
+        ),
         None,
     );
     let unlocked_allow_id = d
@@ -1137,12 +972,10 @@ fn website_allowlist_parent_with_denied_subdomain_enforces_deny_precedence() {
     // Block 1: Allow parent domain example.com and unrelated docs.rs.
     let id1: String = serde_json::from_value(
         d.handle(
-            Request::create(BlockConfig {
-                name: "AllowParent".into(),
-                website_mode: WebsiteMode::Allow,
-                websites: vec!["example.com".into(), "docs.rs".into()],
-                ..Default::default()
-            }),
+            Request::create(make!(
+                BlockConfig, name: "AllowParent", website_mode: WebsiteMode::Allow,
+                websites: ["example.com", "docs.rs"],
+            )),
             T,
         )
         .data,
@@ -1151,12 +984,10 @@ fn website_allowlist_parent_with_denied_subdomain_enforces_deny_precedence() {
     // Block 2: Deny subdomain bad.example.com.
     let id2: String = serde_json::from_value(
         d.handle(
-            Request::create(BlockConfig {
-                name: "DenySubdomain".into(),
-                website_mode: WebsiteMode::Block,
-                websites: vec!["bad.example.com".into()],
-                ..Default::default()
-            }),
+            Request::create(make!(
+                BlockConfig, name: "DenySubdomain", website_mode: WebsiteMode::Block,
+                websites: ["bad.example.com"],
+            )),
             T,
         )
         .data,
@@ -1248,14 +1079,10 @@ fn block_blocks_nothing_handles_empty_allowlists_exceptions_and_cache_fallback()
 
     // 1. Empty WebsiteMode::Allow block: block_counts is (0, 0), yet it blocks all websites.
     let r = d.handle(
-        Request::create(BlockConfig {
-            name: "Strict Web Allow".into(),
-            website_mode: WebsiteMode::Allow,
-            websites: vec![],
-            schedule: vec![[local_mow, local_mow + 60]],
-            schedule_enabled: true,
-            ..Default::default()
-        }),
+        Request::create(make!(
+            BlockConfig, name: "Strict Web Allow", website_mode: WebsiteMode::Allow,
+            websites: vec![], schedule: [[local_mow, local_mow + 60]], schedule_enabled: true,
+        )),
         start - 600.0,
     );
     assert!(r.ok);
@@ -1265,14 +1092,10 @@ fn block_blocks_nothing_handles_empty_allowlists_exceptions_and_cache_fallback()
 
     // 2. Empty AppMode::Allow block: block_counts is (0, 0), yet it blocks all apps.
     let r = d.handle(
-        Request::create(BlockConfig {
-            name: "Strict App Allow".into(),
-            app_mode: AppMode::Allow,
-            apps: vec![],
-            schedule: vec![[local_mow, local_mow + 60]],
-            schedule_enabled: true,
-            ..Default::default()
-        }),
+        Request::create(make!(
+            BlockConfig, name: "Strict App Allow", app_mode: AppMode::Allow, apps: vec![],
+            schedule: [[local_mow, local_mow + 60]], schedule_enabled: true,
+        )),
         start - 600.0,
     );
     assert!(r.ok);
@@ -1282,14 +1105,11 @@ fn block_blocks_nothing_handles_empty_allowlists_exceptions_and_cache_fallback()
 
     // 3. Normal block whose websites are all covered by website_exceptions -> blocks nothing.
     let r = d.handle(
-        Request::create(BlockConfig {
-            name: "All Excepted".into(),
-            websites: vec!["example.com".into(), "sub.example.com".into()],
-            website_exceptions: vec!["example.com".into()],
-            schedule: vec![[local_mow, local_mow + 60]],
+        Request::create(make!(
+            BlockConfig, name: "All Excepted", websites: ["example.com", "sub.example.com"],
+            website_exceptions: ["example.com"], schedule: [[local_mow, local_mow + 60]],
             schedule_enabled: true,
-            ..Default::default()
-        }),
+        )),
         start - 600.0,
     );
     assert!(r.ok);
@@ -1299,13 +1119,10 @@ fn block_blocks_nothing_handles_empty_allowlists_exceptions_and_cache_fallback()
 
     // 4. Hardcore block whose own websites are all excepted -> still blocks HARDCORE_LIST.
     let r = d.handle(
-        Request::create(BlockConfig {
-            name: "Hardcore Excepted".into(),
-            lock: LockKind::Hardcore,
-            websites: vec!["example.com".into()],
-            website_exceptions: vec!["example.com".into()],
-            ..Default::default()
-        }),
+        Request::create(make!(
+            BlockConfig, name: "Hardcore Excepted", lock: LockKind::Hardcore,
+            websites: ["example.com"], website_exceptions: ["example.com"],
+        )),
         start - 600.0,
     );
     assert!(r.ok);
@@ -1368,12 +1185,10 @@ fn steady_state_tick_stays_fast_with_large_website_lists() {
             .map(|j| format!("site-{i}-{j}.example.com"))
             .collect();
         let r = d.handle(
-            Request::create(BlockConfig {
-                name: format!("Large Active {i}"),
-                websites,
-                website_exceptions: vec!["allowed.example.com".into()],
-                ..Default::default()
-            }),
+            Request::create(make!(
+                BlockConfig, name: format!("Large Active {i}"), websites: websites,
+                website_exceptions: ["allowed.example.com"],
+            )),
             T,
         );
         assert!(r.ok);
@@ -1385,12 +1200,10 @@ fn steady_state_tick_stays_fast_with_large_website_lists() {
         .map(|j| format!("idle-{j}.example.org"))
         .collect();
     let r = d.handle(
-        Request::create(BlockConfig {
-            name: "Large Idle".into(),
-            websites: idle_websites,
-            website_exceptions: vec!["allowed.example.org".into()],
-            ..Default::default()
-        }),
+        Request::create(make!(
+            BlockConfig, name: "Large Idle", websites: idle_websites,
+            website_exceptions: ["allowed.example.org"],
+        )),
         T,
     );
     assert!(r.ok);
@@ -1423,17 +1236,11 @@ fn plan_partitions_path_rules_and_path_exceptions_from_network_domains() {
     // Block with a bare domain, a path rule, a wildcard rule, and a bare domain with a path exception.
     let r = d.handle(
         Request::CreateBlock {
-            config: BlockConfig {
-                name: "Focus".into(),
-                websites: vec![
-                    "news.ycombinator.com".into(),
-                    "https://www.youtube.com/shorts".into(),
-                    "reddit.com/r/*/top".into(),
-                    "youtube.com".into(),
-                ],
-                website_exceptions: vec!["youtube.com/@mitocw".into()],
-                ..Default::default()
-            },
+            config: make!(
+                BlockConfig, name: "Focus",
+                websites: ["news.ycombinator.com", "https://www.youtube.com/shorts", "reddit.com/r/*/top", "youtube.com"],
+                website_exceptions: ["youtube.com/@mitocw"],
+            ),
             password: None,
         },
         T,
@@ -1523,14 +1330,11 @@ fn hardcore_list_is_immune_to_path_exceptions_and_user_paths_stay_in_browser_bud
         .unwrap();
 
     let r = d.handle(
-        Request::create(BlockConfig {
-            name: "Hardcore Focus".into(),
-            lock: LockKind::Hardcore,
-            websites: vec!["zzz-youtube.com/shorts".into()],
-            lists: vec![largest_list.id.into()],
-            website_exceptions: vec![vpn_path_ex.clone()],
-            ..Default::default()
-        }),
+        Request::create(make!(
+            BlockConfig, name: "Hardcore Focus", lock: LockKind::Hardcore,
+            websites: ["zzz-youtube.com/shorts"], lists: vec![largest_list.id.into()],
+            website_exceptions: [vpn_path_ex.clone()],
+        )),
         T,
     );
     assert!(r.ok, "create failed: {:?}", r.error);
@@ -1561,26 +1365,20 @@ fn build_plan_attaches_block_id_and_metadata_to_single_and_overlapping_allowlist
     let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
 
     let r1 = d.handle(
-        Request::create(BlockConfig {
-            name: "Docs Focus".into(),
-            website_mode: WebsiteMode::Allow,
-            websites: vec!["docs.rs".into(), "rust-lang.org".into()],
-            allowance_minutes: 10,
-            ..Default::default()
-        }),
+        Request::create(make!(
+            BlockConfig, name: "Docs Focus", website_mode: WebsiteMode::Allow,
+            websites: ["docs.rs", "rust-lang.org"], allowance_minutes: 10,
+        )),
         T,
     );
     assert!(r1.ok);
     let id1: String = serde_json::from_value(r1.data).unwrap();
 
     let r2 = d.handle(
-        Request::create(BlockConfig {
-            name: "Strict Research".into(),
-            website_mode: WebsiteMode::Allow,
-            websites: vec!["rust-lang.org".into()],
-            allowance_minutes: 0,
-            ..Default::default()
-        }),
+        Request::create(make!(
+            BlockConfig, name: "Strict Research", website_mode: WebsiteMode::Allow,
+            websites: ["rust-lang.org"], allowance_minutes: 0,
+        )),
         T,
     );
     assert!(r2.ok);
@@ -1597,13 +1395,10 @@ fn build_plan_attaches_block_id_and_metadata_to_single_and_overlapping_allowlist
     );
     assert_eq!(
         plan.allow_domains[0].meta,
-        BlockMeta {
-            block_id: id1.clone(),
-            block_name: "Docs Focus".into(),
-            unblock_at: Some(T + 30.0 * 60.0),
-            break_available: true,
-            ..BlockMeta::default()
-        }
+        make!(
+            BlockMeta, block_id: id1.clone(), block_name: "Docs Focus",
+            unblock_at: Some(T + 30.0 * 60.0), break_available: true,
+        )
     );
 
     // Start second overlapping allowlist block with longer duration and no break allowance.
@@ -1618,13 +1413,10 @@ fn build_plan_attaches_block_id_and_metadata_to_single_and_overlapping_allowlist
     );
     assert_eq!(
         plan.allow_domains[1].meta,
-        BlockMeta {
-            block_id: id2,
-            block_name: "Strict Research".into(),
-            unblock_at: Some(T + 60.0 * 60.0),
-            break_available: false,
-            ..BlockMeta::default()
-        }
+        make!(
+            BlockMeta, block_id: id2, block_name: "Strict Research",
+            unblock_at: Some(T + 60.0 * 60.0), break_available: false,
+        )
     );
 }
 
@@ -1636,11 +1428,10 @@ fn plan_resolves_per_block_message_redirect_global_defaults_and_rotating_quotes(
     assert!(
         d.handle(
             Request::SetSettings {
-                settings: Settings {
-                    block_quotes: vec!["Quote One".into(), "Quote Two".into()],
-                    redirect_url: "https://tasks.example.com".into(),
-                    ..Settings::default()
-                },
+                settings: make!(
+                    Settings, block_quotes: ["Quote One", "Quote Two"],
+                    redirect_url: "https://tasks.example.com",
+                ),
             },
             T,
         )
@@ -1656,31 +1447,20 @@ fn plan_resolves_per_block_message_redirect_global_defaults_and_rotating_quotes(
     // Block 0: no per-block message or redirect -> gets Quote One + global redirect.
     let id0 = create(
         &mut d,
-        BlockConfig {
-            name: "Block Zero".into(),
-            websites: vec!["a.example".into()],
-            ..BlockConfig::default()
-        },
+        make!(BlockConfig, name: "Block Zero", websites: ["a.example"]),
     );
     // Block 1: no per-block message or redirect -> rotates to Quote Two + global redirect.
     let id1 = create(
         &mut d,
-        BlockConfig {
-            name: "Block One".into(),
-            websites: vec!["b.example".into()],
-            ..BlockConfig::default()
-        },
+        make!(BlockConfig, name: "Block One", websites: ["b.example"]),
     );
     // Block 2: explicit per-block message + redirect -> overrides global defaults.
     let id2 = create(
         &mut d,
-        BlockConfig {
-            name: "Block Two".into(),
-            websites: vec!["c.example".into()],
-            block_message: "Finish the PR".into(),
-            redirect_url: "https://docs.example.com".into(),
-            ..BlockConfig::default()
-        },
+        make!(
+            BlockConfig, name: "Block Two", websites: ["c.example"],
+            block_message: "Finish the PR", redirect_url: "https://docs.example.com",
+        ),
     );
 
     for id in [&id0, &id1, &id2] {
@@ -1715,12 +1495,11 @@ fn plan_resolves_per_block_message_redirect_global_defaults_and_rotating_quotes(
     assert!(
         d.handle(
             Request::SetSettings {
-                settings: Settings {
-                    block_message: "Global reminder".into(),
-                    block_quotes: vec!["Quote One".into(), "Quote Two".into()],
-                    redirect_url: "https://tasks.example.com".into(),
-                    ..Settings::default()
-                },
+                settings: make!(
+                    Settings, block_message: "Global reminder",
+                    block_quotes: ["Quote One", "Quote Two"],
+                    redirect_url: "https://tasks.example.com",
+                ),
             },
             t_after,
         )
@@ -1742,17 +1521,11 @@ fn plan_resolves_per_block_message_redirect_global_defaults_and_rotating_quotes(
 
 #[test]
 fn resolve_active_path_exceptions_rejects_unconditional_cross_block_denial() {
-    let with_exception = BlockConfig {
-        name: "Study".into(),
-        websites: vec!["youtube.com".into(), "reddit.com".into()],
-        website_exceptions: vec!["youtube.com/@mitocw".into(), "reddit.com/r/rust".into()],
-        ..Default::default()
-    };
-    let unconditional = BlockConfig {
-        name: "Strict".into(),
-        websites: vec!["youtube.com".into()],
-        ..Default::default()
-    };
+    let with_exception = make!(
+        BlockConfig, name: "Study", websites: ["youtube.com", "reddit.com"],
+        website_exceptions: ["youtube.com/@mitocw", "reddit.com/r/rust"],
+    );
+    let unconditional = make!(BlockConfig, name: "Strict", websites: ["youtube.com"]);
 
     let candidates = BTreeSet::from([
         "youtube.com/@mitocw".to_string(),
@@ -1781,23 +1554,17 @@ fn plan_keeps_domain_and_meta_when_other_active_block_denies_unconditionally() {
     );
 
     let r1 = d.handle(
-        Request::create(BlockConfig {
-            name: "Study".into(),
-            websites: vec!["youtube.com".into()],
-            website_exceptions: vec!["youtube.com/@mitocw".into()],
-            ..Default::default()
-        }),
+        Request::create(make!(
+            BlockConfig, name: "Study", websites: ["youtube.com"],
+            website_exceptions: ["youtube.com/@mitocw"],
+        )),
         T,
     );
     assert!(r1.ok, "create failed: {:?}", r1.error);
     let id1: String = serde_json::from_value(r1.data).unwrap();
 
     let r2 = d.handle(
-        Request::create(BlockConfig {
-            name: "Hard Focus".into(),
-            websites: vec!["youtube.com".into()],
-            ..Default::default()
-        }),
+        Request::create(make!(BlockConfig, name: "Hard Focus", websites: ["youtube.com"])),
         T,
     );
     assert!(r2.ok, "create failed: {:?}", r2.error);
@@ -1826,19 +1593,11 @@ fn demote_excepted_domains_to_browser_removes_domain_meta_and_promotes_rule() {
     plan.domains.insert("news.ycombinator.com".into());
     plan.domain_meta.insert(
         "youtube.com".into(),
-        BlockMeta {
-            block_id: "b1".into(),
-            block_name: "Focus".into(),
-            ..BlockMeta::default()
-        },
+        make!(BlockMeta, block_id: "b1", block_name: "Focus"),
     );
     plan.domain_meta.insert(
         "news.ycombinator.com".into(),
-        BlockMeta {
-            block_id: "b1".into(),
-            block_name: "Focus".into(),
-            ..BlockMeta::default()
-        },
+        make!(BlockMeta, block_id: "b1", block_name: "Focus"),
     );
     let mut user_defined_rules = HashSet::new();
 
@@ -1860,12 +1619,10 @@ fn demote_excepted_domains_to_browser_removes_domain_meta_and_promotes_rule() {
 #[test]
 fn indexed_path_exception_handles_subdomain_bare_domain_denial() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Study".into(),
-            websites: vec!["example.com".into(), "docs.example.com".into()],
-            website_exceptions: vec!["docs.example.com/a".into()],
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "Study", websites: ["example.com", "docs.example.com"],
+            website_exceptions: ["docs.example.com/a"],
+        ),
         None,
     );
     assert!(d.handle(Request::start(id, 60), T,).ok);
@@ -1886,16 +1643,10 @@ fn indexed_path_exception_handles_subdomain_bare_domain_denial() {
 
 #[test]
 fn indexed_path_exception_handles_subdomain_path_rule_denial() {
-    let block_a = BlockConfig {
-        name: "PathRules".into(),
-        websites: vec!["example.com/docs".into(), "reddit.com/r/*/top".into()],
-        website_exceptions: vec![
-            "sub.example.com/docs/guide".into(),
-            "sub.example.com/other".into(),
-            "old.reddit.com/r/rust/top/week".into(),
-        ],
-        ..Default::default()
-    };
+    let block_a = make!(
+        BlockConfig, name: "PathRules", websites: ["example.com/docs", "reddit.com/r/*/top"],
+        website_exceptions: ["sub.example.com/docs/guide", "sub.example.com/other", "old.reddit.com/r/rust/top/week"],
+    );
     let candidates = BTreeSet::from([
         "sub.example.com/docs/guide".to_string(),
         "sub.example.com/other".to_string(),
@@ -1917,12 +1668,10 @@ fn indexed_path_exception_handles_subdomain_path_rule_denial() {
     );
 
     // A second block with a broader parent-host exception still allows the subdomain exception.
-    let block_b_excepting = BlockConfig {
-        name: "BroaderException".into(),
-        websites: vec!["example.com/docs".into()],
-        website_exceptions: vec!["example.com/docs/guide".into()],
-        ..Default::default()
-    };
+    let block_b_excepting = make!(
+        BlockConfig, name: "BroaderException", websites: ["example.com/docs"],
+        website_exceptions: ["example.com/docs/guide"],
+    );
     let active_with_broader_ex = crate::state::plan::resolve_active_path_exceptions(
         candidates.clone(),
         &HashSet::new(),
@@ -1938,11 +1687,9 @@ fn indexed_path_exception_handles_subdomain_path_rule_denial() {
     );
 
     // A second block denying example.com/docs unconditionally rejects sub.example.com/docs/guide.
-    let block_b_unconditional = BlockConfig {
-        name: "UnconditionalPath".into(),
-        websites: vec!["example.com/docs".into()],
-        ..Default::default()
-    };
+    let block_b_unconditional = make!(
+        BlockConfig, name: "UnconditionalPath", websites: ["example.com/docs"],
+    );
     let active_unconditional = crate::state::plan::resolve_active_path_exceptions(
         candidates,
         &HashSet::new(),
@@ -1954,29 +1701,18 @@ fn indexed_path_exception_handles_subdomain_path_rule_denial() {
 
 #[test]
 fn indexed_path_exception_multi_block_unconditional_denial_and_custom_lists() {
-    let custom_lists = vec![deepwork_core::model::CustomList {
-        id: "custom-distractions".into(),
-        name: "Distractions".into(),
-        websites: vec!["news.example.org".into()],
-        ..Default::default()
-    }];
-    let block_a = BlockConfig {
-        name: "Study".into(),
-        websites: vec!["example.com".into()],
-        lists: vec!["custom-distractions".into()],
-        website_exceptions: vec![
-            "docs.example.com/a".into(),
-            "blog.example.com/post".into(),
-            "news.example.org/tech".into(),
-        ],
-        ..Default::default()
-    };
-    let block_b = BlockConfig {
-        name: "StrictDocs".into(),
-        websites: vec!["docs.example.com".into(), "example.com".into()],
-        website_exceptions: vec!["blog.example.com".into()],
-        ..Default::default()
-    };
+    let custom_lists = vec![make!(
+        CustomList, id: "custom-distractions", name: "Distractions",
+        websites: ["news.example.org"],
+    )];
+    let block_a = make!(
+        BlockConfig, name: "Study", websites: ["example.com"], lists: ["custom-distractions"],
+        website_exceptions: ["docs.example.com/a", "blog.example.com/post", "news.example.org/tech"],
+    );
+    let block_b = make!(
+        BlockConfig, name: "StrictDocs", websites: ["docs.example.com", "example.com"],
+        website_exceptions: ["blog.example.com"],
+    );
     let candidates = BTreeSet::from([
         "docs.example.com/a".to_string(),
         "blog.example.com/post".to_string(),
@@ -2006,17 +1742,10 @@ fn indexed_path_exception_preserves_hardcore_list_immunity() {
     let sub_ex = format!("sub.{hc_domain}/allowed");
 
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Hardcore".into(),
-            lock: LockKind::Hardcore,
-            websites: vec!["example.com".into()],
-            website_exceptions: vec![
-                exact_ex.clone(),
-                sub_ex.clone(),
-                "example.com/allowed".into(),
-            ],
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "Hardcore", lock: LockKind::Hardcore, websites: ["example.com"],
+            website_exceptions: vec![ exact_ex.clone(), sub_ex.clone(), "example.com/allowed".into(), ],
+        ),
         None,
     );
     assert!(d.handle(Request::start(id, 60), T,).ok);
@@ -2042,11 +1771,7 @@ fn demote_excepted_domains_strips_host_and_parent_domains_only() {
         plan.domains.insert(domain.into());
         plan.domain_meta.insert(
             domain.into(),
-            BlockMeta {
-                block_id: "b1".into(),
-                block_name: "Focus".into(),
-                ..BlockMeta::default()
-            },
+            make!(BlockMeta, block_id: "b1", block_name: "Focus"),
         );
     }
     let mut user_defined_rules = HashSet::new();
@@ -2121,12 +1846,10 @@ fn bench_path_exception_plan_rebuild() {
             } else {
                 Vec::new()
             };
-            let cfg = BlockConfig {
-                name: format!("Block {b}"),
-                websites,
-                website_exceptions,
-                ..Default::default()
-            };
+            let cfg = make!(
+                BlockConfig, name: format!("Block {b}"), websites: websites,
+                website_exceptions: website_exceptions,
+            );
             let r = d.handle(Request::create(cfg), T);
             assert!(r.ok, "{:?}", r.error);
             let id: String = serde_json::from_value(r.data).unwrap();
@@ -2164,13 +1887,10 @@ fn website_metering_enables_block_doh_when_setting_enabled() {
     );
     assert!(d.p.settings.block_doh);
     let r = d.handle(
-        Request::create(BlockConfig {
-            name: "Metered".into(),
-            websites: vec!["metered.example".into()],
-            usage_limit_enabled: true,
-            usage_limit_minutes: 10,
-            ..Default::default()
-        }),
+        Request::create(make!(
+            BlockConfig, name: "Metered", websites: ["metered.example"],
+            usage_limit_enabled: true, usage_limit_minutes: 10,
+        )),
         T,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -2185,10 +1905,7 @@ fn website_metering_enables_block_doh_when_setting_enabled() {
 
     // 2. When settings.block_doh is explicitly disabled and no tunnel/allowlist
     //    block is active, plan.block_doh stays false while plan.https_filter stays true.
-    let off = Settings {
-        block_doh: false,
-        ..d.p.settings.clone()
-    };
+    let off = make!(Settings, ..d.p.settings.clone(), block_doh: false);
     assert!(d.handle(Request::set_settings(off), T + 1.0).ok);
     let plan = d.tick(T + 1.0, 1.0, 1.0);
     assert!(plan.meter_websites.contains_key(&id));
@@ -2202,13 +1919,10 @@ fn website_metering_enables_block_doh_when_setting_enabled() {
         Capabilities::all("Linux"),
     );
     let r = d_apps.handle(
-        Request::create(BlockConfig {
-            name: "AppMetered".into(),
-            apps: vec!["discord".into()],
-            usage_limit_enabled: true,
+        Request::create(make!(
+            BlockConfig, name: "AppMetered", apps: ["discord"], usage_limit_enabled: true,
             usage_limit_minutes: 10,
-            ..Default::default()
-        }),
+        )),
         T,
     );
     assert!(r.ok, "{:?}", r.error);

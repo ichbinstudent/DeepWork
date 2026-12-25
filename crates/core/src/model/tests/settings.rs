@@ -45,10 +45,7 @@ fn warning_minutes_validation_parsing_and_serde() {
 
     // Changing warning_minutes is never considered weakening.
     let old = Settings::default();
-    let new = Settings {
-        warning_minutes: vec![],
-        ..old.clone()
-    };
+    let new = make!(Settings, ..old.clone(), warning_minutes: vec![]);
     assert!(settings_weakening(&old, &new).is_empty());
 }
 
@@ -94,43 +91,24 @@ fn freeze_schedule_serde_defaults_and_validation() {
 
 #[test]
 fn freeze_schedule_weakening_rules() {
-    let old = Settings {
-        freeze_schedule_enabled: true,
-        freeze_schedule: vec![[60, 120]],
-        ..Settings::default()
-    };
+    let old = make!(Settings, freeze_schedule_enabled: true, freeze_schedule: [[60, 120]]);
     // Disabling an enabled freeze schedule is weakening.
-    let disabled = Settings {
-        freeze_schedule_enabled: false,
-        ..old.clone()
-    };
+    let disabled = make!(Settings, ..old.clone(), freeze_schedule_enabled: false);
     assert!(!freeze_schedule_weakening(&old, &disabled).is_empty());
 
     // Shrinking or clearing an enabled freeze schedule is weakening.
-    let shrunk = Settings {
-        freeze_schedule: vec![[60, 90]],
-        ..old.clone()
-    };
+    let shrunk = make!(Settings, ..old.clone(), freeze_schedule: [[60, 90]]);
     assert!(!freeze_schedule_weakening(&old, &shrunk).is_empty());
 
     // Expanding an enabled freeze schedule is NOT weakening.
-    let expanded = Settings {
-        freeze_schedule: vec![[60, 180]],
-        ..old.clone()
-    };
+    let expanded = make!(Settings, ..old.clone(), freeze_schedule: [[60, 180]]);
     assert!(freeze_schedule_weakening(&old, &expanded).is_empty());
 
     // When disabled, changing the schedule is NOT weakening.
-    let old_off = Settings {
-        freeze_schedule_enabled: false,
-        freeze_schedule: vec![[60, 120]],
-        ..Settings::default()
-    };
-    let cleared = Settings {
-        freeze_schedule_enabled: false,
-        freeze_schedule: vec![],
-        ..old_off.clone()
-    };
+    let old_off = make!(Settings, freeze_schedule_enabled: false, freeze_schedule: [[60, 120]]);
+    let cleared = make!(
+        Settings, ..old_off.clone(), freeze_schedule_enabled: false, freeze_schedule: vec![],
+    );
     assert!(freeze_schedule_weakening(&old_off, &cleared).is_empty());
 }
 
@@ -147,64 +125,37 @@ fn idle_timeout_and_foreground_metering_defaults_serde_and_validation() {
     assert!(legacy.foreground_app_metering);
 
     // Explicit 0 disables idle pause; max is accepted; above max is rejected.
+    assert!(validate_settings(make!(Settings, idle_timeout_minutes: 0)).is_ok());
     assert!(
-        validate_settings(Settings {
-            idle_timeout_minutes: 0,
-            ..Settings::default()
-        })
-        .is_ok()
+        validate_settings(make!(Settings, idle_timeout_minutes: MAX_IDLE_TIMEOUT_MINUTES)).is_ok()
     );
     assert!(
-        validate_settings(Settings {
-            idle_timeout_minutes: MAX_IDLE_TIMEOUT_MINUTES,
-            ..Settings::default()
-        })
-        .is_ok()
-    );
-    assert!(
-        validate_settings(Settings {
-            idle_timeout_minutes: MAX_IDLE_TIMEOUT_MINUTES + 1,
-            ..Settings::default()
-        })
-        .is_err()
+        validate_settings(make!(Settings, idle_timeout_minutes: MAX_IDLE_TIMEOUT_MINUTES + 1))
+            .is_err()
     );
 
     // Strengthening activity gating settings (disabling idle pause, lengthening
     // idle timeout, turning off foreground-only app metering) is NOT weakening.
-    let stricter = Settings {
-        idle_timeout_minutes: 0,
-        foreground_app_metering: false,
-        ..defaults.clone()
-    };
+    let stricter = make!(
+        Settings, ..defaults.clone(), idle_timeout_minutes: 0, foreground_app_metering: false,
+    );
     assert!(settings_weakening(&defaults, &stricter).is_empty());
-    let longer_idle = Settings {
-        idle_timeout_minutes: 10,
-        ..defaults.clone()
-    };
+    let longer_idle = make!(Settings, ..defaults.clone(), idle_timeout_minutes: 10);
     assert!(settings_weakening(&defaults, &longer_idle).is_empty());
 
     // Enabling idle timeout from 0, shortening a positive idle timeout, or
     // enabling foreground-only app metering ARE weakening.
-    let enabled_idle = Settings {
-        idle_timeout_minutes: 5,
-        ..stricter.clone()
-    };
+    let enabled_idle = make!(Settings, ..stricter.clone(), idle_timeout_minutes: 5);
     assert_eq!(
         settings_weakening(&stricter, &enabled_idle),
         vec!["enable the idle timeout"]
     );
-    let shorter_idle = Settings {
-        idle_timeout_minutes: 1,
-        ..defaults.clone()
-    };
+    let shorter_idle = make!(Settings, ..defaults.clone(), idle_timeout_minutes: 1);
     assert_eq!(
         settings_weakening(&defaults, &shorter_idle),
         vec!["shorten the idle timeout"]
     );
-    let enabled_foreground = Settings {
-        foreground_app_metering: true,
-        ..stricter.clone()
-    };
+    let enabled_foreground = make!(Settings, ..stricter.clone(), foreground_app_metering: true);
     assert_eq!(
         settings_weakening(&stricter, &enabled_foreground),
         vec!["turn on foreground-only app metering"]

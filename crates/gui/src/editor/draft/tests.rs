@@ -2,13 +2,7 @@ use super::*;
 
 #[test]
 fn app_modes_keep_separate_drafts() {
-    let mut draft = BlockDraft::new(
-        BlockConfig {
-            apps: vec!["steam".into()],
-            ..Default::default()
-        },
-        false,
-    );
+    let mut draft = BlockDraft::new(make!(BlockConfig, apps: ["steam"]), false);
     let mut pending_app = String::new();
     assert!(draft.set_app_mode(AppMode::Allow, &mut pending_app));
     assert!(draft.config.apps.is_empty());
@@ -33,14 +27,7 @@ fn app_modes_keep_separate_drafts() {
 #[test]
 fn locked_app_drafts_allow_only_edits_that_keep_the_lock() {
     for mode in [AppMode::Block, AppMode::Allow] {
-        let mut draft = BlockDraft::new(
-            BlockConfig {
-                apps: vec!["steam".into()],
-                app_mode: mode,
-                ..Default::default()
-            },
-            true,
-        );
+        let mut draft = BlockDraft::new(make!(BlockConfig, apps: ["steam"], app_mode: mode), true);
         let other_mode = if mode == AppMode::Allow {
             AppMode::Block
         } else {
@@ -66,13 +53,7 @@ fn locked_app_drafts_allow_only_edits_that_keep_the_lock() {
 
 #[test]
 fn locked_website_drafts_keep_original_sites_and_reject_invalid_batches() {
-    let mut draft = BlockDraft::new(
-        BlockConfig {
-            websites: vec!["example.com".into()],
-            ..Default::default()
-        },
-        true,
-    );
+    let mut draft = BlockDraft::new(make!(BlockConfig, websites: ["example.com"]), true);
     draft.remove_site("example.com");
     draft.clear_sites();
     assert_eq!(draft.config.websites, ["example.com"]);
@@ -93,13 +74,7 @@ fn locked_website_drafts_keep_original_sites_and_reject_invalid_batches() {
 #[test]
 fn website_modes_and_exceptions_enforce_lock_rules() {
     // Unlocked mode switching preserves separate drafts.
-    let mut draft = BlockDraft::new(
-        BlockConfig {
-            websites: vec!["reddit.com".into()],
-            ..Default::default()
-        },
-        false,
-    );
+    let mut draft = BlockDraft::new(make!(BlockConfig, websites: ["reddit.com"]), false);
     let mut pending_site = String::new();
     assert!(draft.set_website_mode(WebsiteMode::Allow, &mut pending_site));
     assert!(draft.config.websites.is_empty());
@@ -111,11 +86,9 @@ fn website_modes_and_exceptions_enforce_lock_rules() {
 
     // Locked Allow mode: cannot switch mode or add allowed websites, can remove them.
     let mut locked_allow = BlockDraft::new(
-        BlockConfig {
-            website_mode: WebsiteMode::Allow,
-            websites: vec!["docs.rs".into(), "rust-lang.org".into()],
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, website_mode: WebsiteMode::Allow, websites: ["docs.rs", "rust-lang.org"],
+        ),
         true,
     );
     let mut locked_allow_pending = "example.org".to_string();
@@ -132,11 +105,9 @@ fn website_modes_and_exceptions_enforce_lock_rules() {
 
     // Locked Block mode: cannot switch mode or add exceptions, can remove exceptions.
     let mut locked_block = BlockDraft::new(
-        BlockConfig {
-            website_mode: WebsiteMode::Block,
-            website_exceptions: vec!["linkedin.com".into()],
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, website_mode: WebsiteMode::Block, website_exceptions: ["linkedin.com"],
+        ),
         true,
     );
     let mut locked_block_pending = "reddit.com".to_string();
@@ -156,10 +127,7 @@ fn website_modes_and_exceptions_enforce_lock_rules() {
 #[test]
 fn import_unique_exceptions_deduplicates_and_enforces_limit() {
     let mut draft = BlockDraft::new(
-        BlockConfig {
-            website_exceptions: vec!["existing.example.com".into()],
-            ..Default::default()
-        },
+        make!(BlockConfig, website_exceptions: ["existing.example.com"]),
         false,
     );
     assert_eq!(
@@ -269,13 +237,7 @@ fn per_day_schedule_ranges_splits_midnight_spanning_ranges() {
 
 #[test]
 fn add_sites_deduplicates_preserves_order_and_rejects_invalid_atomically() {
-    let mut draft = BlockDraft::new(
-        BlockConfig {
-            websites: vec!["existing.com".into()],
-            ..Default::default()
-        },
-        false,
-    );
+    let mut draft = BlockDraft::new(make!(BlockConfig, websites: ["existing.com"]), false);
 
     draft
         .add_sites("alpha.com, existing.com; ALPHA.COM beta.com")
@@ -301,13 +263,7 @@ fn add_sites_deduplicates_preserves_order_and_rejects_invalid_atomically() {
 
 #[test]
 fn remove_site_and_clear_sites_keep_index_in_sync_for_readd() {
-    let mut draft = BlockDraft::new(
-        BlockConfig {
-            websites: vec!["one.com".into(), "two.com".into()],
-            ..Default::default()
-        },
-        false,
-    );
+    let mut draft = BlockDraft::new(make!(BlockConfig, websites: ["one.com", "two.com"]), false);
     assert!(draft.original_site_set.is_empty());
 
     draft.remove_site("missing.com");
@@ -328,13 +284,7 @@ fn remove_site_and_clear_sites_keep_index_in_sync_for_readd() {
 
 #[test]
 fn locked_removable_site_protects_only_original_sites() {
-    let mut draft = BlockDraft::new(
-        BlockConfig {
-            websites: vec!["locked.com".into()],
-            ..Default::default()
-        },
-        true,
-    );
+    let mut draft = BlockDraft::new(make!(BlockConfig, websites: ["locked.com"]), true);
     assert!(!draft.removable_site("locked.com"));
     assert!(draft.removable_site("new.com"));
 
@@ -358,13 +308,7 @@ fn import_sites_handles_max_websites_overflow_and_duplicates() {
     let initial: Vec<String> = (0..MAX_WEBSITES - 2)
         .map(|i| format!("site-{i}.example.com"))
         .collect();
-    let mut draft = BlockDraft::new(
-        BlockConfig {
-            websites: initial,
-            ..Default::default()
-        },
-        false,
-    );
+    let mut draft = BlockDraft::new(make!(BlockConfig, websites: initial), false);
 
     let (added, dropped) = draft.import_sites(vec![
         "site-0.example.com".into(), // already present
@@ -418,13 +362,7 @@ fn import_unique_sites_matches_import_sites_for_empty_partial_and_overflow_lists
     let initial: Vec<String> = (0..MAX_WEBSITES - 2)
         .map(|i| format!("site-{i}.example.com"))
         .collect();
-    let mut partial = BlockDraft::new(
-        BlockConfig {
-            websites: initial,
-            ..Default::default()
-        },
-        false,
-    );
+    let mut partial = BlockDraft::new(make!(BlockConfig, websites: initial), false);
     let (added, dropped) = partial.import_unique_sites(vec![
         "site-0.example.com".into(),
         "fit-1.example.com".into(),
@@ -442,11 +380,7 @@ fn import_unique_sites_matches_import_sites_for_empty_partial_and_overflow_lists
 
     // Locked Allow mode: rejects import cleanly.
     let mut locked_allow = BlockDraft::new(
-        BlockConfig {
-            website_mode: WebsiteMode::Allow,
-            websites: vec!["docs.rs".into()],
-            ..Default::default()
-        },
+        make!(BlockConfig, website_mode: WebsiteMode::Allow, websites: ["docs.rs"]),
         true,
     );
     assert_eq!(
@@ -498,12 +432,7 @@ fn dirty_state_tracks_config_fields_and_pending_inputs() {
 #[test]
 fn dirty_state_tracks_website_app_and_schedule_mutations() {
     let mut draft = BlockDraft::new(
-        BlockConfig {
-            websites: vec!["example.com".into()],
-            apps: vec!["steam".into()],
-            schedule: vec![[540, 720]],
-            ..Default::default()
-        },
+        make!(BlockConfig, websites: ["example.com"], apps: ["steam"], schedule: [[540, 720]]),
         false,
     );
     assert!(!draft.is_dirty("", "", "", "", ""));
@@ -555,13 +484,10 @@ fn dirty_state_tracks_website_app_and_schedule_mutations() {
 
 #[test]
 fn from_baseline_preserves_unsaved_edits_after_unlock() {
-    let original = BlockConfig {
-        name: "Work".into(),
-        websites: vec!["locked.com".into()],
-        schedule_enabled: true,
-        schedule: vec![[540, 720]],
-        ..Default::default()
-    };
+    let original = make!(
+        BlockConfig, name: "Work", websites: ["locked.com"], schedule_enabled: true,
+        schedule: [[540, 720]],
+    );
     let mut edited = original.clone();
     edited.websites.push("added.com".into());
     edited.schedule.push([1440 + 540, 1440 + 720]);
@@ -592,11 +518,7 @@ fn has_removable_schedule_ranges_respects_empty_and_locked_schedules() {
     assert!(unlocked.has_removable_schedule_ranges());
 
     let mut locked = BlockDraft::new(
-        BlockConfig {
-            schedule_enabled: true,
-            schedule: vec![[540, 720]],
-            ..Default::default()
-        },
+        make!(BlockConfig, schedule_enabled: true, schedule: [[540, 720]]),
         true,
     );
     // Only locked original ranges exist, so Clear would remove nothing.
@@ -664,17 +586,11 @@ fn add_sites_and_exceptions_preserve_paths_wildcards_and_flag_browser_scope() {
 
 #[test]
 fn duplicating_locked_protected_block_yields_unlocked_clean_draft() {
-    let source = BlockConfig {
-        name: "Focus".into(),
-        websites: vec!["reddit.com".into(), "x.com".into()],
-        apps: vec!["steam".into()],
-        lists: vec!["social".into()],
-        schedule: vec![[540, 1020]],
-        schedule_enabled: true,
-        lock: deepwork_core::model::LockKind::Strict,
-        protect_until: 2_000_000_000.0,
-        ..Default::default()
-    };
+    let source = make!(
+        BlockConfig, name: "Focus", websites: ["reddit.com", "x.com"], apps: ["steam"],
+        lists: ["social"], schedule: [[540, 1020]], schedule_enabled: true,
+        lock: deepwork_core::model::LockKind::Strict, protect_until: 2_000_000_000.0,
+    );
 
     let duplicated = source.duplicate(["Focus"]);
     assert_eq!(duplicated.name, "Focus (Copy)");
@@ -697,13 +613,7 @@ fn duplicating_locked_protected_block_yields_unlocked_clean_draft() {
 
 #[test]
 fn window_title_draft_validation_dedup_and_lock_rules() {
-    let mut locked = BlockDraft::new(
-        BlockConfig {
-            window_titles: vec!["*sports*".into()],
-            ..Default::default()
-        },
-        true,
-    );
+    let mut locked = BlockDraft::new(make!(BlockConfig, window_titles: ["*sports*"]), true);
     // Existing rule cannot be removed while locked.
     assert!(!locked.removable_window_title("*sports*"));
     locked.remove_window_title("*sports*");
@@ -728,13 +638,7 @@ fn window_title_draft_validation_dedup_and_lock_rules() {
 
 #[test]
 fn website_mode_switch_stashes_and_restores_pending_input() {
-    let mut draft = BlockDraft::new(
-        BlockConfig {
-            websites: vec!["x.com".into()],
-            ..Default::default()
-        },
-        false,
-    );
+    let mut draft = BlockDraft::new(make!(BlockConfig, websites: ["x.com"]), false);
     let mut pending = "reddit.com".to_string();
 
     // Toggling to Allow stashes Block-mode pending text and clears active buffer.
@@ -759,13 +663,7 @@ fn website_mode_switch_stashes_and_restores_pending_input() {
 
 #[test]
 fn app_mode_switch_stashes_and_restores_pending_input() {
-    let mut draft = BlockDraft::new(
-        BlockConfig {
-            apps: vec!["discord".into()],
-            ..Default::default()
-        },
-        false,
-    );
+    let mut draft = BlockDraft::new(make!(BlockConfig, apps: ["discord"]), false);
     let mut pending = "steam".to_string();
 
     // Toggling to Allow stashes Block-mode pending text and clears active buffer.
@@ -817,11 +715,7 @@ fn is_dirty_ignores_stashed_inactive_pending_input() {
 #[test]
 fn locked_draft_rejects_mode_switch_without_mutating_pending_buffers() {
     let mut draft = BlockDraft::new(
-        BlockConfig {
-            website_mode: WebsiteMode::Block,
-            app_mode: AppMode::Block,
-            ..Default::default()
-        },
+        make!(BlockConfig, website_mode: WebsiteMode::Block, app_mode: AppMode::Block),
         true,
     );
     let mut pending_site = "reddit.com".to_string();
@@ -876,11 +770,7 @@ fn should_show_exceptions_gates_on_block_mode_website_lists_or_saved_exceptions(
 #[test]
 fn remove_apps_is_case_insensitive_and_preserves_locked_apps() {
     let mut draft = BlockDraft::new(
-        BlockConfig {
-            app_mode: AppMode::Block,
-            apps: vec!["Steam".into(), "org.mozilla.firefox".into()],
-            ..Default::default()
-        },
+        make!(BlockConfig, app_mode: AppMode::Block, apps: ["Steam", "org.mozilla.firefox"]),
         true,
     );
     // Add a new unlocked app while locked.
@@ -969,16 +859,10 @@ fn browser_scope_subdomain_and_overlapping_path_exceptions_match_oracle() {
         "youtube.com/shorts",
     ];
     let mut draft = BlockDraft::new(
-        BlockConfig {
-            websites: vec![
-                "youtube.com".into(),
-                "m.youtube.com".into(),
-                "other.youtube.com".into(),
-                "myyoutube.com".into(),
-                "reddit.com".into(),
-            ],
-            ..Default::default()
-        },
+        make!(
+            BlockConfig,
+            websites: ["youtube.com", "m.youtube.com", "other.youtube.com", "myyoutube.com", "reddit.com"],
+        ),
         false,
     );
     assert_browser_scope_parity(&draft, &probes);
@@ -1053,19 +937,10 @@ fn browser_scope_indexes_stay_consistent_across_all_draft_lifecycle_and_mutation
     ];
 
     // 1. from_baseline (including duplicate entries in raw config).
-    let baseline = BlockConfig {
-        websites: vec![
-            "youtube.com".into(),
-            "youtube.com/shorts".into(),
-            "youtube.com/shorts".into(),
-        ],
-        website_exceptions: vec![
-            "reddit.com".into(),
-            "m.youtube.com/@mitocw".into(),
-            "m.youtube.com/@mitocw".into(),
-        ],
-        ..Default::default()
-    };
+    let baseline = make!(
+        BlockConfig, websites: ["youtube.com", "youtube.com/shorts", "youtube.com/shorts"],
+        website_exceptions: ["reddit.com", "m.youtube.com/@mitocw", "m.youtube.com/@mitocw"],
+    );
     let mut draft = BlockDraft::from_baseline(baseline.clone(), baseline, false);
     assert_browser_scope_parity(&draft, &probes);
 
@@ -1160,11 +1035,10 @@ fn browser_scope_indexes_stay_consistent_across_all_draft_lifecycle_and_mutation
 
     // Locked Block draft rejects clear_sites and original remove_site without corrupting counts.
     let mut locked = BlockDraft::new(
-        BlockConfig {
-            websites: vec!["youtube.com/shorts".into()],
-            website_exceptions: vec!["m.youtube.com/@mitocw".into()],
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, websites: ["youtube.com/shorts"],
+            website_exceptions: ["m.youtube.com/@mitocw"],
+        ),
         true,
     );
     locked.remove_site("youtube.com/shorts");
@@ -1188,11 +1062,7 @@ fn browser_scope_queries_stay_constant_time_at_max_websites_and_exceptions() {
         .map(|i| format!("exc-{i}.example.org"))
         .collect();
     let draft = BlockDraft::new(
-        BlockConfig {
-            websites,
-            website_exceptions: exceptions,
-            ..Default::default()
-        },
+        make!(BlockConfig, websites: websites, website_exceptions: exceptions),
         false,
     );
     assert!(draft.path_exception_hosts.is_empty());

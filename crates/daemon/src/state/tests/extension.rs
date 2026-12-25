@@ -5,14 +5,10 @@ use super::*;
 
 #[test]
 fn extension_state_exposes_rules_meta_and_updates_connection_status() {
-    let mut cfg = BlockConfig {
-        name: "Deep Focus".into(),
-        websites: vec!["reddit.com".into(), "youtube.com/shorts".into()],
-        block_message: "Back to work!".into(),
-        redirect_url: "https://docs.rs".into(),
-        allowance_minutes: 10,
-        ..Default::default()
-    };
+    let mut cfg = make!(
+        BlockConfig, name: "Deep Focus", websites: ["reddit.com", "youtube.com/shorts"],
+        block_message: "Back to work!", redirect_url: "https://docs.rs", allowance_minutes: 10,
+    );
     cfg.website_exceptions = vec!["reddit.com/r/rust".into()];
 
     let (mut d, id) = daemon_with(cfg, None);
@@ -99,11 +95,7 @@ fn extension_status_names_each_connected_browser() {
 
 #[test]
 fn extension_block_rendered_suppresses_duplicate_site_block_notifications() {
-    let cfg = BlockConfig {
-        name: "Social".into(),
-        websites: vec!["reddit.com".into()],
-        ..Default::default()
-    };
+    let cfg = make!(BlockConfig, name: "Social", websites: ["reddit.com"]);
     let (mut d, id) = daemon_with(cfg, None);
     let r = d.handle(Request::start(id, 15), T);
     assert!(r.ok);
@@ -127,17 +119,11 @@ fn extension_block_rendered_suppresses_duplicate_site_block_notifications() {
         vec![
             SiteBlockEvent {
                 host: "reddit.com".into(),
-                meta: Some(BlockMeta {
-                    block_name: "Social".into(),
-                    ..BlockMeta::default()
-                }),
+                meta: Some(make!(BlockMeta, block_name: "Social")),
             },
             SiteBlockEvent {
                 host: "news.ycombinator.com".into(),
-                meta: Some(BlockMeta {
-                    block_name: "Social".into(),
-                    ..BlockMeta::default()
-                }),
+                meta: Some(make!(BlockMeta, block_name: "Social")),
             },
         ],
     );
@@ -161,13 +147,12 @@ fn extension_block_rendered_suppresses_duplicate_site_block_notifications() {
 
 #[test]
 fn url_patterns_export_to_extension_state_without_leaking_to_hosts_sni_or_browser_policies() {
-    let cfg = BlockConfig {
-        name: "PatternOnly".into(),
+    let cfg = make!(
+        BlockConfig, name: "PatternOnly",
         url_patterns: vec![r"/reddit\.com\/r\/news/".into(), "*gambling*".into()],
         url_pattern_exceptions: vec![r"/reddit\.com\/r\/news\/wiki/".into()],
-        block_message: "Pattern blocked".into(),
-        ..Default::default()
-    };
+        block_message: "Pattern blocked",
+    );
     let (mut d, id) = daemon_with(cfg, None);
     let r = d.handle(Request::start(id, 20), T);
     assert!(r.ok, "{:?}", r.error);

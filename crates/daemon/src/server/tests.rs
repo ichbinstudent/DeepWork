@@ -185,15 +185,13 @@ fn slim_status_omits_large_website_lists_on_the_wire() {
     {
         let mut d = daemon.write().unwrap();
         for b in 0..2 {
-            let websites = (0..10_000)
+            let websites: Vec<_> = (0..10_000)
                 .map(|i| format!("site-{b}-{i:05}.example.com"))
                 .collect();
             let r = d.handle(
-                Request::create(BlockConfig {
-                    name: format!("Block {b}"),
-                    websites,
-                    ..Default::default()
-                }),
+                Request::create(make!(
+                    BlockConfig, name: format!("Block {b}"), websites: websites,
+                )),
                 1_800_000_000.0,
             );
             assert!(r.ok, "{:?}", r.error);
@@ -264,15 +262,13 @@ fn status_ipc_roundtrip_20k_websites() {
     {
         let mut d = daemon.write().unwrap();
         for b in 0..2 {
-            let websites = (0..10_000)
+            let websites: Vec<_> = (0..10_000)
                 .map(|i| format!("site-{b}-{i:05}.example.com"))
                 .collect();
             let r = d.handle(
-                Request::create(BlockConfig {
-                    name: format!("Block {b}"),
-                    websites,
-                    ..Default::default()
-                }),
+                Request::create(make!(
+                    BlockConfig, name: format!("Block {b}"), websites: websites,
+                )),
                 1_800_000_000.0,
             );
             assert!(r.ok, "{:?}", r.error);
@@ -410,12 +406,9 @@ fn rate_limit_rejects_password_burst_without_blocking_other_callers() {
         Capabilities::all("test"),
     )));
     let limiter = HashRateLimiter::new(1, Duration::from_secs(60));
-    let pw_cfg = BlockConfig {
-        name: "Pw".into(),
-        websites: vec!["example.com".into()],
-        lock: LockKind::Password,
-        ..Default::default()
-    };
+    let pw_cfg = make!(
+        BlockConfig, name: "Pw", websites: ["example.com"], lock: LockKind::Password,
+    );
 
     // First password-bearing create for Uid(1000) succeeds.
     let r1 = send_req(
@@ -452,12 +445,9 @@ fn rate_limit_rejects_password_burst_without_blocking_other_callers() {
         &daemon,
         Caller::Uid(1000),
         &limiter,
-        &Request::create(BlockConfig {
-            name: "NoPw".into(),
-            websites: vec!["example.com".into()],
-            lock: LockKind::None,
-            ..Default::default()
-        }),
+        &Request::create(make!(
+            BlockConfig, name: "NoPw", websites: ["example.com"], lock: LockKind::None,
+        )),
     );
     assert!(r3.ok, "{:?}", r3.error);
 
@@ -485,12 +475,9 @@ fn update_block_enforces_password_rate_limit_and_empty_password_bypass() {
         Capabilities::all("test"),
     )));
     let limiter = HashRateLimiter::new(1, Duration::from_secs(60));
-    let mut cfg = BlockConfig {
-        name: "Editable".into(),
-        websites: vec!["example.com".into()],
-        lock: LockKind::None,
-        ..Default::default()
-    };
+    let mut cfg = make!(
+        BlockConfig, name: "Editable", websites: ["example.com"], lock: LockKind::None,
+    );
 
     // Empty password on CreateBlock does not consume a rate-limiter token.
     let created = send_req(
@@ -641,12 +628,9 @@ fn concurrent_reads_stay_fast_during_password_operations() {
         Caller::Admin,
         &limiter,
         &Request::CreateBlock {
-            config: BlockConfig {
-                name: "Work".into(),
-                websites: vec!["reddit.com".into()],
-                lock: LockKind::Password,
-                ..Default::default()
-            },
+            config: make!(
+                BlockConfig, name: "Work", websites: ["reddit.com"], lock: LockKind::Password,
+            ),
             password: Some("correct-pass".into()),
         },
     );
@@ -692,12 +676,10 @@ fn concurrent_reads_stay_fast_during_password_operations() {
             Caller::Uid(1001),
             &l2,
             &Request::CreateBlock {
-                config: BlockConfig {
-                    name: "Other".into(),
-                    websites: vec!["news.ycombinator.com".into()],
+                config: make!(
+                    BlockConfig, name: "Other", websites: ["news.ycombinator.com"],
                     lock: LockKind::Password,
-                    ..Default::default()
-                },
+                ),
                 password: Some("another-pass".into()),
             },
         );
@@ -816,12 +798,9 @@ fn parallel_wrong_unlocks_enforce_backoff_without_bypass() {
         Caller::Admin,
         &limiter,
         &Request::CreateBlock {
-            config: BlockConfig {
-                name: "Locked".into(),
-                websites: vec!["reddit.com".into()],
-                lock: LockKind::Password,
-                ..Default::default()
-            },
+            config: make!(
+                BlockConfig, name: "Locked", websites: ["reddit.com"], lock: LockKind::Password,
+            ),
             password: Some("right-password".into()),
         },
     );
@@ -907,12 +886,9 @@ fn password_create_update_and_unlock_over_ipc() {
     )));
     let limiter = HashRateLimiter::new(10, Duration::from_secs(1));
 
-    let cfg = BlockConfig {
-        name: "PwBlock".into(),
-        websites: vec!["example.com".into()],
-        lock: LockKind::Password,
-        ..Default::default()
-    };
+    let cfg = make!(
+        BlockConfig, name: "PwBlock", websites: ["example.com"], lock: LockKind::Password,
+    );
     let created = send_req(
         &daemon,
         Caller::Admin,
@@ -1008,23 +984,17 @@ fn ipc_dispatch_compensates_clock_jump_before_next_tick() {
         .unwrap()
         .sync_clock_and_zone(t0, mono0, utc.clone());
 
-    let strict_cfg = BlockConfig {
-        name: "Strict".into(),
-        websites: vec!["reddit.com".into()],
-        lock: LockKind::Strict,
-        ..Default::default()
-    };
+    let strict_cfg = make!(
+        BlockConfig, name: "Strict", websites: ["reddit.com"], lock: LockKind::Strict,
+    );
     let strict_id: String =
         serde_json::from_value(dispatch(Request::create(strict_cfg.clone()), t0, mono0).data)
             .unwrap();
     assert!(dispatch(Request::start(&strict_id, 10), t0, mono0,).ok);
 
-    let pw_cfg = BlockConfig {
-        name: "Pw".into(),
-        websites: vec!["news.ycombinator.com".into()],
-        lock: LockKind::Password,
-        ..Default::default()
-    };
+    let pw_cfg = make!(
+        BlockConfig, name: "Pw", websites: ["news.ycombinator.com"], lock: LockKind::Password,
+    );
     let pw_id: String = serde_json::from_value(
         dispatch(
             Request::CreateBlock {
@@ -1169,13 +1139,10 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
     };
 
     // CreateBlock commits immediately before reply.
-    let cfg = BlockConfig {
-        name: "Focus".into(),
-        websites: vec!["example.com".into()],
-        lock: LockKind::Password,
+    let cfg = make!(
+        BlockConfig, name: "Focus", websites: ["example.com"], lock: LockKind::Password,
         allowance_minutes: 10,
-        ..Default::default()
-    };
+    );
     let created = send_sync(&Request::CreateBlock {
         config: cfg.clone(),
         password: Some("correct-horse".into()),
@@ -1217,10 +1184,7 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
     );
 
     // SetSettings commits immediately before reply.
-    let settings = Settings {
-        block_doh: true,
-        ..Default::default()
-    };
+    let settings = make!(Settings, block_doh: true);
     assert!(send_sync(&Request::set_settings(settings)).ok);
     assert!(
         crate::persist::load(&state_path)

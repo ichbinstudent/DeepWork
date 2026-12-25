@@ -5,20 +5,11 @@ use deepwork_core::protocol::{BlockStatus, ErrorCode};
 use super::*;
 
 fn active_block(lock: LockKind, session_locked: bool) -> BlockStatus {
-    BlockStatus {
-        id: "b1".into(),
-        config: BlockConfig {
-            name: "Focus".into(),
-            lock,
-            ..Default::default()
-        },
-        active: true,
-        enforcing: true,
-        locked: session_locked,
-        session_locked,
+    make!(
+        BlockStatus, id: "b1", config: make!(BlockConfig, name: "Focus", lock: lock),
+        active: true, enforcing: true, locked: session_locked, session_locked: session_locked,
         settings_locked: session_locked,
-        ..Default::default()
-    }
+    )
 }
 
 #[test]

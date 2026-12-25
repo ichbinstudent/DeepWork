@@ -147,12 +147,10 @@ fn tls_refuses_ech_when_metering_and_allows_non_ech_metered() {
 fn blocked_tls_and_http_enqueue_throttled_refusals() {
     use crate::webfilter::tests::client_hello;
 
-    let meta = BlockMeta {
-        block_name: "Deep Focus".into(),
-        unblock_at: Some(deepwork_core::now() + 1800.0),
+    let meta = make!(
+        BlockMeta, block_name: "Deep Focus", unblock_at: Some(deepwork_core::now() + 1800.0),
         break_available: true,
-        ..BlockMeta::default()
-    };
+    );
     let shared = Arc::new(Shared::with_cooldown(vec![], 4, Duration::from_secs(30)));
     *shared.blocked.write().unwrap() = Arc::new(BlockedState {
         rules: WebRules {
@@ -369,12 +367,10 @@ fn allowlist_excluded_domains_are_recorded_and_ip_literals_are_ignored() {
             allowlists: vec![AllowlistRule {
                 id: "docs-only".into(),
                 domains: ["docs.rs".to_string()].into(),
-                meta: BlockMeta {
-                    block_name: "Docs Only".into(),
-                    unblock_at: Some(deepwork_core::now() + 1800.0),
-                    break_available: true,
-                    ..BlockMeta::default()
-                },
+                meta: make!(
+                    BlockMeta, block_name: "Docs Only",
+                    unblock_at: Some(deepwork_core::now() + 1800.0), break_available: true,
+                ),
             }],
         },
         meta: HashMap::new(),
@@ -511,24 +507,18 @@ fn metered_tls_and_http_observe_hosts_without_blocking_and_respect_inactivity_ti
 
 #[test]
 fn match_host_resolves_allowlists_merges_overlaps_and_prefers_denylist() {
-    let meta_a = BlockMeta {
-        block_name: "Docs Session".into(),
-        unblock_at: Some(1_700_001_800.0),
+    let meta_a = make!(
+        BlockMeta, block_name: "Docs Session", unblock_at: Some(1_700_001_800.0),
         break_available: true,
-        ..BlockMeta::default()
-    };
-    let meta_b = BlockMeta {
-        block_name: "Strict Study".into(),
-        unblock_at: Some(1_700_003_600.0),
+    );
+    let meta_b = make!(
+        BlockMeta, block_name: "Strict Study", unblock_at: Some(1_700_003_600.0),
         break_available: false,
-        ..BlockMeta::default()
-    };
-    let meta_deny = BlockMeta {
-        block_name: "Social Ban".into(),
-        unblock_at: Some(1_700_000_900.0),
+    );
+    let meta_deny = make!(
+        BlockMeta, block_name: "Social Ban", unblock_at: Some(1_700_000_900.0),
         break_available: true,
-        ..BlockMeta::default()
-    };
+    );
 
     let state = BlockedState {
         rules: WebRules {
@@ -567,12 +557,10 @@ fn match_host_resolves_allowlists_merges_overlaps_and_prefers_denylist() {
         state.match_host("news.example"),
         Some(HostMatch {
             rule: "allowlist:a-docs,b-strict".into(),
-            meta: Some(BlockMeta {
-                block_name: "Strict Study".into(),
-                unblock_at: Some(1_700_003_600.0),
+            meta: Some(make!(
+                BlockMeta, block_name: "Strict Study", unblock_at: Some(1_700_003_600.0),
                 break_available: false,
-                ..BlockMeta::default()
-            }),
+            )),
         })
     );
 
@@ -590,12 +578,10 @@ fn match_host_resolves_allowlists_merges_overlaps_and_prefers_denylist() {
 fn refusal_tracker_throttles_distinct_hosts_under_same_allowlist_rule_key() {
     let mut tracker = RefusalTracker::new(REFUSAL_COOLDOWN);
     let t0 = Instant::now();
-    let meta = BlockMeta {
-        block_name: "Allowlist Focus".into(),
-        unblock_at: Some(1_700_003_600.0),
+    let meta = make!(
+        BlockMeta, block_name: "Allowlist Focus", unblock_at: Some(1_700_003_600.0),
         break_available: true,
-        ..BlockMeta::default()
-    };
+    );
 
     tracker.record_at(t0, "allowlist:focus-1", "cdn.example", Some(meta.clone()));
     tracker.record_at(
@@ -631,24 +617,18 @@ fn refusal_tracker_throttles_distinct_hosts_under_same_allowlist_rule_key() {
 fn allowlist_http_tls_and_keepalive_refusals_include_metadata_and_throttle_by_rule() {
     use crate::webfilter::tests::client_hello;
 
-    let meta_a = BlockMeta {
-        block_name: "Docs Focus".into(),
-        unblock_at: Some(deepwork_core::now() + 1800.0),
+    let meta_a = make!(
+        BlockMeta, block_name: "Docs Focus", unblock_at: Some(deepwork_core::now() + 1800.0),
         break_available: true,
-        ..BlockMeta::default()
-    };
-    let meta_b = BlockMeta {
-        block_name: "Research Only".into(),
-        unblock_at: Some(deepwork_core::now() + 3600.0),
+    );
+    let meta_b = make!(
+        BlockMeta, block_name: "Research Only", unblock_at: Some(deepwork_core::now() + 3600.0),
         break_available: false,
-        ..BlockMeta::default()
-    };
-    let meta_deny = BlockMeta {
-        block_name: "Deny Social".into(),
-        unblock_at: Some(deepwork_core::now() + 900.0),
+    );
+    let meta_deny = make!(
+        BlockMeta, block_name: "Deny Social", unblock_at: Some(deepwork_core::now() + 900.0),
         break_available: true,
-        ..BlockMeta::default()
-    };
+    );
 
     let shared = Arc::new(Shared::with_cooldown(vec![], 8, REFUSAL_COOLDOWN));
     *shared.blocked.write().unwrap() = Arc::new(BlockedState {
@@ -859,11 +839,7 @@ fn allowlist_flood_caps_blocked_counts_and_aggregates_overflow() {
         allowlists: vec![AllowlistRule {
             id: "allow-1".into(),
             domains: ["docs.rs".to_string()].into(),
-            meta: BlockMeta {
-                block_id: "allow-1".into(),
-                block_name: "Docs Only".into(),
-                ..BlockMeta::default()
-            },
+            meta: make!(BlockMeta, block_id: "allow-1", block_name: "Docs Only"),
         }],
     };
 
@@ -925,11 +901,7 @@ fn bench_blocked_counts_flood() {
         allowlists: vec![AllowlistRule {
             id: "allow-1".into(),
             domains: ["docs.rs".to_string()].into(),
-            meta: BlockMeta {
-                block_id: "allow-1".into(),
-                block_name: "Docs Only".into(),
-                ..BlockMeta::default()
-            },
+            meta: make!(BlockMeta, block_id: "allow-1", block_name: "Docs Only"),
         }],
     };
     let t = 1_700_000_000.0;

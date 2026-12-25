@@ -1,5 +1,9 @@
 //! Command-line control for DeepWork.
 
+#[cfg(test)]
+#[macro_use(make)]
+extern crate deepwork_core;
+
 mod commands;
 mod custom_lists;
 mod format;

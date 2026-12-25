@@ -12,15 +12,10 @@ fn editor_save_alert_dialogs_restore_focus_on_cancel() {
         if let Some(settings) = gtk::Settings::default() {
             settings.set_gtk_enable_animations(false);
         }
-        let existing = BlockStatus {
-            id: "b1".into(),
-            config: BlockConfig {
-                name: "Focus".into(),
-                lock: LockKind::Strict,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let existing = make!(
+            BlockStatus, id: "b1",
+            config: make!(BlockConfig, name: "Focus", lock: LockKind::Strict),
+        );
         let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![existing.clone()]);
         let (ed, _) = Editor::new(
             &ctx,

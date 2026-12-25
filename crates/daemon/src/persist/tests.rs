@@ -238,13 +238,10 @@ fn restart_on_same_boot_reconciles_clock_and_timezone_changes() {
     d1.sync_clock_and_zone(t0, mono0, utc.clone());
     let id: String = serde_json::from_value(
         d1.handle(
-            Request::create(BlockConfig {
-                name: "Focus".into(),
-                websites: vec!["reddit.com".into()],
-                lock: LockKind::Strict,
+            Request::create(make!(
+                BlockConfig, name: "Focus", websites: ["reddit.com"], lock: LockKind::Strict,
                 allowance_minutes: 10,
-                ..Default::default()
-            }),
+            )),
             t0,
         )
         .data,
@@ -328,14 +325,10 @@ fn restart_on_different_boot_backward_clock_jump_preserves_scheduled_block_and_f
     d1.sync_clock_and_zone(base, mono0, utc.clone());
     let id: String = serde_json::from_value(
         d1.handle(
-            Request::create(BlockConfig {
-                name: "Scheduled Focus".into(),
-                websites: vec!["reddit.com".into()],
-                schedule: window.clone(),
-                schedule_enabled: true,
-                lock: LockKind::Strict,
-                ..Default::default()
-            }),
+            Request::create(make!(
+                BlockConfig, name: "Scheduled Focus", websites: ["reddit.com"],
+                schedule: window.clone(), schedule_enabled: true, lock: LockKind::Strict,
+            )),
             base,
         )
         .data,
@@ -343,11 +336,9 @@ fn restart_on_different_boot_backward_clock_jump_preserves_scheduled_block_and_f
     .unwrap();
     assert!(
         d1.handle(
-            Request::set_settings(Settings {
-                freeze_schedule: window,
-                freeze_schedule_enabled: true,
-                ..Settings::default()
-            }),
+            Request::set_settings(make!(
+                Settings, freeze_schedule: window, freeze_schedule_enabled: true,
+            )),
             base,
         )
         .ok
@@ -508,13 +499,10 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
     let now = 1_700_000_000.0;
 
     let daemon = Arc::new(RwLock::new(Daemon::new_at(
-        Persisted {
-            last_zone: Some(PersistedZone::from_zone(
-                &deepwork_core::model::system_zone(),
-                now,
-            )),
-            ..Persisted::default()
-        },
+        make!(
+            Persisted,
+            last_zone: Some(PersistedZone::from_zone(&deepwork_core::model::system_zone(), now)),
+        ),
         "boot-1".into(),
         Capabilities::all("test"),
         now,
@@ -522,13 +510,10 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
     let saver = Saver::new(path.clone(), daemon.clone());
 
     // CreateBlock writes config.json only.
-    let cfg = BlockConfig {
-        name: "Work".into(),
-        websites: vec!["example.com".into()],
-        lock: LockKind::None,
+    let cfg = make!(
+        BlockConfig, name: "Work", websites: ["example.com"], lock: LockKind::None,
         allowance_minutes: 10,
-        ..Default::default()
-    };
+    );
     let created = daemon
         .write()
         .unwrap()
@@ -659,12 +644,9 @@ fn split_files_recover_from_corrupt_or_missing_primary_and_refuse_newer_format()
     )));
     let saver = Saver::new(path.clone(), daemon.clone());
     let created = daemon.write().unwrap().handle(
-        Request::create(BlockConfig {
-            name: "Deep".into(),
-            websites: vec!["example.com".into()],
-            lock: LockKind::Strict,
-            ..Default::default()
-        }),
+        Request::create(make!(
+            BlockConfig, name: "Deep", websites: ["example.com"], lock: LockKind::Strict,
+        )),
         now,
     );
     let id = created.data.as_str().unwrap().to_string();
@@ -775,18 +757,12 @@ fn reconciles_orphan_runtime_and_missing_runtime_entries_on_load() {
         blocks: vec![
             BlockDef {
                 id: "b1".into(),
-                config: Arc::new(BlockConfig {
-                    name: "First".into(),
-                    ..Default::default()
-                }),
+                config: Arc::new(make!(BlockConfig, name: "First")),
                 password_hash: String::new(),
             },
             BlockDef {
                 id: "b2".into(),
-                config: Arc::new(BlockConfig {
-                    name: "Second".into(),
-                    ..Default::default()
-                }),
+                config: Arc::new(make!(BlockConfig, name: "Second")),
                 password_hash: String::new(),
             },
         ],
@@ -874,24 +850,17 @@ fn large_blocklist_50k_domains_runtime_and_stats_saves_stay_compact_and_share_ar
             websites.push(format!("domain-{idx:05}.example.com"));
             idx += 1;
         }
-        let mut b = Block::new(BlockConfig {
-            name: format!("Block {b_i}"),
-            websites,
-            lock: LockKind::Strict,
+        let mut b = Block::new(make!(
+            BlockConfig, name: format!("Block {b_i}"), websites: websites, lock: LockKind::Strict,
             allowance_minutes: 15,
-            ..Default::default()
-        });
+        ));
         b.rt.session_start = now - 120.0;
         b.rt.session_until = now + 3600.0;
         blocks.push(b);
     }
     let first_id = blocks[0].id.clone();
 
-    let persisted = Persisted {
-        format: STATE_FORMAT,
-        blocks,
-        ..Default::default()
-    };
+    let persisted = make!(Persisted, format: STATE_FORMAT, blocks: blocks);
     let daemon = Arc::new(RwLock::new(Daemon::new_at(
         persisted,
         "boot-1".into(),

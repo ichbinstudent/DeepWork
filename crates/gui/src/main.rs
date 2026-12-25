@@ -3,6 +3,10 @@
 // No console window behind the app on Windows.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(test)]
+#[macro_use(make)]
+extern crate deepwork_core;
+
 mod a11y;
 mod announce;
 mod apps;

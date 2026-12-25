@@ -77,12 +77,10 @@ fn enforcer_forwards_allowlist_rules_and_updates_on_metadata_changes() {
     let mut enforcer =
         Enforcer::with_resolver(platform, &opts, resolver, Duration::from_millis(50));
 
-    let meta_initial = BlockMeta {
-        block_name: "Docs Focus".into(),
-        unblock_at: Some(1_700_003_600.0),
+    let meta_initial = make!(
+        BlockMeta, block_name: "Docs Focus", unblock_at: Some(1_700_003_600.0),
         break_available: true,
-        ..BlockMeta::default()
-    };
+    );
     let mut plan = Plan {
         allow_domains: vec![PlanAllowlist {
             block_id: "block-allow-1".into(),
@@ -116,12 +114,10 @@ fn enforcer_forwards_allowlist_rules_and_updates_on_metadata_changes() {
 
     // 3. Changing allowlist metadata (break_available / unblock_at) while domains
     //    stay the same triggers a new NetGuard::set_blocked update.
-    let meta_updated = BlockMeta {
-        block_name: "Docs Focus".into(),
-        unblock_at: Some(1_700_005_400.0),
+    let meta_updated = make!(
+        BlockMeta, block_name: "Docs Focus", unblock_at: Some(1_700_005_400.0),
         break_available: false,
-        ..BlockMeta::default()
-    };
+    );
     plan.allow_domains[0].meta = meta_updated.clone();
     enforcer.apply(&plan);
     {

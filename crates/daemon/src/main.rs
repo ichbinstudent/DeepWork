@@ -2,6 +2,10 @@
 //!
 //! Everything OS-specific lives in [`platform`]; the rest is portable.
 
+#[cfg(test)]
+#[macro_use(make)]
+extern crate deepwork_core;
+
 mod browser;
 mod enforcer;
 mod hosts;

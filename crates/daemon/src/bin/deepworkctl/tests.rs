@@ -448,15 +448,10 @@ fn until_resolution_handles_today_tomorrow_extensions_and_freeze_limit() {
 
 #[test]
 fn strict_confirmation_prompt_requires_explicit_yes() {
-    let block = BlockStatus {
-        id: "b1".into(),
-        config: BlockConfig {
-            name: "StrictWork".into(),
-            lock: LockKind::Strict,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let block = make!(
+        BlockStatus, id: "b1",
+        config: make!(BlockConfig, name: "StrictWork", lock: LockKind::Strict),
+    );
     let mut out = Vec::new();
     let mut no = std::io::Cursor::new(b"\n");
     assert!(!confirm_strict_start(&block, 60, 1_700_000_000.0, &mut no, &mut out).unwrap());
@@ -503,15 +498,10 @@ fn confirmation_prompt_suffixes_and_case_insensitive_strict_replies() {
 
     // Strict start and schedule prompts end with " [y/N]: " (with colon) and accept
     // case-insensitive y/yes replies.
-    let block = BlockStatus {
-        id: "b1".into(),
-        config: BlockConfig {
-            name: "StrictWork".into(),
-            lock: LockKind::Strict,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let block = make!(
+        BlockStatus, id: "b1",
+        config: make!(BlockConfig, name: "StrictWork", lock: LockKind::Strict),
+    );
     for (reply, expected) in [
         ("Y\n", true),
         ("YES\r\n", true),
@@ -569,30 +559,14 @@ fn locked_exit_code_three_state_contract() {
     assert_eq!(locked_exit_code(Ok(status.clone()), 250.0), 1);
 
     status.frozen_until = 0.0;
-    status.blocks.push(BlockStatus {
-        id: "b1".into(),
-        config: BlockConfig::default(),
-        has_password: false,
-        active: true,
-        enforcing: true,
-        locked: true,
-        session_locked: true,
-        settings_locked: true,
-        on_break: false,
-        paused: false,
-        session_until: 200.0,
-        window_start: Some(0.0),
-        window_end: Some(200.0),
-        pause_until: 0.0,
-        break_cooldown_until: 0.0,
-        pomodoro: None,
-        allowance_left: 0.0,
-        lock_reason: Some(LockKind::Strict),
-        protected: false,
-        effective_website_count: 0,
-        effective_app_count: 0,
-        ..Default::default()
-    });
+    status.blocks.push(make!(
+        BlockStatus, id: "b1", config: BlockConfig::default(), has_password: false, active: true,
+        enforcing: true, locked: true, session_locked: true, settings_locked: true,
+        on_break: false, paused: false, session_until: 200.0, window_start: Some(0.0),
+        window_end: Some(200.0), pause_until: 0.0, break_cooldown_until: 0.0, pomodoro: None,
+        allowance_left: 0.0, lock_reason: Some(LockKind::Strict), protected: false,
+        effective_website_count: 0, effective_app_count: 0,
+    ));
     assert_eq!(locked_exit_code(Ok(status.clone()), 100.0), 0);
 
     status.blocks[0].locked = false;
@@ -751,14 +725,7 @@ fn bounded_bundle_reader_falls_back_to_cold_turkey_and_leechblock() {
 }
 
 fn sample_block(id: &str, name: &str) -> BlockStatus {
-    BlockStatus {
-        id: id.into(),
-        config: BlockConfig {
-            name: name.into(),
-            ..BlockConfig::default()
-        },
-        ..BlockStatus::default()
-    }
+    make!(BlockStatus, id: id, config: make!(BlockConfig, name: name))
 }
 
 #[test]
@@ -859,12 +826,9 @@ fn filter_lists_line_up_with_custom_ones() {
     let built_in = format_filter_lists(&[]);
     assert_eq!(built_in.len(), deepwork_core::lists::LISTS.len());
     assert!(built_in.iter().all(|l| !l.contains(" 0 ")), "{built_in:?}");
-    let custom = deepwork_core::model::CustomList {
-        id: "my-very-long-list-id".into(),
-        name: "Mine".into(),
-        websites: vec!["reddit.com".into()],
-        ..Default::default()
-    };
+    let custom = make!(
+        deepwork_core::model::CustomList, id: "my-very-long-list-id", name: "Mine", websites: ["reddit.com"],
+    );
     let lines = format_filter_lists(&[custom]);
     assert_eq!(lines[built_in.len() + 1], "Custom lists:");
     assert!(lines.last().unwrap().ends_with("1 website"), "{lines:?}");
@@ -1294,11 +1258,7 @@ fn run_stop_and_delete_handle_success_and_cooldown_refusal_in_process() {
                                     if cooldown_refuse {
                                         blk.exit_cooldown_until = now() + 300.0;
                                     }
-                                    Response::ok(Status {
-                                        version: "test".into(),
-                                        blocks: vec![blk],
-                                        ..Default::default()
-                                    })
+                                    Response::ok(make!(Status, version: "test", blocks: [blk]))
                                 }
                                 Request::StopBlock { .. }
                                 | Request::DeleteBlock { .. }
@@ -1438,11 +1398,9 @@ fn clone_command_creates_duplicated_block_against_mock_daemon() {
                     while reader.read_line(&mut line).unwrap_or(0) > 0 {
                         let req: Request = serde_json::from_str(&line).unwrap();
                         let resp = match req {
-                            Request::Status { .. } => Response::ok(Status {
-                                version: "test".into(),
-                                blocks: blocks.clone(),
-                                ..Default::default()
-                            }),
+                            Request::Status { .. } => Response::ok(make!(
+                                Status, version: "test", blocks: blocks.clone(),
+                            )),
                             Request::CreateBlock { config, .. } => {
                                 let new_id = format!("blk-{}", blocks.len() + 1);
                                 let mut created_blk = sample_block(&new_id, &config.name);
@@ -1692,12 +1650,10 @@ fn run_break_and_end_break_in_process() {
                             let resp = {
                                 let mut st = state_bg.lock().unwrap();
                                 match req {
-                                    Request::Status { .. } => Response::ok(Status {
-                                        version: "test".into(),
-                                        now: 1_000.0,
-                                        blocks: vec![st.block.clone()],
-                                        ..Default::default()
-                                    }),
+                                    Request::Status { .. } => Response::ok(make!(
+                                        Status, version: "test", now: 1_000.0,
+                                        blocks: [st.block.clone()],
+                                    )),
                                     Request::TakeBreak { minutes, .. } => {
                                         if let Some((code, ref msg)) = st.take_break_err {
                                             Response::refusal(code, msg.clone())
@@ -2028,14 +1984,10 @@ fn status_prints_recovery_warning_above_empty_state_and_shows_corrupt_path() {
     assert!(!clean_out.contains("Warning:"));
     assert!(clean_out.contains("No blocks yet."));
 
-    let recovered = Status {
-        state_recovery: Some(StateRecoveryStatus {
-            outcome: StateRecoveryOutcome::ResetToEmpty,
-            reason: "Saved state could not be read and no usable backup was found, so DeepWork started without saved blocks.".into(),
-            corrupt_path: Some("/var/lib/deepwork/state.json.corrupt".into()),
-        }),
-        ..Default::default()
-    };
+    let recovered = make!(
+        Status,
+        state_recovery: Some(StateRecoveryStatus { outcome: StateRecoveryOutcome::ResetToEmpty, reason: "Saved state could not be read and no usable backup was found, so DeepWork started without saved blocks.".into(), corrupt_path: Some("/var/lib/deepwork/state.json.corrupt".into()), }),
+    );
     let mut rec_buf = Vec::new();
     write_status(&recovered, 1_000.0, &mut rec_buf).unwrap();
     let rec_out = String::from_utf8(rec_buf).unwrap();
@@ -2094,12 +2046,10 @@ fn run_dismiss_recovery_and_status_dismiss_flag() {
                     while reader.read_line(&mut line).unwrap_or(0) > 0 {
                         let req: Request = serde_json::from_str(&line).unwrap();
                         let resp = match req {
-                            Request::Status { .. } => Response::ok(Status {
-                                version: "test".into(),
-                                now: 1_000.0,
+                            Request::Status { .. } => Response::ok(make!(
+                                Status, version: "test", now: 1_000.0,
                                 state_recovery: recovery_bg.lock().unwrap().clone(),
-                                ..Default::default()
-                            }),
+                            )),
                             Request::DismissStateRecovery => {
                                 *recovery_bg.lock().unwrap() = None;
                                 Response::ok(())
@@ -2255,12 +2205,10 @@ fn custom_list_cli_round_trip_with_mock_daemon() {
                     while reader.read_line(&mut line).unwrap_or(0) > 0 {
                         let req: Request = serde_json::from_str(&line).unwrap();
                         let resp = match req {
-                            Request::Status { .. } => Response::ok(Status {
-                                version: "test".into(),
-                                now: 1_000.0,
+                            Request::Status { .. } => Response::ok(make!(
+                                Status, version: "test", now: 1_000.0,
                                 custom_lists: lists_bg.lock().unwrap().clone(),
-                                ..Default::default()
-                            }),
+                            )),
                             Request::CreateCustomList { mut list } => {
                                 if list.id.is_empty() {
                                     list.id = "custom:test1".into();
@@ -2344,11 +2292,7 @@ fn commitment_locked_status_formatting_and_locked_exit() {
     assert!(line.contains("starts in 4 min (committed)"), "{line}");
     assert!(line.contains("(lock: strict)"), "{line}");
 
-    let status = Status {
-        version: "test".into(),
-        blocks: vec![b],
-        ..Default::default()
-    };
+    let status = make!(Status, version: "test", blocks: [b]);
     assert_eq!(locked_exit_code(Ok(status), now), 0);
 }
 
@@ -2392,11 +2336,9 @@ fn pause_schedule_and_skip_next_handle_commitment_locked_refusal() {
                     while reader.read_line(&mut line).unwrap_or(0) > 0 {
                         let req: Request = serde_json::from_str(&line).unwrap();
                         let resp = match req {
-                            Request::Status { .. } => Response::ok(Status {
-                                version: "test".into(),
-                                blocks: vec![blk.clone()],
-                                ..Default::default()
-                            }),
+                            Request::Status { .. } => Response::ok(make!(
+                                Status, version: "test", blocks: [blk.clone()],
+                            )),
                             Request::PauseSchedule { .. } | Request::SkipNextSchedule { .. } => {
                                 Response::refusal(
                                     ErrorCode::Locked,
@@ -2620,15 +2562,10 @@ fn start_at_and_cancel_scheduled_cli_parsing_and_formatting() {
     );
 
     // Strict schedule confirmation prompt.
-    let strict_block = BlockStatus {
-        id: "b1".into(),
-        config: BlockConfig {
-            name: "StrictWork".into(),
-            lock: LockKind::Strict,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let strict_block = make!(
+        BlockStatus, id: "b1",
+        config: make!(BlockConfig, name: "StrictWork", lock: LockKind::Strict),
+    );
     let mut out = Vec::new();
     let mut yes = std::io::Cursor::new(b"y\n");
     assert!(confirm_strict_schedule(&strict_block, s, e, &mut yes, &mut out).unwrap());
@@ -2707,12 +2644,9 @@ fn status_and_events_argument_parsing() {
 fn status_json_and_events_formatting() {
     use deepwork_core::protocol::Event;
 
-    let status = Status {
-        version: "0.4.0".into(),
-        now: 1_800_000_000.0,
-        blocks: vec![sample_block("b1", "Deep Work")],
-        ..Default::default()
-    };
+    let status = make!(
+        Status, version: "0.4.0", now: 1_800_000_000.0, blocks: [sample_block("b1", "Deep Work")],
+    );
     let mut buf = Vec::new();
     write_status_json(&status, &mut buf).unwrap();
     let parsed: Status = serde_json::from_slice(&buf).unwrap();
@@ -2963,12 +2897,10 @@ fn diagnostics_online_includes_status_logs_and_excludes_blocks() {
                 Request::Status { .. } => {
                     let mut block = sample_block("blk-private", "Secret Block Name");
                     block.config.websites = vec!["private-site.example".into()];
-                    let status = Status {
-                        version: "0.4.2".into(),
-                        capabilities: Capabilities::all("Linux"),
-                        blocks: vec![block],
-                        ..Default::default()
-                    };
+                    let status = make!(
+                        Status, version: "0.4.2", capabilities: Capabilities::all("Linux"),
+                        blocks: [block],
+                    );
                     Response::ok(serde_json::to_value(status).unwrap())
                 }
                 _ => Response::err("unexpected"),
@@ -3080,10 +3012,8 @@ fn custom_list_commands_handle_cooldown_refusal() {
                                 blk.config.lists = vec!["custom:news".into()];
                                 blk.exit_cooldown_until = now() + 60.0;
                                 blk.exit_cooldown_action = Some(ExitCooldownAction::Update);
-                                Response::ok(Status {
-                                    version: "test".into(),
-                                    now: now(),
-                                    blocks: vec![blk],
+                                Response::ok(make!(
+                                    Status, version: "test", now: now(), blocks: [blk],
                                     custom_lists: vec![CustomList {
                                         id: "custom:news".into(),
                                         name: "News".into(),
@@ -3094,8 +3024,7 @@ fn custom_list_commands_handle_cooldown_refusal() {
                                         source_url: Some("https://example.com/news.txt".into()),
                                         last_refreshed: None,
                                     }],
-                                    ..Default::default()
-                                })
+                                ))
                             }
                             Request::UpdateCustomList { .. } | Request::DeleteCustomList { .. } => {
                                 Response::refusal(
@@ -3141,10 +3070,7 @@ fn custom_list_commands_handle_cooldown_refusal() {
         source_url: Some("https://example.com/news.txt".into()),
         last_refreshed: None,
     };
-    let updated = CustomList {
-        websites: vec!["news.ycombinator.com".into()],
-        ..existing.clone()
-    };
+    let updated = make!(CustomList, ..existing.clone(), websites: ["news.ycombinator.com"]);
     assert_eq!(
         submit_list_refresh(
             &client,
@@ -3177,24 +3103,11 @@ fn write_status_prints_browser_policy_and_net_error_warnings_and_omits_when_clea
     assert!(!clean_out.contains("Warning:"));
 
     // Active browser policy warnings and net.error all appear above blocks.
-    let warned = Status {
-        browser_policies: BrowserPolicyStatus {
-            error: Some("permission denied".into()),
-            firefox_skipped_non_admin: true,
-            firefox_restart_required: true,
-            chromium_blocked_truncated: 3,
-            chromium_allowed_truncated: 1,
-            firefox_blocked_truncated: 2,
-            firefox_allowed_truncated: 0,
-            firefox_exceptions_suppressed: 1,
-            ..Default::default()
-        },
-        net: NetStatus {
-            error: Some("nftables failed".into()),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let warned = make!(
+        Status,
+        browser_policies: make!( BrowserPolicyStatus, error: Some("permission denied".into()), firefox_skipped_non_admin: true, firefox_restart_required: true, chromium_blocked_truncated: 3, chromium_allowed_truncated: 1, firefox_blocked_truncated: 2, firefox_allowed_truncated: 0, firefox_exceptions_suppressed: 1, ),
+        net: NetStatus { error: Some("nftables failed".into()), ..Default::default() },
+    );
     let mut buf = Vec::new();
     write_status(&warned, 1_000.0, &mut buf).unwrap();
     let out = String::from_utf8(buf).unwrap();
@@ -3266,42 +3179,19 @@ fn cmd_start_prints_active_browser_policy_and_net_warnings() {
                         let resp = match req {
                             Request::Status { .. } => {
                                 let is_started = started_bg.load(Ordering::SeqCst);
-                                let mut blk = BlockStatus {
-                                    id: "blk-1".into(),
-                                    config: BlockConfig {
-                                        name: "Focus".into(),
-                                        websites: vec!["example.com".into()],
-                                        lock: LockKind::None,
-                                        ..Default::default()
-                                    },
-                                    active: is_started,
-                                    enforcing: is_started,
-                                    ..Default::default()
-                                };
+                                let mut blk = make!(
+                                    BlockStatus, id: "blk-1",
+                                    config: make!( BlockConfig, name: "Focus", websites: ["example.com"], lock: LockKind::None, ),
+                                    active: is_started, enforcing: is_started,
+                                );
                                 if is_started {
                                     blk.session_until = 2_800.0;
                                 }
-                                let status = Status {
-                                    now: 1_000.0,
-                                    blocks: vec![blk],
-                                    browser_policies: if is_started {
-                                        BrowserPolicyStatus {
-                                            firefox_restart_required: true,
-                                            ..Default::default()
-                                        }
-                                    } else {
-                                        Default::default()
-                                    },
-                                    net: if is_started {
-                                        NetStatus {
-                                            error: Some("firewall down".into()),
-                                            ..Default::default()
-                                        }
-                                    } else {
-                                        Default::default()
-                                    },
-                                    ..Default::default()
-                                };
+                                let status = make!(
+                                    Status, now: 1_000.0, blocks: [blk],
+                                    browser_policies: if is_started {make!(BrowserPolicyStatus, firefox_restart_required: true) } else {Default::default() },
+                                    net: if is_started { NetStatus { error: Some("firewall down".into()), ..Default::default() } } else { Default::default() },
+                                );
                                 Response::ok(status)
                             }
                             Request::StartBlock { .. } => {

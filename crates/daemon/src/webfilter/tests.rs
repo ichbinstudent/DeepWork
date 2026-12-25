@@ -496,12 +496,10 @@ fn requests_must_reach_their_site() {
 #[test]
 fn block_page_renders_metadata_and_escapes_dynamic_text() {
     let now = 1_700_000_000.0;
-    let meta = BlockMeta {
-        block_name: "Deep <Focus> & \"Work\" '24".into(),
-        unblock_at: Some(now + 45.0 * 60.0),
+    let meta = make!(
+        BlockMeta, block_name: "Deep <Focus> & \"Work\" '24", unblock_at: Some(now + 45.0 * 60.0),
         break_available: true,
-        ..BlockMeta::default()
-    };
+    );
     let resp = block_page("old.reddit.com.<script>", Some(&meta), now);
     assert!(resp.starts_with("HTTP/1.1 403 Forbidden\r\n"));
     let (headers, body) = resp.split_once("\r\n\r\n").unwrap();
@@ -525,12 +523,10 @@ fn block_page_renders_metadata_and_escapes_dynamic_text() {
 #[test]
 fn block_page_omits_break_hint_when_unavailable_and_falls_back_without_meta() {
     let now = 1_700_000_000.0;
-    let meta = BlockMeta {
-        block_name: "Strict Focus".into(),
-        unblock_at: Some(now + 120.0),
+    let meta = make!(
+        BlockMeta, block_name: "Strict Focus", unblock_at: Some(now + 120.0),
         break_available: false,
-        ..BlockMeta::default()
-    };
+    );
     let with_meta = block_page("news.ycombinator.com", Some(&meta), now);
     assert!(with_meta.contains("Blocked by DeepWork &middot; <b>Strict Focus</b>"));
     assert!(with_meta.contains("<span class=remaining>2 min</span>"));
@@ -585,42 +581,31 @@ fn allowlist_rule(id: &str, domains: &[&str], meta: BlockMeta) -> AllowlistRule 
 
 #[test]
 fn block_meta_merge_uses_longest_unblock_and_conservative_break() {
-    let mut a = BlockMeta {
-        block_name: "Short".into(),
-        unblock_at: Some(1_700_001_000.0),
-        break_available: true,
-        ..BlockMeta::default()
-    };
-    let b = BlockMeta {
-        block_name: "Long".into(),
-        unblock_at: Some(1_700_003_600.0),
-        break_available: false,
-        ..BlockMeta::default()
-    };
+    let mut a = make!(
+        BlockMeta, block_name: "Short", unblock_at: Some(1_700_001_000.0), break_available: true,
+    );
+    let b = make!(
+        BlockMeta, block_name: "Long", unblock_at: Some(1_700_003_600.0), break_available: false,
+    );
     a.merge(&b);
     assert_eq!(a.block_name, "Long");
     assert_eq!(a.unblock_at, Some(1_700_003_600.0));
     assert!(!a.break_available);
 
     // Shorter unblock does not replace owner, and false break_available stays false.
-    let c = BlockMeta {
-        block_name: "Shorter".into(),
-        unblock_at: Some(1_700_002_000.0),
+    let c = make!(
+        BlockMeta, block_name: "Shorter", unblock_at: Some(1_700_002_000.0),
         break_available: true,
-        ..BlockMeta::default()
-    };
+    );
     a.merge(&c);
     assert_eq!(a.block_name, "Long");
     assert_eq!(a.unblock_at, Some(1_700_003_600.0));
     assert!(!a.break_available);
 
     // None unblock_at is replaced by Some(_).
-    let mut indefinite = BlockMeta {
-        block_name: "No End".into(),
-        unblock_at: None,
-        break_available: true,
-        ..BlockMeta::default()
-    };
+    let mut indefinite = make!(
+        BlockMeta, block_name: "No End", unblock_at: None, break_available: true,
+    );
     indefinite.merge(&c);
     assert_eq!(indefinite.block_name, "Shorter");
     assert_eq!(indefinite.unblock_at, Some(1_700_002_000.0));
@@ -630,24 +615,20 @@ fn block_meta_merge_uses_longest_unblock_and_conservative_break() {
 #[test]
 fn block_page_renders_single_and_merged_allowlist_metadata() {
     let now = 1_700_000_000.0;
-    let mut single = BlockMeta {
-        block_name: "Study Allowlist".into(),
-        unblock_at: Some(now + 30.0 * 60.0),
+    let mut single = make!(
+        BlockMeta, block_name: "Study Allowlist", unblock_at: Some(now + 30.0 * 60.0),
         break_available: true,
-        ..BlockMeta::default()
-    };
+    );
     let page = block_page("news.example", Some(&single), now);
     assert!(page.contains("news.<wbr>example"));
     assert!(page.contains("<b>Study Allowlist</b>"));
     assert!(page.contains("30 min"));
     assert!(page.contains("take a break in DeepWork"));
 
-    let strict_longer = BlockMeta {
-        block_name: "Exam Allowlist".into(),
-        unblock_at: Some(now + 90.0 * 60.0),
+    let strict_longer = make!(
+        BlockMeta, block_name: "Exam Allowlist", unblock_at: Some(now + 90.0 * 60.0),
         break_available: false,
-        ..BlockMeta::default()
-    };
+    );
     single.merge(&strict_longer);
     let merged_page = block_page("news.example", Some(&single), now);
     assert!(merged_page.contains("<b>Exam Allowlist</b>"));
@@ -657,12 +638,9 @@ fn block_page_renders_single_and_merged_allowlist_metadata() {
 
 #[test]
 fn webfilter_allowlist_and_intersection_rules() {
-    let meta = BlockMeta {
-        block_name: "Focus".into(),
-        unblock_at: Some(1_700_003_600.0),
-        break_available: true,
-        ..BlockMeta::default()
-    };
+    let meta = make!(
+        BlockMeta, block_name: "Focus", unblock_at: Some(1_700_003_600.0), break_available: true,
+    );
     // Empty allowlist blocks everything.
     let block_all = WebRules {
         blocked: HashSet::new(),
@@ -718,11 +696,7 @@ fn block_page_renders_escaped_custom_message_and_falls_back_to_default() {
     assert!(html.contains("<p class=quote>Ship &lt;v2&gt; &amp; stay &quot;sharp&quot;</p>"));
     assert!(!html.contains("still be there"));
 
-    let blank = BlockMeta {
-        block_name: "Milestone".into(),
-        message: Some("   ".into()),
-        ..BlockMeta::default()
-    };
+    let blank = make!(BlockMeta, block_name: "Milestone", message: Some("   ".into()));
     let fallback = block_page("reddit.com", Some(&blank), now);
     assert!(fallback.contains("still be there"));
 }
@@ -761,12 +735,10 @@ fn block_response_redirects_when_safe_and_prevents_redirect_loops() {
     };
 
     // Safe unblocked redirect target returns 302 Found with Cache-Control: no-store.
-    let meta_ok = BlockMeta {
-        block_name: "Work".into(),
-        message: Some("Back to work".into()),
+    let meta_ok = make!(
+        BlockMeta, block_name: "Work", message: Some("Back to work".into()),
         redirect_url: Some("https://tasks.example.com/today".into()),
-        ..BlockMeta::default()
-    };
+    );
     let resp = block_response("reddit.com", Some(&meta_ok), &rules, now);
     assert!(resp.starts_with("HTTP/1.1 302 Found\r\n"));
     assert!(resp.contains("Location: https://tasks.example.com/today\r\n"));
@@ -774,12 +746,10 @@ fn block_response_redirects_when_safe_and_prevents_redirect_loops() {
     assert!(resp.contains("Content-Length: 0\r\n"));
 
     // Redirect target that is itself blocked falls back to 403 block page (no loop).
-    let meta_loop = BlockMeta {
-        block_name: "Work".into(),
-        message: Some("Avoid loops".into()),
+    let meta_loop = make!(
+        BlockMeta, block_name: "Work", message: Some("Avoid loops".into()),
         redirect_url: Some("https://sub.distracting.example/feed".into()),
-        ..BlockMeta::default()
-    };
+    );
     let loop_resp = block_response("reddit.com", Some(&meta_loop), &rules, now);
     assert!(loop_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"));
     assert!(loop_resp.contains("<p class=quote>Avoid loops</p>"));
@@ -790,21 +760,16 @@ fn block_response_redirects_when_safe_and_prevents_redirect_loops() {
         allowlists: vec![allowlist_rule(
             "docs",
             &["docs.rs"],
-            BlockMeta {
-                block_name: "Docs".into(),
-                ..BlockMeta::default()
-            },
+            make!(BlockMeta, block_name: "Docs"),
         )],
     };
     let allow_loop = block_response("reddit.com", Some(&meta_ok), &allow_rules, now);
     assert!(allow_loop.starts_with("HTTP/1.1 403 Forbidden\r\n"));
 
     // Unsafe scheme or header injection falls back to 403.
-    let meta_unsafe = BlockMeta {
-        block_name: "Work".into(),
-        redirect_url: Some("javascript:alert(1)".into()),
-        ..BlockMeta::default()
-    };
+    let meta_unsafe = make!(
+        BlockMeta, block_name: "Work", redirect_url: Some("javascript:alert(1)".into()),
+    );
     let unsafe_resp = block_response("reddit.com", Some(&meta_unsafe), &rules, now);
     assert!(unsafe_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"));
 }

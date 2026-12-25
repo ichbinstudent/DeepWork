@@ -111,11 +111,9 @@ fn starter_summaries_and_availability_respect_capabilities() {
 
     // Websites-only OS: Offline Writing (browsers app-only) is excluded,
     // and remaining summaries omit app counts.
-    let web_only = Capabilities {
-        websites: true,
-        apps: false,
-        ..Capabilities::all("macOS")
-    };
+    let web_only = make!(
+        Capabilities, ..Capabilities::all("macOS"), websites: true, apps: false,
+    );
     let web_templates = available_templates(&web_only);
     assert!(web_templates.iter().all(|t| t.id != "offline_writing"));
     assert_eq!(web_templates.len(), 3);
@@ -129,11 +127,9 @@ fn starter_summaries_and_availability_respect_capabilities() {
     }
 
     // Apps-only OS: Offline Writing is included and summaries omit websites.
-    let apps_only = Capabilities {
-        websites: false,
-        apps: true,
-        ..Capabilities::all("test")
-    };
+    let apps_only = make!(
+        Capabilities, ..Capabilities::all("test"), websites: false, apps: true,
+    );
     let app_templates = available_templates(&apps_only);
     assert!(app_templates.iter().any(|t| t.id == "offline_writing"));
     for t in app_templates {
@@ -146,10 +142,6 @@ fn starter_summaries_and_availability_respect_capabilities() {
     }
 
     // Neither supported: no templates available.
-    let none = Capabilities {
-        websites: false,
-        apps: false,
-        ..Capabilities::all("test")
-    };
+    let none = make!(Capabilities, ..Capabilities::all("test"), websites: false, apps: false);
     assert!(available_templates(&none).is_empty());
 }

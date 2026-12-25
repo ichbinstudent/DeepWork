@@ -333,12 +333,9 @@ fn confirm_clear_schedule_cancel_restores_trigger_focus() {
             settings.set_gtk_enable_animations(false);
         }
         let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
-        let mut cfg = deepwork_core::model::BlockConfig {
-            name: "Scheduled".into(),
-            schedule_enabled: true,
-            schedule: vec![[540, 1020]],
-            ..Default::default()
-        };
+        let mut cfg = make!(
+            deepwork_core::model::BlockConfig, name: "Scheduled", schedule_enabled: true, schedule: [[540, 1020]],
+        );
         let (ed, _) = crate::editor::Editor::new(&ctx, None, cfg.clone(), &cfg, None, true);
         let (group, _pause_row) = super::build_schedule_group(&ed);
         let page = adw::PreferencesPage::new();

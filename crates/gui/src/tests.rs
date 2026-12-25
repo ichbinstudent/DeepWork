@@ -503,12 +503,10 @@ fn app_for_window_lifecycle() -> Rc<super::App> {
     )));
     store.set_ui_visible(true);
     store.set_status(
-        Ok(Status {
-            version: deepwork_core::VERSION.into(),
-            capabilities: Capabilities::all("Linux"),
-            config_version: 1,
-            ..Default::default()
-        }),
+        Ok(make!(
+            Status, version: deepwork_core::VERSION,
+            capabilities: Capabilities::all("Linux"), config_version: 1,
+        )),
         false,
     );
     Rc::new(super::App {

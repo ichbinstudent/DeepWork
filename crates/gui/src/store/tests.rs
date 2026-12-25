@@ -22,22 +22,12 @@ fn make_status(
         freeze_skip_until: 0.0,
         freeze_exit_cooldown_until: 0.0,
         freeze_guard: Default::default(),
-        blocks: vec![BlockStatus {
-            id: "blk-1".into(),
-            config: if configs_omitted {
-                BlockConfig::default()
-            } else {
-                BlockConfig {
-                    name: "Focus".into(),
-                    websites,
-                    ..Default::default()
-                }
-            },
-            active,
-            enforcing: active,
-            effective_website_count: if configs_omitted { 10_000 } else { count },
-            ..Default::default()
-        }],
+        blocks: vec![make!(
+            BlockStatus, id: "blk-1",
+            config: if configs_omitted { BlockConfig::default() } else { make!(BlockConfig, name: "Focus", websites: websites) },
+            active: active, enforcing: active,
+            effective_website_count: if configs_omitted {10_000 } else {count },
+        )],
         settings: Default::default(),
         net: NetStatus::default(),
         browser_policies: Default::default(),
@@ -253,11 +243,7 @@ fn set_stats_deduplicates_identical_payloads_and_increments_version_on_change() 
     let mut day1 = Stats::new();
     day1.insert(
         "2026-12-16".into(),
-        DayStats {
-            focus_seconds: 1800.0,
-            blocked_apps: 2,
-            ..Default::default()
-        },
+        make!(DayStats, focus_seconds: 1800.0, blocked_apps: 2),
     );
     assert!(store.set_stats(day1.clone()));
     assert_eq!(store.stats_version(), 1);
@@ -704,10 +690,7 @@ mod unix_tests {
                                 let focus = if n < 2 { 900.0 } else { 1500.0 };
                                 payload.insert(
                                     "2026-12-16".into(),
-                                    DayStats {
-                                        focus_seconds: focus,
-                                        ..Default::default()
-                                    },
+                                    make!(DayStats, focus_seconds: focus),
                                 );
                                 let resp = Response::ok(serde_json::to_value(payload).unwrap());
                                 let mut out = serde_json::to_vec(&resp).unwrap();

@@ -3,11 +3,7 @@ use super::{MON, block, ts, validate_config, validate_config_at, weakening_reaso
 
 #[test]
 fn skip_suppresses_schedule() {
-    let mut b = block(BlockConfig {
-        schedule: vec![[0, WEEK_MINUTES]],
-        schedule_enabled: true,
-        ..Default::default()
-    });
+    let mut b = block(make!(BlockConfig, schedule: [[0, WEEK_MINUTES]], schedule_enabled: true));
     let now = ts(2026, 11, MON, 12, 0);
     assert!(b.in_window(now) && !b.on_break(now));
     b.rt.skip_until = now + 60.0;
@@ -17,11 +13,7 @@ fn skip_suppresses_schedule() {
 
 #[test]
 fn pomodoro_cycles() {
-    let mut b = block(BlockConfig {
-        break_every: 25,
-        break_length: 5,
-        ..Default::default()
-    });
+    let mut b = block(make!(BlockConfig, break_every: 25, break_length: 5));
     b.rt.session_start = 0.0 + 1.0;
     b.rt.session_until = 1.0 + 7200.0;
     assert_eq!(b.pomodoro(1.0 + 60.0), Some((false, 24.0 * 60.0)));
@@ -32,10 +24,7 @@ fn pomodoro_cycles() {
 
 #[test]
 fn allowance_accounting() {
-    let mut b = block(BlockConfig {
-        allowance_minutes: 10,
-        ..Default::default()
-    });
+    let mut b = block(make!(BlockConfig, allowance_minutes: 10));
     let now = ts(2026, 11, MON, 12, 0);
     assert_eq!(b.allowance_left(now), 600.0);
     b.rt.allowance_used.insert(today_key(now), 540.0);
@@ -45,22 +34,14 @@ fn allowance_accounting() {
 
 #[test]
 fn filter_lists() {
-    let base = validate_config(BlockConfig {
-        websites: vec!["reddit.com".into(), "example.org".into()],
-        lists: vec!["social".into()],
-        ..Default::default()
-    })
+    let base = validate_config(make!(
+        BlockConfig, websites: ["reddit.com", "example.org"], lists: ["social"],
+    ))
     .unwrap();
     assert!(base.effective_websites().contains("instagram.com"));
     assert!(base.effective_websites().contains("example.org"));
     assert!(!base.blocks_nothing_with(&[]));
-    assert!(
-        validate_config(BlockConfig {
-            lists: vec!["nope".into()],
-            ..Default::default()
-        })
-        .is_err()
-    );
+    assert!(validate_config(make!(BlockConfig, lists: ["nope"])).is_err());
     // reddit.com is still covered by the social list, so dropping it is fine
     let mut w = base.clone();
     w.websites = vec!["example.org".into()];
@@ -96,46 +77,35 @@ fn block_config_defaults_to_random_lock_and_preserves_persisted_none() {
 #[test]
 fn website_allowlist_and_exceptions_behavior() {
     // Allowlist mode with empty domain list still blocks (does not count as empty).
-    let empty_allow = BlockConfig {
-        website_mode: WebsiteMode::Allow,
-        websites: vec![],
-        ..Default::default()
-    };
+    let empty_allow = make!(BlockConfig, website_mode: WebsiteMode::Allow, websites: vec![]);
     assert!(!empty_allow.blocks_nothing_with(&[]));
     assert!(empty_allow.effective_websites().is_empty());
     assert_eq!(empty_allow.allowed_websites(), Some(&[][..]));
 
     // Allowlist mode keeps included filter list websites in effective_websites (denied).
-    let allow_with_list = BlockConfig {
-        website_mode: WebsiteMode::Allow,
-        websites: vec!["docs.rs".into(), "rust-lang.org".into()],
-        lists: vec!["social".into()],
-        ..Default::default()
-    };
+    let allow_with_list = make!(
+        BlockConfig, website_mode: WebsiteMode::Allow, websites: ["docs.rs", "rust-lang.org"],
+        lists: ["social"],
+    );
     let eff = allow_with_list.effective_websites();
     assert!(!eff.contains("docs.rs"));
     assert!(eff.contains("instagram.com"));
 
     // Block mode subtracts website_exceptions (including subdomains) from filter lists.
-    let social_with_exception = BlockConfig {
-        website_mode: WebsiteMode::Block,
-        lists: vec!["social".into()],
-        website_exceptions: vec!["instagram.com".into()],
-        ..Default::default()
-    };
+    let social_with_exception = make!(
+        BlockConfig, website_mode: WebsiteMode::Block, lists: ["social"],
+        website_exceptions: ["instagram.com"],
+    );
     let eff = social_with_exception.effective_websites();
     assert!(!eff.contains("instagram.com"));
     assert!(eff.contains("facebook.com"));
 
     // Hardcore blocks never allow website_exceptions to exclude HARDCORE_LIST domains.
     let vpn_domain = crate::lists::get(HARDCORE_LIST).unwrap().websites[0];
-    let hardcore = BlockConfig {
-        lock: LockKind::Hardcore,
-        website_mode: WebsiteMode::Block,
-        lists: vec!["social".into()],
-        website_exceptions: vec![vpn_domain.into(), "instagram.com".into()],
-        ..Default::default()
-    };
+    let hardcore = make!(
+        BlockConfig, lock: LockKind::Hardcore, website_mode: WebsiteMode::Block,
+        lists: ["social"], website_exceptions: vec![vpn_domain.into(), "instagram.com".into()],
+    );
     let eff = hardcore.effective_websites();
     assert!(
         eff.contains(vpn_domain),
@@ -150,20 +120,11 @@ fn website_allowlist_and_exceptions_behavior() {
 #[test]
 fn effective_websites_handles_subdomain_exceptions_and_hardcore_lists() {
     let vpn_domain = crate::lists::get(HARDCORE_LIST).unwrap().websites[0];
-    let cfg = BlockConfig {
-        lock: LockKind::Hardcore,
-        website_mode: WebsiteMode::Block,
-        websites: vec![
-            "example.com".into(),
-            "sub.example.com".into(),
-            "deep.sub.example.com".into(),
-            "notexample.com".into(),
-            format!("sub.{vpn_domain}"),
-        ],
-        lists: vec!["social".into()],
-        website_exceptions: vec!["example.com".into(), vpn_domain.into()],
-        ..Default::default()
-    };
+    let cfg = make!(
+        BlockConfig, lock: LockKind::Hardcore, website_mode: WebsiteMode::Block,
+        websites: vec![ "example.com".into(), "sub.example.com".into(), "deep.sub.example.com".into(), "notexample.com".into(), format!("sub.{vpn_domain}"), ],
+        lists: ["social"], website_exceptions: vec!["example.com".into(), vpn_domain.into()],
+    );
 
     let eff = cfg.effective_websites();
     assert!(!eff.contains("example.com"));
@@ -195,46 +156,32 @@ fn blocks_nothing_matches_effective_sets_across_modes_exceptions_and_hardcore() 
     assert_matches_reference("empty default", &empty);
 
     // Empty allowlists still block everything not listed.
-    let empty_web_allow = BlockConfig {
-        website_mode: WebsiteMode::Allow,
-        ..Default::default()
-    };
+    let empty_web_allow = make!(BlockConfig, website_mode: WebsiteMode::Allow);
     assert!(!empty_web_allow.blocks_nothing_with(&[]));
     assert_matches_reference("empty website allowlist", &empty_web_allow);
 
-    let empty_app_allow = BlockConfig {
-        app_mode: AppMode::Allow,
-        ..Default::default()
-    };
+    let empty_app_allow = make!(BlockConfig, app_mode: AppMode::Allow);
     assert!(!empty_app_allow.blocks_nothing_with(&[]));
     assert_matches_reference("empty app allowlist", &empty_app_allow);
 
-    let empty_both_allow = BlockConfig {
-        website_mode: WebsiteMode::Allow,
-        app_mode: AppMode::Allow,
-        ..Default::default()
-    };
+    let empty_both_allow = make!(
+        BlockConfig, website_mode: WebsiteMode::Allow, app_mode: AppMode::Allow,
+    );
     assert!(!empty_both_allow.blocks_nothing_with(&[]));
     assert_matches_reference("empty website and app allowlist", &empty_both_allow);
 
     // Websites all covered by website_exceptions (exact and subdomain) -> blocks nothing.
-    let all_excepted = BlockConfig {
-        websites: vec![
-            "example.com".into(),
-            "sub.example.com".into(),
-            "news.org".into(),
-        ],
-        website_exceptions: vec!["example.com".into(), "news.org".into()],
-        ..Default::default()
-    };
+    let all_excepted = make!(
+        BlockConfig, websites: ["example.com", "sub.example.com", "news.org"],
+        website_exceptions: ["example.com", "news.org"],
+    );
     assert!(all_excepted.blocks_nothing_with(&[]));
     assert_matches_reference("all websites excepted", &all_excepted);
 
     // Hardcore lock ignores website_exceptions for HARDCORE_LIST, so it still blocks.
-    let all_excepted_hardcore = BlockConfig {
-        lock: LockKind::Hardcore,
-        ..all_excepted.clone()
-    };
+    let all_excepted_hardcore = make!(
+        BlockConfig, ..all_excepted.clone(), lock: LockKind::Hardcore,
+    );
     assert!(!all_excepted_hardcore.blocks_nothing_with(&[]));
     assert_matches_reference(
         "all websites excepted with hardcore",
@@ -242,45 +189,32 @@ fn blocks_nothing_matches_effective_sets_across_modes_exceptions_and_hardcore() 
     );
 
     // Partially excepted websites still block.
-    let partially_excepted = BlockConfig {
-        websites: vec!["example.com".into(), "other.com".into()],
-        website_exceptions: vec!["example.com".into()],
-        ..Default::default()
-    };
+    let partially_excepted = make!(
+        BlockConfig, websites: ["example.com", "other.com"], website_exceptions: ["example.com"],
+    );
     assert!(!partially_excepted.blocks_nothing_with(&[]));
     assert_matches_reference("partially excepted websites", &partially_excepted);
 
     // All websites excepted but an app is configured -> still blocks.
-    let excepted_with_app = BlockConfig {
-        apps: vec!["steam".into()],
-        ..all_excepted.clone()
-    };
+    let excepted_with_app = make!(BlockConfig, ..all_excepted.clone(), apps: ["steam"]);
     assert!(!excepted_with_app.blocks_nothing_with(&[]));
     assert_matches_reference("excepted websites with app", &excepted_with_app);
 
     // Unknown filter list id -> blocks nothing.
-    let unknown_list = BlockConfig {
-        lists: vec!["nonexistent-list-id".into()],
-        ..Default::default()
-    };
+    let unknown_list = make!(BlockConfig, lists: ["nonexistent-list-id"]);
     assert!(unknown_list.blocks_nothing_with(&[]));
     assert_matches_reference("unknown filter list", &unknown_list);
 
     // Every built-in filter list with all of its websites excepted (normal & hardcore).
     for list in crate::lists::LISTS {
         let exceptions: Vec<String> = list.websites.iter().map(|s| (*s).to_string()).collect();
-        let cfg = BlockConfig {
-            lists: vec![list.id.into()],
-            website_exceptions: exceptions.clone(),
-            ..Default::default()
-        };
+        let cfg = make!(
+            BlockConfig, lists: vec![list.id.into()], website_exceptions: exceptions.clone(),
+        );
         assert_matches_reference(&format!("list {} excepted normal", list.id), &cfg);
         assert_eq!(cfg.blocks_nothing_with(&[]), list.apps.is_empty());
 
-        let hardcore_cfg = BlockConfig {
-            lock: LockKind::Hardcore,
-            ..cfg
-        };
+        let hardcore_cfg = make!(BlockConfig, ..cfg, lock: LockKind::Hardcore);
         assert_matches_reference(
             &format!("list {} excepted hardcore", list.id),
             &hardcore_cfg,
@@ -291,22 +225,19 @@ fn blocks_nothing_matches_effective_sets_across_modes_exceptions_and_hardcore() 
 
 #[test]
 fn path_exceptions_keep_parent_domain_in_effective_websites_and_blocks_nothing_false() {
-    let cfg = BlockConfig {
-        websites: vec!["youtube.com".into(), "reddit.com/r/all".into()],
-        website_exceptions: vec!["youtube.com/@mitocw".into()],
-        ..Default::default()
-    };
+    let cfg = make!(
+        BlockConfig, websites: ["youtube.com", "reddit.com/r/all"],
+        website_exceptions: ["youtube.com/@mitocw"],
+    );
     let eff = cfg.effective_websites();
     assert!(eff.contains("youtube.com"));
     assert!(eff.contains("reddit.com/r/all"));
     assert!(!cfg.blocks_nothing_with(&[]));
 
     // A bare domain exception still excludes path rules under that domain.
-    let excluded_path = BlockConfig {
-        websites: vec!["reddit.com/r/all".into()],
-        website_exceptions: vec!["reddit.com".into()],
-        ..Default::default()
-    };
+    let excluded_path = make!(
+        BlockConfig, websites: ["reddit.com/r/all"], website_exceptions: ["reddit.com"],
+    );
     assert!(excluded_path.effective_websites().is_empty());
     assert!(excluded_path.blocks_nothing_with(&[]));
 }
@@ -340,27 +271,15 @@ fn unique_copy_name_handles_collisions_case_and_length_cap() {
     assert_ne!(copy1.to_lowercase(), copy2.to_lowercase());
     // Validation preserves the generated copy names unchanged.
     assert_eq!(
-        validate_config_at(
-            BlockConfig {
-                name: copy1.clone(),
-                ..Default::default()
-            },
-            1000.0
-        )
-        .unwrap()
-        .name,
+        validate_config_at(make!(BlockConfig, name: copy1.clone()), 1000.0)
+            .unwrap()
+            .name,
         copy1
     );
     assert_eq!(
-        validate_config_at(
-            BlockConfig {
-                name: copy2.clone(),
-                ..Default::default()
-            },
-            1000.0
-        )
-        .unwrap()
-        .name,
+        validate_config_at(make!(BlockConfig, name: copy2.clone()), 1000.0)
+            .unwrap()
+            .name,
         copy2
     );
 
@@ -452,13 +371,10 @@ fn usage_limit_window_and_local_midnight_rollover() {
         .unwrap()
         .as_second() as f64;
 
-    let mut b = Block::new(BlockConfig {
-        name: "Social".into(),
-        websites: vec!["reddit.com".into()],
-        usage_limit_enabled: true,
+    let mut b = Block::new(make!(
+        BlockConfig, name: "Social", websites: ["reddit.com"], usage_limit_enabled: true,
         usage_limit_minutes: 15,
-        ..Default::default()
-    });
+    ));
     assert!(b.usage_limit_active());
     assert_eq!(b.usage_left_in(t_before_midnight, &zone), 900.0);
     assert!(!b.usage_exhausted_in(t_before_midnight, &zone));
@@ -492,10 +408,7 @@ fn legacy_block_json_deserializes_usage_defaults() {
 
 #[test]
 fn window_titles_only_block_is_active_and_legacy_json_deserializes() {
-    let titles_only = BlockConfig {
-        window_titles: vec!["*sports*".into()],
-        ..Default::default()
-    };
+    let titles_only = make!(BlockConfig, window_titles: ["*sports*"]);
     assert!(!titles_only.blocks_nothing_with(&[]));
 
     // Legacy JSON without `window_titles` deserializes cleanly with an empty list.
@@ -510,13 +423,9 @@ fn window_titles_only_block_is_active_and_legacy_json_deserializes() {
 
 #[test]
 fn pomodoro_super_cycle_transitions_and_resets_across_multiple_cycles() {
-    let mut b = Block::new(BlockConfig {
-        break_every: 25,
-        break_length: 5,
-        long_break_length: 15,
-        long_break_every: 4,
-        ..Default::default()
-    });
+    let mut b = Block::new(make!(
+        BlockConfig, break_every: 25, break_length: 5, long_break_length: 15, long_break_every: 4,
+    ));
     let start = 1_800_000_000.0;
     let window = Some((start, start + 10.0 * 3600.0));
     b.rt.cycle_start = start;
@@ -588,13 +497,10 @@ fn pomodoro_without_long_breaks_matches_two_parameter_behavior() {
     let start = 1_800_000_000.0;
     let window = Some((start, start + 5.0 * 3600.0));
     for (long_len, long_every) in [(0, 0), (15, 0), (0, 4)] {
-        let mut b = Block::new(BlockConfig {
-            break_every: 25,
-            break_length: 5,
-            long_break_length: long_len,
+        let mut b = Block::new(make!(
+            BlockConfig, break_every: 25, break_length: 5, long_break_length: long_len,
             long_break_every: long_every,
-            ..Default::default()
-        });
+        ));
         b.rt.cycle_start = start;
         // 4th break at 115m is still a 5m short break.
         let d = b
@@ -610,13 +516,9 @@ fn pomodoro_without_long_breaks_matches_two_parameter_behavior() {
 
 #[test]
 fn pomodoro_long_break_every_one_uses_long_break_every_cycle() {
-    let mut b = Block::new(BlockConfig {
-        break_every: 20,
-        break_length: 5,
-        long_break_length: 12,
-        long_break_every: 1,
-        ..Default::default()
-    });
+    let mut b = Block::new(make!(
+        BlockConfig, break_every: 20, break_length: 5, long_break_length: 12, long_break_every: 1,
+    ));
     let start = 1_800_000_000.0;
     let window = Some((start, start + 3.0 * 3600.0));
     b.rt.cycle_start = start;
@@ -638,11 +540,7 @@ fn pomodoro_long_break_every_one_uses_long_break_every_cycle() {
 
 #[test]
 fn pomodoro_override_applies_only_while_manual_session_is_active() {
-    let mut b = Block::new(BlockConfig {
-        break_every: 0,
-        break_length: 0,
-        ..Default::default()
-    });
+    let mut b = Block::new(make!(BlockConfig, break_every: 0, break_length: 0));
     let start = 1_800_000_000.0;
     b.rt.session_start = start;
     b.rt.session_until = start + 60.0 * 60.0;
@@ -678,11 +576,9 @@ fn weakening_pomodoro_override_is_ignored_during_non_manual_windows() {
     };
 
     // 1. Overlapping weekly schedule suppresses a weakening override.
-    let mut weekly = Block::new(BlockConfig {
-        schedule: vec![[mow + 10, mow + 120]],
-        schedule_enabled: true,
-        ..Default::default()
-    });
+    let mut weekly = Block::new(make!(
+        BlockConfig, schedule: [[mow + 10, mow + 120]], schedule_enabled: true,
+    ));
     weekly.rt.session_start = start;
     weekly.rt.session_until = start + 180.0 * 60.0;
     weekly.rt.cycle_start = start;
@@ -699,10 +595,9 @@ fn weakening_pomodoro_override_is_ignored_during_non_manual_windows() {
     assert!(weekly.in_window(start + 15.0 * 60.0) && !weekly.on_break(start + 15.0 * 60.0));
 
     // 2. Overlapping one-off session suppresses a weakening override.
-    let mut one_off = Block::new(BlockConfig {
-        one_off_sessions: vec![[start + 10.0 * 60.0, start + 90.0 * 60.0]],
-        ..Default::default()
-    });
+    let mut one_off = Block::new(make!(
+        BlockConfig, one_off_sessions: [[start + 10.0 * 60.0, start + 90.0 * 60.0]],
+    ));
     one_off.rt.session_start = start;
     one_off.rt.session_until = start + 180.0 * 60.0;
     one_off.rt.cycle_start = start;
@@ -712,11 +607,9 @@ fn weakening_pomodoro_override_is_ignored_during_non_manual_windows() {
     assert!(one_off.in_window(start + 15.0 * 60.0) && !one_off.on_break(start + 15.0 * 60.0));
 
     // 3. Overlapping daily-usage-exhausted window suppresses a weakening override.
-    let mut usage = Block::new(BlockConfig {
-        usage_limit_enabled: true,
-        usage_limit_minutes: 10,
-        ..Default::default()
-    });
+    let mut usage = Block::new(make!(
+        BlockConfig, usage_limit_enabled: true, usage_limit_minutes: 10,
+    ));
     usage.rt.session_start = start;
     usage.rt.session_until = start + 180.0 * 60.0;
     usage.rt.cycle_start = start;
@@ -731,13 +624,10 @@ fn weakening_pomodoro_override_is_ignored_during_non_manual_windows() {
 
     // 4. Stricter override (disabling breaks on a Pomodoro-configured block)
     // remains allowed during an overlapping non-manual window.
-    let mut stricter = Block::new(BlockConfig {
-        break_every: 25,
-        break_length: 5,
-        schedule: vec![[mow, mow + 120]],
+    let mut stricter = Block::new(make!(
+        BlockConfig, break_every: 25, break_length: 5, schedule: [[mow, mow + 120]],
         schedule_enabled: true,
-        ..Default::default()
-    });
+    ));
     stricter.rt.session_start = start;
     stricter.rt.session_until = start + 60.0 * 60.0;
     stricter.rt.cycle_start = start;
@@ -775,12 +665,9 @@ fn one_off_sessions_normalize_merge_cap_and_legacy_compat() {
         let start = 1_800_000_000.0 + (i as f64) * 7200.0;
         too_many.push([start, start + 3600.0]);
     }
-    let cfg = BlockConfig {
-        name: "Many".into(),
-        websites: vec!["example.com".into()],
-        one_off_sessions: too_many,
-        ..Default::default()
-    };
+    let cfg = make!(
+        BlockConfig, name: "Many", websites: ["example.com"], one_off_sessions: too_many,
+    );
     assert!(validate_config_at(cfg, 1_799_000_000.0).is_err());
 }
 
@@ -792,12 +679,10 @@ fn one_off_sessions_combine_window_next_start_and_weakening() {
     let start2 = start1 + 7200.0;
     let end2 = start2 + 1800.0;
 
-    let b = Block::new(BlockConfig {
-        name: "OneOff".into(),
-        websites: vec!["reddit.com".into()],
-        one_off_sessions: vec![[start1, end1], [start2, end2]],
-        ..Default::default()
-    });
+    let b = Block::new(make!(
+        BlockConfig, name: "OneOff", websites: ["reddit.com"],
+        one_off_sessions: [[start1, end1], [start2, end2]],
+    ));
 
     // Before start1: inactive, next_sched_start returns start1.
     assert!(b.window(start1 - 60.0).is_none());
@@ -859,10 +744,7 @@ fn apps_are_counted_once_and_only_where_they_exist() {
     use crate::lists::TargetOs;
 
     // Spotify and TIDAL need two rules each on Linux, and iTunes isn't there.
-    let mut cfg = BlockConfig {
-        lists: vec!["music".into()],
-        ..Default::default()
-    };
+    let mut cfg = make!(BlockConfig, lists: ["music"]);
     let on_linux = ["deezer", "ncspot", "spot", "spotify", "tidal hi-fi"];
     assert!(cfg.counted_apps(TargetOs::Linux).iter().eq(on_linux));
     let on_windows = [

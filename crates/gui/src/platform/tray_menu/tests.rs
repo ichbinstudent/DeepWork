@@ -493,11 +493,7 @@ fn freeze_item_included_when_supported_or_legacy_daemon() {
 #[test]
 fn no_consecutive_separators_when_all_blocks_active_and_freeze_unsupported() {
     let mut s = status(vec![block(true, false)]);
-    s.capabilities = deepwork_core::protocol::Capabilities {
-        os: "Windows".into(),
-        freeze: false,
-        ..Default::default()
-    };
+    s.capabilities = make!(deepwork_core::protocol::Capabilities, os: "Windows", freeze: false);
     let (_, items) = compute(Some(&s), None, 0.0, None, false);
     assert!(
         !items.windows(2).any(|w| w[0].separator && w[1].separator),

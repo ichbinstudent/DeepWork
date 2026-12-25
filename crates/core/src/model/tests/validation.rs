@@ -132,16 +132,10 @@ fn protected_apps_are_rejected() {
 
 #[test]
 fn weakening_detection() {
-    let old = validate_config(BlockConfig {
-        websites: vec!["a.com".into(), "b.com".into()],
-        apps: vec!["Discord".into()],
-        schedule: vec![[0, 600]],
-        schedule_enabled: true,
-        lock: LockKind::Random,
-        random_length: 40,
-        allowance_minutes: 5,
-        ..Default::default()
-    })
+    let old = validate_config(make!(
+        BlockConfig, websites: ["a.com", "b.com"], apps: ["Discord"], schedule: [[0, 600]],
+        schedule_enabled: true, lock: LockKind::Random, random_length: 40, allowance_minutes: 5,
+    ))
     .unwrap();
     // Strengthening is fine.
     let mut stronger = old.clone();
@@ -201,13 +195,10 @@ fn allow_only_apps() {
     } else {
         "firefox"
     };
-    let old = validate_config(BlockConfig {
-        apps: vec![ALLOWED_1.into(), ALLOWED_2.into()],
-        app_mode: AppMode::Allow,
-        lists: vec!["games".into()],
-        lock: LockKind::Random,
-        ..Default::default()
-    })
+    let old = validate_config(make!(
+        BlockConfig, apps: vec![ALLOWED_1.into(), ALLOWED_2.into()], app_mode: AppMode::Allow,
+        lists: ["games"], lock: LockKind::Random,
+    ))
     .unwrap();
     // System processes may be allowed (they are never closed anyway).
     assert_eq!(old.allowed_apps().unwrap().len(), 2);
@@ -215,13 +206,7 @@ fn allow_only_apps() {
     let blocked = old.effective_apps();
     assert!(!blocked.iter().any(|a| a == ALLOWED_1));
     assert!(blocked.iter().any(|a| a == "steam"));
-    assert!(
-        !BlockConfig {
-            app_mode: AppMode::Allow,
-            ..Default::default()
-        }
-        .blocks_nothing_with(&[])
-    );
+    assert!(!make!(BlockConfig, app_mode: AppMode::Allow).blocks_nothing_with(&[]));
 
     // Allowing fewer apps is stricter, allowing more is not.
     let mut fewer = old.clone();
@@ -491,11 +476,7 @@ fn resolve_linux_allow_rule_resolves_symlinks_and_validates() {
 fn random_length_floor_enforced_and_legacy_deserializes() {
     // New/updated configs below 24 characters are clamped up to MIN_RANDOM_LENGTH (24).
     for short in [0, 1, 8, 10, 23] {
-        let cfg = validate_config(BlockConfig {
-            random_length: short,
-            ..Default::default()
-        })
-        .unwrap();
+        let cfg = validate_config(make!(BlockConfig, random_length: short)).unwrap();
         assert_eq!(
             cfg.random_length, MIN_RANDOM_LENGTH,
             "random_length {short} should clamp to {MIN_RANDOM_LENGTH}"
@@ -504,30 +485,21 @@ fn random_length_floor_enforced_and_legacy_deserializes() {
 
     // Valid values in 24..=500 are preserved; values > 500 clamp to 500.
     assert_eq!(
-        validate_config(BlockConfig {
-            random_length: 24,
-            ..Default::default()
-        })
-        .unwrap()
-        .random_length,
+        validate_config(make!(BlockConfig, random_length: 24))
+            .unwrap()
+            .random_length,
         24
     );
     assert_eq!(
-        validate_config(BlockConfig {
-            random_length: 64,
-            ..Default::default()
-        })
-        .unwrap()
-        .random_length,
+        validate_config(make!(BlockConfig, random_length: 64))
+            .unwrap()
+            .random_length,
         64
     );
     assert_eq!(
-        validate_config(BlockConfig {
-            random_length: 999,
-            ..Default::default()
-        })
-        .unwrap()
-        .random_length,
+        validate_config(make!(BlockConfig, random_length: 999))
+            .unwrap()
+            .random_length,
         MAX_RANDOM_LENGTH
     );
 
@@ -542,21 +514,15 @@ fn random_length_floor_enforced_and_legacy_deserializes() {
 fn protect_until_capped_at_90_days() {
     let now = 1_700_000_000.0;
     let ok = validate_config_at(
-        BlockConfig {
-            lock: LockKind::Strict,
-            protect_until: now + MAX_PROTECT_SECONDS,
-            ..Default::default()
-        },
+        make!(BlockConfig, lock: LockKind::Strict, protect_until: now + MAX_PROTECT_SECONDS),
         now,
     );
     assert!(ok.is_ok());
 
     let too_far = validate_config_at(
-        BlockConfig {
-            lock: LockKind::Strict,
-            protect_until: now + MAX_PROTECT_SECONDS + 1.0,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, lock: LockKind::Strict, protect_until: now + MAX_PROTECT_SECONDS + 1.0,
+        ),
         now,
     );
     assert!(too_far.is_err());
@@ -569,15 +535,10 @@ fn protect_until_capped_at_90_days() {
 #[test]
 fn website_exceptions_validation_and_weakening_reasons() {
     // validate_config normalizes and deduplicates website_exceptions, preserving paths.
-    let cfg = validate_config(BlockConfig {
-        website_exceptions: vec![
-            " https://WWW.LinkedIn.com/feed ".into(),
-            "linkedin.com/feed/".into(),
-            "linkedin.com".into(),
-            "   ".into(),
-        ],
-        ..Default::default()
-    })
+    let cfg = validate_config(make!(
+        BlockConfig,
+        website_exceptions: [" https://WWW.LinkedIn.com/feed ", "linkedin.com/feed/", "linkedin.com", "   "],
+    ))
     .unwrap();
     assert_eq!(
         cfg.website_exceptions,
@@ -585,34 +546,19 @@ fn website_exceptions_validation_and_weakening_reasons() {
     );
 
     // Rejects invalid domain in website_exceptions.
-    assert!(
-        validate_config(BlockConfig {
-            website_exceptions: vec!["not a domain".into()],
-            ..Default::default()
-        })
-        .is_err()
-    );
+    assert!(validate_config(make!(BlockConfig, website_exceptions: ["not a domain"])).is_err());
 
     // Rejects exceeding MAX_WEBSITES in website_exceptions.
     let too_many: Vec<String> = (0..=MAX_WEBSITES)
         .map(|i| format!("s{i}.example"))
         .collect();
-    assert!(
-        validate_config(BlockConfig {
-            website_exceptions: too_many,
-            ..Default::default()
-        })
-        .is_err()
-    );
+    assert!(validate_config(make!(BlockConfig, website_exceptions: too_many)).is_err());
 
     // Weakening rules: mode switch, adding allowed websites, and adding exceptions are refused.
-    let block_cfg = BlockConfig {
-        website_mode: WebsiteMode::Block,
-        websites: vec!["reddit.com".into()],
-        lists: vec!["social".into()],
-        website_exceptions: vec!["linkedin.com".into()],
-        ..Default::default()
-    };
+    let block_cfg = make!(
+        BlockConfig, website_mode: WebsiteMode::Block, websites: ["reddit.com"],
+        lists: ["social"], website_exceptions: ["linkedin.com"],
+    );
     let mut switched = block_cfg.clone();
     switched.website_mode = WebsiteMode::Allow;
     assert!(
@@ -634,11 +580,9 @@ fn website_exceptions_validation_and_weakening_reasons() {
     assert!(weakening_reasons(&block_cfg, &removed_exception, false).is_empty());
 
     // In Allow mode: adding an allowed domain is refused; removing one is allowed.
-    let allow_cfg = BlockConfig {
-        website_mode: WebsiteMode::Allow,
-        websites: vec!["docs.rs".into(), "rust-lang.org".into()],
-        ..Default::default()
-    };
+    let allow_cfg = make!(
+        BlockConfig, website_mode: WebsiteMode::Allow, websites: ["docs.rs", "rust-lang.org"],
+    );
     let mut added_allow = allow_cfg.clone();
     added_allow.websites.push("example.org".into());
     assert!(weakening_reasons(&allow_cfg, &added_allow, false).contains(&"allow more websites"));
@@ -717,13 +661,10 @@ fn domain_matches_set_matches_domain_matches_semantics_exactly() {
 
 #[test]
 fn upgrading_from_no_lock_is_not_weakening() {
-    let old = validate_config(BlockConfig {
-        websites: vec!["example.com".into()],
-        lock: LockKind::None,
-        random_length: 40,
+    let old = validate_config(make!(
+        BlockConfig, websites: ["example.com"], lock: LockKind::None, random_length: 40,
         cooldown_minutes: 30,
-        ..Default::default()
-    })
+    ))
     .unwrap();
 
     for lock in [
@@ -840,21 +781,12 @@ fn website_rule_coverage_and_weakening_for_paths_and_exceptions() {
     ));
 
     // Narrowing a locked bare domain to a path rule must be refused.
-    let bare = BlockConfig {
-        websites: vec!["youtube.com".into()],
-        ..Default::default()
-    };
-    let narrowed = BlockConfig {
-        websites: vec!["youtube.com/shorts".into()],
-        ..Default::default()
-    };
+    let bare = make!(BlockConfig, websites: ["youtube.com"]);
+    let narrowed = make!(BlockConfig, websites: ["youtube.com/shorts"]);
     assert!(weakening_reasons(&bare, &narrowed, false).contains(&"remove websites"));
 
     // Removing a locked path rule must be refused.
-    let with_path = BlockConfig {
-        websites: vec!["youtube.com/shorts".into()],
-        ..Default::default()
-    };
+    let with_path = make!(BlockConfig, websites: ["youtube.com/shorts"]);
     let empty = BlockConfig::default();
     assert!(weakening_reasons(&with_path, &empty, false).contains(&"remove websites"));
 
@@ -876,31 +808,24 @@ fn website_rule_coverage_and_weakening_for_paths_and_exceptions() {
 
 #[test]
 fn usage_limit_validation_and_anti_weakening() {
-    let clamped = validate_config(BlockConfig {
-        usage_limit_enabled: true,
-        usage_limit_minutes: 5_000,
-        ..Default::default()
-    })
+    let clamped = validate_config(make!(
+        BlockConfig, usage_limit_enabled: true, usage_limit_minutes: 5_000,
+    ))
     .unwrap();
     assert!(clamped.usage_limit_enabled);
     assert_eq!(clamped.usage_limit_minutes, 24 * 60);
 
-    let zero_disables = validate_config(BlockConfig {
-        usage_limit_enabled: true,
-        usage_limit_minutes: 0,
-        ..Default::default()
-    })
+    let zero_disables = validate_config(make!(
+        BlockConfig, usage_limit_enabled: true, usage_limit_minutes: 0,
+    ))
     .unwrap();
     assert!(!zero_disables.usage_limit_enabled);
     assert_eq!(zero_disables.usage_limit_minutes, 0);
 
-    let old = validate_config(BlockConfig {
-        websites: vec!["reddit.com".into()],
-        usage_limit_enabled: true,
-        usage_limit_minutes: 30,
+    let old = validate_config(make!(
+        BlockConfig, websites: ["reddit.com"], usage_limit_enabled: true, usage_limit_minutes: 30,
         lock: LockKind::Random,
-        ..Default::default()
-    })
+    ))
     .unwrap();
 
     // Lowering the daily minute cap is strengthening and allowed.
@@ -961,24 +886,16 @@ fn window_title_normalization_and_validation() {
     let too_long = "a".repeat(MAX_WINDOW_TITLE_CHARS + 1);
     assert!(normalize_window_title(&too_long).is_err());
 
-    let cfg = validate_config(BlockConfig {
-        window_titles: vec![
-            "  *Sports*  ".into(),
-            "*sports*".into(),
-            "   ".into(),
-            "**Reddit**".into(),
-        ],
-        ..Default::default()
-    })
+    let cfg = validate_config(make!(
+        BlockConfig, window_titles: ["  *Sports*  ", "*sports*", "   ", "**Reddit**"],
+    ))
     .unwrap();
     assert_eq!(cfg.window_titles, vec!["*Sports*", "*Reddit*"]);
 
-    let too_many = BlockConfig {
-        window_titles: (0..=MAX_WINDOW_TITLES)
-            .map(|i| format!("*rule-{i}*"))
-            .collect(),
-        ..Default::default()
-    };
+    let too_many = make!(
+        BlockConfig,
+        window_titles: (0..=MAX_WINDOW_TITLES) .map(|i| format!("*rule-{i}*")) .collect::<Vec<_>>(),
+    );
     assert!(validate_config(too_many).is_err());
 }
 
@@ -1026,11 +943,9 @@ fn window_title_wildcard_matching_is_case_insensitive() {
 
 #[test]
 fn weakening_reasons_detects_removed_window_titles() {
-    let old = validate_config(BlockConfig {
-        window_titles: vec!["*Sports*".into(), "*Games*".into()],
-        lock: LockKind::Strict,
-        ..Default::default()
-    })
+    let old = validate_config(make!(
+        BlockConfig, window_titles: ["*Sports*", "*Games*"], lock: LockKind::Strict,
+    ))
     .unwrap();
 
     // Adding a rule or changing case only is not weakening.
@@ -1209,13 +1124,10 @@ fn verify_flatpak_and_snap_trees_on_disk() {
 #[test]
 fn pomodoro_long_break_validation_and_anti_weakening() {
     // Clamping upper bounds.
-    let clamped = validate_config(BlockConfig {
-        break_every: 5_000,
-        break_length: 5_000,
-        long_break_length: 5_000,
+    let clamped = validate_config(make!(
+        BlockConfig, break_every: 5_000, break_length: 5_000, long_break_length: 5_000,
         long_break_every: 5_000,
-        ..Default::default()
-    })
+    ))
     .unwrap();
     assert_eq!(clamped.break_every, MAX_POMODORO_MINUTES);
     assert_eq!(clamped.break_length, MAX_POMODORO_MINUTES);
@@ -1223,44 +1135,27 @@ fn pomodoro_long_break_validation_and_anti_weakening() {
     assert_eq!(clamped.long_break_every, MAX_LONG_BREAK_EVERY);
 
     // Locked block with short breaks only: enabling long breaks is weakening.
-    let short_only = BlockConfig {
-        websites: vec!["reddit.com".into()],
-        break_every: 25,
-        break_length: 5,
-        ..Default::default()
-    };
-    let with_long = BlockConfig {
-        long_break_length: 15,
-        long_break_every: 4,
-        ..short_only.clone()
-    };
+    let short_only = make!(
+        BlockConfig, websites: ["reddit.com"], break_every: 25, break_length: 5,
+    );
+    let with_long = make!(
+        BlockConfig, ..short_only.clone(), long_break_length: 15, long_break_every: 4,
+    );
     assert!(weakening_reasons(&short_only, &with_long, false).contains(&"add or lengthen breaks"));
 
     // Increasing long_break_length is weakening.
-    let longer = BlockConfig {
-        long_break_length: 20,
-        ..with_long.clone()
-    };
+    let longer = make!(BlockConfig, ..with_long.clone(), long_break_length: 20);
     assert!(weakening_reasons(&with_long, &longer, false).contains(&"add or lengthen breaks"));
 
     // Decreasing long_break_every (more frequent long breaks) is weakening.
-    let more_often = BlockConfig {
-        long_break_every: 3,
-        ..with_long.clone()
-    };
+    let more_often = make!(BlockConfig, ..with_long.clone(), long_break_every: 3);
     assert!(weakening_reasons(&with_long, &more_often, false).contains(&"add or lengthen breaks"));
 
     // Stricter changes are allowed: shorter long break, rarer long break, or turning long breaks off.
-    let shorter_long = BlockConfig {
-        long_break_length: 10,
-        ..with_long.clone()
-    };
+    let shorter_long = make!(BlockConfig, ..with_long.clone(), long_break_length: 10);
     assert!(weakening_reasons(&with_long, &shorter_long, false).is_empty());
 
-    let rarer_long = BlockConfig {
-        long_break_every: 6,
-        ..with_long.clone()
-    };
+    let rarer_long = make!(BlockConfig, ..with_long.clone(), long_break_every: 6);
     assert!(weakening_reasons(&with_long, &rarer_long, false).is_empty());
 
     assert!(weakening_reasons(&with_long, &short_only, false).is_empty());
@@ -1373,11 +1268,10 @@ fn legacy_block_config_and_settings_json_deserialize_without_block_page_fields()
 fn validates_custom_block_messages_quotes_and_redirect_urls() {
     // Valid block config fields normalize cleanly.
     let cfg = validate_config_at(
-        BlockConfig {
-            block_message: "  Finish the report first!  ".into(),
-            redirect_url: "  HTTPS://tasks.example.com/today?view=focus#top  ".into(),
-            ..BlockConfig::default()
-        },
+        make!(
+            BlockConfig, block_message: "  Finish the report first!  ",
+            redirect_url: "  HTTPS://tasks.example.com/today?view=focus#top  ",
+        ),
         1_700_000_000.0,
     )
     .unwrap();
@@ -1388,17 +1282,11 @@ fn validates_custom_block_messages_quotes_and_redirect_urls() {
     );
 
     // Valid global settings normalize, trim, drop blanks, and deduplicate quotes.
-    let settings = validate_settings(Settings {
-        block_message: "  Stay on track  ".into(),
-        block_quotes: vec![
-            "  Deep work compounds. ".into(),
-            "   ".into(),
-            "Deep work compounds.".into(),
-            "Protect your attention.".into(),
-        ],
-        redirect_url: "http://localhost:8080/tasks".into(),
-        ..Settings::default()
-    })
+    let settings = validate_settings(make!(
+        Settings, block_message: "  Stay on track  ",
+        block_quotes: ["  Deep work compounds. ", "   ", "Deep work compounds.", "Protect your attention."],
+        redirect_url: "http://localhost:8080/tasks",
+    ))
     .unwrap();
     assert_eq!(settings.block_message, "Stay on track");
     assert_eq!(
@@ -1436,22 +1324,11 @@ fn validates_custom_block_messages_quotes_and_redirect_urls() {
         &format!("https://example.com/{}", "a".repeat(MAX_REDIRECT_URL_CHARS)),
     ] {
         assert!(
-            validate_config_at(
-                BlockConfig {
-                    redirect_url: bad.into(),
-                    ..BlockConfig::default()
-                },
-                1_700_000_000.0,
-            )
-            .is_err(),
+            validate_config_at(make!(BlockConfig, redirect_url: bad), 1_700_000_000.0,).is_err(),
             "validate_config_at should reject {bad:?}"
         );
         assert!(
-            validate_settings(Settings {
-                redirect_url: bad.into(),
-                ..Settings::default()
-            })
-            .is_err(),
+            validate_settings(make!(Settings, redirect_url: bad)).is_err(),
             "validate_settings should reject {bad:?}"
         );
     }
@@ -1469,12 +1346,10 @@ fn validates_custom_block_messages_quotes_and_redirect_urls() {
     // Global block-page edits are treated as weakening so locked/active blocks
     // cannot have their inherited block page or redirect changed.
     let old = Settings::default();
-    let new = Settings {
-        block_message: "New message".into(),
-        block_quotes: vec!["Quote 1".into()],
-        redirect_url: "https://tasks.example.com".into(),
-        ..Settings::default()
-    };
+    let new = make!(
+        Settings, block_message: "New message", block_quotes: ["Quote 1"],
+        redirect_url: "https://tasks.example.com",
+    );
     assert_eq!(
         settings_weakening(&old, &new),
         vec![
@@ -1516,10 +1391,7 @@ fn classify_usage_limit_meterability_covers_rules_and_platforms() {
     assert!(m_empty.mixed_notice("Linux").is_none());
 
     // URL path-only and wildcard-only rules: never meterable.
-    let path_only = BlockConfig {
-        websites: vec!["youtube.com/shorts".into(), "reddit.com/r/*/top".into()],
-        ..Default::default()
-    };
+    let path_only = make!(BlockConfig, websites: ["youtube.com/shorts", "reddit.com/r/*/top"]);
     let m_path = classify_usage_limit_meterability(&path_only, &[], &linux);
     assert!(!m_path.has_meterable_rules());
     assert!(m_path.has_path_or_wildcard_rules);
@@ -1528,10 +1400,7 @@ fn classify_usage_limit_meterability_covers_rules_and_platforms() {
     assert!(reason.contains("URL path and wildcard"), "{reason}");
 
     // Window-title-only block: never meterable.
-    let title_only = BlockConfig {
-        window_titles: vec!["*sports*".into()],
-        ..Default::default()
-    };
+    let title_only = make!(BlockConfig, window_titles: ["*sports*"]);
     let m_title = classify_usage_limit_meterability(&title_only, &[], &linux);
     assert!(!m_title.has_meterable_rules());
     assert!(m_title.has_window_title_rules);
@@ -1539,10 +1408,7 @@ fn classify_usage_limit_meterability_covers_rules_and_platforms() {
     assert!(reason.contains("Window title"), "{reason}");
 
     // Bare domain + URL path on Linux: meterable & mixed.
-    let mixed_web = BlockConfig {
-        websites: vec!["reddit.com".into(), "youtube.com/shorts".into()],
-        ..Default::default()
-    };
+    let mixed_web = make!(BlockConfig, websites: ["reddit.com", "youtube.com/shorts"]);
     let m_mixed_linux = classify_usage_limit_meterability(&mixed_web, &[], &linux);
     assert!(m_mixed_linux.has_meterable_rules());
     assert!(m_mixed_linux.meters_websites());
@@ -1558,11 +1424,7 @@ fn classify_usage_limit_meterability_covers_rules_and_platforms() {
     assert!(m_mixed_win.unsupported_reason("Windows").is_some());
 
     // Mixed app + bare domain on Windows: app is metered, website is unmetered.
-    let mixed_app_web = BlockConfig {
-        apps: vec!["discord".into()],
-        websites: vec!["reddit.com".into()],
-        ..Default::default()
-    };
+    let mixed_app_web = make!(BlockConfig, apps: ["discord"], websites: ["reddit.com"]);
     let m_win = classify_usage_limit_meterability(&mixed_app_web, &[], &windows);
     assert!(m_win.has_meterable_rules());
     assert!(m_win.meters_apps());
@@ -1591,11 +1453,10 @@ fn classify_usage_limit_meterability_covers_rules_and_platforms() {
     );
 
     // Website exception removing the only bare domain leaves only path rule -> unmeterable.
-    let excepted = BlockConfig {
-        websites: vec!["reddit.com".into(), "youtube.com/shorts".into()],
-        website_exceptions: vec!["reddit.com".into()],
-        ..Default::default()
-    };
+    let excepted = make!(
+        BlockConfig, websites: ["reddit.com", "youtube.com/shorts"],
+        website_exceptions: ["reddit.com"],
+    );
     let m_exc = classify_usage_limit_meterability(&excepted, &[], &linux);
     assert!(!m_exc.has_bare_domain_rules);
     assert!(m_exc.has_path_or_wildcard_rules);
@@ -1616,18 +1477,12 @@ fn classify_usage_limit_meterability_covers_rules_and_platforms() {
         source_url: None,
         last_refreshed: None,
     };
-    let path_list_cfg = BlockConfig {
-        lists: vec!["custom-paths".into()],
-        ..Default::default()
-    };
+    let path_list_cfg = make!(BlockConfig, lists: ["custom-paths"]);
     assert!(
         !classify_usage_limit_meterability(&path_list_cfg, &[custom_path], &linux)
             .has_meterable_rules()
     );
-    let bare_list_cfg = BlockConfig {
-        lists: vec!["custom-bare".into()],
-        ..Default::default()
-    };
+    let bare_list_cfg = make!(BlockConfig, lists: ["custom-bare"]);
     assert!(
         classify_usage_limit_meterability(&bare_list_cfg, &[custom_bare], &linux)
             .has_meterable_rules()
@@ -1665,11 +1520,10 @@ fn unsupported_reason_covers_all_flag_combinations() {
 
     // Empty block across all supported platform shapes.
     assert_eq!(
-        UsageLimitMeterability {
-            platform_supports_apps: true,
+        make!(
+            UsageLimitMeterability, platform_supports_apps: true,
             platform_supports_websites: true,
-            ..Default::default()
-        }
+        )
         .unsupported_reason("Linux")
         .as_deref(),
         Some(
@@ -1677,21 +1531,19 @@ fn unsupported_reason_covers_all_flag_combinations() {
         )
     );
     assert_eq!(
-        UsageLimitMeterability {
-            platform_supports_apps: true,
+        make!(
+            UsageLimitMeterability, platform_supports_apps: true,
             platform_supports_websites: false,
-            ..Default::default()
-        }
+        )
         .unsupported_reason("Windows")
         .as_deref(),
         Some("Add at least an app before turning on a usage limit.")
     );
     assert_eq!(
-        UsageLimitMeterability {
-            platform_supports_apps: false,
+        make!(
+            UsageLimitMeterability, platform_supports_apps: false,
             platform_supports_websites: true,
-            ..Default::default()
-        }
+        )
         .unsupported_reason("BSD")
         .as_deref(),
         Some("Add at least a whole website (like reddit.com) before turning on a usage limit.")
@@ -1699,12 +1551,10 @@ fn unsupported_reason_covers_all_flag_combinations() {
 
     // Single-cause platform gaps.
     assert_eq!(
-        UsageLimitMeterability {
-            platform_supports_apps: true,
-            platform_supports_websites: false,
-            has_bare_domain_rules: true,
-            ..Default::default()
-        }
+        make!(
+            UsageLimitMeterability, platform_supports_apps: true,
+            platform_supports_websites: false, has_bare_domain_rules: true,
+        )
         .unsupported_reason("Windows")
         .as_deref(),
         Some(
@@ -1712,12 +1562,10 @@ fn unsupported_reason_covers_all_flag_combinations() {
         )
     );
     assert_eq!(
-        UsageLimitMeterability {
-            platform_supports_apps: false,
-            platform_supports_websites: true,
-            has_app_rules: true,
-            ..Default::default()
-        }
+        make!(
+            UsageLimitMeterability, platform_supports_apps: false,
+            platform_supports_websites: true, has_app_rules: true,
+        )
         .unsupported_reason("BSD")
         .as_deref(),
         Some(
@@ -1727,12 +1575,10 @@ fn unsupported_reason_covers_all_flag_combinations() {
 
     // Path/wildcard and window-title combinations on full-support platform.
     assert_eq!(
-        UsageLimitMeterability {
-            platform_supports_apps: true,
-            platform_supports_websites: true,
-            has_path_or_wildcard_rules: true,
-            ..Default::default()
-        }
+        make!(
+            UsageLimitMeterability, platform_supports_apps: true,
+            platform_supports_websites: true, has_path_or_wildcard_rules: true,
+        )
         .unsupported_reason("Linux")
         .as_deref(),
         Some(
@@ -1740,12 +1586,10 @@ fn unsupported_reason_covers_all_flag_combinations() {
         )
     );
     assert_eq!(
-        UsageLimitMeterability {
-            platform_supports_apps: true,
-            platform_supports_websites: true,
-            has_window_title_rules: true,
-            ..Default::default()
-        }
+        make!(
+            UsageLimitMeterability, platform_supports_apps: true,
+            platform_supports_websites: true, has_window_title_rules: true,
+        )
         .unsupported_reason("Linux")
         .as_deref(),
         Some(
@@ -1753,13 +1597,11 @@ fn unsupported_reason_covers_all_flag_combinations() {
         )
     );
     assert_eq!(
-        UsageLimitMeterability {
-            platform_supports_apps: true,
-            platform_supports_websites: true,
-            has_path_or_wildcard_rules: true,
+        make!(
+            UsageLimitMeterability, platform_supports_apps: true,
+            platform_supports_websites: true, has_path_or_wildcard_rules: true,
             has_window_title_rules: true,
-            ..Default::default()
-        }
+        )
         .unsupported_reason("Linux")
         .as_deref(),
         Some(
@@ -1769,13 +1611,11 @@ fn unsupported_reason_covers_all_flag_combinations() {
 
     // Unmetered websites combined with path/wildcard and/or window title rules.
     assert_eq!(
-        UsageLimitMeterability {
-            platform_supports_apps: true,
-            platform_supports_websites: false,
-            has_bare_domain_rules: true,
+        make!(
+            UsageLimitMeterability, platform_supports_apps: true,
+            platform_supports_websites: false, has_bare_domain_rules: true,
             has_path_or_wildcard_rules: true,
-            ..Default::default()
-        }
+        )
         .unsupported_reason("Windows")
         .as_deref(),
         Some(
@@ -1783,13 +1623,11 @@ fn unsupported_reason_covers_all_flag_combinations() {
         )
     );
     assert_eq!(
-        UsageLimitMeterability {
-            platform_supports_apps: true,
-            platform_supports_websites: false,
-            has_bare_domain_rules: true,
+        make!(
+            UsageLimitMeterability, platform_supports_apps: true,
+            platform_supports_websites: false, has_bare_domain_rules: true,
             has_window_title_rules: true,
-            ..Default::default()
-        }
+        )
         .unsupported_reason("Windows")
         .as_deref(),
         Some(
@@ -1797,14 +1635,11 @@ fn unsupported_reason_covers_all_flag_combinations() {
         )
     );
     assert_eq!(
-        UsageLimitMeterability {
-            platform_supports_apps: true,
-            platform_supports_websites: false,
-            has_bare_domain_rules: true,
-            has_path_or_wildcard_rules: true,
-            has_window_title_rules: true,
-            ..Default::default()
-        }
+        make!(
+            UsageLimitMeterability, platform_supports_apps: true,
+            platform_supports_websites: false, has_bare_domain_rules: true,
+            has_path_or_wildcard_rules: true, has_window_title_rules: true,
+        )
         .unsupported_reason("Windows")
         .as_deref(),
         Some(
@@ -1814,13 +1649,11 @@ fn unsupported_reason_covers_all_flag_combinations() {
 
     // Unmetered apps combined with path/wildcard and/or window title rules.
     assert_eq!(
-        UsageLimitMeterability {
-            platform_supports_apps: false,
-            platform_supports_websites: true,
-            has_app_rules: true,
+        make!(
+            UsageLimitMeterability, platform_supports_apps: false,
+            platform_supports_websites: true, has_app_rules: true,
             has_path_or_wildcard_rules: true,
-            ..Default::default()
-        }
+        )
         .unsupported_reason("BSD")
         .as_deref(),
         Some(
@@ -1828,13 +1661,10 @@ fn unsupported_reason_covers_all_flag_combinations() {
         )
     );
     assert_eq!(
-        UsageLimitMeterability {
-            platform_supports_apps: false,
-            platform_supports_websites: true,
-            has_app_rules: true,
-            has_window_title_rules: true,
-            ..Default::default()
-        }
+        make!(
+            UsageLimitMeterability, platform_supports_apps: false,
+            platform_supports_websites: true, has_app_rules: true, has_window_title_rules: true,
+        )
         .unsupported_reason("BSD")
         .as_deref(),
         Some(
@@ -1842,14 +1672,11 @@ fn unsupported_reason_covers_all_flag_combinations() {
         )
     );
     assert_eq!(
-        UsageLimitMeterability {
-            platform_supports_apps: false,
-            platform_supports_websites: true,
-            has_app_rules: true,
-            has_path_or_wildcard_rules: true,
-            has_window_title_rules: true,
-            ..Default::default()
-        }
+        make!(
+            UsageLimitMeterability, platform_supports_apps: false,
+            platform_supports_websites: true, has_app_rules: true,
+            has_path_or_wildcard_rules: true, has_window_title_rules: true,
+        )
         .unsupported_reason("BSD")
         .as_deref(),
         Some(
@@ -1875,11 +1702,10 @@ fn usage_limit_hardcore_list_is_immune_to_website_exceptions() {
     assert!(!all_hardcore_exceptions.is_empty());
 
     // Hardcore block: HARDCORE_LIST entries ignore website_exceptions.
-    let hardcore_cfg = BlockConfig {
-        lock: LockKind::Hardcore,
+    let hardcore_cfg = make!(
+        BlockConfig, lock: LockKind::Hardcore,
         website_exceptions: all_hardcore_exceptions.clone(),
-        ..Default::default()
-    };
+    );
     let m_hardcore = classify_usage_limit_meterability(&hardcore_cfg, &[], &web_only);
     assert!(m_hardcore.has_bare_domain_rules);
     assert!(m_hardcore.has_meterable_rules());
@@ -1893,12 +1719,10 @@ fn usage_limit_hardcore_list_is_immune_to_website_exceptions() {
     }
 
     // Non-hardcore block explicitly including HARDCORE_LIST: website_exceptions DO apply.
-    let non_hardcore_cfg = BlockConfig {
-        lock: LockKind::Random,
-        lists: vec![HARDCORE_LIST.into()],
+    let non_hardcore_cfg = make!(
+        BlockConfig, lock: LockKind::Random, lists: vec![HARDCORE_LIST.into()],
         website_exceptions: all_hardcore_exceptions,
-        ..Default::default()
-    };
+    );
     let m_non_hardcore = classify_usage_limit_meterability(&non_hardcore_cfg, &[], &web_only);
     assert!(!m_non_hardcore.has_bare_domain_rules);
     assert!(!m_non_hardcore.has_meterable_rules());
@@ -1918,17 +1742,11 @@ fn try_visit_effective_websites_tagged_short_circuits_and_tags_sources() {
         source_url: None,
         last_refreshed: None,
     };
-    let cfg = BlockConfig {
-        websites: vec![
-            "reddit.com".into(),
-            "youtube.com/shorts".into(),
-            "excluded.com".into(),
-            "news.ycombinator.com".into(),
-        ],
-        website_exceptions: vec!["excluded.com".into()],
-        lists: vec!["custom-mixed".into()],
-        ..Default::default()
-    };
+    let cfg = make!(
+        BlockConfig,
+        websites: ["reddit.com", "youtube.com/shorts", "excluded.com", "news.ycombinator.com"],
+        website_exceptions: ["excluded.com"], lists: ["custom-mixed"],
+    );
 
     // Short-circuit after seeing one bare domain and one path rule.
     let mut visited = 0usize;
@@ -2022,12 +1840,10 @@ fn url_pattern_validation_accepts_safe_patterns_and_rejects_redos() {
     let too_long = format!("/{}/", "a".repeat(MAX_URL_PATTERN_LEN));
     assert!(normalize_url_pattern_rule(&too_long).is_err());
 
-    let too_many = BlockConfig {
-        url_patterns: (0..=MAX_URL_PATTERNS)
-            .map(|i| format!("*keyword{i}*"))
-            .collect(),
-        ..Default::default()
-    };
+    let too_many = make!(
+        BlockConfig,
+        url_patterns: (0..=MAX_URL_PATTERNS) .map(|i| format!("*keyword{i}*")) .collect::<Vec<_>>(),
+    );
     assert!(validate_config(too_many).is_err());
 }
 
@@ -2044,30 +1860,21 @@ fn periodic_usage_limit_validation_weakening_and_legacy_deserialization() {
     assert!(legacy.url_pattern_exceptions.is_empty());
 
     // Zero period defaults to 1440; minutes are clamped to period.
-    let validated = validate_config(BlockConfig {
-        name: "Hourly".into(),
-        websites: vec!["reddit.com".into()],
-        usage_limit_enabled: true,
-        usage_limit_minutes: 90,
-        usage_limit_period_minutes: 60,
-        ..Default::default()
-    })
+    let validated = validate_config(make!(
+        BlockConfig, name: "Hourly", websites: ["reddit.com"], usage_limit_enabled: true,
+        usage_limit_minutes: 90, usage_limit_period_minutes: 60,
+    ))
     .unwrap();
     assert_eq!(validated.usage_limit_period_minutes, 60);
     assert_eq!(validated.usage_limit_minutes, 60);
 
     // Weakening checks: shortening period, removing url_patterns, or adding url_pattern_exceptions.
-    let old = validate_config(BlockConfig {
-        name: "Strict".into(),
-        websites: vec!["reddit.com".into()],
-        url_patterns: vec!["*gambling*".into(), "/news\\.example\\.com/".into()],
-        url_pattern_exceptions: vec!["*allowed*".into()],
-        usage_limit_enabled: true,
-        usage_limit_minutes: 10,
-        usage_limit_period_minutes: 120,
-        lock: LockKind::Strict,
-        ..Default::default()
-    })
+    let old = validate_config(make!(
+        BlockConfig, name: "Strict", websites: ["reddit.com"],
+        url_patterns: ["*gambling*", "/news\\.example\\.com/"],
+        url_pattern_exceptions: ["*allowed*"], usage_limit_enabled: true, usage_limit_minutes: 10,
+        usage_limit_period_minutes: 120, lock: LockKind::Strict,
+    ))
     .unwrap();
 
     // Shortening period from 120m to 60m resets quota faster -> weakening.
@@ -2109,10 +1916,7 @@ fn periodic_usage_limit_validation_weakening_and_legacy_deserialization() {
 
     // Meterability classifies url_patterns as non-meterable extension rules.
     let linux = crate::protocol::Capabilities::all("Linux");
-    let pattern_only = BlockConfig {
-        url_patterns: vec!["*gambling*".into()],
-        ..Default::default()
-    };
+    let pattern_only = make!(BlockConfig, url_patterns: ["*gambling*"]);
     let m = classify_usage_limit_meterability(&pattern_only, &[], &linux);
     assert!(m.has_url_pattern_rules);
     assert!(!m.has_meterable_rules());

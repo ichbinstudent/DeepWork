@@ -12,14 +12,7 @@ fn cfg() -> Config {
 
 #[test]
 fn ruleset_shapes() {
-    let both = ruleset(
-        &cfg(),
-        NetWant {
-            doh: true,
-            filter: true,
-            ..Default::default()
-        },
-    );
+    let both = ruleset(&cfg(), make!(NetWant, doh: true, filter: true));
     assert!(both.contains("set doh4"));
     assert!(both.contains("meta nfproto ipv4 tcp dport 443 redirect to :41443"));
     assert!(both.contains("meta nfproto ipv6 tcp dport 80 redirect to :41081"));
@@ -27,23 +20,11 @@ fn ruleset_shapes() {
     assert!(both.contains("meta skuid < 1000 return"));
     assert!(both.contains("udp dport 443 reject"));
     assert!(!both.contains("oiftype"));
-    let tunnels = ruleset(
-        &cfg(),
-        NetWant {
-            tunnels: true,
-            ..Default::default()
-        },
-    );
+    let tunnels = ruleset(&cfg(), make!(NetWant, tunnels: true));
     assert!(tunnels.contains("meta oiftype { 0xfffe, ipip, ipip6, ipgre, 0x337, sit } reject"));
     assert!(tunnels.contains("meta skuid < 1000 return"));
     assert!(!tunnels.contains("redirect"));
-    let doh = ruleset(
-        &cfg(),
-        NetWant {
-            doh: true,
-            ..Default::default()
-        },
-    );
+    let doh = ruleset(&cfg(), make!(NetWant, doh: true));
     assert!(!doh.contains("redirect"));
     assert!(!doh.contains("udp dport 443 reject"));
     let filter = ruleset(
@@ -51,19 +32,13 @@ fn ruleset_shapes() {
             uid_min: 0,
             ..cfg()
         },
-        NetWant {
-            filter: true,
-            ..Default::default()
-        },
+        make!(NetWant, filter: true),
     );
     assert!(!filter.contains("doh4"));
     assert!(!filter.contains("skuid"));
 
     // Without IPv6 the filter can't take IPv6 traffic: it's refused.
-    let filter = NetWant {
-        filter: true,
-        ..Default::default()
-    };
+    let filter = make!(NetWant, filter: true);
     let v4_only = ruleset(
         &Config {
             filter: Some(FilterPorts {
@@ -371,10 +346,7 @@ fn matches_json_handles_zero_uid_min() {
 
 #[test]
 fn matches_json_handles_filter_down_and_ipv4_only() {
-    let want = NetWant {
-        filter: true,
-        ..Default::default()
-    };
+    let want = make!(NetWant, filter: true);
 
     // cfg.filter == None: refuse both IPv4 and IPv6 in `guard`, no `web_redirect`.
     let down = Config {

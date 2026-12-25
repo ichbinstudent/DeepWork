@@ -1639,13 +1639,7 @@ impl ProcessTable for MockProcessTable {
 }
 
 fn proc_entry(pid: u32, start_time: u64, comm: &str, exe: &str) -> Proc {
-    Proc {
-        pid,
-        start_time,
-        comm: comm.into(),
-        exe: exe.into(),
-        ..Default::default()
-    }
+    make!(Proc, pid: pid, start_time: start_time, comm: comm, exe: exe)
 }
 
 #[test]
@@ -1684,12 +1678,9 @@ fn is_firefox_process_matches_all_distributions_and_rejects_unrelated() {
         "Web Content",
         "/app/lib/firefox/firefox-bin"
     )));
-    assert!(is_firefox_process(&Proc {
-        pid: 15,
-        start_time: 100,
-        app_id: Some("org.mozilla.firefox".into()),
-        ..Default::default()
-    }));
+    assert!(is_firefox_process(&make!(
+        Proc, pid: 15, start_time: 100, app_id: Some("org.mozilla.firefox".into()),
+    )));
     // Snap Firefox
     assert!(is_firefox_process(&proc_entry(
         16,
@@ -1697,12 +1688,9 @@ fn is_firefox_process_matches_all_distributions_and_rejects_unrelated() {
         "firefox",
         "/snap/firefox/4848/usr/lib/firefox/firefox"
     )));
-    assert!(is_firefox_process(&Proc {
-        pid: 17,
-        start_time: 100,
-        app_id: Some("firefox_firefox".into()),
-        ..Default::default()
-    }));
+    assert!(is_firefox_process(&make!(
+        Proc, pid: 17, start_time: 100, app_id: Some("firefox_firefox".into()),
+    )));
     // Windows Firefox
     assert!(is_firefox_process(&proc_entry(
         18,
@@ -1731,14 +1719,10 @@ fn is_firefox_process_matches_all_distributions_and_rejects_unrelated() {
         "/usr/local/bin/my-firefox-tool"
     )));
     // Privileged processes must not match
-    assert!(!is_firefox_process(&Proc {
-        pid: 23,
-        start_time: 100,
-        privileged: true,
-        comm: "firefox".into(),
-        exe: "/usr/lib/firefox/firefox".into(),
-        ..Default::default()
-    }));
+    assert!(!is_firefox_process(&make!(
+        Proc, pid: 23, start_time: 100, privileged: true, comm: "firefox",
+        exe: "/usr/lib/firefox/firefox",
+    )));
 }
 
 #[test]

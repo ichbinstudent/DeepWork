@@ -2,12 +2,10 @@ use super::*;
 
 #[test]
 fn clock_jump_does_not_end_a_scheduled_window() {
-    let cfg = BlockConfig {
-        schedule: window_around_t(),
-        schedule_enabled: true,
+    let cfg = make!(
+        BlockConfig, ..sites(), schedule: window_around_t(), schedule_enabled: true,
         lock: LockKind::Strict,
-        ..sites()
-    };
+    );
     let (mut d, id) = daemon_with(cfg, None);
     assert!(!d.tick(T, 1.0, 1.0).domains.is_empty());
     // wall clock jumps 3 hours ahead (past the window's end) in one tick
@@ -27,12 +25,10 @@ fn clock_jump_does_not_end_a_scheduled_window() {
 /// counts the sleep too, so this isn't a clock change.
 #[test]
 fn sleeping_past_a_scheduled_window_ends_it() {
-    let cfg = BlockConfig {
-        schedule: window_around_t(),
-        schedule_enabled: true,
+    let cfg = make!(
+        BlockConfig, ..sites(), schedule: window_around_t(), schedule_enabled: true,
         lock: LockKind::Strict,
-        ..sites()
-    };
+    );
     let (mut d, id) = daemon_with(cfg, None);
     assert!(!d.tick(T, 1.0, 1.0).domains.is_empty());
     let woke = T + 1.0 + 10.0 * 3600.0;
@@ -52,12 +48,10 @@ fn time_zone_change_does_not_end_a_scheduled_window() {
     let east = fixed_zone(utc_offset(&system_zone(), T) + 5 * 3600);
     let m = deepwork_core::model::minute_of_week_in(T, &east) as u32;
     assert!(m >= 60 && m + 60 <= WEEK_MINUTES);
-    let cfg = BlockConfig {
-        schedule: vec![[m - 60, m + 60]],
-        schedule_enabled: true,
+    let cfg = make!(
+        BlockConfig, ..sites(), schedule: [[m - 60, m + 60]], schedule_enabled: true,
         lock: LockKind::Strict,
-        ..sites()
-    };
+    );
     let (mut d, id) = daemon_with(cfg, None);
     assert!(d.p.blocks[0].sched_window_in(T, &east).is_some());
     assert!(d.p.blocks[0].sched_window(T).is_none());
@@ -94,11 +88,7 @@ fn clock_jump_preserves_remaining_time() {
 /// clock is put right later.
 #[test]
 fn what_has_ended_stays_ended_when_the_clock_goes_back() {
-    let cfg = BlockConfig {
-        lock: LockKind::Strict,
-        protect_until: T + 60.0,
-        ..sites()
-    };
+    let cfg = make!(BlockConfig, ..sites(), lock: LockKind::Strict, protect_until: T + 60.0);
     let (mut d, _) = daemon_with(cfg, None);
     d.p.frozen_until = T + 60.0;
     d.p.guesses.insert("x".into(), (3, T + 60.0));
@@ -128,11 +118,7 @@ fn what_has_ended_stays_ended_when_the_clock_goes_back() {
 #[test]
 fn clock_jump_keeps_the_rhythm_of_focus_and_breaks() {
     for skew in [17.0 * 60.0, -17.0 * 60.0, -DAY, 3.0 * 3600.0] {
-        let cfg = BlockConfig {
-            break_every: 25,
-            break_length: 5,
-            ..sites()
-        };
+        let cfg = make!(BlockConfig, ..sites(), break_every: 25, break_length: 5);
         let (mut d, id) = daemon_with(cfg, None);
         d.handle(Request::start(id, 120), T);
         d.tick(T + 1.0, 1.0, 1.0);
@@ -160,12 +146,10 @@ fn time_zone_change_is_noticed_by_requests() {
     let east = fixed_zone(utc_offset(&system_zone(), T) + 5 * 3600);
     let m = deepwork_core::model::minute_of_week_in(T, &east) as u32;
     assert!(m >= 60 && m + 60 <= WEEK_MINUTES);
-    let cfg = BlockConfig {
-        schedule: vec![[m - 60, m + 60]],
-        schedule_enabled: true,
+    let cfg = make!(
+        BlockConfig, ..sites(), schedule: [[m - 60, m + 60]], schedule_enabled: true,
         lock: LockKind::Strict,
-        ..sites()
-    };
+    );
     let (mut d, id) = daemon_with(cfg, None);
     d.zone = Some(east);
     let mut off = (*d.p.blocks[0].config).clone();
@@ -193,11 +177,7 @@ fn time_zone_change_carries_over_break_allowance() {
     assert_ne!(today_key_in(t, &west), today_key_in(t, &east));
 
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            allowance_minutes: 10,
-            lock: LockKind::Strict,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), allowance_minutes: 10, lock: LockKind::Strict),
         None,
     );
 
@@ -237,11 +217,7 @@ fn time_zone_change_carries_over_break_allowance() {
 
     // Without a zone change, crossing local midnight resets the allowance.
     let (mut d2, id2) = daemon_with(
-        BlockConfig {
-            allowance_minutes: 10,
-            lock: LockKind::Strict,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), allowance_minutes: 10, lock: LockKind::Strict),
         None,
     );
     // Creating it went by the system's zone.
@@ -281,11 +257,7 @@ fn end_break_after_time_zone_change_does_not_inflate_allowance() {
     assert_ne!(prev_key, sys_key);
 
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            allowance_minutes: 10,
-            lock: LockKind::Strict,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), allowance_minutes: 10, lock: LockKind::Strict),
         None,
     );
 
@@ -322,10 +294,7 @@ fn repeated_small_clock_steps_preserve_session_freeze_and_hardcore() {
     );
     let session_id: String = serde_json::from_value(
         d.handle(
-            Request::create(BlockConfig {
-                lock: LockKind::Strict,
-                ..sites()
-            }),
+            Request::create(make!(BlockConfig, ..sites(), lock: LockKind::Strict)),
             T,
         )
         .data,
@@ -333,12 +302,9 @@ fn repeated_small_clock_steps_preserve_session_freeze_and_hardcore() {
     .unwrap();
     let hardcore_id: String = serde_json::from_value(
         d.handle(
-            Request::create(BlockConfig {
-                name: "Hardcore".into(),
-                websites: vec!["x.com".into()],
-                lock: LockKind::Hardcore,
-                ..Default::default()
-            }),
+            Request::create(make!(
+                BlockConfig, name: "Hardcore", websites: ["x.com"], lock: LockKind::Hardcore,
+            )),
             T,
         )
         .data,
@@ -394,13 +360,7 @@ fn repeated_small_clock_steps_preserve_session_freeze_and_hardcore() {
 
 #[test]
 fn cumulative_sub_threshold_skew_compensates_and_ntp_slew_is_ignored() {
-    let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Strict,
-            ..sites()
-        },
-        None,
-    );
+    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::Strict), None);
     assert!(d.handle(Request::start(id, 60), T).ok);
     d.tick(T, 1.0, 1.0);
 
@@ -443,11 +403,7 @@ fn clock_jump_shifts_password_backoff_and_carries_over_allowance_across_midnight
     let late = T - (T % DAY) + 23.0 * 3600.0 + 50.0 * 60.0;
 
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Password,
-            allowance_minutes: 10,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Password, allowance_minutes: 10),
         Some("secret"),
     );
     d.zone = Some(utc.clone());
@@ -507,11 +463,7 @@ fn clock_jump_shifts_password_backoff_and_carries_over_allowance_across_midnight
 #[test]
 fn clock_jump_preserves_break_cooldown() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Strict,
-            allowance_minutes: 10,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Strict, allowance_minutes: 10),
         None,
     );
     assert!(d.handle(Request::start(&id, 120), T,).ok);
@@ -529,13 +481,7 @@ fn clock_jump_preserves_break_cooldown() {
 
 #[test]
 fn clock_jump_shifts_pending_exit_cooldown() {
-    let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::None,
-            ..sites()
-        },
-        None,
-    );
+    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::None), None);
     assert!(d.handle(Request::start(&id, 30), T).ok);
     let r = d.handle(Request::stop(&id), T + 1.0);
     assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
@@ -564,11 +510,9 @@ fn clock_jump_shifts_pending_exit_cooldown() {
 
 #[test]
 fn clock_jump_shifts_all_per_action_exit_cooldowns() {
-    let base = BlockConfig {
-        lock: LockKind::None,
-        websites: vec!["reddit.com".into(), "youtube.com".into()],
-        ..sites()
-    };
+    let base = make!(
+        BlockConfig, ..sites(), lock: LockKind::None, websites: ["reddit.com", "youtube.com"],
+    );
     let (mut d, id) = daemon_with(base.clone(), None);
     assert!(d.handle(Request::start(&id, 30), T,).ok);
 
@@ -613,13 +557,7 @@ fn clock_jump_shifts_all_per_action_exit_cooldowns() {
 fn clock_jump_shifts_exit_cooldown_first_ready_at_alongside_until() {
     use deepwork_core::model::{EXIT_COOLDOWN_MAX_EXTENSIONS, EXIT_COOLDOWN_MAX_LIFETIME};
 
-    let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::None,
-            ..sites()
-        },
-        None,
-    );
+    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::None), None);
     assert!(d.handle(Request::start(&id, 120), T,).ok);
 
     // Arm Stop cooldown, wait until ready, and perform 1 extension.
@@ -672,11 +610,7 @@ fn clock_jump_shifts_cooldown_unlock_first_ready_at_alongside_unlock_at() {
     use deepwork_core::model::{COOLDOWN_CLAIM_MAX_EXTENSIONS, COOLDOWN_CLAIM_MAX_LIFETIME};
 
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Cooldown,
-            cooldown_minutes: 5,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Cooldown, cooldown_minutes: 5),
         None,
     );
     assert!(d.handle(Request::start(&id, 120), T,).ok);
@@ -733,24 +667,16 @@ fn backward_clock_jump_preserves_scheduled_strict_and_hardcore_blocks() {
         "boot-1".into(),
         Capabilities::all("test"),
     );
-    let strict_cfg = BlockConfig {
-        name: "Strict Scheduled".into(),
-        websites: vec!["reddit.com".into()],
-        schedule: window_around_t(),
-        schedule_enabled: true,
-        lock: LockKind::Strict,
-        ..Default::default()
-    };
+    let strict_cfg = make!(
+        BlockConfig, name: "Strict Scheduled", websites: ["reddit.com"],
+        schedule: window_around_t(), schedule_enabled: true, lock: LockKind::Strict,
+    );
     let strict_id: String =
         serde_json::from_value(d.handle(Request::create(strict_cfg.clone()), T).data).unwrap();
-    let hardcore_cfg = BlockConfig {
-        name: "Hardcore Scheduled".into(),
-        websites: vec!["x.com".into()],
-        schedule: window_around_t(),
-        schedule_enabled: true,
-        lock: LockKind::Hardcore,
-        ..Default::default()
-    };
+    let hardcore_cfg = make!(
+        BlockConfig, name: "Hardcore Scheduled", websites: ["x.com"], schedule: window_around_t(),
+        schedule_enabled: true, lock: LockKind::Hardcore,
+    );
     let hardcore_id: String =
         serde_json::from_value(d.handle(Request::create(hardcore_cfg.clone()), T).data).unwrap();
 
@@ -833,12 +759,10 @@ fn backward_clock_jump_keeps_suppressed_schedule_inactive_and_small_jump_keeps_w
     let base = (T / 60.0).floor() * 60.0;
     let m = minute_of_week_in(base, &system_zone()).floor() as u32;
     assert!(m >= 60 && m + 120 <= WEEK_MINUTES);
-    let cfg = BlockConfig {
-        schedule: vec![[m + 10, m + 70]],
-        schedule_enabled: true,
+    let cfg = make!(
+        BlockConfig, ..sites(), schedule: [[m + 10, m + 70]], schedule_enabled: true,
         lock: LockKind::Strict,
-        ..sites()
-    };
+    );
     let (mut d_skip, id_skip) = daemon_with(cfg, None);
     assert!(d_skip.handle(Request::skip_next(id_skip), base).ok);
     let during_skipped = base + 20.0 * 60.0;
@@ -853,12 +777,10 @@ fn backward_clock_jump_keeps_suppressed_schedule_inactive_and_small_jump_keeps_w
 
     // 2. Small backward jump landing inside the same scheduled window keeps the original end.
     let (mut d_small, _) = daemon_with(
-        BlockConfig {
-            schedule: window_around_t(),
-            schedule_enabled: true,
+        make!(
+            BlockConfig, ..sites(), schedule: window_around_t(), schedule_enabled: true,
             lock: LockKind::Strict,
-            ..sites()
-        },
+        ),
         None,
     );
     let orig_end = d_small.p.blocks[0].sched_window(T).unwrap().1;
@@ -1042,11 +964,10 @@ fn shift_block_config_timers_is_lazy_and_shifts_only_pending_entries() {
     use super::super::clock::shift_block_config_timers;
 
     // 1. Neither protect_until nor one_off_sessions after real_now: Arc is not cloned.
-    let original = Arc::new(BlockConfig {
-        protect_until: T - 10.0,
-        one_off_sessions: vec![[T - 600.0, T - 60.0]],
-        ..sites()
-    });
+    let original = Arc::new(make!(
+        BlockConfig, ..sites(), protect_until: T - 10.0,
+        one_off_sessions: [[T - 600.0, T - 60.0]],
+    ));
     let mut cfg = Arc::clone(&original);
     assert!(!shift_block_config_timers(&mut cfg, T, 3600.0));
     assert!(
@@ -1055,15 +976,10 @@ fn shift_block_config_timers_is_lazy_and_shifts_only_pending_entries() {
     );
 
     // 2. Pending protect_until and mixed past/future one_off_sessions: only future entries shift.
-    let original_mixed = Arc::new(BlockConfig {
-        protect_until: T + 1200.0,
-        one_off_sessions: vec![
-            [T - 600.0, T - 60.0],
-            [T - 30.0, T + 300.0],
-            [T + 600.0, T + 1800.0],
-        ],
-        ..sites()
-    });
+    let original_mixed = Arc::new(make!(
+        BlockConfig, ..sites(), protect_until: T + 1200.0,
+        one_off_sessions: [[T - 600.0, T - 60.0], [T - 30.0, T + 300.0], [T + 600.0, T + 1800.0]],
+    ));
     let mut cfg_mixed = Arc::clone(&original_mixed);
     assert!(shift_block_config_timers(&mut cfg_mixed, T, 7200.0));
     assert!(!Arc::ptr_eq(&cfg_mixed, &original_mixed));
@@ -1086,10 +1002,7 @@ fn shift_block_config_timers_is_lazy_and_shifts_only_pending_entries() {
     assert_eq!(d_clean.config_version, ver_before);
 
     let (mut d_dirty, _) = daemon_with(
-        BlockConfig {
-            protect_until: T + 1800.0,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), protect_until: T + 1800.0),
         None,
     );
     d_dirty.config_dirty = false;
@@ -1144,11 +1057,10 @@ fn preserve_scheduled_window_respects_session_start_rules_across_zone_and_clock_
     let m_east = minute_of_week_in(T, &east) as u32;
     assert!(m_east >= 60 && m_east + 60 <= WEEK_MINUTES);
     let (mut d_zone, _) = daemon_with(
-        BlockConfig {
-            schedule: vec![[m_east - 60, m_east + 60]],
+        make!(
+            BlockConfig, ..sites(), schedule: [[m_east - 60, m_east + 60]],
             schedule_enabled: true,
-            ..sites()
-        },
+        ),
         None,
     );
     let (sched_start, sched_end) = d_zone.p.blocks[0].sched_window_in(T, &east).unwrap();
@@ -1161,11 +1073,7 @@ fn preserve_scheduled_window_respects_session_start_rules_across_zone_and_clock_
     assert!((d_zone.p.blocks[0].rt.session_until - sched_end).abs() < 1e-6);
 
     let (mut d_jump, _) = daemon_with(
-        BlockConfig {
-            schedule: window_around_t(),
-            schedule_enabled: true,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), schedule: window_around_t(), schedule_enabled: true),
         None,
     );
     let (jump_sched_start, jump_sched_end) = d_jump.p.blocks[0].sched_window(T).unwrap();
@@ -1195,14 +1103,10 @@ fn scheduled_freeze_preserved_across_zone_change_and_clock_jump() {
 
     // 1. Time zone change preserves active scheduled freeze remaining time.
     let mut d_zone = Daemon::new(
-        Persisted {
-            settings: Settings {
-                freeze_schedule: vec![[m_east - 60, m_east + 60]],
-                freeze_schedule_enabled: true,
-                ..Settings::default()
-            },
-            ..Persisted::default()
-        },
+        make!(
+            Persisted,
+            settings: make!(Settings, freeze_schedule: [[m_east - 60, m_east + 60]], freeze_schedule_enabled: true),
+        ),
         "boot-1".into(),
         Capabilities::all("test"),
     );
@@ -1217,14 +1121,10 @@ fn scheduled_freeze_preserved_across_zone_change_and_clock_jump() {
 
     // 2. Clock jump computes active scheduled freeze before shifting freeze_skip_until.
     let mut d_jump = Daemon::new(
-        Persisted {
-            settings: Settings {
-                freeze_schedule: window_around_t(),
-                freeze_schedule_enabled: true,
-                ..Settings::default()
-            },
-            ..Persisted::default()
-        },
+        make!(
+            Persisted,
+            settings: make!(Settings, freeze_schedule: window_around_t(), freeze_schedule_enabled: true),
+        ),
         "boot-1".into(),
         Capabilities::all("test"),
     );
@@ -1250,12 +1150,10 @@ fn backward_zone_shift_pins_zone_during_imminent_commitment_lock() {
     let m_east = minute_of_week_in(base, &east).floor() as u32;
     assert!(m_east + 70 <= WEEK_MINUTES);
 
-    let cfg = BlockConfig {
-        schedule: vec![[m_east + 3, m_east + 63]],
-        schedule_enabled: true,
+    let cfg = make!(
+        BlockConfig, ..sites(), schedule: [[m_east + 3, m_east + 63]], schedule_enabled: true,
         lock: LockKind::Strict,
-        ..sites()
-    };
+    );
     let (mut d, id) = daemon_with(cfg.clone(), None);
     d.follow_zone_with(east.clone(), base);
     d.runtime_dirty = false;
@@ -1360,12 +1258,10 @@ fn backward_zone_shift_adopts_zone_after_commitment_unlock() {
     assert!(m_east + 70 <= WEEK_MINUTES);
 
     let (password, _) = test_password();
-    let cfg = BlockConfig {
-        schedule: vec![[m_east + 3, m_east + 63]],
-        schedule_enabled: true,
+    let cfg = make!(
+        BlockConfig, ..sites(), schedule: [[m_east + 3, m_east + 63]], schedule_enabled: true,
         lock: LockKind::Password,
-        ..sites()
-    };
+    );
     let (mut d, id) = daemon_with(cfg, Some(&password));
     d.follow_zone_with(east.clone(), base);
     d.runtime_dirty = false;
@@ -1415,14 +1311,10 @@ fn backward_zone_shift_pins_zone_during_imminent_scheduled_freeze() {
 
     let make_daemon = || {
         let mut d = Daemon::new_at(
-            Persisted {
-                settings: Settings {
-                    freeze_schedule: vec![[m_east + 10, m_east + 70]],
-                    freeze_schedule_enabled: true,
-                    ..Settings::default()
-                },
-                ..Persisted::default()
-            },
+            make!(
+                Persisted,
+                settings: make!(Settings, freeze_schedule: [[m_east + 10, m_east + 70]], freeze_schedule_enabled: true),
+            ),
             "boot-1".into(),
             Capabilities::all("test"),
             base,

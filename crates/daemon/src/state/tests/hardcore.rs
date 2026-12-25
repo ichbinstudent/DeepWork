@@ -2,17 +2,9 @@ use super::*;
 
 #[test]
 fn hardcore_blocks() {
-    let hardcore = BlockConfig {
-        lock: LockKind::Hardcore,
-        apps: vec!["steam".into()],
-        ..Default::default()
-    };
+    let hardcore = make!(BlockConfig, lock: LockKind::Hardcore, apps: ["steam"]);
     let (mut d, id) = daemon_with(hardcore.clone(), None);
-    let off = Settings {
-        block_doh: false,
-        https_filter: false,
-        ..Settings::default()
-    };
+    let off = make!(Settings, block_doh: false, https_filter: false);
     assert!(d.handle(Request::set_settings(off), T).ok);
     assert_eq!(d.tick(T, 1.0, 1.0).hardcore_until, 0.0);
 
@@ -57,10 +49,7 @@ fn hardcore_blocks() {
     let r = d.handle(
         Request::update(
             &id,
-            BlockConfig {
-                lock: LockKind::Strict,
-                ..hardcore.clone()
-            },
+            make!(BlockConfig, ..hardcore.clone(), lock: LockKind::Strict),
         ),
         after_grace + 1.0,
     );
@@ -83,11 +72,10 @@ fn hardcore_blocks() {
 
 #[test]
 fn hardcore_blocks_together_stop_after_7_days() {
-    let hardcore = |name: &str| BlockConfig {
-        name: name.into(),
-        lock: LockKind::Hardcore,
-        apps: vec!["steam".into()],
-        ..Default::default()
+    let hardcore = |name: &str| {
+        make!(
+            BlockConfig, name: name, lock: LockKind::Hardcore, apps: ["steam"],
+        )
     };
     let mut d = Daemon::new(
         Persisted::default(),
@@ -140,11 +128,7 @@ fn hardcore_blocks_together_stop_after_7_days() {
 #[test]
 fn hardcore_rights_come_back_after_7_days() {
     let (mut d, _) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Hardcore,
-            apps: vec!["steam".into()],
-            ..Default::default()
-        },
+        make!(BlockConfig, lock: LockKind::Hardcore, apps: ["steam"]),
         None,
     );
     d.p.blocks[0].rt.session_start = T;
@@ -183,17 +167,12 @@ fn hardcore_rights_come_back_after_7_days() {
 #[test]
 fn long_sessions_cant_become_hardcore() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::None,
-            apps: vec!["steam".into()],
-            ..Default::default()
-        },
+        make!(BlockConfig, lock: LockKind::None, apps: ["steam"]),
         None,
     );
-    let hardcore = BlockConfig {
-        lock: LockKind::Hardcore,
-        ..(*d.p.blocks[0].config).clone()
-    };
+    let hardcore = make!(
+        BlockConfig, ..(*d.p.blocks[0].config).clone(), lock: LockKind::Hardcore,
+    );
     let update = |d: &mut Daemon, now| d.handle(Request::update(&id, hardcore.clone()), now);
     assert!(d.handle(Request::start(&id, 30 * 24 * 60), T).ok);
     let r = update(&mut d, T + 60.0);
@@ -218,12 +197,11 @@ fn long_sessions_cant_become_hardcore() {
 
 #[test]
 fn hardcore_schedules_leave_time_free() {
-    let week = |ranges: Vec<[u32; 2]>| BlockConfig {
-        lock: LockKind::Hardcore,
-        websites: vec!["reddit.com".into()],
-        schedule: ranges,
-        schedule_enabled: true,
-        ..Default::default()
+    let week = |ranges: Vec<[u32; 2]>| {
+        make!(
+            BlockConfig, lock: LockKind::Hardcore, websites: ["reddit.com"], schedule: ranges,
+            schedule_enabled: true,
+        )
     };
     let mut d = Daemon::new(
         Persisted::default(),
@@ -239,23 +217,17 @@ fn hardcore_schedules_leave_time_free() {
     assert!(!create(&mut d, week(vec![[5000, WEEK_MINUTES]])).ok);
     assert!(create(&mut d, week(vec![[5000, WEEK_MINUTES - 30]])).ok);
     // Strict blocks may cover the whole week.
-    let strict = BlockConfig {
-        lock: LockKind::Strict,
-        ..week(vec![[0, WEEK_MINUTES]])
-    };
+    let strict = make!(BlockConfig, ..week(vec![[0, WEEK_MINUTES]]), lock: LockKind::Strict);
     assert!(create(&mut d, strict).ok);
 }
 
 #[test]
 fn hardcore_break_keeps_tunnel_blocking_while_unblocking_sites_and_apps() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Hardcore,
-            allowance_minutes: 10,
-            websites: vec!["reddit.com".into()],
-            apps: vec!["steam".into()],
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, lock: LockKind::Hardcore, allowance_minutes: 10,
+            websites: ["reddit.com"], apps: ["steam"],
+        ),
         None,
     );
     assert!(d.handle(Request::start(&id, 60), T,).ok);

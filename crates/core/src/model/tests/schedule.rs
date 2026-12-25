@@ -75,11 +75,9 @@ fn a_pinned_zone_is_used_for_schedules() {
     let now = 1_750_000_000.0;
     let other = fixed_zone(utc_offset(&system_zone(), now) + 8 * 3600);
     let m = minute_of_week_in(now, &other) as u32;
-    let there = Block::new(BlockConfig {
-        schedule: vec![[m.saturating_sub(30), m + 30]],
-        schedule_enabled: true,
-        ..Default::default()
-    });
+    let there = Block::new(make!(
+        BlockConfig, schedule: [[m.saturating_sub(30), m + 30]], schedule_enabled: true,
+    ));
     std::thread::spawn(move || {
         assert!(!there.in_window(now));
         pin_zone(other);
@@ -142,11 +140,9 @@ fn next_schedule_start_sunday_to_monday_wraparound() {
 #[test]
 fn next_sched_start_respects_skip_until_and_enabled() {
     let utc = TimeZone::UTC;
-    let mut b = block(BlockConfig {
-        schedule: vec![[9 * 60, 10 * 60], [11 * 60, 12 * 60]],
-        schedule_enabled: false,
-        ..Default::default()
-    });
+    let mut b = block(make!(
+        BlockConfig, schedule: [[9 * 60, 10 * 60], [11 * 60, 12 * 60]], schedule_enabled: false,
+    ));
     let mon_0855 = ts_in(2026, 11, MON, 8, 55, &utc);
     assert!(b.next_sched_start_in(mon_0855, &utc).is_none());
 
@@ -261,11 +257,9 @@ fn compiled_schedule_matches_uncompiled_across_edge_cases() {
 #[test]
 fn compiled_schedule_handles_skip_until_and_dst_transitions() {
     let utc = TimeZone::UTC;
-    let mut b = block(BlockConfig {
-        schedule: vec![[9 * 60, 10 * 60], [11 * 60, 12 * 60]],
-        schedule_enabled: true,
-        ..Default::default()
-    });
+    let mut b = block(make!(
+        BlockConfig, schedule: [[9 * 60, 10 * 60], [11 * 60, 12 * 60]], schedule_enabled: true,
+    ));
     let compiled = CompiledSchedule::new(&b.config.schedule);
     let mon_0855 = ts_in(2026, 11, MON, 8, 55, &utc);
     let mon_0900 = ts_in(2026, 11, MON, 9, 0, &utc);
@@ -325,11 +319,9 @@ fn compiled_schedule_handles_skip_until_and_dst_transitions() {
 #[test]
 fn schedule_paused_until_suppresses_windows_and_next_start() {
     let utc = TimeZone::UTC;
-    let mut b = block(BlockConfig {
-        schedule: vec![[9 * 60, 10 * 60], [11 * 60, 12 * 60]],
-        schedule_enabled: true,
-        ..Default::default()
-    });
+    let mut b = block(make!(
+        BlockConfig, schedule: [[9 * 60, 10 * 60], [11 * 60, 12 * 60]], schedule_enabled: true,
+    ));
     let compiled = CompiledSchedule::new(&b.config.schedule);
     let mon_0855 = ts_in(2026, 11, MON, 8, 55, &utc);
     let mon_0930 = ts_in(2026, 11, MON, 9, 30, &utc);

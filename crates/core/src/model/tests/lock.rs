@@ -3,10 +3,7 @@ use super::{block, validate_config_at, weakening_reasons};
 
 #[test]
 fn manual_session_and_locks() {
-    let mut b = block(BlockConfig {
-        lock: LockKind::Random,
-        ..Default::default()
-    });
+    let mut b = block(make!(BlockConfig, lock: LockKind::Random));
     let now = 1_000_000.0;
     assert!(!b.locked(now, "boot"));
     b.rt.session_start = now;
@@ -34,10 +31,7 @@ fn manual_session_and_locks() {
 
 #[test]
 fn restart_lock_releases_after_reboot() {
-    let mut b = block(BlockConfig {
-        lock: LockKind::Restart,
-        ..Default::default()
-    });
+    let mut b = block(make!(BlockConfig, lock: LockKind::Restart));
     b.rt.session_until = 2000.0;
     b.rt.lock_boot_id = "boot-a".into();
     assert!(b.locked(1000.0, "boot-a"));
@@ -46,11 +40,7 @@ fn restart_lock_releases_after_reboot() {
 
 #[test]
 fn protection_locks_outside_window() {
-    let mut b = block(BlockConfig {
-        protect_until: 5000.0,
-        lock: LockKind::Random,
-        ..Default::default()
-    });
+    let mut b = block(make!(BlockConfig, protect_until: 5000.0, lock: LockKind::Random));
     assert!(!b.session_locked(1000.0, "x"));
     assert!(b.settings_locked(1000.0, "x"));
     assert!(b.locked(1000.0, "x"));
@@ -111,11 +101,7 @@ fn protocol_unlock_requests_default_scope_to_session() {
 
 #[test]
 fn restart_lock_lifts_protection_after_reboot() {
-    let mut b = block(BlockConfig {
-        protect_until: 5000.0,
-        lock: LockKind::Restart,
-        ..Default::default()
-    });
+    let mut b = block(make!(BlockConfig, protect_until: 5000.0, lock: LockKind::Restart));
     b.rt.protect_boot_id = "boot-a".into();
     assert!(b.locked(1000.0, "boot-a"));
     assert!(!b.protection_active(1000.0, "boot-b"));
@@ -158,21 +144,13 @@ fn cooldown_config_validation_weakening_and_serde_defaults() {
 
     // Clamping cooldown_minutes to 5..=120.
     let low = validate_config_at(
-        BlockConfig {
-            lock: LockKind::Cooldown,
-            cooldown_minutes: 1,
-            ..Default::default()
-        },
+        make!(BlockConfig, lock: LockKind::Cooldown, cooldown_minutes: 1),
         now,
     )
     .unwrap();
     assert_eq!(low.cooldown_minutes, MIN_COOLDOWN_MINUTES);
     let high = validate_config_at(
-        BlockConfig {
-            lock: LockKind::Cooldown,
-            cooldown_minutes: 500,
-            ..Default::default()
-        },
+        make!(BlockConfig, lock: LockKind::Cooldown, cooldown_minutes: 500),
         now,
     )
     .unwrap();
@@ -241,14 +219,10 @@ fn usage_metering_protects_settings_across_locks_without_starting_enforcement() 
         LockKind::Strict,
         LockKind::Hardcore,
     ] {
-        let mut b = block(BlockConfig {
-            websites: vec!["reddit.com".into()],
-            usage_limit_enabled: true,
-            usage_limit_minutes: 30,
-            lock,
-            protect_until: 0.0,
-            ..Default::default()
-        });
+        let mut b = block(make!(
+            BlockConfig, websites: ["reddit.com"], usage_limit_enabled: true,
+            usage_limit_minutes: 30, lock: lock, protect_until: 0.0,
+        ));
 
         // Before any metered usage today, settings are unlocked.
         assert!(!b.usage_metering_protected(now), "{lock:?}");
@@ -293,28 +267,20 @@ fn usage_metering_protects_settings_across_locks_without_starting_enforcement() 
     }
 
     // LockKind::None is metering-protected (for exit cooldown) but not settings_locked.
-    let mut unlocked = block(BlockConfig {
-        websites: vec!["reddit.com".into()],
-        usage_limit_enabled: true,
-        usage_limit_minutes: 30,
-        lock: LockKind::None,
-        protect_until: 0.0,
-        ..Default::default()
-    });
+    let mut unlocked = block(make!(
+        BlockConfig, websites: ["reddit.com"], usage_limit_enabled: true, usage_limit_minutes: 30,
+        lock: LockKind::None, protect_until: 0.0,
+    ));
     unlocked.rt.usage_used.insert(today.clone(), 60.0);
     assert!(unlocked.usage_metering_protected(now));
     assert!(!unlocked.settings_locked(now, "boot-a"));
     assert!(!unlocked.settings_locked_for_window(now, "boot-a", false, false));
 
     // LockKind::Restart respects lock_boot_id across reboot.
-    let mut restart = block(BlockConfig {
-        websites: vec!["reddit.com".into()],
-        usage_limit_enabled: true,
-        usage_limit_minutes: 30,
-        lock: LockKind::Restart,
-        protect_until: 0.0,
-        ..Default::default()
-    });
+    let mut restart = block(make!(
+        BlockConfig, websites: ["reddit.com"], usage_limit_enabled: true, usage_limit_minutes: 30,
+        lock: LockKind::Restart, protect_until: 0.0,
+    ));
     restart.rt.usage_used.insert(today, 60.0);
     restart.rt.lock_boot_id = "boot-a".into();
     assert!(restart.settings_locked(now, "boot-a"));
@@ -427,14 +393,10 @@ fn undo_grace_ends_on_scheduled_and_usage_windows() {
     let sched_start_utc = ts_in(2026, 11, MON, 9, 0, &utc);
     let before_utc = sched_start_utc - 10.0;
 
-    let mut b = block(BlockConfig {
-        lock: LockKind::Hardcore,
-        schedule_enabled: true,
-        schedule: vec![[9 * 60, 10 * 60]],
-        usage_limit_enabled: true,
-        usage_limit_minutes: 30,
-        ..Default::default()
-    });
+    let mut b = block(make!(
+        BlockConfig, lock: LockKind::Hardcore, schedule_enabled: true,
+        schedule: [[9 * 60, 10 * 60]], usage_limit_enabled: true, usage_limit_minutes: 30,
+    ));
     let compiled = CompiledSchedule::new(&b.config.schedule);
     b.rt.session_start = before_utc;
     b.rt.session_until = before_utc + 1800.0;
@@ -488,11 +450,10 @@ fn undo_grace_ends_on_scheduled_and_usage_windows() {
     // also ends undo grace immediately.
     let one_off_start = ts_in(2026, 11, MON, 15, 0, &utc);
     let before_one_off = one_off_start - 10.0;
-    let mut one_off_block = block(BlockConfig {
-        lock: LockKind::Hardcore,
-        one_off_sessions: vec![[one_off_start, one_off_start + 1800.0]],
-        ..Default::default()
-    });
+    let mut one_off_block = block(make!(
+        BlockConfig, lock: LockKind::Hardcore,
+        one_off_sessions: [[one_off_start, one_off_start + 1800.0]],
+    ));
     let empty_compiled = CompiledSchedule::new(&one_off_block.config.schedule);
     one_off_block.rt.session_start = before_one_off;
     one_off_block.rt.session_until = before_one_off + 1800.0;

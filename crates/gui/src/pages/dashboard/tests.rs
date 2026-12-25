@@ -14,50 +14,26 @@ use super::state::{
 use super::{BreakRingTracker, format_focus_subtitle};
 
 fn pomodoro_break_block(break_length_min: u32, remaining_secs: f64) -> BlockStatus {
-    BlockStatus {
-        id: "pomo".into(),
-        config: BlockConfig {
-            break_every: 25,
-            break_length: break_length_min,
-            ..Default::default()
-        },
-        active: true,
-        enforcing: false,
-        on_break: true,
-        pomodoro: Some((true, remaining_secs)),
-        ..Default::default()
-    }
+    make!(
+        BlockStatus, id: "pomo",
+        config: make!(BlockConfig, break_every: 25, break_length: break_length_min), active: true,
+        enforcing: false, on_break: true, pomodoro: Some((true, remaining_secs)),
+    )
 }
 
 fn manual_break_block(pause_until: f64) -> BlockStatus {
-    BlockStatus {
-        id: "manual".into(),
-        config: BlockConfig::default(),
-        active: true,
-        enforcing: false,
-        on_break: true,
-        paused: true,
-        pause_until,
-        ..Default::default()
-    }
+    make!(
+        BlockStatus, id: "manual", config: BlockConfig::default(), active: true, enforcing: false,
+        on_break: true, paused: true, pause_until: pause_until,
+    )
 }
 
 fn enforcing_block(id: &str, config: BlockConfig) -> BlockStatus {
-    BlockStatus {
-        id: id.into(),
-        config,
-        active: true,
-        enforcing: true,
-        ..Default::default()
-    }
+    make!(BlockStatus, id: id, config: config, active: true, enforcing: true)
 }
 
 fn status_with(config_version: u64, blocks: Vec<BlockStatus>) -> Status {
-    Status {
-        config_version,
-        blocks,
-        ..Default::default()
-    }
+    make!(Status, config_version: config_version, blocks: blocks)
 }
 
 #[test]
@@ -90,62 +66,30 @@ fn pomodoro_break_ring_uses_pomodoro_detail_for_short_long_and_override_breaks()
 
     // Block with 5m short break and 15m long break: long break drains over 15m (900s), not 5m.
     let mut tracker = BreakRingTracker::default();
-    let long_half = BlockStatus {
-        id: "pomo".into(),
-        config: BlockConfig {
-            break_every: 25,
-            break_length: 5,
-            long_break_length: 15,
-            long_break_every: 4,
-            ..Default::default()
-        },
-        active: true,
-        on_break: true,
-        pomodoro: Some((true, 450.0)),
-        pomodoro_detail: Some(PomodoroDetail {
-            phase: PomodoroPhase::LongBreak,
-            seconds_until_switch: 450.0,
-            break_total_seconds: 900.0,
-            cycle: 4,
-            cycles_per_long_break: 4,
-        }),
-        ..Default::default()
-    };
+    let long_half = make!(
+        BlockStatus, id: "pomo",
+        config: make!(BlockConfig, break_every: 25, break_length: 5, long_break_length: 15, long_break_every: 4),
+        active: true, on_break: true, pomodoro: Some((true, 450.0)),
+        pomodoro_detail: Some(PomodoroDetail {phase: PomodoroPhase::LongBreak, seconds_until_switch: 450.0, break_total_seconds: 900.0, cycle: 4, cycles_per_long_break: 4, }),
+    );
     let (back, frac) = tracker.progress(&[&long_half], now);
     assert!((back - (now + 450.0)).abs() < 1e-6);
     assert!((frac - 0.5).abs() < 1e-6);
 
     // Short break on the same block drains over 5m (300s).
-    let short_quarter = BlockStatus {
-        pomodoro: Some((true, 75.0)),
-        pomodoro_detail: Some(PomodoroDetail {
-            phase: PomodoroPhase::ShortBreak,
-            seconds_until_switch: 75.0,
-            break_total_seconds: 300.0,
-            cycle: 1,
-            cycles_per_long_break: 4,
-        }),
-        ..long_half.clone()
-    };
+    let short_quarter = make!(
+        BlockStatus, ..long_half.clone(), pomodoro: Some((true, 75.0)),
+        pomodoro_detail: Some(PomodoroDetail {phase: PomodoroPhase::ShortBreak, seconds_until_switch: 75.0, break_total_seconds: 300.0, cycle: 1, cycles_per_long_break: 4, }),
+    );
     let (_, frac_short) = tracker.progress(&[&short_quarter], now + 1000.0);
     assert!((frac_short - 0.25).abs() < 1e-6);
 
     // Ad-hoc StartBlock override (config.break_length == 0) still uses break_total_seconds.
-    let adhoc = BlockStatus {
-        id: "adhoc".into(),
-        config: BlockConfig::default(),
-        active: true,
-        on_break: true,
+    let adhoc = make!(
+        BlockStatus, id: "adhoc", config: BlockConfig::default(), active: true, on_break: true,
         pomodoro: Some((true, 600.0)),
-        pomodoro_detail: Some(PomodoroDetail {
-            phase: PomodoroPhase::LongBreak,
-            seconds_until_switch: 600.0,
-            break_total_seconds: 900.0,
-            cycle: 4,
-            cycles_per_long_break: 4,
-        }),
-        ..Default::default()
-    };
+        pomodoro_detail: Some(PomodoroDetail {phase: PomodoroPhase::LongBreak, seconds_until_switch: 600.0, break_total_seconds: 900.0, cycle: 4, cycles_per_long_break: 4, }),
+    );
     let (_, frac_adhoc) = tracker.progress(&[&adhoc], now + 2000.0);
     assert!((frac_adhoc - (600.0 / 900.0)).abs() < 1e-6);
 }
@@ -250,37 +194,26 @@ fn count_allowed_apps_intersects_case_insensitively_and_excludes_blocked_apps() 
 fn compute_enforcing_counts_combines_multi_block_allowlists_and_blocklists() {
     let b1 = enforcing_block(
         "b1",
-        BlockConfig {
-            websites: vec![
-                "github.com".into(),
-                "docs.rs".into(),
-                "rust-lang.org".into(),
-            ],
-            website_mode: WebsiteMode::Allow,
-            apps: vec!["Firefox".into(), "Code".into(), "Slack".into()],
+        make!(
+            BlockConfig, websites: ["github.com", "docs.rs", "rust-lang.org"],
+            website_mode: WebsiteMode::Allow, apps: ["Firefox", "Code", "Slack"],
             app_mode: AppMode::Allow,
-            ..Default::default()
-        },
+        ),
     );
     let b2 = enforcing_block(
         "b2",
-        BlockConfig {
-            websites: vec!["sub.docs.rs".into(), "rust-lang.org".into()],
-            website_mode: WebsiteMode::Allow,
-            apps: vec!["firefox".into(), "slack".into()],
+        make!(
+            BlockConfig, websites: ["sub.docs.rs", "rust-lang.org"],
+            website_mode: WebsiteMode::Allow, apps: ["firefox", "slack"],
             app_mode: AppMode::Allow,
-            ..Default::default()
-        },
+        ),
     );
     let b3 = enforcing_block(
         "b3",
-        BlockConfig {
-            websites: vec!["rust-lang.org".into()],
-            website_mode: WebsiteMode::Block,
-            apps: vec!["SLACK".into()],
-            app_mode: AppMode::Block,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, websites: ["rust-lang.org"], website_mode: WebsiteMode::Block,
+            apps: ["SLACK"], app_mode: AppMode::Block,
+        ),
     );
 
     let counts = compute_enforcing_counts(3, &[&b1, &b2, &b3]);
@@ -298,13 +231,7 @@ fn compute_enforcing_counts_combines_multi_block_allowlists_and_blocklists() {
 #[test]
 fn enforcing_counts_cache_hits_on_matching_version_and_invalidates_on_changes() {
     let mut cache = EnforcingCountsCache::default();
-    let mut single = enforcing_block(
-        "a",
-        BlockConfig {
-            websites: vec!["example.com".into()],
-            ..Default::default()
-        },
-    );
+    let mut single = enforcing_block("a", make!(BlockConfig, websites: ["example.com"]));
     // Single-block fast path trusts effective_*_count when config_version != 0.
     single.effective_website_count = 42;
     single.effective_app_count = 7;
@@ -334,11 +261,7 @@ fn enforcing_counts_cache_hits_on_matching_version_and_invalidates_on_changes() 
     // Changing enforcing block IDs invalidates the cache even with same version.
     let second = enforcing_block(
         "b",
-        BlockConfig {
-            websites: vec!["news.ycombinator.com".into()],
-            apps: vec!["steam".into()],
-            ..Default::default()
-        },
+        make!(BlockConfig, websites: ["news.ycombinator.com"], apps: ["steam"]),
     );
     let combined = cache.get_or_compute(2, &[&single, &second]);
     assert_eq!(combined.site_count, 2);
@@ -350,11 +273,7 @@ fn enforcing_counts_cache_bypasses_cache_and_fast_path_when_config_version_is_ze
     let mut cache = EnforcingCountsCache::default();
     let mut single = enforcing_block(
         "legacy",
-        BlockConfig {
-            websites: vec!["a.com".into(), "b.com".into()],
-            apps: vec!["discord".into()],
-            ..Default::default()
-        },
+        make!(BlockConfig, websites: ["a.com", "b.com"], apps: ["discord"]),
     );
     // Deliberately bogus effective_*_count to verify fast path is bypassed when version == 0.
     single.effective_website_count = 999;
@@ -446,11 +365,7 @@ fn derive_hero_state_frozen_sets_ring_copy_and_resets_break_tracker() {
     let paused = manual_break_block(now + 600.0);
     break_tracker.progress(&[&paused], now);
 
-    let status = Status {
-        frozen_until,
-        blocks: vec![paused.clone()],
-        ..Default::default()
-    };
+    let status = make!(Status, frozen_until: frozen_until, blocks: [paused.clone()]);
     let hero = derive_hero_state(
         &status,
         &[&paused],
@@ -544,12 +459,7 @@ fn derive_hero_state_focus_handles_unlocked_locked_hardcore_and_allowlists() {
 
     let mut short = enforcing_block(
         "short",
-        BlockConfig {
-            color: "red".into(),
-            websites: vec!["reddit.com".into(), "x.com".into()],
-            apps: vec!["discord".into()],
-            ..Default::default()
-        },
+        make!(BlockConfig, color: "red", websites: ["reddit.com", "x.com"], apps: ["discord"]),
     );
     short.window_start = Some(now - 300.0);
     short.window_end = Some(now + 300.0);
@@ -558,11 +468,7 @@ fn derive_hero_state_focus_handles_unlocked_locked_hardcore_and_allowlists() {
 
     let mut primary = enforcing_block(
         "primary",
-        BlockConfig {
-            color: "purple".into(),
-            websites: vec!["news.ycombinator.com".into()],
-            ..Default::default()
-        },
+        make!(BlockConfig, color: "purple", websites: ["news.ycombinator.com"]),
     );
     primary.window_start = Some(now - 600.0);
     primary.window_end = Some(now + 600.0);
@@ -632,28 +538,20 @@ fn derive_hero_state_focus_handles_unlocked_locked_hardcore_and_allowlists() {
     // Hardcore takes precedence over locked and handles allowlist wording.
     let mut allow_only = enforcing_block(
         "allow",
-        BlockConfig {
-            color: "orange".into(),
-            websites: vec!["docs.rs".into()],
-            website_mode: WebsiteMode::Allow,
-            apps: vec!["firefox".into(), "code".into()],
-            app_mode: AppMode::Allow,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, color: "orange", websites: ["docs.rs"], website_mode: WebsiteMode::Allow,
+            apps: ["firefox", "code"], app_mode: AppMode::Allow,
+        ),
     );
     allow_only.window_start = Some(now);
     allow_only.window_end = Some(now + 1200.0);
     allow_only.session_locked = true;
 
-    let hardcore_status = Status {
-        config_version: 2,
-        hardcore: HardcoreStatus {
-            until: now + 1200.0,
-            ..Default::default()
-        },
-        blocks: vec![allow_only.clone()],
-        ..Default::default()
-    };
+    let hardcore_status = make!(
+        Status, config_version: 2,
+        hardcore: HardcoreStatus {until: now + 1200.0, ..Default::default() },
+        blocks: [allow_only.clone()],
+    );
     let hardcore_hero = derive_hero_state(
         &hardcore_status,
         &[&allow_only],
@@ -716,11 +614,7 @@ fn derive_hero_state_idle_distinguishes_empty_and_populated_blocks() {
         }
     );
 
-    let idle_block = BlockStatus {
-        id: "idle".into(),
-        active: false,
-        ..Default::default()
-    };
+    let idle_block = make!(BlockStatus, id: "idle", active: false);
     let ready_status = status_with(1, vec![idle_block]);
     let ready_hero = derive_hero_state(
         &ready_status,
@@ -755,33 +649,15 @@ fn format_quick_start_duration_formats_minutes_hours_and_days() {
 
 #[test]
 fn select_quick_start_target_prefers_last_block_and_falls_back_to_first_idle() {
-    let first = BlockStatus {
-        id: "first".into(),
-        config: BlockConfig {
-            name: "Social".into(),
-            ..Default::default()
-        },
-        active: false,
-        ..Default::default()
-    };
-    let second = BlockStatus {
-        id: "second".into(),
-        config: BlockConfig {
-            name: "Deep Work".into(),
-            ..Default::default()
-        },
-        active: false,
-        ..Default::default()
-    };
-    let running = BlockStatus {
-        id: "running".into(),
-        config: BlockConfig {
-            name: "Meetings".into(),
-            ..Default::default()
-        },
-        active: true,
-        ..Default::default()
-    };
+    let first = make!(
+        BlockStatus, id: "first", config: make!(BlockConfig, name: "Social"), active: false,
+    );
+    let second = make!(
+        BlockStatus, id: "second", config: make!(BlockConfig, name: "Deep Work"), active: false,
+    );
+    let running = make!(
+        BlockStatus, id: "running", config: make!(BlockConfig, name: "Meetings"), active: true,
+    );
 
     // Prefers saved last_block_id when present in idle blocks.
     assert_eq!(
@@ -832,13 +708,10 @@ fn select_quick_start_target_prefers_last_block_and_falls_back_to_first_idle() {
 fn block_matches_search_matches_name_websites_apps_and_filter_lists() {
     use super::state::block_matches_search;
 
-    let cfg = BlockConfig {
-        name: "Video Sites".into(),
-        websites: vec!["youtube.com".into(), "twitch.tv".into()],
-        apps: vec!["Discord".into(), "org.videolan.VLC".into()],
-        lists: vec!["social".into(), "news".into()],
-        ..Default::default()
-    };
+    let cfg = make!(
+        BlockConfig, name: "Video Sites", websites: ["youtube.com", "twitch.tv"],
+        apps: ["Discord", "org.videolan.VLC"], lists: ["social", "news"],
+    );
 
     // Empty / whitespace query matches everything.
     assert!(block_matches_search(&cfg, ""));
@@ -887,26 +760,14 @@ fn unlock_accessible_label_announces_cooldown_pending_state() {
 fn filter_blocks_and_empty_state_helpers_handle_blank_matching_and_miss_queries() {
     use super::search::{filter_blocks, search_empty_description, should_show_search_empty};
 
-    let social = BlockStatus {
-        id: "social".into(),
-        active: true,
-        config: BlockConfig {
-            name: "Social".into(),
-            websites: vec!["reddit.com".into()],
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let gaming = BlockStatus {
-        id: "gaming".into(),
-        active: false,
-        config: BlockConfig {
-            name: "Gaming".into(),
-            apps: vec!["Steam".into()],
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let social = make!(
+        BlockStatus, id: "social", active: true,
+        config: make!(BlockConfig, name: "Social", websites: ["reddit.com"]),
+    );
+    let gaming = make!(
+        BlockStatus, id: "gaming", active: false,
+        config: make!(BlockConfig, name: "Gaming", apps: ["Steam"]),
+    );
     let active = [&social];
     let idle = [&gaming];
 
@@ -1011,29 +872,13 @@ fn derive_readiness_card_state_respects_dismissed_flag_and_browser_warnings() {
 
     use super::state::derive_readiness_card_state;
 
-    let caps = Capabilities {
-        os: "Linux".into(),
-        browser_policies: true,
-        https_filter: true,
-        ..Default::default()
-    };
+    let caps = make!(Capabilities, os: "Linux", browser_policies: true, https_filter: true);
 
     // Dismissed card stays hidden even when warnings or hints exist.
-    let mut restart_status = Status {
-        settings: Settings {
-            https_filter: false,
-            ..Default::default()
-        },
-        browser_policies: BrowserPolicyStatus {
-            browsers: vec![BrowserEntry {
-                name: "Firefox".into(),
-                state: BrowserEnforcementState::RestartRequired,
-            }],
-            firefox_restart_required: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut restart_status = make!(
+        Status, settings: make!(Settings, https_filter: false),
+        browser_policies: make!( BrowserPolicyStatus, browsers: vec![BrowserEntry { name: "Firefox".into(), state: BrowserEnforcementState::RestartRequired, }], firefox_restart_required: true, ),
+    );
     let dismissed = derive_readiness_card_state(true, &restart_status, &caps);
     assert!(!dismissed.visible);
 
@@ -1064,33 +909,15 @@ fn derive_readiness_card_state_gates_https_filter_hint_by_capability_and_setting
 
     use super::state::derive_readiness_card_state;
 
-    let linux_caps = Capabilities {
-        os: "Linux".into(),
-        browser_policies: true,
-        https_filter: true,
-        ..Default::default()
-    };
-    let windows_caps = Capabilities {
-        os: "Windows".into(),
-        browser_policies: true,
-        https_filter: false,
-        ..Default::default()
-    };
+    let linux_caps = make!(
+        Capabilities, os: "Linux", browser_policies: true, https_filter: true,
+    );
+    let windows_caps = make!(
+        Capabilities, os: "Windows", browser_policies: true, https_filter: false,
+    );
 
-    let https_off = Status {
-        settings: Settings {
-            https_filter: false,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let https_on = Status {
-        settings: Settings {
-            https_filter: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let https_off = make!(Status, settings: make!(Settings, https_filter: false));
+    let https_on = make!(Status, settings: make!(Settings, https_filter: true));
 
     assert!(derive_readiness_card_state(false, &https_off, &linux_caps).show_https_filter_hint);
     assert!(!derive_readiness_card_state(false, &https_on, &linux_caps).show_https_filter_hint);
@@ -1103,38 +930,22 @@ fn derive_readiness_card_state_auto_hides_with_blocks_or_active_session() {
 
     use super::state::derive_readiness_card_state;
 
-    let caps = Capabilities {
-        os: "Linux".into(),
-        browser_policies: true,
-        https_filter: true,
-        ..Default::default()
-    };
+    let caps = make!(Capabilities, os: "Linux", browser_policies: true, https_filter: true);
 
     // First run: no blocks and not dismissed -> visible.
     let first_run = Status::default();
     assert!(derive_readiness_card_state(false, &first_run, &caps).visible);
 
     // Returning user with an idle block -> hidden automatically.
-    let with_idle_block = Status {
-        blocks: vec![BlockStatus {
-            id: "focus".into(),
-            active: false,
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
+    let with_idle_block = make!(
+        Status, blocks: [make!(BlockStatus, id: "focus", active: false)],
+    );
     assert!(!derive_readiness_card_state(false, &with_idle_block, &caps).visible);
 
     // Returning user with an active session -> hidden automatically.
-    let with_active_block = Status {
-        blocks: vec![BlockStatus {
-            id: "focus".into(),
-            active: true,
-            enforcing: true,
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
+    let with_active_block = make!(
+        Status, blocks: [make!(BlockStatus, id: "focus", active: true, enforcing: true)],
+    );
     assert!(!derive_readiness_card_state(false, &with_active_block, &caps).visible);
 }
 
@@ -1144,12 +955,7 @@ fn derive_readiness_card_state_maps_companion_extension_status() {
 
     use super::state::derive_readiness_card_state;
 
-    let caps = Capabilities {
-        os: "Linux".into(),
-        browser_policies: true,
-        https_filter: true,
-        ..Default::default()
-    };
+    let caps = make!(Capabilities, os: "Linux", browser_policies: true, https_filter: true);
 
     // Without the extension, the card says what it would add.
     let disconnected = derive_readiness_card_state(false, &Status::default(), &caps);
@@ -1159,15 +965,10 @@ fn derive_readiness_card_state_maps_companion_extension_status() {
     assert!(disconnected.extension_summary.contains("block page"));
 
     // Connected extension reports browsers and version.
-    let connected_status = Status {
-        extension: ExtensionStatus {
-            connected: true,
-            browsers: vec!["Firefox".into(), "Chrome".into()],
-            version: Some("0.3.0".into()),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let connected_status = make!(
+        Status,
+        extension: ExtensionStatus { connected: true, browsers: vec!["Firefox".into(), "Chrome".into()], version: Some("0.3.0".into()), ..Default::default() },
+    );
     let connected = derive_readiness_card_state(false, &connected_status, &caps);
     assert!(connected.visible);
     assert_eq!(connected.extension_icon, "security-high-symbolic");
@@ -1180,18 +981,11 @@ fn derive_readiness_card_state_maps_companion_extension_status() {
 }
 
 fn scheduled_block(id: &str, name: &str, active: bool) -> BlockStatus {
-    BlockStatus {
-        id: id.into(),
-        config: BlockConfig {
-            name: name.into(),
-            schedule_enabled: true,
-            schedule: vec![[9 * 60, 17 * 60]],
-            ..Default::default()
-        },
-        active,
-        enforcing: active,
-        ..Default::default()
-    }
+    make!(
+        BlockStatus, id: id,
+        config: make!(BlockConfig, name: name, schedule_enabled: true, schedule: [[9 * 60, 17 * 60]]),
+        active: active, enforcing: active,
+    )
 }
 
 #[test]
@@ -1620,16 +1414,10 @@ fn queued_sessions_popover_lists_all_sessions_and_routes_cancel_by_start_ts_gtk(
 
         let s1 = 1_800_000_000.0;
         let s2 = s1 + 7200.0;
-        let mut active_block = BlockStatus {
-            id: "work".into(),
-            config: BlockConfig {
-                name: "Deep Work".into(),
-                ..Default::default()
-            },
-            active: true,
-            upcoming_sessions: vec![[s1, s1 + 1800.0], [s2, s2 + 3600.0]],
-            ..Default::default()
-        };
+        let mut active_block = make!(
+            BlockStatus, id: "work", config: make!(BlockConfig, name: "Deep Work"), active: true,
+            upcoming_sessions: [[s1, s1 + 1800.0], [s2, s2 + 3600.0]],
+        );
 
         let cancelled = Rc::new(RefCell::new(Vec::<f64>::new()));
         let cancelled_cb = cancelled.clone();
@@ -1688,16 +1476,10 @@ fn queued_sessions_menu_focus_survives_rebuild_listbox_when_closed_and_open_gtk(
 
         let s1 = 1_800_000_000.0;
         let make_row = |id: &str, name: &str| -> (gtk::ListBoxRow, gtk::MenuButton) {
-            let block = BlockStatus {
-                id: id.into(),
-                config: BlockConfig {
-                    name: name.into(),
-                    ..Default::default()
-                },
-                active: true,
-                upcoming_sessions: vec![[s1, s1 + 1800.0], [s1 + 7200.0, s1 + 9000.0]],
-                ..Default::default()
-            };
+            let block = make!(
+                BlockStatus, id: id, config: make!(BlockConfig, name: name),
+                active: true, upcoming_sessions: [[s1, s1 + 1800.0], [s1 + 7200.0, s1 + 9000.0]],
+            );
             let state = derive_queued_sessions_state(&block).unwrap();
             let wrap = WrappingActionRow::new(name, Some("Active"), true);
             set_row_key(&wrap.row, id);

@@ -5,15 +5,10 @@ use deepwork_core::protocol::BlockStatus;
 use super::{QueuedSessionCancelMode, derive_cancel_mode, derive_queued_sessions_state};
 
 fn block_with_sessions(name: &str, sessions: Vec<[f64; 2]>) -> BlockStatus {
-    BlockStatus {
-        id: "b1".into(),
-        config: deepwork_core::model::BlockConfig {
-            name: name.into(),
-            ..Default::default()
-        },
+    make!(
+        BlockStatus, id: "b1", config: make!(deepwork_core::model::BlockConfig, name: name),
         upcoming_sessions: sessions,
-        ..Default::default()
-    }
+    )
 }
 
 #[test]

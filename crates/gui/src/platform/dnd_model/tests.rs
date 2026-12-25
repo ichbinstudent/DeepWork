@@ -4,21 +4,14 @@ use super::*;
 use crate::prefs::DndPrefs;
 
 fn block(active: bool, enforcing: bool, on_break: bool, paused: bool) -> BlockStatus {
-    BlockStatus {
-        id: "b1".into(),
-        active,
-        enforcing,
-        on_break,
-        paused,
-        ..Default::default()
-    }
+    make!(
+        BlockStatus, id: "b1", active: active, enforcing: enforcing, on_break: on_break,
+        paused: paused,
+    )
 }
 
 fn status_with_blocks(blocks: Vec<BlockStatus>) -> Status {
-    Status {
-        blocks,
-        ..Default::default()
-    }
+    make!(Status, blocks: blocks)
 }
 
 #[test]

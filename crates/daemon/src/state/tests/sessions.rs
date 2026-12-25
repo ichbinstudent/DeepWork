@@ -13,22 +13,16 @@ fn overlapping_blocks_do_not_double_count_union_focus_seconds() {
         Capabilities::all("test"),
     );
     let r1 = d.handle(
-        Request::create(BlockConfig {
-            name: "Deep Code".into(),
-            websites: vec!["reddit.com".into()],
-            apps: vec!["steam".into()],
-            ..Default::default()
-        }),
+        Request::create(make!(
+            BlockConfig, name: "Deep Code", websites: ["reddit.com"], apps: ["steam"],
+        )),
         T,
     );
     let id1 = r1.data.as_str().unwrap().to_string();
     let r2 = d.handle(
-        Request::create(BlockConfig {
-            name: "Writing".into(),
-            websites: vec!["news.ycombinator.com".into()],
-            apps: vec!["discord".into()],
-            ..Default::default()
-        }),
+        Request::create(make!(
+            BlockConfig, name: "Writing", websites: ["news.ycombinator.com"], apps: ["discord"],
+        )),
         T,
     );
     let id2 = r2.data.as_str().unwrap().to_string();
@@ -72,12 +66,9 @@ fn per_block_app_kills_and_website_blocks_are_attributed_and_capped() {
     );
     let id1 = d
         .handle(
-            Request::create(BlockConfig {
-                name: "Social".into(),
-                websites: vec!["reddit.com".into()],
-                apps: vec!["discord".into()],
-                ..Default::default()
-            }),
+            Request::create(make!(
+                BlockConfig, name: "Social", websites: ["reddit.com"], apps: ["discord"],
+            )),
             T,
         )
         .data
@@ -86,12 +77,9 @@ fn per_block_app_kills_and_website_blocks_are_attributed_and_capped() {
         .to_string();
     let id2 = d
         .handle(
-            Request::create(BlockConfig {
-                name: "Games".into(),
-                websites: vec!["twitch.tv".into()],
-                apps: vec!["steam".into()],
-                ..Default::default()
-            }),
+            Request::create(make!(
+                BlockConfig, name: "Games", websites: ["twitch.tv"], apps: ["steam"],
+            )),
             T,
         )
         .data
@@ -159,11 +147,7 @@ fn session_lifecycle_notes_search_pagination_and_delete_preservation() {
     );
     let id = d
         .handle(
-            Request::create(BlockConfig {
-                name: "Deep Focus".into(),
-                websites: vec!["reddit.com".into()],
-                ..Default::default()
-            }),
+            Request::create(make!(BlockConfig, name: "Deep Focus", websites: ["reddit.com"])),
             T,
         )
         .data
@@ -306,13 +290,7 @@ fn a_service_restart_does_not_split_a_session() {
             now,
         )
     };
-    let (mut d, id) = daemon_with(
-        BlockConfig {
-            allowance_minutes: 10,
-            ..sites()
-        },
-        None,
-    );
+    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), allowance_minutes: 10), None);
     assert!(d.handle(Request::start(&id, 60), T,).ok);
     d.tick(T + 1.0, 1.0, 1.0);
     d.tick(T + 2.0, 1.0, 1.0);
@@ -441,11 +419,7 @@ fn freeze_ticks_populate_day_blocks_without_double_counting_total_focus() {
     );
     let block_id = d
         .handle(
-            Request::create(BlockConfig {
-                name: "Work".into(),
-                websites: vec!["reddit.com".into()],
-                ..Default::default()
-            }),
+            Request::create(make!(BlockConfig, name: "Work", websites: ["reddit.com"])),
             T,
         )
         .data
@@ -517,32 +491,18 @@ fn startup_backfills_missing_freeze_block_stats_from_sessions() {
     // but missing day.blocks["freeze"].
     p.stats.insert(
         day1.clone(),
-        DayStats {
-            focus_seconds: 2_400.0,
-            blocks: BTreeMap::from([(
-                "work".into(),
-                deepwork_core::protocol::BlockDayStats {
-                    focus_seconds: 1_200.0,
-                    ..Default::default()
-                },
-            )]),
-            ..Default::default()
-        },
+        make!(
+            DayStats, focus_seconds: 2_400.0,
+            blocks: BTreeMap::from([( "work".into(), deepwork_core::protocol::BlockDayStats { focus_seconds: 1_200.0, ..Default::default() }, )]),
+        ),
     );
     // Day 3: already has day.blocks["freeze"] recorded; backfill must leave it untouched.
     p.stats.insert(
         day3.clone(),
-        DayStats {
-            focus_seconds: 900.0,
-            blocks: BTreeMap::from([(
-                FREEZE_SESSION_BLOCK_ID.into(),
-                deepwork_core::protocol::BlockDayStats {
-                    focus_seconds: 900.0,
-                    ..Default::default()
-                },
-            )]),
-            ..Default::default()
-        },
+        make!(
+            DayStats, focus_seconds: 900.0,
+            blocks: BTreeMap::from([(FREEZE_SESSION_BLOCK_ID.into(), deepwork_core::protocol::BlockDayStats {focus_seconds: 900.0, ..Default::default() })]),
+        ),
     );
 
     let sessions = vec![

@@ -62,12 +62,9 @@ fn custom_lists_resolve_in_block_validation_and_effective_websites() {
         &["news.ycombinator.com", "lobste.rs"],
     )];
 
-    let cfg = BlockConfig {
-        name: "Focus".into(),
-        lists: vec!["custom:distractions".into()],
-        websites: vec!["reddit.com".into()],
-        ..Default::default()
-    };
+    let cfg = make!(
+        BlockConfig, name: "Focus", lists: ["custom:distractions"], websites: ["reddit.com"],
+    );
 
     // Without custom lists, validation rejects the unknown list id.
     assert!(validate_config_with_lists_at(cfg.clone(), &[], 0.0).is_err());
@@ -84,11 +81,7 @@ fn custom_lists_resolve_in_block_validation_and_effective_websites() {
 
     // A block referencing only an empty custom list blocks nothing.
     let empty_custom = vec![sample_custom_list("custom:empty", &[])];
-    let empty_cfg = BlockConfig {
-        name: "Empty".into(),
-        lists: vec!["custom:empty".into()],
-        ..Default::default()
-    };
+    let empty_cfg = make!(BlockConfig, name: "Empty", lists: ["custom:empty"]);
     let valid_empty = validate_config_with_lists_at(empty_cfg, &empty_custom, 0.0).unwrap();
     assert!(valid_empty.blocks_nothing_with(&empty_custom));
 }
@@ -99,11 +92,7 @@ fn custom_list_weakening_detects_removals_and_allows_additions() {
     let added = sample_custom_list("custom:news", &["a.com", "b.com", "c.com"]);
     let removed = sample_custom_list("custom:news", &["a.com"]);
 
-    let cfg = BlockConfig {
-        name: "News".into(),
-        lists: vec!["custom:news".into()],
-        ..Default::default()
-    };
+    let cfg = make!(BlockConfig, name: "News", lists: ["custom:news"]);
     let old_lists = vec![old_list];
     let added_lists = vec![added];
     let removed_lists = vec![removed];
@@ -120,12 +109,9 @@ fn custom_list_weakening_detects_removals_and_allows_additions() {
     ));
 
     // If the removed domain is also directly listed on the block, it is not weakened.
-    let cfg_with_direct = BlockConfig {
-        name: "News".into(),
-        lists: vec!["custom:news".into()],
-        websites: vec!["b.com".into()],
-        ..Default::default()
-    };
+    let cfg_with_direct = make!(
+        BlockConfig, name: "News", lists: ["custom:news"], websites: ["b.com"],
+    );
     assert!(!custom_list_update_weakens_block(
         &cfg_with_direct,
         &old_lists,

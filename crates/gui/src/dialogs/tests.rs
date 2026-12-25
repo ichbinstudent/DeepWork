@@ -170,14 +170,10 @@ fn dialog_phase_cancel_on_close_only_before_completion_or_cancel() {
 
 #[test]
 fn build_strict_start_confirmation_handles_single_and_multi_block_selections() {
-    let make = |id: &str, name: &str, lock: LockKind| BlockStatus {
-        id: id.into(),
-        config: BlockConfig {
-            name: name.into(),
-            lock,
-            ..Default::default()
-        },
-        ..Default::default()
+    let make = |id: &str, name: &str, lock: LockKind| {
+        make!(
+            BlockStatus, id: id, config: make!(BlockConfig, name: name, lock: lock),
+        )
     };
     let unlocked = make("u1", "Social Media", LockKind::None);
     let random = make("r1", "News", LockKind::Random);
@@ -259,14 +255,9 @@ fn start_dialog_pomodoro_rounds_and_override_logic() {
     assert_eq!(start_pomodoro_override(&no_pomo, true, pomo), Some(pomo));
 
     // Pomodoro-configured block toggled OFF sends Some(disabled()); ON sends None.
-    let with_pomo = BlockStatus {
-        config: BlockConfig {
-            break_every: 25,
-            break_length: 5,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let with_pomo = make!(
+        BlockStatus, config: make!(BlockConfig, break_every: 25, break_length: 5),
+    );
     assert_eq!(start_pomodoro_override(&with_pomo, true, pomo), None);
     assert_eq!(
         start_pomodoro_override(&with_pomo, false, pomo),
@@ -281,10 +272,7 @@ fn start_dialog_pomodoro_switch_lock_reason_guards_locked_blocks() {
     assert_eq!(pomodoro_switch_lock_reason(&unlocked, true, false), None);
 
     // Idle settings-locked block without saved Pomodoro breaks disables enabling breaks.
-    let settings_locked = BlockStatus {
-        settings_locked: true,
-        ..Default::default()
-    };
+    let settings_locked = make!(BlockStatus, settings_locked: true);
     let reason = pomodoro_switch_lock_reason(&settings_locked, false, false)
         .expect("settings-locked idle block should disable enabling Pomodoro");
     assert!(reason.contains("settings are protected"));
@@ -295,21 +283,13 @@ fn start_dialog_pomodoro_switch_lock_reason_guards_locked_blocks() {
     );
 
     // Idle commitment-locked block disables enabling breaks.
-    let commitment_locked = BlockStatus {
-        commitment_locked: true,
-        settings_locked: true,
-        ..Default::default()
-    };
+    let commitment_locked = make!(BlockStatus, commitment_locked: true, settings_locked: true);
     let reason = pomodoro_switch_lock_reason(&commitment_locked, false, false)
         .expect("commitment-locked idle block should disable enabling Pomodoro");
     assert!(reason.contains("committed schedule"));
 
     // Extending an active locked block disables enabling breaks.
-    let active_locked = BlockStatus {
-        active: true,
-        locked: true,
-        ..Default::default()
-    };
+    let active_locked = make!(BlockStatus, active: true, locked: true);
     let reason = pomodoro_switch_lock_reason(&active_locked, true, false)
         .expect("active locked block should disable enabling Pomodoro");
     assert!(reason.contains("while running"));
@@ -627,13 +607,11 @@ fn format_refresh_toast_includes_truncation_and_skipped_counts() {
 
 #[test]
 fn delete_custom_list_confirmation_reflects_affected_block_count() {
-    let make_block = |id: &str, lists: &[&str]| BlockStatus {
-        id: id.into(),
-        config: BlockConfig {
-            lists: lists.iter().map(|s| (*s).to_string()).collect(),
-            ..Default::default()
-        },
-        ..Default::default()
+    let make_block = |id: &str, lists: &[&str]| {
+        make!(
+            BlockStatus, id: id,
+            config: make!(BlockConfig, lists: lists.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()),
+        )
     };
     let blocks = vec![
         make_block("b1", &["social", "custom-1"]),
@@ -660,17 +638,13 @@ fn delete_custom_list_confirmation_reflects_affected_block_count() {
 
 #[test]
 fn armed_cooldown_block_ids_for_list_filters_matching_update_cooldowns() {
-    let make_block =
-        |id: &str, lists: &[&str], until: f64, action: Option<ExitCooldownAction>| BlockStatus {
-            id: id.into(),
-            config: BlockConfig {
-                lists: lists.iter().map(|s| (*s).to_string()).collect(),
-                ..Default::default()
-            },
-            exit_cooldown_until: until,
-            exit_cooldown_action: action,
-            ..Default::default()
-        };
+    let make_block = |id: &str, lists: &[&str], until: f64, action: Option<ExitCooldownAction>| {
+        make!(
+            BlockStatus, id: id,
+            config: make!(BlockConfig, lists: lists.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()),
+            exit_cooldown_until: until, exit_cooldown_action: action,
+        )
+    };
     let blocks = vec![
         make_block("b1", &["custom:1"], 120.0, Some(ExitCooldownAction::Update)),
         make_block("b2", &["custom:1"], 120.0, Some(ExitCooldownAction::Stop)),
@@ -744,16 +718,12 @@ fn non_interactive_unlock_explanation_covers_lock_kinds_and_contexts() {
     let expected_until = deepwork_core::format_time(protect_until);
     let expected_start = deepwork_core::format_time(sched_start);
 
-    let make = |lock: LockKind| BlockStatus {
-        id: "b1".into(),
-        config: BlockConfig {
-            name: "Deep Focus".into(),
-            lock,
-            protect_until,
-            ..Default::default()
-        },
-        active: true,
-        ..Default::default()
+    let make = |lock: LockKind| {
+        make!(
+            BlockStatus, id: "b1",
+            config: make!(BlockConfig, name: "Deep Focus", lock: lock, protect_until: protect_until),
+            active: true,
+        )
     };
 
     // Strict active session.

@@ -49,22 +49,14 @@ fn custom_list_shared_by_two_blocks_propagates_updates_to_plan() {
 
     let b1 = create_block(
         &mut d,
-        BlockConfig {
-            name: "Work".into(),
-            lists: vec![list.id.clone()],
-            lock: LockKind::None,
-            ..Default::default()
-        },
+        make!(BlockConfig, name: "Work", lists: [list.id.clone()], lock: LockKind::None),
     );
     let b2 = create_block(
         &mut d,
-        BlockConfig {
-            name: "Study".into(),
-            lists: vec![list.id.clone()],
-            websites: vec!["reddit.com".into()],
+        make!(
+            BlockConfig, name: "Study", lists: [list.id.clone()], websites: ["reddit.com"],
             lock: LockKind::None,
-            ..Default::default()
-        },
+        ),
     );
 
     assert!(d.handle(Request::start(&b1, 30), T,).ok);
@@ -127,12 +119,7 @@ fn locked_block_prevents_custom_list_delete_and_domain_removal_but_allows_merge(
 
     let b1 = create_block(
         &mut d,
-        BlockConfig {
-            name: "StrictWork".into(),
-            lists: vec![list.id.clone()],
-            lock: LockKind::Strict,
-            ..Default::default()
-        },
+        make!(BlockConfig, name: "StrictWork", lists: [list.id.clone()], lock: LockKind::Strict),
     );
     assert!(d.handle(Request::start(b1, 60), T,).ok);
 
@@ -187,13 +174,10 @@ fn deleting_custom_list_strips_reference_from_unlocked_blocks() {
     let list = create_list(&mut d, "Temp", &["a.com"], None);
     let b1 = create_block(
         &mut d,
-        BlockConfig {
-            name: "Unlocked".into(),
-            lists: vec![list.id.clone()],
-            websites: vec!["b.com".into()],
+        make!(
+            BlockConfig, name: "Unlocked", lists: [list.id.clone()], websites: ["b.com"],
             lock: LockKind::None,
-            ..Default::default()
-        },
+        ),
     );
 
     let del = d.handle(Request::delete_list(&list.id), T);
@@ -325,12 +309,7 @@ fn export_and_import_round_trip_custom_lists() {
     );
     create_block(
         &mut d,
-        BlockConfig {
-            name: "Focus".into(),
-            lists: vec![list.id.clone()],
-            lock: LockKind::None,
-            ..Default::default()
-        },
+        make!(BlockConfig, name: "Focus", lists: [list.id.clone()], lock: LockKind::None),
     );
 
     let exp = d.handle(
@@ -397,12 +376,10 @@ fn active_unlocked_block_requires_exit_cooldown_for_weakening_custom_list_edit_a
 
     let b_id = create_block(
         &mut d,
-        BlockConfig {
-            name: "Focus".into(),
-            lists: vec![list.id.clone(), empty_list.id.clone()],
+        make!(
+            BlockConfig, name: "Focus", lists: [list.id.clone(), empty_list.id.clone()],
             lock: LockKind::None,
-            ..Default::default()
-        },
+        ),
     );
     assert!(d.handle(Request::start(&b_id, 30), T,).ok);
 
@@ -489,21 +466,11 @@ fn custom_list_shared_by_multiple_active_unlocked_blocks_arms_all_cooldowns_in_o
     let list = create_list(&mut d, "Shared", &["reddit.com", "x.com"], None);
     let b1 = create_block(
         &mut d,
-        BlockConfig {
-            name: "Work A".into(),
-            lists: vec![list.id.clone()],
-            lock: LockKind::None,
-            ..Default::default()
-        },
+        make!(BlockConfig, name: "Work A", lists: [list.id.clone()], lock: LockKind::None),
     );
     let b2 = create_block(
         &mut d,
-        BlockConfig {
-            name: "Work B".into(),
-            lists: vec![list.id.clone()],
-            lock: LockKind::None,
-            ..Default::default()
-        },
+        make!(BlockConfig, name: "Work B", lists: [list.id.clone()], lock: LockKind::None),
     );
     for id in [&b1, &b2] {
         assert!(d.handle(Request::start(id, 30), T,).ok);
@@ -547,14 +514,10 @@ fn usage_metering_unlocked_block_requires_exit_cooldown_for_custom_list_edit_and
     let list = create_list(&mut d, "Metered", &["reddit.com", "x.com"], None);
     let _b_id = create_block(
         &mut d,
-        BlockConfig {
-            name: "Daily Limit".into(),
-            lists: vec![list.id.clone()],
-            lock: LockKind::None,
-            usage_limit_enabled: true,
-            usage_limit_minutes: 30,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "Daily Limit", lists: [list.id.clone()], lock: LockKind::None,
+            usage_limit_enabled: true, usage_limit_minutes: 30,
+        ),
     );
     let zone = d.effective_zone();
     d.p.blocks[0]
@@ -598,14 +561,10 @@ fn pinned_timezone_enforces_exit_cooldown_for_custom_list_and_block_delete() {
     let list = create_list(&mut d, "Pinned", &["reddit.com", "x.com"], None);
     let b_id = create_block(
         &mut d,
-        BlockConfig {
-            name: "Scheduled".into(),
-            lists: vec![list.id.clone()],
-            schedule: vec![[m - 60, m + 60]],
-            schedule_enabled: true,
-            lock: LockKind::None,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "Scheduled", lists: [list.id.clone()],
+            schedule: [[m - 60, m + 60]], schedule_enabled: true, lock: LockKind::None,
+        ),
     );
     assert!(d.p.blocks[0].sched_window_in(T, &east).is_some());
     assert!(d.p.blocks[0].sched_window(T).is_none());

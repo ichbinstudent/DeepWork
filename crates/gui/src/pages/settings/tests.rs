@@ -22,27 +22,16 @@ fn net_available() -> NetStatus {
 }
 
 fn status_with(settings: Settings, locked: bool, enforcing: bool, frozen: bool) -> Status {
-    let block = BlockStatus {
-        locked,
-        enforcing,
-        ..Default::default()
-    };
-    Status {
-        now: 100.0,
-        frozen_until: if frozen { 200.0 } else { 0.0 },
-        settings,
-        blocks: vec![block],
-        ..Default::default()
-    }
+    let block = make!(BlockStatus, locked: locked, enforcing: enforcing);
+    make!(
+        Status, now: 100.0, frozen_until: if frozen {200.0 } else {0.0 }, settings: settings,
+        blocks: [block],
+    )
 }
 
 #[test]
 fn firewall_status_shows_off_when_both_switches_disabled() {
-    let settings = Settings {
-        block_doh: false,
-        https_filter: false,
-        ..Default::default()
-    };
+    let settings = make!(Settings, block_doh: false, https_filter: false);
     let fw = firewall_status_display(&net_available(), &settings, "Linux");
     assert_eq!(fw.text, "Off");
     assert_eq!(fw.state_key, "off");
@@ -53,21 +42,9 @@ fn firewall_status_shows_off_when_both_switches_disabled() {
 #[test]
 fn firewall_status_shows_waiting_when_any_switch_enabled() {
     for settings in [
-        Settings {
-            block_doh: true,
-            https_filter: false,
-            ..Default::default()
-        },
-        Settings {
-            block_doh: false,
-            https_filter: true,
-            ..Default::default()
-        },
-        Settings {
-            block_doh: true,
-            https_filter: true,
-            ..Default::default()
-        },
+        make!(Settings, block_doh: true, https_filter: false),
+        make!(Settings, block_doh: false, https_filter: true),
+        make!(Settings, block_doh: true, https_filter: true),
     ] {
         let fw = firewall_status_display(&net_available(), &settings, "Linux");
         assert_eq!(fw.text, "Waiting for the next website block");
@@ -78,11 +55,7 @@ fn firewall_status_shows_waiting_when_any_switch_enabled() {
 
 #[test]
 fn firewall_status_hides_nft_and_raw_net_error_jargon() {
-    let settings = Settings {
-        block_doh: true,
-        https_filter: false,
-        ..Default::default()
-    };
+    let settings = make!(Settings, block_doh: true, https_filter: false);
     let unavailable = NetStatus {
         firewall_available: false,
         ..Default::default()
@@ -105,16 +78,8 @@ fn firewall_status_hides_nft_and_raw_net_error_jargon() {
 
 #[test]
 fn settings_error_clears_on_unlock_freeze_end_or_settings_change() {
-    let s_on = Settings {
-        block_doh: true,
-        https_filter: false,
-        ..Default::default()
-    };
-    let s_off = Settings {
-        block_doh: false,
-        https_filter: false,
-        ..Default::default()
-    };
+    let s_on = make!(Settings, block_doh: true, https_filter: false);
+    let s_off = make!(Settings, block_doh: false, https_filter: false);
 
     // Remains visible while a locked block is still active and settings haven't changed.
     assert!(!should_clear_settings_error(
@@ -154,11 +119,7 @@ fn settings_error_clears_on_unlock_freeze_end_or_settings_change() {
 
 #[test]
 fn firewall_status_ignores_a_filter_that_does_not_exist_here() {
-    let settings = Settings {
-        block_doh: false,
-        https_filter: true,
-        ..Default::default()
-    };
+    let settings = make!(Settings, block_doh: false, https_filter: true);
     let fw = firewall_status_display(&net_available(), &settings, "Windows");
     assert_eq!(fw.text, "Off");
 }
@@ -166,15 +127,10 @@ fn firewall_status_ignores_a_filter_that_does_not_exist_here() {
 #[test]
 fn website_blocking_section_hidden_on_non_linux_without_firewall_capabilities() {
     for os in ["Windows", "macOS"] {
-        let caps = Capabilities {
-            os: os.into(),
-            websites: true,
-            browser_policies: true,
-            encrypted_dns: false,
-            https_filter: false,
-            hardcore: false,
-            ..Default::default()
-        };
+        let caps = make!(
+            Capabilities, os: os, websites: true, browser_policies: true,
+            encrypted_dns: false, https_filter: false, hardcore: false,
+        );
         assert!(!website_blocking_visible(&caps));
 
         let mut with_doh = caps.clone();
@@ -186,12 +142,9 @@ fn website_blocking_section_hidden_on_non_linux_without_firewall_capabilities() 
         assert!(website_blocking_visible(&with_https));
     }
 
-    let linux_without_fw = Capabilities {
-        os: "Linux".into(),
-        encrypted_dns: false,
-        https_filter: false,
-        ..Default::default()
-    };
+    let linux_without_fw = make!(
+        Capabilities, os: "Linux", encrypted_dns: false, https_filter: false,
+    );
     assert!(website_blocking_visible(&linux_without_fw));
 }
 
@@ -202,19 +155,10 @@ fn browser_protection_display_formats_states_and_hides_raw_error_jargon() {
     let caps = Capabilities::all("Linux");
 
     // Enforcing browsers without warnings.
-    let enforcing = BrowserPolicyStatus {
-        browsers: vec![
-            BrowserEntry {
-                name: "Chrome".into(),
-                state: BrowserEnforcementState::Enforcing,
-            },
-            BrowserEntry {
-                name: "Brave".into(),
-                state: BrowserEnforcementState::Enforcing,
-            },
-        ],
-        ..Default::default()
-    };
+    let enforcing = make!(
+        BrowserPolicyStatus,
+        browsers: vec![BrowserEntry { name: "Chrome".into(), state: BrowserEnforcementState::Enforcing, }, BrowserEntry { name: "Brave".into(), state: BrowserEnforcementState::Enforcing, }],
+    );
     let d = browser_protection_display(&enforcing, &caps);
     assert_eq!(d.summary, "Protecting 2 browsers");
     assert_eq!(d.rows.len(), 2);
@@ -222,22 +166,12 @@ fn browser_protection_display_formats_states_and_hides_raw_error_jargon() {
     assert!(!d.alert);
 
     // Firefox restart reminder + truncation counts.
-    let warn = BrowserPolicyStatus {
-        browsers: vec![
-            BrowserEntry {
-                name: "Chrome".into(),
-                state: BrowserEnforcementState::Enforcing,
-            },
-            BrowserEntry {
-                name: "Firefox".into(),
-                state: BrowserEnforcementState::RestartRequired,
-            },
-        ],
-        firefox_restart_required: true,
-        chromium_blocked_truncated: 15,
+    let warn = make!(
+        BrowserPolicyStatus,
+        browsers: vec![BrowserEntry { name: "Chrome".into(), state: BrowserEnforcementState::Enforcing, }, BrowserEntry { name: "Firefox".into(), state: BrowserEnforcementState::RestartRequired, }],
+        firefox_restart_required: true, chromium_blocked_truncated: 15,
         firefox_blocked_truncated: 15,
-        ..Default::default()
-    };
+    );
     let d = browser_protection_display(&warn, &caps);
     assert!(d.summary.contains("Restart Firefox"));
     assert!(d.alert);
@@ -256,42 +190,33 @@ fn browser_protection_display_formats_states_and_hides_raw_error_jargon() {
 
     // Truncation-only (e.g. large filter list): shown as warning without
     // firing an urgent startup alert on unrelated pages.
-    let truncated_only = BrowserPolicyStatus {
-        browsers: vec![BrowserEntry {
-            name: "Chrome".into(),
-            state: BrowserEnforcementState::Enforcing,
-        }],
+    let truncated_only = make!(
+        BrowserPolicyStatus,
+        browsers: vec![BrowserEntry { name: "Chrome".into(), state: BrowserEnforcementState::Enforcing, }],
         chromium_blocked_truncated: 250,
-        ..Default::default()
-    };
+    );
     let d = browser_protection_display(&truncated_only, &caps);
     assert!(d.summary.contains("1,000-entry"));
     assert!(!d.alert);
     assert_eq!(d.warnings.len(), 1);
 
     // Skipped non-admin Firefox directory.
-    let skipped = BrowserPolicyStatus {
-        browsers: vec![BrowserEntry {
-            name: "Firefox".into(),
-            state: BrowserEnforcementState::SkippedNonAdmin,
-        }],
+    let skipped = make!(
+        BrowserPolicyStatus,
+        browsers: vec![BrowserEntry { name: "Firefox".into(), state: BrowserEnforcementState::SkippedNonAdmin, }],
         firefox_skipped_non_admin: true,
-        ..Default::default()
-    };
+    );
     let d = browser_protection_display(&skipped, &caps);
     assert!(d.summary.contains("Firefox was skipped"));
     assert!(d.alert);
     assert!(d.warnings.iter().any(|(t, _)| t == "Firefox skipped"));
 
     // Firefox suppressed conflicting exception notice.
-    let suppressed = BrowserPolicyStatus {
-        browsers: vec![BrowserEntry {
-            name: "Firefox".into(),
-            state: BrowserEnforcementState::Enforcing,
-        }],
+    let suppressed = make!(
+        BrowserPolicyStatus,
+        browsers: vec![BrowserEntry { name: "Firefox".into(), state: BrowserEnforcementState::Enforcing, }],
         firefox_exceptions_suppressed: 1,
-        ..Default::default()
-    };
+    );
     let d = browser_protection_display(&suppressed, &caps);
     assert!(d.summary.contains("stricter blocks"));
     assert!(!d.alert);
@@ -302,16 +227,11 @@ fn browser_protection_display_formats_states_and_hides_raw_error_jargon() {
     }));
 
     // Write error hides raw OS paths and errno jargon in primary status.
-    let errored = BrowserPolicyStatus {
-        browsers: vec![BrowserEntry {
-            name: "Chrome".into(),
-            state: BrowserEnforcementState::Error,
-        }],
-        error: Some(
-            "/etc/opt/chrome/policies/managed/deepwork.json: EACCES Permission denied".into(),
-        ),
-        ..Default::default()
-    };
+    let errored = make!(
+        BrowserPolicyStatus,
+        browsers: vec![BrowserEntry { name: "Chrome".into(), state: BrowserEnforcementState::Error, }],
+        error: Some( "/etc/opt/chrome/policies/managed/deepwork.json: EACCES Permission denied".into(), ),
+    );
     let d = browser_protection_display(&errored, &caps);
     assert!(!d.summary.contains("EACCES"));
     assert!(!d.summary.contains("/etc/opt/chrome"));
@@ -325,56 +245,17 @@ fn diagnostics_report_includes_system_and_browser_status_and_excludes_private_da
     use deepwork_core::model::BlockConfig;
     use deepwork_core::protocol::BrowserEntry;
 
-    let caps = Capabilities {
-        os: "Windows".into(),
-        websites: true,
-        browser_policies: true,
-        chromium_policies: true,
-        firefox_policies: true,
-        ..Default::default()
-    };
-    let status = Status {
-        version: "0.3.1".into(),
-        blocks: vec![BlockStatus {
-            id: "blk-secret".into(),
-            config: BlockConfig {
-                name: "My Private Therapy Block".into(),
-                websites: vec!["secret-diary.example".into()],
-                ..Default::default()
-            },
-            has_password: true,
-            active: true,
-            enforcing: true,
-            ..Default::default()
-        }],
-        net: NetStatus {
-            firewall_available: false,
-            ..Default::default()
-        },
-        browser_policies: BrowserPolicyStatus {
-            browsers: vec![
-                BrowserEntry {
-                    name: "Chrome".into(),
-                    state: BrowserEnforcementState::Enforcing,
-                },
-                BrowserEntry {
-                    name: "Firefox".into(),
-                    state: BrowserEnforcementState::RestartRequired,
-                },
-            ],
-            firefox_skipped_non_admin: false,
-            firefox_restart_required: true,
-            firefox_restart_to_unblock: false,
-            chromium_blocked_truncated: 42,
-            chromium_allowed_truncated: 0,
-            firefox_blocked_truncated: 42,
-            firefox_allowed_truncated: 0,
-            firefox_exceptions_suppressed: 1,
-            error: Some("registry write failed".into()),
-        },
+    let caps = make!(
+        Capabilities, os: "Windows", websites: true, browser_policies: true,
+        chromium_policies: true, firefox_policies: true,
+    );
+    let status = make!(
+        Status, version: "0.3.1",
+        blocks: [make!( BlockStatus, id: "blk-secret", config: make!( BlockConfig, name: "My Private Therapy Block", websites: ["secret-diary.example"], ), has_password: true, active: true, enforcing: true, )],
+        net: NetStatus {firewall_available: false, ..Default::default() },
+        browser_policies: BrowserPolicyStatus { browsers: vec![ BrowserEntry { name: "Chrome".into(), state: BrowserEnforcementState::Enforcing, }, BrowserEntry { name: "Firefox".into(), state: BrowserEnforcementState::RestartRequired, }, ], firefox_skipped_non_admin: false, firefox_restart_required: true, firefox_restart_to_unblock: false, chromium_blocked_truncated: 42, chromium_allowed_truncated: 0, firefox_blocked_truncated: 42, firefox_allowed_truncated: 0, firefox_exceptions_suppressed: 1, error: Some("registry write failed".into()), },
         capabilities: caps.clone(),
-        ..Default::default()
-    };
+    );
 
     let report = format_diagnostics(Some(&status), &caps, None, "0.3.1");
     assert!(report.contains("OS: Windows"));
@@ -416,12 +297,9 @@ fn activity_settings_display_reflects_capabilities_and_wayland_fallback() {
     assert!(d_full.foreground_subtitle.contains("active"));
 
     // Wayland: idle detection works via logind, foreground metering falls back.
-    let wayland = Capabilities {
-        os: "Linux".into(),
-        idle_detection: true,
-        foreground_metering: false,
-        ..Default::default()
-    };
+    let wayland = make!(
+        Capabilities, os: "Linux", idle_detection: true, foreground_metering: false,
+    );
     let d_wl = activity_settings_display(&wayland);
     assert!(d_wl.idle_sensitive);
     assert!(!d_wl.foreground_sensitive);
@@ -432,12 +310,9 @@ fn activity_settings_display_reflects_capabilities_and_wayland_fallback() {
     assert!(!d_wl.foreground_subtitle.contains("X11"));
 
     // Unsupported OS: both disabled.
-    let unsupported = Capabilities {
-        os: "macOS".into(),
-        idle_detection: false,
-        foreground_metering: false,
-        ..Default::default()
-    };
+    let unsupported = make!(
+        Capabilities, os: "macOS", idle_detection: false, foreground_metering: false,
+    );
     let d_unsup = activity_settings_display(&unsupported);
     assert!(!d_unsup.idle_sensitive);
     assert!(!d_unsup.foreground_sensitive);

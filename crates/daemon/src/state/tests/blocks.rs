@@ -2,11 +2,7 @@ use super::*;
 
 #[test]
 fn protection_date_follows_the_lock_type() {
-    let protect = |lock| BlockConfig {
-        lock,
-        protect_until: T + 7.0 * DAY,
-        ..sites()
-    };
+    let protect = |lock| make!(BlockConfig, ..sites(), lock: lock, protect_until: T + 7.0 * DAY);
     let off = |d: &Daemon| {
         let mut c = (*d.p.blocks[0].config).clone();
         c.protect_until = 0.0;
@@ -94,28 +90,14 @@ fn protection_date_follows_the_lock_type() {
 
 #[test]
 fn settings_follow_the_lock_type() {
-    let on = Settings {
-        block_doh: true,
-        https_filter: true,
-        ..Settings::default()
-    };
-    let off = Settings {
-        block_doh: false,
-        https_filter: false,
-        ..Settings::default()
-    };
+    let on = make!(Settings, block_doh: true, https_filter: true);
+    let off = make!(Settings, block_doh: false, https_filter: false);
     let set =
         |d: &mut Daemon, s: &Settings, t: f64| d.handle(Request::set_settings(s.clone()), t).ok;
 
     // No lock: protections cannot be weakened while actively enforcing,
     // and can be changed again once the block is stopped.
-    let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::None,
-            ..sites()
-        },
-        None,
-    );
+    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::None), None);
     set(&mut d, &on, T);
     d.handle(Request::start(&id, 30), T);
     let r = d.handle(Request::set_settings(off.clone()), T + 1.0);
@@ -133,11 +115,7 @@ fn settings_follow_the_lock_type() {
 
     // Random text: locked until unlocked; still protected while enforcing, then free once stopped.
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Random,
-            random_length: 8,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Random, random_length: 8),
         None,
     );
     set(&mut d, &on, T);
@@ -165,13 +143,7 @@ fn settings_follow_the_lock_type() {
     assert!(set(&mut d, &off, T + 13.0));
 
     // Strict: locked until the block is over.
-    let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Strict,
-            ..sites()
-        },
-        None,
-    );
+    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::Strict), None);
     set(&mut d, &on, T);
     d.handle(Request::start(id, 30), T);
     assert!(!set(&mut d, &off, T + 60.0));
@@ -181,12 +153,10 @@ fn settings_follow_the_lock_type() {
 
 #[test]
 fn locked_schedule_can_only_change_when_off() {
-    let cfg = BlockConfig {
-        schedule: window_around_t(),
-        schedule_enabled: true,
+    let cfg = make!(
+        BlockConfig, ..sites(), schedule: window_around_t(), schedule_enabled: true,
         lock: LockKind::Strict,
-        ..sites()
-    };
+    );
     let (mut d, id) = daemon_with(cfg, None);
     d.tick(T, 1.0, 1.0);
     let mut off = (*d.p.blocks[0].config).clone();
@@ -214,19 +184,12 @@ fn empty_block_cannot_start() {
 
 #[test]
 fn unsupported_features_are_refused() {
-    let caps = Capabilities {
-        os: "Plan 9".into(),
-        websites: true,
-        ..Default::default()
-    };
+    let caps = make!(Capabilities, os: "Plan 9", websites: true);
     let mut d = Daemon::new(Persisted::default(), "b".into(), caps);
     let create = |d: &mut Daemon, cfg| d.handle(Request::create(cfg), T);
     let r = create(
         &mut d,
-        BlockConfig {
-            lock: LockKind::Hardcore,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Hardcore),
     );
     assert_eq!(
         r.error.as_deref(),
@@ -235,30 +198,15 @@ fn unsupported_features_are_refused() {
     assert!(
         !create(
             &mut d,
-            BlockConfig {
-                lock: LockKind::Restart,
-                ..sites()
-            }
+            make!(BlockConfig, ..sites(), lock: LockKind::Restart)
         )
         .ok
     );
-    assert!(
-        !create(
-            &mut d,
-            BlockConfig {
-                apps: vec!["steam".into()],
-                ..sites()
-            }
-        )
-        .ok
-    );
+    assert!(!create(&mut d, make!(BlockConfig, ..sites(), apps: ["steam"])).ok);
     assert!(
         create(
             &mut d,
-            BlockConfig {
-                lock: LockKind::Strict,
-                ..sites()
-            }
+            make!(BlockConfig, ..sites(), lock: LockKind::Strict)
         )
         .ok
     );
@@ -278,12 +226,10 @@ fn freeze_limits() {
 
 #[test]
 fn stopping_scheduled_block_skips_window() {
-    let cfg = BlockConfig {
-        schedule: vec![[0, deepwork_core::model::WEEK_MINUTES]],
-        schedule_enabled: true,
-        lock: LockKind::None,
-        ..sites()
-    };
+    let cfg = make!(
+        BlockConfig, ..sites(), schedule: [[0, deepwork_core::model::WEEK_MINUTES]],
+        schedule_enabled: true, lock: LockKind::None,
+    );
     let (mut d, id) = daemon_with(cfg, None);
     assert!(!d.tick(T, 1.0, 1.0).domains.is_empty());
     assert_eq!(
@@ -310,12 +256,9 @@ fn allow_only_blocks() {
     } else {
         "project-meta"
     };
-    let cfg = BlockConfig {
-        name: "Heptabase only".into(),
-        apps: vec![ALLOWED.into()],
-        app_mode: AppMode::Allow,
-        ..Default::default()
-    };
+    let cfg = make!(
+        BlockConfig, name: "Heptabase only", apps: vec![ALLOWED.into()], app_mode: AppMode::Allow,
+    );
     let (mut d, id) = daemon_with(cfg.clone(), None);
     assert!(
         d.handle(Request::start(id, 10), T).ok,
@@ -369,32 +312,20 @@ fn global_website_cap_rejects_oversized_create_and_update() {
     );
 
     let r1 = d.handle(
-        Request::create(BlockConfig {
-            name: "B1".into(),
-            websites: make_sites("a", 20_000),
-            ..Default::default()
-        }),
+        Request::create(make!(BlockConfig, name: "B1", websites: make_sites("a", 20_000))),
         T,
     );
     assert!(r1.ok, "{:?}", r1.error);
 
     let r2 = d.handle(
-        Request::create(BlockConfig {
-            name: "B2".into(),
-            websites: make_sites("b", 20_000),
-            ..Default::default()
-        }),
+        Request::create(make!(BlockConfig, name: "B2", websites: make_sites("b", 20_000))),
         T,
     );
     assert!(r2.ok, "{:?}", r2.error);
 
     let remaining = MAX_TOTAL_WEBSITES - 40_000;
     let too_many = d.handle(
-        Request::create(BlockConfig {
-            name: "B3".into(),
-            websites: make_sites("c", remaining + 1),
-            ..Default::default()
-        }),
+        Request::create(make!(BlockConfig, name: "B3", websites: make_sites("c", remaining + 1))),
         T,
     );
     assert!(!too_many.ok);
@@ -407,11 +338,7 @@ fn global_website_cap_rejects_oversized_create_and_update() {
     );
 
     let exact = d.handle(
-        Request::create(BlockConfig {
-            name: "B3".into(),
-            websites: make_sites("c", remaining),
-            ..Default::default()
-        }),
+        Request::create(make!(BlockConfig, name: "B3", websites: make_sites("c", remaining))),
         T,
     );
     assert!(exact.ok, "{:?}", exact.error);
@@ -420,11 +347,7 @@ fn global_website_cap_rejects_oversized_create_and_update() {
     let over_update = d.handle(
         Request::update(
             &b3_id,
-            BlockConfig {
-                name: "B3".into(),
-                websites: make_sites("c", remaining + 1),
-                ..Default::default()
-            },
+            make!(BlockConfig, name: "B3", websites: make_sites("c", remaining + 1)),
         ),
         T,
     );
@@ -434,11 +357,7 @@ fn global_website_cap_rejects_oversized_create_and_update() {
     let same_count_update = d.handle(
         Request::update(
             &b3_id,
-            BlockConfig {
-                name: "B3 renamed".into(),
-                websites: make_sites("c", remaining),
-                ..Default::default()
-            },
+            make!(BlockConfig, name: "B3 renamed", websites: make_sites("c", remaining)),
         ),
         T,
     );
@@ -447,11 +366,7 @@ fn global_website_cap_rejects_oversized_create_and_update() {
     let reduced_update = d.handle(
         Request::update(
             b3_id,
-            BlockConfig {
-                name: "B3 smaller".into(),
-                websites: make_sites("c", remaining - 1),
-                ..Default::default()
-            },
+            make!(BlockConfig, name: "B3 smaller", websites: make_sites("c", remaining - 1)),
         ),
         T,
     );
@@ -465,19 +380,10 @@ fn legacy_over_cap_state_loads_and_allows_non_increasing_updates() {
     };
     let blocks: Vec<Block> = ["a", "b", "c"]
         .into_iter()
-        .map(|p| {
-            Block::new(BlockConfig {
-                name: p.into(),
-                websites: make_sites(p, 20_000),
-                ..Default::default()
-            })
-        })
+        .map(|p| Block::new(make!(BlockConfig, name: p, websites: make_sites(p, 20_000))))
         .collect();
     let b0_id = blocks[0].id.clone();
-    let persisted = Persisted {
-        blocks,
-        ..Default::default()
-    };
+    let persisted = make!(Persisted, blocks: blocks);
     let mut d = Daemon::new(persisted, "boot-1".into(), Capabilities::all("test"));
     assert_eq!(d.p.blocks.len(), 3);
 
@@ -485,11 +391,7 @@ fn legacy_over_cap_state_loads_and_allows_non_increasing_updates() {
     let same = d.handle(
         Request::update(
             &b0_id,
-            BlockConfig {
-                name: "a-renamed".into(),
-                websites: make_sites("a", 20_000),
-                ..Default::default()
-            },
+            make!(BlockConfig, name: "a-renamed", websites: make_sites("a", 20_000)),
         ),
         T,
     );
@@ -499,11 +401,7 @@ fn legacy_over_cap_state_loads_and_allows_non_increasing_updates() {
     let reduced = d.handle(
         Request::update(
             &b0_id,
-            BlockConfig {
-                name: "a-reduced".into(),
-                websites: make_sites("a", 19_000),
-                ..Default::default()
-            },
+            make!(BlockConfig, name: "a-reduced", websites: make_sites("a", 19_000)),
         ),
         T,
     );
@@ -513,11 +411,7 @@ fn legacy_over_cap_state_loads_and_allows_non_increasing_updates() {
     let increased = d.handle(
         Request::update(
             b0_id,
-            BlockConfig {
-                name: "a-increased".into(),
-                websites: make_sites("a", 19_001),
-                ..Default::default()
-            },
+            make!(BlockConfig, name: "a-increased", websites: make_sites("a", 19_001)),
         ),
         T,
     );
@@ -526,21 +420,13 @@ fn legacy_over_cap_state_loads_and_allows_non_increasing_updates() {
 
     // App-only block with no websites still works; adding websites does not.
     let app_only = d.handle(
-        Request::create(BlockConfig {
-            name: "Apps".into(),
-            apps: vec!["steam".into()],
-            ..Default::default()
-        }),
+        Request::create(make!(BlockConfig, name: "Apps", apps: ["steam"])),
         T,
     );
     assert!(app_only.ok, "{:?}", app_only.error);
 
     let with_site = d.handle(
-        Request::create(BlockConfig {
-            name: "Extra".into(),
-            websites: vec!["extra.example".into()],
-            ..Default::default()
-        }),
+        Request::create(make!(BlockConfig, name: "Extra", websites: ["extra.example"])),
         T,
     );
     assert!(!with_site.ok);
@@ -549,11 +435,7 @@ fn legacy_over_cap_state_loads_and_allows_non_increasing_updates() {
 
 #[test]
 fn freeze_blocks_mutations_and_allows_safe_requests() {
-    let cfg = BlockConfig {
-        lock: LockKind::Random,
-        allowance_minutes: 10,
-        ..sites()
-    };
+    let cfg = make!(BlockConfig, ..sites(), lock: LockKind::Random, allowance_minutes: 10);
     let (mut d, id) = daemon_with(cfg.clone(), None);
     assert!(d.handle(Request::start(&id, 60), T,).ok);
     // Start a break before the freeze so we can verify EndBreak is still allowed during freeze.
@@ -567,10 +449,7 @@ fn freeze_blocks_mutations_and_allows_safe_requests() {
     let upd = d.handle(
         Request::update(
             &id,
-            BlockConfig {
-                websites: vec!["reddit.com".into(), "x.com".into()],
-                ..cfg.clone()
-            },
+            make!(BlockConfig, ..cfg.clone(), websites: ["reddit.com", "x.com"]),
         ),
         now,
     );
@@ -630,11 +509,7 @@ fn freeze_blocks_mutations_and_allows_safe_requests() {
 
     // CreateBlock, StartBlock, and extending Freeze remain allowed.
     let created = d.handle(
-        Request::create(BlockConfig {
-            name: "Extra".into(),
-            websites: vec!["example.com".into()],
-            ..Default::default()
-        }),
+        Request::create(make!(BlockConfig, name: "Extra", websites: ["example.com"])),
         now + 1.0,
     );
     assert!(created.ok);
@@ -650,13 +525,7 @@ fn freeze_blocks_mutations_and_allows_safe_requests() {
 
 #[test]
 fn unlocked_active_stop_and_delete_require_cooldown_and_can_be_canceled() {
-    let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::None,
-            ..sites()
-        },
-        None,
-    );
+    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::None), None);
     assert!(d.handle(Request::start(&id, 30), T).ok);
 
     // First StopBlock starts the 30-second cooldown and refuses immediate stop.
@@ -712,13 +581,7 @@ fn unlocked_active_stop_and_delete_require_cooldown_and_can_be_canceled() {
 
 #[test]
 fn extend_exit_extends_ready_window_repeatedly_and_rejects_early_or_expired() {
-    let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::None,
-            ..sites()
-        },
-        None,
-    );
+    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::None), None);
     assert!(d.handle(Request::start(&id, 120), T).ok);
 
     // Calling ExtendExit before any cooldown starts is refused with Cooldown.
@@ -774,28 +637,12 @@ fn extend_exit_extends_ready_window_repeatedly_and_rejects_early_or_expired() {
 #[test]
 fn set_settings_refuses_weakening_while_unlocked_block_is_active_including_on_break() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::None,
-            allowance_minutes: 15,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::None, allowance_minutes: 15),
         None,
     );
-    let on = Settings {
-        block_doh: true,
-        https_filter: true,
-        ..Settings::default()
-    };
-    let off_doh = Settings {
-        block_doh: false,
-        https_filter: true,
-        ..Settings::default()
-    };
-    let off_https = Settings {
-        block_doh: true,
-        https_filter: false,
-        ..Settings::default()
-    };
+    let on = make!(Settings, block_doh: true, https_filter: true);
+    let off_doh = make!(Settings, block_doh: false, https_filter: true);
+    let off_https = make!(Settings, block_doh: true, https_filter: false);
     assert!(d.handle(Request::set_settings(on), T).ok);
     assert!(d.handle(Request::start(&id, 30), T).ok);
 
@@ -847,12 +694,10 @@ fn set_settings_refuses_weakening_while_unlocked_block_is_active_including_on_br
 
 #[test]
 fn unlocked_active_weakening_update_requires_cooldown_and_respects_grace_window() {
-    let base = BlockConfig {
-        lock: LockKind::None,
-        websites: vec!["reddit.com".into(), "news.ycombinator.com".into()],
-        allowance_minutes: 0,
-        ..sites()
-    };
+    let base = make!(
+        BlockConfig, ..sites(), lock: LockKind::None,
+        websites: ["reddit.com", "news.ycombinator.com"], allowance_minutes: 0,
+    );
     let (mut d, id) = daemon_with(base.clone(), None);
     assert!(d.handle(Request::start(&id, 30), T,).ok);
 
@@ -907,12 +752,10 @@ fn unlocked_active_weakening_update_requires_cooldown_and_respects_grace_window(
 
 #[test]
 fn per_action_exit_cooldowns_are_isolated() {
-    let base = BlockConfig {
-        lock: LockKind::None,
-        websites: vec!["reddit.com".into(), "youtube.com".into()],
+    let base = make!(
+        BlockConfig, ..sites(), lock: LockKind::None, websites: ["reddit.com", "youtube.com"],
         allowance_minutes: 10,
-        ..sites()
-    };
+    );
     let (mut d, id) = daemon_with(base.clone(), None);
     assert!(d.handle(Request::start(&id, 30), T,).ok);
 
@@ -968,21 +811,14 @@ fn legacy_block_runtime_with_exit_cooldown_until_deserializes() {
 #[test]
 fn strict_and_hardcore_undo_grace_window() {
     let (mut d, strict_id) = daemon_with(
-        BlockConfig {
-            name: "StrictFocus".into(),
-            lock: LockKind::Strict,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), name: "StrictFocus", lock: LockKind::Strict),
         None,
     );
     let hc_id = d
         .handle(
-            Request::create(BlockConfig {
-                name: "HardcoreFocus".into(),
-                lock: LockKind::Hardcore,
-                apps: vec!["steam".into()],
-                ..Default::default()
-            }),
+            Request::create(make!(
+                BlockConfig, name: "HardcoreFocus", lock: LockKind::Hardcore, apps: ["steam"],
+            )),
             T,
         )
         .data
@@ -1044,14 +880,10 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
     // schedule start, allows StopBlock before schedule without setting skip_until,
     // and keeps protect_until enforced throughout.
     let (mut d, strict_id) = daemon_with(
-        BlockConfig {
-            name: "ScheduledStrict".into(),
-            lock: LockKind::Strict,
-            schedule_enabled: true,
-            schedule: schedule.clone(),
-            protect_until: T + 7200.0,
-            ..sites()
-        },
+        make!(
+            BlockConfig, ..sites(), name: "ScheduledStrict", lock: LockKind::Strict,
+            schedule_enabled: true, schedule: schedule.clone(), protect_until: T + 7200.0,
+        ),
         None,
     );
     let sched_start = d.status(T).blocks[0]
@@ -1079,14 +911,10 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
     // StopBlock fails with Locked once the schedule starts, protect_until stays
     // enforced, and tick clears any superseded undo_grace_until timer.
     let (mut d2, strict2_id) = daemon_with(
-        BlockConfig {
-            name: "ScheduledStrict2".into(),
-            lock: LockKind::Strict,
-            schedule_enabled: true,
-            schedule: schedule.clone(),
-            protect_until: T + 7200.0,
-            ..sites()
-        },
+        make!(
+            BlockConfig, ..sites(), name: "ScheduledStrict2", lock: LockKind::Strict,
+            schedule_enabled: true, schedule: schedule.clone(), protect_until: T + 7200.0,
+        ),
         None,
     );
     assert!(d2.handle(Request::start(&strict2_id, 30), start_at,).ok);
@@ -1111,14 +939,10 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
     // 3. Hardcore block started 10s before schedule: admin revocation stays
     // deferred before schedule start and arms immediately on schedule start.
     let (mut d3, hc_id) = daemon_with(
-        BlockConfig {
-            name: "ScheduledHardcore".into(),
-            lock: LockKind::Hardcore,
-            schedule_enabled: true,
-            schedule,
-            apps: vec!["steam".into()],
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "ScheduledHardcore", lock: LockKind::Hardcore,
+            schedule_enabled: true, schedule: schedule, apps: ["steam"],
+        ),
         None,
     );
     assert!(d3.handle(Request::start(&hc_id, 30), start_at,).ok);
@@ -1137,13 +961,10 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
     // 4. Clearing skip_until in StartBlock during an overlapping schedule or
     // exhausted daily usage window must not grant undo grace.
     let (mut d4, skipped_sched_id) = daemon_with(
-        BlockConfig {
-            name: "SkippedSched".into(),
-            lock: LockKind::Strict,
-            schedule_enabled: true,
-            schedule: window_around_t(),
-            ..sites()
-        },
+        make!(
+            BlockConfig, ..sites(), name: "SkippedSched", lock: LockKind::Strict,
+            schedule_enabled: true, schedule: window_around_t(),
+        ),
         None,
     );
     d4.p.blocks[0].rt.skip_until = T + 300.0;
@@ -1155,13 +976,10 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
     assert_eq!(stop_sched.error_code, Some(ErrorCode::Locked));
 
     let (mut d5, usage_id) = daemon_with(
-        BlockConfig {
-            name: "UsageStrict".into(),
-            lock: LockKind::Strict,
-            usage_limit_enabled: true,
-            usage_limit_minutes: 30,
-            ..sites()
-        },
+        make!(
+            BlockConfig, ..sites(), name: "UsageStrict", lock: LockKind::Strict,
+            usage_limit_enabled: true, usage_limit_minutes: 30,
+        ),
         None,
     );
     d5.p.blocks[0]
@@ -1183,11 +1001,7 @@ fn undo_grace_caps_on_schedule_session_and_ends_on_one_off_window() {
     // and runtime_dirty unchanged; scheduling a near-term one-off session caps
     // undo_grace_until and marks runtime_dirty.
     let (mut d, strict_id) = daemon_with(
-        BlockConfig {
-            name: "OneOffStrict".into(),
-            lock: LockKind::Strict,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), name: "OneOffStrict", lock: LockKind::Strict),
         None,
     );
     assert!(d.handle(Request::start(&strict_id, 30), T,).ok);
@@ -1261,12 +1075,7 @@ fn undo_grace_caps_on_schedule_session_and_ends_on_one_off_window() {
     // keeps admin revocation deferred before one-off start and arms it immediately
     // at one-off start while rejecting StopBlock and preserving one_off_sessions.
     let (mut d2, hc_id) = daemon_with(
-        BlockConfig {
-            name: "OneOffHardcore".into(),
-            lock: LockKind::Hardcore,
-            apps: vec!["steam".into()],
-            ..Default::default()
-        },
+        make!(BlockConfig, name: "OneOffHardcore", lock: LockKind::Hardcore, apps: ["steam"]),
         None,
     );
     assert!(d2.handle(Request::start(&hc_id, 30), T,).ok);
@@ -1297,12 +1106,10 @@ fn undo_grace_caps_on_schedule_session_and_ends_on_one_off_window() {
 
     // 3. Starting manually during an already-active one-off session must not grant undo grace.
     let (mut d3, active_one_off_id) = daemon_with(
-        BlockConfig {
-            name: "ActiveOneOffStrict".into(),
-            lock: LockKind::Strict,
-            one_off_sessions: vec![[T - 60.0, T + 1800.0]],
-            ..sites()
-        },
+        make!(
+            BlockConfig, ..sites(), name: "ActiveOneOffStrict", lock: LockKind::Strict,
+            one_off_sessions: [[T - 60.0, T + 1800.0]],
+        ),
         None,
     );
     assert!(d3.handle(Request::start(&active_one_off_id, 30), T,).ok);
@@ -1317,12 +1124,10 @@ fn undo_grace_caps_on_schedule_session_and_ends_on_one_off_window() {
 
     // 4. Unlocked (LockKind::None) block can still stop and remove an active one-off session.
     let (mut d4, unlocked_id) = daemon_with(
-        BlockConfig {
-            name: "UnlockedOneOff".into(),
-            lock: LockKind::None,
-            one_off_sessions: vec![[T - 60.0, T + 1800.0]],
-            ..sites()
-        },
+        make!(
+            BlockConfig, ..sites(), name: "UnlockedOneOff", lock: LockKind::None,
+            one_off_sessions: [[T - 60.0, T + 1800.0]],
+        ),
         None,
     );
     let first_stop = d4.handle(Request::stop(&unlocked_id), T);
@@ -1341,22 +1146,18 @@ fn daemon_rejects_protect_until_beyond_90_days() {
         Capabilities::all("test"),
     );
     let too_far = d.handle(
-        Request::create(BlockConfig {
-            lock: LockKind::Strict,
-            protect_until: T + 91.0 * DAY,
-            ..sites()
-        }),
+        Request::create(make!(
+            BlockConfig, ..sites(), lock: LockKind::Strict, protect_until: T + 91.0 * DAY,
+        )),
         T,
     );
     assert!(!too_far.ok);
     assert!(too_far.error.unwrap().contains("90 days"));
 
     let ok = d.handle(
-        Request::create(BlockConfig {
-            lock: LockKind::Strict,
-            protect_until: T + 90.0 * DAY,
-            ..sites()
-        }),
+        Request::create(make!(
+            BlockConfig, ..sites(), lock: LockKind::Strict, protect_until: T + 90.0 * DAY,
+        )),
         T,
     );
     assert!(ok.ok);
@@ -1365,11 +1166,9 @@ fn daemon_rejects_protect_until_beyond_90_days() {
     let bad_update = d.handle(
         Request::update(
             id,
-            BlockConfig {
-                lock: LockKind::Strict,
-                protect_until: T + 120.0 * DAY,
-                ..sites()
-            },
+            make!(
+                BlockConfig, ..sites(), lock: LockKind::Strict, protect_until: T + 120.0 * DAY,
+            ),
         ),
         T,
     );
@@ -1383,12 +1182,10 @@ fn website_allowlist_capability_is_enforced() {
     caps.website_allowlist = false;
     let mut d = Daemon::new(Persisted::default(), "b1".into(), caps);
     let resp = d.handle(
-        Request::create(BlockConfig {
-            name: "AllowOnly".into(),
-            website_mode: WebsiteMode::Allow,
-            websites: vec!["docs.rs".into()],
-            ..Default::default()
-        }),
+        Request::create(make!(
+            BlockConfig, name: "AllowOnly", website_mode: WebsiteMode::Allow,
+            websites: ["docs.rs"],
+        )),
         T,
     );
     assert!(!resp.ok);
@@ -1397,16 +1194,11 @@ fn website_allowlist_capability_is_enforced() {
 
 #[test]
 fn weakening_active_unlocked_block_requires_exit_cooldown() {
-    let cfg = BlockConfig {
-        name: "Focus".into(),
-        websites: vec!["example.com".into(), "news.ycombinator.com".into()],
-        apps: vec!["steam".into()],
-        lists: vec!["social".into()],
-        schedule: vec![[0, WEEK_MINUTES]],
-        schedule_enabled: true,
+    let cfg = make!(
+        BlockConfig, name: "Focus", websites: ["example.com", "news.ycombinator.com"],
+        apps: ["steam"], lists: ["social"], schedule: [[0, WEEK_MINUTES]], schedule_enabled: true,
         lock: LockKind::None,
-        ..Default::default()
-    };
+    );
     let (mut d, id) = daemon_with(cfg, None);
     assert!(d.handle(Request::start(&id, 60), T).ok);
 
@@ -1488,13 +1280,10 @@ fn weakening_active_unlocked_block_requires_exit_cooldown() {
 #[test]
 fn strengthening_and_lock_upgrades_on_active_unlocked_block_skip_exit_cooldown() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Unlocked".into(),
-            websites: vec!["example.com".into()],
-            apps: vec!["steam".into()],
+        make!(
+            BlockConfig, name: "Unlocked", websites: ["example.com"], apps: ["steam"],
             lock: LockKind::None,
-            ..Default::default()
-        },
+        ),
         None,
     );
 
@@ -1536,12 +1325,7 @@ fn strengthening_and_lock_upgrades_on_active_unlocked_block_skip_exit_cooldown()
 
     // Upgrading LockKind::None to LockKind::Random with a shorter random_length also succeeds immediately.
     let (mut d2, id2) = daemon_with(
-        BlockConfig {
-            name: "ToRandom".into(),
-            websites: vec!["example.com".into()],
-            lock: LockKind::None,
-            ..Default::default()
-        },
+        make!(BlockConfig, name: "ToRandom", websites: ["example.com"], lock: LockKind::None),
         None,
     );
     assert!(d2.handle(Request::start(&id2, 30), T).ok);
@@ -1564,14 +1348,11 @@ fn schedule_pause_persists_suppresses_warnings_and_resumes_automatically() {
     let start2 = start1 + 7200.0;
 
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Work".into(),
-            websites: vec!["reddit.com".into()],
-            schedule: vec![[mow, mow + 60], [mow + 120, mow + 180]],
-            schedule_enabled: true,
+        make!(
+            BlockConfig, name: "Work", websites: ["reddit.com"],
+            schedule: [[mow, mow + 60], [mow + 120, mow + 180]], schedule_enabled: true,
             lock: LockKind::None,
-            ..Default::default()
-        },
+        ),
         None,
     );
     d.p.settings.warning_minutes = vec![5];
@@ -1625,14 +1406,11 @@ fn skip_next_schedule_suppresses_single_window_and_resume_restores_warnings() {
     let start2 = start1 + 7200.0;
 
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Work".into(),
-            websites: vec!["reddit.com".into()],
-            schedule: vec![[mow, mow + 60], [mow + 120, mow + 180]],
-            schedule_enabled: true,
+        make!(
+            BlockConfig, name: "Work", websites: ["reddit.com"],
+            schedule: [[mow, mow + 60], [mow + 120, mow + 180]], schedule_enabled: true,
             lock: LockKind::None,
-            ..Default::default()
-        },
+        ),
         None,
     );
     d.p.settings.warning_minutes = vec![5];
@@ -1682,14 +1460,10 @@ fn status_tells_the_next_weekly_window_from_a_one_off_session() {
     let now = weekly - 3600.0;
     let one_off = now + 600.0;
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Work".into(),
-            websites: vec!["reddit.com".into()],
-            schedule: vec![[mow, mow + 60]],
-            schedule_enabled: true,
-            one_off_sessions: vec![[one_off, one_off + 600.0]],
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "Work", websites: ["reddit.com"], schedule: [[mow, mow + 60]],
+            schedule_enabled: true, one_off_sessions: [[one_off, one_off + 600.0]],
+        ),
         None,
     );
     d.tick(now, 1.0, 1.0);
@@ -1716,15 +1490,10 @@ fn schedule_pause_and_skip_enforce_locks_protection_freeze_and_exit_cooldown() {
 
     // 1. Protected block refuses PauseSchedule and SkipNextSchedule with Locked, but allows ResumeSchedule.
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Protected".into(),
-            websites: vec!["reddit.com".into()],
-            schedule: vec![[mow, mow + 60]],
-            schedule_enabled: true,
-            lock: LockKind::Strict,
-            protect_until: before + DAY,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "Protected", websites: ["reddit.com"], schedule: [[mow, mow + 60]],
+            schedule_enabled: true, lock: LockKind::Strict, protect_until: before + DAY,
+        ),
         None,
     );
     let r = d.handle(Request::pause(&id, end1), before);
@@ -1735,14 +1504,10 @@ fn schedule_pause_and_skip_enforce_locks_protection_freeze_and_exit_cooldown() {
 
     // 2. Active locked block refuses PauseSchedule and SkipNextSchedule with Locked.
     let (mut d_lock, id_lock) = daemon_with(
-        BlockConfig {
-            name: "LockedActive".into(),
-            websites: vec!["reddit.com".into()],
-            schedule: vec![[mow, mow + 60]],
-            schedule_enabled: true,
-            lock: LockKind::Random,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "LockedActive", websites: ["reddit.com"],
+            schedule: [[mow, mow + 60]], schedule_enabled: true, lock: LockKind::Random,
+        ),
         None,
     );
     let r = d_lock.handle(Request::skip_next(&id_lock), mid1);
@@ -1750,14 +1515,10 @@ fn schedule_pause_and_skip_enforce_locks_protection_freeze_and_exit_cooldown() {
 
     // 3. Frozen daemon refuses PauseSchedule/SkipNextSchedule with Locked, but allows ResumeSchedule.
     let (mut d_frz, id_frz) = daemon_with(
-        BlockConfig {
-            name: "Frozen".into(),
-            websites: vec!["reddit.com".into()],
-            schedule: vec![[mow, mow + 60]],
-            schedule_enabled: true,
-            lock: LockKind::None,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "Frozen", websites: ["reddit.com"], schedule: [[mow, mow + 60]],
+            schedule_enabled: true, lock: LockKind::None,
+        ),
         None,
     );
     d_frz.p.frozen_until = before + 600.0;
@@ -1769,14 +1530,10 @@ fn schedule_pause_and_skip_enforce_locks_protection_freeze_and_exit_cooldown() {
 
     // 4. Active unlocked (LockKind::None) block requires exit cooldown for SkipNextSchedule.
     let (mut d_open, id_open) = daemon_with(
-        BlockConfig {
-            name: "OpenActive".into(),
-            websites: vec!["reddit.com".into()],
-            schedule: vec![[mow, mow + 60]],
-            schedule_enabled: true,
-            lock: LockKind::None,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "OpenActive", websites: ["reddit.com"],
+            schedule: [[mow, mow + 60]], schedule_enabled: true, lock: LockKind::None,
+        ),
         None,
     );
     let r1 = d_open.handle(Request::skip_next(&id_open), mid1);
@@ -1807,14 +1564,10 @@ fn clock_jump_shifts_schedule_paused_until_and_skip_until() {
     let pause_until = before + 7200.0;
     let skip_until = before + 3600.0;
     let (mut d, _id) = daemon_with(
-        BlockConfig {
-            name: "Jump".into(),
-            websites: vec!["reddit.com".into()],
-            schedule: vec![[mow, mow + 60]],
-            schedule_enabled: true,
-            lock: LockKind::None,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "Jump", websites: ["reddit.com"], schedule: [[mow, mow + 60]],
+            schedule_enabled: true, lock: LockKind::None,
+        ),
         None,
     );
     d.tick(before, 1.0, 1.0);
@@ -1830,12 +1583,9 @@ fn clock_jump_shifts_schedule_paused_until_and_skip_until() {
 
 #[test]
 fn window_titles_plan_propagation_capability_gating_and_lock_protection() {
-    let cfg = BlockConfig {
-        name: "No Sports Tabs".into(),
-        window_titles: vec!["*sports*".into()],
-        lock: LockKind::Strict,
-        ..Default::default()
-    };
+    let cfg = make!(
+        BlockConfig, name: "No Sports Tabs", window_titles: ["*sports*"], lock: LockKind::Strict,
+    );
     let (mut d, id) = daemon_with(cfg.clone(), None);
     assert!(
         d.handle(Request::start(&id, 10), T).ok,
@@ -1865,15 +1615,10 @@ fn window_titles_plan_propagation_capability_gating_and_lock_protection() {
 
     // Existing blocks that already contain window_titles remain editable without data loss
     // as long as no new window_titles are added.
-    let persisted = Persisted {
-        blocks: vec![Block::new(BlockConfig {
-            name: "Migrated".into(),
-            window_titles: vec!["*sports*".into()],
-            lock: LockKind::None,
-            ..Default::default()
-        })],
-        ..Default::default()
-    };
+    let persisted = make!(
+        Persisted,
+        blocks: [Block::new(make!( BlockConfig, name: "Migrated", window_titles: ["*sports*"], lock: LockKind::None, ))],
+    );
     let mut migrated = Daemon::new(persisted, "boot-1".into(), caps);
     let migrated_id = migrated.p.blocks[0].id.clone();
     let mut edited = (*migrated.p.blocks[0].config).clone();
@@ -1898,12 +1643,9 @@ fn start_blocks_starts_multiple_blocks_with_shared_end_time_and_deduplicates() {
     );
     let create = |d: &mut Daemon, name: &str, site: &str, lock: LockKind| {
         d.handle(
-            Request::create(BlockConfig {
-                name: name.into(),
-                websites: vec![site.into()],
-                lock,
-                ..Default::default()
-            }),
+            Request::create(make!(
+                BlockConfig, name: name, websites: vec![site.into()], lock: lock,
+            )),
             T,
         )
         .data
@@ -1946,12 +1688,9 @@ fn start_blocks_is_atomic_on_missing_empty_invalid_or_hardcore_limit() {
     );
     let valid_id = d
         .handle(
-            Request::create(BlockConfig {
-                name: "Valid".into(),
-                websites: vec!["example.com".into()],
-                lock: LockKind::None,
-                ..Default::default()
-            }),
+            Request::create(make!(
+                BlockConfig, name: "Valid", websites: ["example.com"], lock: LockKind::None,
+            )),
             T,
         )
         .data
@@ -1960,11 +1699,7 @@ fn start_blocks_is_atomic_on_missing_empty_invalid_or_hardcore_limit() {
         .to_string();
     let empty_id = d
         .handle(
-            Request::create(BlockConfig {
-                name: "Empty".into(),
-                lock: LockKind::None,
-                ..Default::default()
-            }),
+            Request::create(make!(BlockConfig, name: "Empty", lock: LockKind::None)),
             T,
         )
         .data
@@ -1973,12 +1708,10 @@ fn start_blocks_is_atomic_on_missing_empty_invalid_or_hardcore_limit() {
         .to_string();
     let hardcore_id = d
         .handle(
-            Request::create(BlockConfig {
-                name: "Hardcore".into(),
-                websites: vec!["youtube.com".into()],
+            Request::create(make!(
+                BlockConfig, name: "Hardcore", websites: ["youtube.com"],
                 lock: LockKind::Hardcore,
-                ..Default::default()
-            }),
+            )),
             T,
         )
         .data
@@ -2049,13 +1782,10 @@ fn start_blocks_is_atomic_on_missing_empty_invalid_or_hardcore_limit() {
 
 #[test]
 fn locked_block_prevents_block_page_edits_while_global_settings_remain_editable() {
-    let base = BlockConfig {
-        lock: LockKind::Random,
-        websites: vec!["reddit.com".into()],
-        block_message: "Initial message".into(),
-        redirect_url: "https://tasks.example.com".into(),
-        ..sites()
-    };
+    let base = make!(
+        BlockConfig, ..sites(), lock: LockKind::Random, websites: ["reddit.com"],
+        block_message: "Initial message", redirect_url: "https://tasks.example.com",
+    );
     let (mut d, id) = daemon_with(base.clone(), None);
     assert!(d.handle(Request::start(&id, 30), T,).ok);
 
@@ -2076,12 +1806,10 @@ fn locked_block_prevents_block_page_edits_while_global_settings_remain_editable(
     // Global settings block-page updates are also refused while a block is locked.
     let r_global = d.handle(
         Request::SetSettings {
-            settings: Settings {
-                block_message: "Global focus".into(),
-                block_quotes: vec!["One step at a time".into()],
-                redirect_url: "https://notes.example.com".into(),
-                ..Settings::default()
-            },
+            settings: make!(
+                Settings, block_message: "Global focus", block_quotes: ["One step at a time"],
+                redirect_url: "https://notes.example.com",
+            ),
         },
         T + 3.0,
     );
@@ -2100,15 +1828,10 @@ fn commitment_horizon_locks_strict_and_hardcore_inside_boundary_without_early_en
 
     for lock in [LockKind::Strict, LockKind::Hardcore] {
         let (mut d, id) = daemon_with(
-            BlockConfig {
-                name: "Deep".into(),
-                websites: vec!["reddit.com".into()],
-                schedule: vec![[mow, mow + 60]],
-                schedule_enabled: true,
-                lock,
-                protect_until: 0.0,
-                ..Default::default()
-            },
+            make!(
+                BlockConfig, name: "Deep", websites: ["reddit.com"], schedule: [[mow, mow + 60]],
+                schedule_enabled: true, lock: lock, protect_until: 0.0,
+            ),
             None,
         );
 
@@ -2184,15 +1907,10 @@ fn commitment_horizon_unlockable_locks_require_settings_unlock_flow() {
 
     // 1. Random lock: refused directly, succeeds after UnlockScope::Settings challenge.
     let (mut d_rand, id_rand) = daemon_with(
-        BlockConfig {
-            name: "RandSched".into(),
-            websites: vec!["reddit.com".into()],
-            schedule: vec![[mow, mow + 60]],
-            schedule_enabled: true,
-            lock: LockKind::Random,
-            random_length: 24,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "RandSched", websites: ["reddit.com"], schedule: [[mow, mow + 60]],
+            schedule_enabled: true, lock: LockKind::Random, random_length: 24,
+        ),
         None,
     );
     assert_eq!(
@@ -2216,14 +1934,10 @@ fn commitment_horizon_unlockable_locks_require_settings_unlock_flow() {
     // 2. Password lock: refused directly, succeeds after UnlockScope::Settings password unlock.
     let (pw, _) = test_password();
     let (mut d_pw, id_pw) = daemon_with(
-        BlockConfig {
-            name: "PwSched".into(),
-            websites: vec!["reddit.com".into()],
-            schedule: vec![[mow, mow + 60]],
-            schedule_enabled: true,
-            lock: LockKind::Password,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "PwSched", websites: ["reddit.com"], schedule: [[mow, mow + 60]],
+            schedule_enabled: true, lock: LockKind::Password,
+        ),
         Some(&pw),
     );
     assert_eq!(
@@ -2241,15 +1955,10 @@ fn commitment_horizon_unlockable_locks_require_settings_unlock_flow() {
 
     // 3. Cooldown lock: refused directly, survives tick while counting down, succeeds after confirm.
     let (mut d_cd, id_cd) = daemon_with(
-        BlockConfig {
-            name: "CdSched".into(),
-            websites: vec!["reddit.com".into()],
-            schedule: vec![[mow, mow + 60]],
-            schedule_enabled: true,
-            lock: LockKind::Cooldown,
-            cooldown_minutes: 5,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "CdSched", websites: ["reddit.com"], schedule: [[mow, mow + 60]],
+            schedule_enabled: true, lock: LockKind::Cooldown, cooldown_minutes: 5,
+        ),
         None,
     );
     d_cd.p.settings.warning_minutes = vec![15, 5];
@@ -2276,14 +1985,10 @@ fn commitment_horizon_unlockable_locks_require_settings_unlock_flow() {
 
     // 4. Restart lock: refused directly and refuses challenge.
     let (mut d_rst, id_rst) = daemon_with(
-        BlockConfig {
-            name: "RstSched".into(),
-            websites: vec!["reddit.com".into()],
-            schedule: vec![[mow, mow + 60]],
-            schedule_enabled: true,
-            lock: LockKind::Restart,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "RstSched", websites: ["reddit.com"], schedule: [[mow, mow + 60]],
+            schedule_enabled: true, lock: LockKind::Restart,
+        ),
         None,
     );
     assert_eq!(
@@ -2307,14 +2012,10 @@ fn commitment_horizon_respects_custom_warning_minutes_floor_none_lock_and_timezo
 
     // 1. Custom warning_minutes [15, 5] expands horizon to 15 minutes.
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "CustomWarn".into(),
-            websites: vec!["reddit.com".into()],
-            schedule: vec![[mow, mow + 60]],
-            schedule_enabled: true,
-            lock: LockKind::Strict,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "CustomWarn", websites: ["reddit.com"],
+            schedule: [[mow, mow + 60]], schedule_enabled: true, lock: LockKind::Strict,
+        ),
         None,
     );
     d.p.settings.warning_minutes = vec![15, 5];
@@ -2336,14 +2037,10 @@ fn commitment_horizon_respects_custom_warning_minutes_floor_none_lock_and_timezo
 
     // 3. LockKind::None is completely unaffected by the commitment horizon.
     let (mut d_none, id_none) = daemon_with(
-        BlockConfig {
-            name: "Unlocked".into(),
-            websites: vec!["reddit.com".into()],
-            schedule: vec![[mow, mow + 60]],
-            schedule_enabled: true,
-            lock: LockKind::None,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "Unlocked", websites: ["reddit.com"], schedule: [[mow, mow + 60]],
+            schedule_enabled: true, lock: LockKind::None,
+        ),
         None,
     );
     assert!(!d_none.status(start - 60.0).blocks[0].commitment_locked);
@@ -2357,14 +2054,10 @@ fn commitment_horizon_respects_custom_warning_minutes_floor_none_lock_and_timezo
     let tz_plus530 = fixed_zone(5 * 3600 + 1800);
     let mow_530 = minute_of_week_in(start, &tz_plus530) as u32;
     let (mut d_tz, id_tz) = daemon_with(
-        BlockConfig {
-            name: "TzBlock".into(),
-            websites: vec!["reddit.com".into()],
-            schedule: vec![[mow_530, mow_530 + 60]],
-            schedule_enabled: true,
-            lock: LockKind::Strict,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "TzBlock", websites: ["reddit.com"],
+            schedule: [[mow_530, mow_530 + 60]], schedule_enabled: true, lock: LockKind::Strict,
+        ),
         None,
     );
     d_tz.zone = Some(tz_plus530);
@@ -2382,14 +2075,11 @@ fn commitment_horizon_respects_custom_warning_minutes_floor_none_lock_and_timezo
         let dst_start = 1_772_956_800.0;
         let dst_mow = minute_of_week_in(dst_start, &ny) as u32;
         let (mut d_dst, id_dst) = daemon_with(
-            BlockConfig {
-                name: "DstBlock".into(),
-                websites: vec!["reddit.com".into()],
-                schedule: vec![[dst_mow, dst_mow + 60]],
-                schedule_enabled: true,
+            make!(
+                BlockConfig, name: "DstBlock", websites: ["reddit.com"],
+                schedule: [[dst_mow, dst_mow + 60]], schedule_enabled: true,
                 lock: LockKind::Strict,
-                ..Default::default()
-            },
+            ),
             None,
         );
         d_dst.zone = Some(ny);
@@ -2414,13 +2104,7 @@ fn extend_exit_caps_at_ten_extensions_and_enforces_lifetime_limit() {
         EXIT_COOLDOWN_MAX_EXTENSIONS, EXIT_COOLDOWN_MAX_LIFETIME, ExitCooldown,
     };
 
-    let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::None,
-            ..sites()
-        },
-        None,
-    );
+    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::None), None);
     assert!(d.handle(Request::start(&id, 120), T,).ok);
 
     // Arm and wait until the cooldown is ready.
@@ -2475,16 +2159,8 @@ fn extend_exit_is_refused_during_freeze_and_freeze_clears_armed_cooldowns() {
         "boot-1".into(),
         Capabilities::all("Linux"),
     );
-    let mut cfg1 = BlockConfig {
-        name: "One".into(),
-        lock: LockKind::None,
-        ..sites()
-    };
-    let mut cfg2 = BlockConfig {
-        name: "Two".into(),
-        lock: LockKind::None,
-        ..sites()
-    };
+    let mut cfg1 = make!(BlockConfig, ..sites(), name: "One", lock: LockKind::None);
+    let mut cfg2 = make!(BlockConfig, ..sites(), name: "Two", lock: LockKind::None);
     cfg1.websites = vec!["reddit.com".into()];
     cfg2.websites = vec!["youtube.com".into()];
     assert!(d.handle(Request::create(cfg1), T,).ok);
@@ -2561,13 +2237,7 @@ fn extend_exit_is_refused_during_freeze_and_freeze_clears_armed_cooldowns() {
 fn legacy_persisted_exit_cooldown_json_loads_and_respects_extension_cap() {
     use deepwork_core::model::{BlockRuntime, EXIT_COOLDOWN_MAX_EXTENSIONS};
 
-    let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::None,
-            ..sites()
-        },
-        None,
-    );
+    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::None), None);
     let ready_at = T + EXIT_COOLDOWN_SECONDS;
     let legacy_rt: BlockRuntime = serde_json::from_str(&format!(
         r#"{{
@@ -2598,12 +2268,7 @@ fn legacy_persisted_exit_cooldown_json_loads_and_respects_extension_cap() {
 #[test]
 fn one_off_session_validation_merging_enforcement_and_pruning() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Focus".into(),
-            websites: vec!["reddit.com".into()],
-            lock: LockKind::None,
-            ..Default::default()
-        },
+        make!(BlockConfig, name: "Focus", websites: ["reddit.com"], lock: LockKind::None),
         None,
     );
     let now = 1_800_000_000.0;
@@ -2630,13 +2295,7 @@ fn one_off_session_validation_merging_enforcement_and_pruning() {
     );
 
     // Rejects empty block.
-    let (mut d_empty, empty_id) = daemon_with(
-        BlockConfig {
-            name: "Empty".into(),
-            ..Default::default()
-        },
-        None,
-    );
+    let (mut d_empty, empty_id) = daemon_with(make!(BlockConfig, name: "Empty"), None);
     assert!(
         !d_empty
             .handle(Request::schedule(empty_id, now + 600.0, now + 4200.0), now)
@@ -2645,12 +2304,7 @@ fn one_off_session_validation_merging_enforcement_and_pruning() {
 
     // Rejects hardcore one-off session longer than 7 days.
     let (mut d_hc, hc_id) = daemon_with(
-        BlockConfig {
-            name: "Hardcore".into(),
-            websites: vec!["reddit.com".into()],
-            lock: LockKind::Hardcore,
-            ..Default::default()
-        },
+        make!(BlockConfig, name: "Hardcore", websites: ["reddit.com"], lock: LockKind::Hardcore),
         None,
     );
     assert!(
@@ -2705,13 +2359,10 @@ fn one_off_session_lock_protection_warnings_and_clock_jump() {
 
     // 1. Protected block refuses CancelScheduledSession with Locked.
     let (mut d_prot, prot_id) = daemon_with(
-        BlockConfig {
-            name: "Protected".into(),
-            websites: vec!["reddit.com".into()],
-            lock: LockKind::Strict,
+        make!(
+            BlockConfig, name: "Protected", websites: ["reddit.com"], lock: LockKind::Strict,
             protect_until: now + DAY,
-            ..Default::default()
-        },
+        ),
         None,
     );
     assert!(
@@ -2725,12 +2376,7 @@ fn one_off_session_lock_protection_warnings_and_clock_jump() {
 
     // 2. Unlocked block receives advance warnings, shifts on clock jump, and can cancel.
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Planned".into(),
-            websites: vec!["reddit.com".into()],
-            lock: LockKind::None,
-            ..Default::default()
-        },
+        make!(BlockConfig, name: "Planned", websites: ["reddit.com"], lock: LockKind::None),
         None,
     );
     d.p.settings.warning_minutes = vec![5];
@@ -2786,16 +2432,11 @@ fn one_off_session_commitment_horizon_enforces_locks_without_weekly_schedule() {
     for lock in locked_kinds {
         let password = (lock == LockKind::Password).then_some(pw.as_str());
         let (mut d, id) = daemon_with(
-            BlockConfig {
-                name: format!("OneOff-{lock:?}"),
-                websites: vec!["reddit.com".into()],
-                schedule_enabled: false,
-                lock,
-                cooldown_minutes: 5,
-                random_length: 24,
+            make!(
+                BlockConfig, name: format!("OneOff-{lock:?}"), websites: ["reddit.com"],
+                schedule_enabled: false, lock: lock, cooldown_minutes: 5, random_length: 24,
                 protect_until: 0.0,
-                ..Default::default()
-            },
+            ),
             password,
         );
         assert!(d.handle(Request::schedule(&id, start_ts, end_ts), now,).ok);
@@ -2864,13 +2505,10 @@ fn one_off_session_cancel_succeeds_for_none_lock_and_after_settings_unlock() {
 
     // 1. LockKind::None is never commitment-locked and can cancel inside the horizon.
     let (mut d_none, id_none) = daemon_with(
-        BlockConfig {
-            name: "NoLockOneOff".into(),
-            websites: vec!["reddit.com".into()],
-            schedule_enabled: false,
+        make!(
+            BlockConfig, name: "NoLockOneOff", websites: ["reddit.com"], schedule_enabled: false,
             lock: LockKind::None,
-            ..Default::default()
-        },
+        ),
         None,
     );
     assert!(
@@ -2884,14 +2522,10 @@ fn one_off_session_cancel_succeeds_for_none_lock_and_after_settings_unlock() {
 
     // 2. Random lock: refused inside horizon, succeeds after UnlockScope::Settings challenge.
     let (mut d_rand, id_rand) = daemon_with(
-        BlockConfig {
-            name: "RandOneOff".into(),
-            websites: vec!["reddit.com".into()],
-            schedule_enabled: false,
-            lock: LockKind::Random,
-            random_length: 24,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "RandOneOff", websites: ["reddit.com"], schedule_enabled: false,
+            lock: LockKind::Random, random_length: 24,
+        ),
         None,
     );
     assert!(
@@ -2924,13 +2558,10 @@ fn one_off_session_cancel_succeeds_for_none_lock_and_after_settings_unlock() {
     // 3. Password lock: refused inside horizon, succeeds after UnlockScope::Settings unlock.
     let (pw, _) = test_password();
     let (mut d_pw, id_pw) = daemon_with(
-        BlockConfig {
-            name: "PwOneOff".into(),
-            websites: vec!["reddit.com".into()],
-            schedule_enabled: false,
+        make!(
+            BlockConfig, name: "PwOneOff", websites: ["reddit.com"], schedule_enabled: false,
             lock: LockKind::Password,
-            ..Default::default()
-        },
+        ),
         Some(&pw),
     );
     assert!(
@@ -2956,14 +2587,10 @@ fn one_off_session_cancel_succeeds_for_none_lock_and_after_settings_unlock() {
 
     // 4. Cooldown lock: refused inside horizon, succeeds after cooldown countdown and confirm.
     let (mut d_cd, id_cd) = daemon_with(
-        BlockConfig {
-            name: "CdOneOff".into(),
-            websites: vec!["reddit.com".into()],
-            schedule_enabled: false,
-            lock: LockKind::Cooldown,
-            cooldown_minutes: 5,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "CdOneOff", websites: ["reddit.com"], schedule_enabled: false,
+            lock: LockKind::Cooldown, cooldown_minutes: 5,
+        ),
         None,
     );
     d_cd.p.settings.warning_minutes = vec![15, 5];
@@ -3003,12 +2630,9 @@ fn cancel_scheduled_session_enforces_exit_cooldown_on_active_unlocked_blocks() {
     // 1. Active unlocked (LockKind::None) block: invalid requests must not arm a cooldown,
     //    valid request arms 30s SchedulePause cooldown and succeeds when retried in grace window.
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "ActiveUnlocked".into(),
-            websites: vec!["reddit.com".into()],
-            lock: LockKind::None,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "ActiveUnlocked", websites: ["reddit.com"], lock: LockKind::None,
+        ),
         None,
     );
     assert!(d.handle(Request::start(&id, 30), now,).ok);
@@ -3063,12 +2687,9 @@ fn cancel_scheduled_session_enforces_exit_cooldown_on_active_unlocked_blocks() {
     // 2. Active locked block (Password) after UnlockScope::Settings succeeds without exit cooldown.
     let (pw, _) = test_password();
     let (mut d_pw, id_pw) = daemon_with(
-        BlockConfig {
-            name: "ActiveLocked".into(),
-            websites: vec!["reddit.com".into()],
-            lock: LockKind::Password,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "ActiveLocked", websites: ["reddit.com"], lock: LockKind::Password,
+        ),
         Some(&pw),
     );
     assert!(d_pw.handle(Request::start(&id_pw, 30), now,).ok);
@@ -3102,12 +2723,7 @@ fn apply_block_update_transition_parity_password_guesses_boot_id_pomodoro_and_lo
     // 1. Live password update keeps the new hash and clears self.p.guesses.
     let (password, wrong) = test_password();
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "PwBlock".into(),
-            websites: vec!["reddit.com".into()],
-            lock: LockKind::Password,
-            ..Default::default()
-        },
+        make!(BlockConfig, name: "PwBlock", websites: ["reddit.com"], lock: LockKind::Password),
         Some(&password),
     );
     let old_hash = d.p.blocks[0].password_hash.clone();
@@ -3137,13 +2753,10 @@ fn apply_block_update_transition_parity_password_guesses_boot_id_pomodoro_and_lo
     );
     let prot_id = dp
         .handle(
-            Request::create(BlockConfig {
-                name: "Prot".into(),
-                websites: vec!["reddit.com".into()],
-                lock: LockKind::Restart,
+            Request::create(make!(
+                BlockConfig, name: "Prot", websites: ["reddit.com"], lock: LockKind::Restart,
                 protect_until: T + DAY,
-                ..Default::default()
-            }),
+            )),
             T,
         )
         .data
@@ -3169,14 +2782,10 @@ fn apply_block_update_transition_parity_password_guesses_boot_id_pomodoro_and_lo
 
     // 3. Pomodoro cycle_start preserves rhythm when unchanged and resets when changed.
     let (mut dpomo, pomo_id) = daemon_with(
-        BlockConfig {
-            name: "Pomo".into(),
-            websites: vec!["reddit.com".into()],
-            lock: LockKind::None,
-            break_every: 25,
-            break_length: 5,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "Pomo", websites: ["reddit.com"], lock: LockKind::None,
+            break_every: 25, break_length: 5,
+        ),
         None,
     );
     assert!(dpomo.handle(Request::start(&pomo_id, 60), T,).ok);
@@ -3204,24 +2813,18 @@ fn apply_block_update_transition_parity_password_guesses_boot_id_pomodoro_and_lo
 
     // 4. Leaving Random and Cooldown locks invalidates stale challenges, backoff, and cooldowns.
     let (mut dl, rand_id) = daemon_with(
-        BlockConfig {
-            name: "Rand".into(),
-            websites: vec!["reddit.com".into()],
-            lock: LockKind::Random,
+        make!(
+            BlockConfig, name: "Rand", websites: ["reddit.com"], lock: LockKind::Random,
             random_length: 20,
-            ..Default::default()
-        },
+        ),
         None,
     );
     let cool_id = dl
         .handle(
-            Request::create(BlockConfig {
-                name: "Cool".into(),
-                websites: vec!["x.com".into()],
-                lock: LockKind::Cooldown,
+            Request::create(make!(
+                BlockConfig, name: "Cool", websites: ["x.com"], lock: LockKind::Cooldown,
                 cooldown_minutes: 5,
-                ..Default::default()
-            }),
+            )),
             T,
         )
         .data
@@ -3253,12 +2856,9 @@ fn apply_block_update_transition_parity_password_guesses_boot_id_pomodoro_and_lo
         dl.handle(
             Request::update(
                 &rand_id,
-                BlockConfig {
-                    name: "Rand".into(),
-                    websites: vec!["reddit.com".into()],
-                    lock: LockKind::Strict,
-                    ..Default::default()
-                }
+                make!(
+                    BlockConfig, name: "Rand", websites: ["reddit.com"], lock: LockKind::Strict,
+                )
             ),
             after_session,
         )
@@ -3273,12 +2873,7 @@ fn apply_block_update_transition_parity_password_guesses_boot_id_pomodoro_and_lo
         dl.handle(
             Request::update(
                 &cool_id,
-                BlockConfig {
-                    name: "Cool".into(),
-                    websites: vec!["x.com".into()],
-                    lock: LockKind::Strict,
-                    ..Default::default()
-                }
+                make!(BlockConfig, name: "Cool", websites: ["x.com"], lock: LockKind::Strict)
             ),
             after_session,
         )
@@ -3342,11 +2937,7 @@ fn commitment_error_messages_match_lock_kind() {
     ];
 
     for (lock, expected_locked, expected_weakening) in cases {
-        let cfg = BlockConfig {
-            name: "Focus".into(),
-            lock,
-            ..Default::default()
-        };
+        let cfg = make!(BlockConfig, name: "Focus", lock: lock);
         let locked_err = commitment_locked_error(&cfg, "paused", start, now);
         assert_eq!(locked_err.code, ErrorCode::Locked);
         assert_eq!(locked_err.message, expected_locked);
@@ -3366,14 +2957,10 @@ fn shrinking_commitment_horizon_via_set_settings_or_import_config_refused_while_
 
     // 1. Strict weekly block starting in 30m with warning_minutes=[60].
     let (mut d, _id) = daemon_with(
-        BlockConfig {
-            name: "WeeklyStrict".into(),
-            websites: vec!["reddit.com".into()],
-            schedule: vec![[mow, mow + 60]],
-            schedule_enabled: true,
-            lock: LockKind::Strict,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "WeeklyStrict", websites: ["reddit.com"],
+            schedule: [[mow, mow + 60]], schedule_enabled: true, lock: LockKind::Strict,
+        ),
         None,
     );
     d.p.settings.warning_minutes = vec![60, 15];
@@ -3381,10 +2968,7 @@ fn shrinking_commitment_horizon_via_set_settings_or_import_config_refused_while_
     // Inside the 60m horizon: shrinking commitment_horizon_minutes() via SetSettings is refused.
     assert!(d.status(inside_60m).blocks[0].commitment_locked);
     let r_clear = d.handle(
-        Request::set_settings(Settings {
-            warning_minutes: vec![],
-            ..d.p.settings.clone()
-        }),
+        Request::set_settings(make!(Settings, ..d.p.settings.clone(), warning_minutes: vec![])),
         inside_60m,
     );
     assert!(!r_clear.ok);
@@ -3392,10 +2976,7 @@ fn shrinking_commitment_horizon_via_set_settings_or_import_config_refused_while_
     assert_eq!(d.p.settings.warning_minutes, vec![60, 15]);
 
     let r_shrink = d.handle(
-        Request::set_settings(Settings {
-            warning_minutes: vec![15],
-            ..d.p.settings.clone()
-        }),
+        Request::set_settings(make!(Settings, ..d.p.settings.clone(), warning_minutes: [15])),
         inside_60m,
     );
     assert!(!r_shrink.ok);
@@ -3409,10 +2990,7 @@ fn shrinking_commitment_horizon_via_set_settings_or_import_config_refused_while_
             deepwork_version: Some(deepwork_core::VERSION.into()),
             blocks: Vec::new(),
             custom_lists: Vec::new(),
-            settings: Settings {
-                warning_minutes: vec![],
-                ..d.p.settings.clone()
-            },
+            settings: make!(Settings, ..d.p.settings.clone(), warning_minutes: vec![]),
             stats: None,
             sessions: None,
         };
@@ -3424,10 +3002,7 @@ fn shrinking_commitment_horizon_via_set_settings_or_import_config_refused_while_
 
     // Keeping commitment_horizon_minutes() unchanged ([60, 15] -> [60]) is allowed.
     let r_same = d.handle(
-        Request::set_settings(Settings {
-            warning_minutes: vec![60],
-            ..d.p.settings.clone()
-        }),
+        Request::set_settings(make!(Settings, ..d.p.settings.clone(), warning_minutes: [60])),
         inside_60m,
     );
     assert!(r_same.ok, "{:?}", r_same.error);
@@ -3438,10 +3013,7 @@ fn shrinking_commitment_horizon_via_set_settings_or_import_config_refused_while_
     let inside_15m = start - 10.0 * 60.0;
     assert!(d.status(inside_15m).blocks[0].commitment_locked);
     let r_inc = d.handle(
-        Request::set_settings(Settings {
-            warning_minutes: vec![30],
-            ..d.p.settings.clone()
-        }),
+        Request::set_settings(make!(Settings, ..d.p.settings.clone(), warning_minutes: [30])),
         inside_15m,
     );
     assert!(r_inc.ok, "{:?}", r_inc.error);
@@ -3452,10 +3024,7 @@ fn shrinking_commitment_horizon_via_set_settings_or_import_config_refused_while_
     let inside_5m = start - 2.0 * 60.0;
     assert!(d.status(inside_5m).blocks[0].commitment_locked);
     let r_floor = d.handle(
-        Request::set_settings(Settings {
-            warning_minutes: vec![],
-            ..d.p.settings.clone()
-        }),
+        Request::set_settings(make!(Settings, ..d.p.settings.clone(), warning_minutes: vec![])),
         inside_5m,
     );
     assert!(r_floor.ok, "{:?}", r_floor.error);
@@ -3465,10 +3034,7 @@ fn shrinking_commitment_horizon_via_set_settings_or_import_config_refused_while_
     d.p.settings.warning_minutes = vec![60];
     assert!(!d.status(outside_60m).blocks[0].commitment_locked);
     let r_outside = d.handle(
-        Request::set_settings(Settings {
-            warning_minutes: vec![],
-            ..d.p.settings.clone()
-        }),
+        Request::set_settings(make!(Settings, ..d.p.settings.clone(), warning_minutes: vec![])),
         outside_60m,
     );
     assert!(r_outside.ok, "{:?}", r_outside.error);
@@ -3483,13 +3049,10 @@ fn shrinking_commitment_horizon_respects_one_off_sessions_none_lock_and_settings
 
     // 1. LockKind::None inside the horizon never blocks shrinking warning_minutes.
     let (mut d_none, id_none) = daemon_with(
-        BlockConfig {
-            name: "NoLock".into(),
-            websites: vec!["reddit.com".into()],
-            schedule_enabled: false,
+        make!(
+            BlockConfig, name: "NoLock", websites: ["reddit.com"], schedule_enabled: false,
             lock: LockKind::None,
-            ..Default::default()
-        },
+        ),
         None,
     );
     d_none.p.settings.warning_minutes = vec![60];
@@ -3499,10 +3062,9 @@ fn shrinking_commitment_horizon_respects_one_off_sessions_none_lock_and_settings
             .ok
     );
     let r_none = d_none.handle(
-        Request::set_settings(Settings {
-            warning_minutes: vec![],
-            ..d_none.p.settings.clone()
-        }),
+        Request::set_settings(make!(
+            Settings, ..d_none.p.settings.clone(), warning_minutes: vec![],
+        )),
         now,
     );
     assert!(r_none.ok, "{:?}", r_none.error);
@@ -3510,14 +3072,10 @@ fn shrinking_commitment_horizon_respects_one_off_sessions_none_lock_and_settings
     // 2. Random-locked one-off session (schedule_enabled=false) inside 60m horizon:
     //    refused until UnlockScope::Settings succeeds, then allowed.
     let (mut d_rand, id_rand) = daemon_with(
-        BlockConfig {
-            name: "OneOffRand".into(),
-            websites: vec!["reddit.com".into()],
-            schedule_enabled: false,
-            lock: LockKind::Random,
-            random_length: 24,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "OneOffRand", websites: ["reddit.com"], schedule_enabled: false,
+            lock: LockKind::Random, random_length: 24,
+        ),
         None,
     );
     d_rand.p.settings.warning_minutes = vec![60];
@@ -3528,10 +3086,9 @@ fn shrinking_commitment_horizon_respects_one_off_sessions_none_lock_and_settings
     );
     assert!(d_rand.status(now).blocks[0].commitment_locked);
     let r_locked = d_rand.handle(
-        Request::set_settings(Settings {
-            warning_minutes: vec![],
-            ..d_rand.p.settings.clone()
-        }),
+        Request::set_settings(make!(
+            Settings, ..d_rand.p.settings.clone(), warning_minutes: vec![],
+        )),
         now,
     );
     assert!(!r_locked.ok);
@@ -3552,10 +3109,9 @@ fn shrinking_commitment_horizon_respects_one_off_sessions_none_lock_and_settings
     );
     assert!(!d_rand.status(typed_at).blocks[0].commitment_locked);
     let r_unlocked = d_rand.handle(
-        Request::set_settings(Settings {
-            warning_minutes: vec![],
-            ..d_rand.p.settings.clone()
-        }),
+        Request::set_settings(make!(
+            Settings, ..d_rand.p.settings.clone(), warning_minutes: vec![],
+        )),
         typed_at,
     );
     assert!(r_unlocked.ok, "{:?}", r_unlocked.error);
@@ -3564,51 +3120,33 @@ fn shrinking_commitment_horizon_respects_one_off_sessions_none_lock_and_settings
 
 #[test]
 fn metering_and_block_page_settings_guarded_when_locked_active_metering_or_frozen() {
-    let base_settings = Settings {
-        idle_timeout_minutes: 0,
-        foreground_app_metering: false,
-        block_message: "Stay focused".into(),
-        block_quotes: vec!["Deep work".into()],
-        redirect_url: "https://tasks.example.com".into(),
-        ..Settings::default()
-    };
+    let base_settings = make!(
+        Settings, idle_timeout_minutes: 0, foreground_app_metering: false,
+        block_message: "Stay focused", block_quotes: ["Deep work"],
+        redirect_url: "https://tasks.example.com",
+    );
 
     let weakening_cases = |base: &Settings| {
         vec![
             (
                 "enable idle timeout",
-                Settings {
-                    idle_timeout_minutes: 5,
-                    ..base.clone()
-                },
+                make!(Settings, ..base.clone(), idle_timeout_minutes: 5),
             ),
             (
                 "enable foreground app metering",
-                Settings {
-                    foreground_app_metering: true,
-                    ..base.clone()
-                },
+                make!(Settings, ..base.clone(), foreground_app_metering: true),
             ),
             (
                 "change block message",
-                Settings {
-                    block_message: "Different message".into(),
-                    ..base.clone()
-                },
+                make!(Settings, ..base.clone(), block_message: "Different message"),
             ),
             (
                 "change block quotes",
-                Settings {
-                    block_quotes: vec!["Other quote".into()],
-                    ..base.clone()
-                },
+                make!(Settings, ..base.clone(), block_quotes: ["Other quote"]),
             ),
             (
                 "change redirect URL",
-                Settings {
-                    redirect_url: "https://other.example.com".into(),
-                    ..base.clone()
-                },
+                make!(Settings, ..base.clone(), redirect_url: "https://other.example.com"),
             ),
         ]
     };
@@ -3625,36 +3163,25 @@ fn metering_and_block_page_settings_guarded_when_locked_active_metering_or_froze
 
     // 1. Locked block (protected with Strict lock).
     let (mut d_locked, _) = daemon_with(
-        BlockConfig {
-            lock: LockKind::Strict,
-            protect_until: T + DAY,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), lock: LockKind::Strict, protect_until: T + DAY),
         None,
     );
     d_locked.p.settings = base_settings.clone();
     assert_all_weakening_rejected(&mut d_locked, &base_settings, T, "locked block");
 
     // 2. Active unlocked block.
-    let (mut d_active, id_active) = daemon_with(
-        BlockConfig {
-            lock: LockKind::None,
-            ..sites()
-        },
-        None,
-    );
+    let (mut d_active, id_active) =
+        daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::None), None);
     d_active.p.settings = base_settings.clone();
     assert!(d_active.handle(Request::start(id_active, 30), T,).ok);
     assert_all_weakening_rejected(&mut d_active, &base_settings, T + 1.0, "active block");
 
     // 3. Usage-metering-protected unlocked block (not yet exhausted / not in window).
     let (mut d_metered, _) = daemon_with(
-        BlockConfig {
-            lock: LockKind::None,
-            usage_limit_enabled: true,
+        make!(
+            BlockConfig, ..sites(), lock: LockKind::None, usage_limit_enabled: true,
             usage_limit_minutes: 30,
-            ..sites()
-        },
+        ),
         None,
     );
     d_metered.p.settings = base_settings.clone();
@@ -3675,39 +3202,33 @@ fn metering_and_block_page_settings_guarded_when_locked_active_metering_or_froze
     d_metered.p.settings.idle_timeout_minutes = 10;
     d_metered.p.settings.foreground_app_metering = true;
     let r_shrink = d_metered.handle(
-        Request::set_settings(Settings {
-            idle_timeout_minutes: 3,
-            ..d_metered.p.settings.clone()
-        }),
+        Request::set_settings(make!(
+            Settings, ..d_metered.p.settings.clone(), idle_timeout_minutes: 3,
+        )),
         T,
     );
     assert!(!r_shrink.ok && r_shrink.error_code == Some(ErrorCode::Locked));
 
     let r_longer = d_metered.handle(
-        Request::set_settings(Settings {
-            idle_timeout_minutes: 20,
-            ..d_metered.p.settings.clone()
-        }),
+        Request::set_settings(make!(
+            Settings, ..d_metered.p.settings.clone(), idle_timeout_minutes: 20,
+        )),
         T,
     );
     assert!(r_longer.ok, "{:?}", r_longer.error);
 
     let r_stricter = d_metered.handle(
-        Request::set_settings(Settings {
-            idle_timeout_minutes: 0,
+        Request::set_settings(make!(
+            Settings, ..d_metered.p.settings.clone(), idle_timeout_minutes: 0,
             foreground_app_metering: false,
-            ..d_metered.p.settings.clone()
-        }),
+        )),
         T,
     );
     assert!(r_stricter.ok, "{:?}", r_stricter.error);
 
     // 4. Frozen daemon with no blocks.
     let mut d_frozen = Daemon::new(
-        Persisted {
-            settings: base_settings.clone(),
-            ..Persisted::default()
-        },
+        make!(Persisted, settings: base_settings.clone()),
         "boot-1".into(),
         Capabilities::all("test"),
     );
@@ -3717,10 +3238,7 @@ fn metering_and_block_page_settings_guarded_when_locked_active_metering_or_froze
     // 5. Idle daemon (not locked, active, usage-metering-protected, or frozen)
     // allows all metering and global block-page edits.
     let mut d_idle = Daemon::new(
-        Persisted {
-            settings: base_settings.clone(),
-            ..Persisted::default()
-        },
+        make!(Persisted, settings: base_settings.clone()),
         "boot-1".into(),
         Capabilities::all("test"),
     );

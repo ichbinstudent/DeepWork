@@ -9,20 +9,10 @@ use super::{
 use crate::prefs::{DEFAULT_DURATION_MINUTES, GlobalShortcutPrefs, GuiPrefs, MIN_DURATION_MINUTES};
 
 fn status_with_blocks(ids: &[&str]) -> Status {
-    Status {
-        blocks: ids
-            .iter()
-            .map(|id| BlockStatus {
-                id: (*id).to_string(),
-                config: BlockConfig {
-                    name: format!("Block {id}"),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .collect(),
-        ..Default::default()
-    }
+    make!(
+        Status,
+        blocks: ids .iter() .map(|id| make!( BlockStatus, id: (*id).to_string(), config: make!(BlockConfig, name: format!("Block {id}")), )) .collect::<Vec<_>>(),
+    )
 }
 
 #[test]

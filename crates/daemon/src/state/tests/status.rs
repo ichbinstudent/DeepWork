@@ -3,12 +3,7 @@ use super::*;
 #[test]
 fn refusals_report_machine_readable_codes() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Focus".into(),
-            websites: vec!["example.com".into()],
-            lock: LockKind::Strict,
-            ..Default::default()
-        },
+        make!(BlockConfig, name: "Focus", websites: ["example.com"], lock: LockKind::Strict),
         None,
     );
     let invalid = d.handle(Request::start(&id, 0), T);
@@ -40,10 +35,7 @@ fn config_version_increments_on_config_and_settings_mutations() {
 
     // CreateBlock bumps version.
     let r = d.handle(
-        Request::create(BlockConfig {
-            lock: LockKind::None,
-            ..sites()
-        }),
+        Request::create(make!(BlockConfig, ..sites(), lock: LockKind::None)),
         T,
     );
     assert!(r.ok);
@@ -76,11 +68,7 @@ fn config_version_increments_on_config_and_settings_mutations() {
     // SetSettings bumps version.
     assert!(
         d.handle(
-            Request::set_settings(Settings {
-                block_doh: true,
-                https_filter: true,
-                ..Settings::default()
-            }),
+            Request::set_settings(make!(Settings, block_doh: true, https_filter: true)),
             T
         )
         .ok
@@ -97,12 +85,10 @@ fn config_version_increments_on_config_and_settings_mutations() {
 #[test]
 fn status_omits_configs_only_when_known_version_matches() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Work".into(),
-            websites: vec!["reddit.com".into(), "news.ycombinator.com".into()],
-            apps: vec!["steam".into()],
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "Work", websites: ["reddit.com", "news.ycombinator.com"],
+            apps: ["steam"],
+        ),
         None,
     );
     assert!(d.handle(Request::start(&id, 30), T).ok);
@@ -165,14 +151,10 @@ fn status_wire_matches_status_across_lock_cooldown_grace_and_count_fields() {
     //    session/settings lock, lock_reason, effective counts, and break cooldown.
     let strict_id: String = serde_json::from_value(
         d.handle(
-            Request::create(BlockConfig {
-                name: "Strict".into(),
-                websites: vec!["reddit.com".into(), "x.com".into()],
-                apps: vec!["steam".into()],
-                lock: LockKind::Strict,
-                allowance_minutes: 15,
-                ..Default::default()
-            }),
+            Request::create(make!(
+                BlockConfig, name: "Strict", websites: ["reddit.com", "x.com"], apps: ["steam"],
+                lock: LockKind::Strict, allowance_minutes: 15,
+            )),
             T,
         )
         .data,
@@ -186,13 +168,10 @@ fn status_wire_matches_status_across_lock_cooldown_grace_and_count_fields() {
     //    and cooldown_claim_until populated.
     let cooldown_id: String = serde_json::from_value(
         d.handle(
-            Request::create(BlockConfig {
-                name: "Cooldown".into(),
-                websites: vec!["youtube.com".into()],
-                lock: LockKind::Cooldown,
-                cooldown_minutes: 5,
-                ..Default::default()
-            }),
+            Request::create(make!(
+                BlockConfig, name: "Cooldown", websites: ["youtube.com"],
+                lock: LockKind::Cooldown, cooldown_minutes: 5,
+            )),
             T,
         )
         .data,
@@ -204,12 +183,10 @@ fn status_wire_matches_status_across_lock_cooldown_grace_and_count_fields() {
     // 3. Unlocked block with pending exit cooldown -> exit_cooldown_until populated.
     let exit_id: String = serde_json::from_value(
         d.handle(
-            Request::create(BlockConfig {
-                name: "ExitCooldown".into(),
-                websites: vec!["news.ycombinator.com".into()],
+            Request::create(make!(
+                BlockConfig, name: "ExitCooldown", websites: ["news.ycombinator.com"],
                 lock: LockKind::None,
-                ..Default::default()
-            }),
+            )),
             T,
         )
         .data,

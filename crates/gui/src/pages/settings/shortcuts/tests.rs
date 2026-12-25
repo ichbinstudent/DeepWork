@@ -25,14 +25,7 @@ fn status_for(backend: HotkeyBackendKind) -> HotkeyStatus {
 }
 
 fn block_status(id: &str, name: &str) -> BlockStatus {
-    BlockStatus {
-        id: id.to_string(),
-        config: BlockConfig {
-            name: name.to_string(),
-            ..Default::default()
-        },
-        ..Default::default()
-    }
+    make!(BlockStatus, id: id.to_string(), config: make!(BlockConfig, name: name.to_string()))
 }
 
 #[test]
@@ -41,10 +34,10 @@ fn build_status_view_portal_assigned_and_unassigned() {
         enabled: true,
         ..Default::default()
     };
-    let assigned = HotkeyStatus {
+    let assigned = make!(
+        HotkeyStatus, ..status_for(HotkeyBackendKind::Portal),
         trigger_description: Some("Ctrl+Alt+D".into()),
-        ..status_for(HotkeyBackendKind::Portal)
-    };
+    );
     assert_eq!(
         build_status_view(&assigned, &enabled_prefs),
         ShortcutsStatusView {
@@ -93,10 +86,10 @@ fn build_status_view_in_app_recorder_uses_trigger_or_accelerator_fallback() {
         ..Default::default()
     };
 
-    let with_trigger = HotkeyStatus {
+    let with_trigger = make!(
+        HotkeyStatus, ..status_for(HotkeyBackendKind::InAppRecorder),
         trigger_description: Some("Custom Trigger".into()),
-        ..status_for(HotkeyBackendKind::InAppRecorder)
-    };
+    );
     assert_eq!(
         build_status_view(&with_trigger, &prefs),
         ShortcutsStatusView {
@@ -167,12 +160,10 @@ fn build_status_view_status_row_states_and_precedence() {
     };
 
     // Unavailable without detail uses fallback message and takes precedence over is_error.
-    let unavailable = HotkeyStatus {
-        available: false,
-        is_error: true,
+    let unavailable = make!(
+        HotkeyStatus, ..status_for(HotkeyBackendKind::Portal), available: false, is_error: true,
         detail: None,
-        ..status_for(HotkeyBackendKind::Portal)
-    };
+    );
     let unavailable_view = build_status_view(&unavailable, &prefs);
     assert!(!unavailable_view.enable_sensitive);
     assert!(!unavailable_view.binding.visible);
@@ -188,11 +179,10 @@ fn build_status_view_status_row_states_and_precedence() {
     );
 
     // Error state with and without custom detail.
-    let error_default = HotkeyStatus {
-        is_error: true,
+    let error_default = make!(
+        HotkeyStatus, ..status_for(HotkeyBackendKind::InAppRecorder), is_error: true,
         detail: None,
-        ..status_for(HotkeyBackendKind::InAppRecorder)
-    };
+    );
     assert_eq!(
         build_status_view(&error_default, &prefs).status_row,
         Some(StatusRowView {
@@ -203,11 +193,10 @@ fn build_status_view_status_row_states_and_precedence() {
         })
     );
 
-    let error_custom = HotkeyStatus {
-        is_error: true,
+    let error_custom = make!(
+        HotkeyStatus, ..status_for(HotkeyBackendKind::InAppRecorder), is_error: true,
         detail: Some("Already registered by another app.".into()),
-        ..status_for(HotkeyBackendKind::InAppRecorder)
-    };
+    );
     assert_eq!(
         build_status_view(&error_custom, &prefs).status_row,
         Some(StatusRowView {
@@ -219,10 +208,10 @@ fn build_status_view_status_row_states_and_precedence() {
     );
 
     // Informational detail when available and not an error.
-    let detail_status = HotkeyStatus {
+    let detail_status = make!(
+        HotkeyStatus, ..status_for(HotkeyBackendKind::Portal),
         detail: Some("Press Configure to change the system shortcut.".into()),
-        ..status_for(HotkeyBackendKind::Portal)
-    };
+    );
     assert_eq!(
         build_status_view(&detail_status, &prefs).status_row,
         Some(StatusRowView {
@@ -265,13 +254,9 @@ fn build_target_options_handles_offline_matching_and_deleted_blocks() {
     );
 
     // Online with matching configured block selects its index.
-    let status = Status {
-        blocks: vec![
-            block_status("work", "Deep Work"),
-            block_status("study", "Study"),
-        ],
-        ..Default::default()
-    };
+    let status = make!(
+        Status, blocks: [block_status("work", "Deep Work"), block_status("study", "Study")],
+    );
     let (options, selected) = build_target_options(Some(&status), Some("study"));
     assert_eq!(selected, 2);
     assert_eq!(

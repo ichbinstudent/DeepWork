@@ -1,5 +1,8 @@
 //! Shared model, rules and protocol for DeepWork.
 
+#[macro_use]
+pub mod make;
+
 pub mod client;
 pub mod diagnostics;
 pub mod doh;

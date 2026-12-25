@@ -157,18 +157,11 @@ fn startup_enforcement_runs_immediately_without_waiting() {
     let mut enforcer = Enforcer::new(plat, &opts);
 
     let now = deepwork_core::now();
-    let mut block = Block::new(BlockConfig {
-        name: "Focus".into(),
-        websites: vec!["example.com".into()],
-        ..BlockConfig::default()
-    });
+    let mut block = Block::new(make!(BlockConfig, name: "Focus", websites: ["example.com"]));
     block.rt.session_start = now - 5.0;
     block.rt.session_until = now + 300.0;
 
-    let persisted = state::Persisted {
-        blocks: vec![block],
-        ..state::Persisted::default()
-    };
+    let persisted = make!(state::Persisted, blocks: [block]);
     let daemon = Arc::new(RwLock::new(Daemon::new(
         persisted,
         enforcer.boot_id(),
@@ -275,31 +268,18 @@ fn cleanup_enforces_locks_and_recovery_policy() {
     );
 
     // Unlocked block: allowed.
-    let mut unlocked = Block::new(BlockConfig {
-        lock: LockKind::None,
-        ..BlockConfig::default()
-    });
+    let mut unlocked = Block::new(make!(BlockConfig, lock: LockKind::None));
     unlocked.rt.session_until = now + 600.0;
-    let p_unlocked = state::Persisted {
-        blocks: vec![unlocked],
-        ..state::Persisted::default()
-    };
+    let p_unlocked = make!(state::Persisted, blocks: [unlocked]);
     fs::write(&state_file, serde_json::to_vec(&p_unlocked).unwrap()).unwrap();
     assert!(
         check_cleanup_allowed(&state_file, now, mono, zone.clone(), "boot-1", false, false).is_ok()
     );
 
     // Active locked block: refused normally and refused with --force-recovery outside rescue.
-    let mut locked = Block::new(BlockConfig {
-        name: "Focus".into(),
-        lock: LockKind::Strict,
-        ..BlockConfig::default()
-    });
+    let mut locked = Block::new(make!(BlockConfig, name: "Focus", lock: LockKind::Strict));
     locked.rt.session_until = now + 600.0;
-    let p_locked = state::Persisted {
-        blocks: vec![locked],
-        ..state::Persisted::default()
-    };
+    let p_locked = make!(state::Persisted, blocks: [locked]);
     fs::write(&state_file, serde_json::to_vec(&p_locked).unwrap()).unwrap();
     assert!(
         check_cleanup_allowed(&state_file, now, mono, zone.clone(), "boot-1", false, false)
@@ -326,10 +306,7 @@ fn cleanup_enforces_locks_and_recovery_policy() {
     );
 
     // Active freeze: refused normally and with --force-recovery outside rescue; allowed in rescue.
-    let p_frozen = state::Persisted {
-        frozen_until: now + 300.0,
-        ..state::Persisted::default()
-    };
+    let p_frozen = make!(state::Persisted, frozen_until: now + 300.0);
     fs::write(&state_file, serde_json::to_vec(&p_frozen).unwrap()).unwrap();
     assert!(
         check_cleanup_allowed(&state_file, now, mono, zone.clone(), "boot-1", false, false)
@@ -393,21 +370,16 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
 
     // 1. Forward wall-clock jump on the same boot does not bypass an active locked session
     //    and leaves state.json untouched on disk.
-    let mut session_block = Block::new(BlockConfig {
-        name: "Session".into(),
-        lock: LockKind::Strict,
-        ..BlockConfig::default()
-    });
+    let mut session_block = Block::new(make!(
+        BlockConfig, name: "Session", lock: LockKind::Strict,
+    ));
     session_block.rt.session_start = t0 - 120.0;
     session_block.rt.session_until = t0 + 1_800.0;
-    let p_session = state::Persisted {
-        blocks: vec![session_block],
-        last_wall: Some(t0),
-        last_mono: Some(mono0),
-        last_boot_id: Some("boot-1".into()),
+    let p_session = make!(
+        state::Persisted, blocks: [session_block], last_wall: Some(t0),
+        last_mono: Some(mono0), last_boot_id: Some("boot-1".into()),
         last_zone: Some(state::PersistedZone::from_zone(&utc, t0)),
-        ..state::Persisted::default()
-    };
+    );
     let raw_bytes = serde_json::to_vec(&p_session).unwrap();
     fs::write(&state_file, &raw_bytes).unwrap();
     let jumped_forward = t0 + 7_205.0;
@@ -447,21 +419,15 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
     );
 
     // 2. Forward and backward clock jumps during an active scheduled block.
-    let sched_block = Block::new(BlockConfig {
-        name: "Scheduled".into(),
-        lock: LockKind::Strict,
-        schedule: window.clone(),
+    let sched_block = Block::new(make!(
+        BlockConfig, name: "Scheduled", lock: LockKind::Strict, schedule: window.clone(),
         schedule_enabled: true,
-        ..BlockConfig::default()
-    });
-    let p_sched = state::Persisted {
-        blocks: vec![sched_block],
-        last_wall: Some(t0),
-        last_mono: Some(mono0),
-        last_boot_id: Some("boot-1".into()),
+    ));
+    let p_sched = make!(
+        state::Persisted, blocks: [sched_block], last_wall: Some(t0),
+        last_mono: Some(mono0), last_boot_id: Some("boot-1".into()),
         last_zone: Some(state::PersistedZone::from_zone(&utc, t0)),
-        ..state::Persisted::default()
-    };
+    );
     fs::write(&state_file, serde_json::to_vec(&p_sched).unwrap()).unwrap();
     if STEADY_IS_BOOT_TIME {
         assert!(
@@ -537,18 +503,11 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
     );
 
     // 4. Time zone change and clock jumps during an active scheduled freeze.
-    let p_freeze_sched = state::Persisted {
-        settings: Settings {
-            freeze_schedule: window,
-            freeze_schedule_enabled: true,
-            ..Settings::default()
-        },
-        last_wall: Some(t0),
-        last_mono: Some(mono0),
-        last_boot_id: Some("boot-1".into()),
+    let p_freeze_sched = make!(
+        state::Persisted, settings: make!(Settings, freeze_schedule: window, freeze_schedule_enabled: true),
+        last_wall: Some(t0), last_mono: Some(mono0), last_boot_id: Some("boot-1".into()),
         last_zone: Some(state::PersistedZone::from_zone(&utc, t0)),
-        ..state::Persisted::default()
-    };
+    );
     fs::write(&state_file, serde_json::to_vec(&p_freeze_sched).unwrap()).unwrap();
     assert!(
         check_cleanup_allowed(
@@ -859,12 +818,7 @@ fn format_startup_banner_lists_only_unavailable_capabilities() {
         )
     );
 
-    let partial = Capabilities {
-        apps: false,
-        https_filter: false,
-        hardcore: false,
-        ..all
-    };
+    let partial = make!(Capabilities, ..all, apps: false, https_filter: false, hardcore: false);
     assert_eq!(
         format_startup_banner(&partial, Path::new("/tmp/dw.sock")),
         format!(
@@ -956,11 +910,7 @@ fn enforcement_loop_skips_user_activity_when_idle_and_resumes_when_rule_activate
 
     // 2. Inactive block (configured but not enforcing and no usage limit): still 0 calls.
     let now = deepwork_core::now();
-    let inactive = Block::new(BlockConfig {
-        name: "Inactive".into(),
-        websites: vec!["example.com".into()],
-        ..BlockConfig::default()
-    });
+    let inactive = Block::new(make!(BlockConfig, name: "Inactive", websites: ["example.com"]));
     daemon.write().unwrap().p.blocks.push(inactive);
     run_ticks(2, &mut enforcer);
     assert_eq!(
@@ -1013,13 +963,10 @@ fn enforcement_loop_skips_user_activity_when_idle_and_resumes_when_rule_activate
     {
         let mut d = daemon.write().unwrap();
         d.p.frozen_until = 0.0;
-        d.p.blocks.push(Block::new(BlockConfig {
-            name: "Limited".into(),
-            websites: vec!["example.com".into()],
-            usage_limit_enabled: true,
+        d.p.blocks.push(Block::new(make!(
+            BlockConfig, name: "Limited", websites: ["example.com"], usage_limit_enabled: true,
             usage_limit_minutes: 30,
-            ..BlockConfig::default()
-        }));
+        )));
     }
     run_ticks(1, &mut enforcer);
     assert_eq!(

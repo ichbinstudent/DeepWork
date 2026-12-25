@@ -10,27 +10,13 @@ use crate::util::tests::run_on_gtk_thread;
 use crate::window::tests::test_app;
 
 fn make_block(id: &str, name: &str, active: bool, locked: bool) -> BlockStatus {
-    BlockStatus {
-        id: id.into(),
-        config: BlockConfig {
-            name: name.into(),
-            color: "blue".into(),
-            lock: if locked {
-                LockKind::Random
-            } else {
-                LockKind::None
-            },
-            ..Default::default()
-        },
-        active,
-        enforcing: active,
-        locked,
-        session_locked: active && locked,
-        settings_locked: locked,
-        window_start: active.then_some(0.0),
+    make!(
+        BlockStatus, id: id,
+        config: make!( BlockConfig, name: name, color: "blue", lock: if locked {LockKind::Random } else {LockKind::None }, ),
+        active: active, enforcing: active, locked: locked, session_locked: active && locked,
+        settings_locked: locked, window_start: active.then_some(0.0),
         window_end: active.then_some(1500.0),
-        ..Default::default()
-    }
+    )
 }
 
 fn make_status(blocks: Vec<BlockStatus>) -> Status {

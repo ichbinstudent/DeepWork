@@ -43,6 +43,8 @@ mod unix_pty_tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use deepwork_core::make;
+
     use deepwork_core::model::{BlockConfig, LockKind, UnlockScope};
     use deepwork_core::protocol::{BlockStatus, Request, Response, Status};
 
@@ -56,18 +58,11 @@ mod unix_pty_tests {
     impl MockDaemon {
         fn start(lock: LockKind, challenge_text: &str) -> Self {
             Self::start_with_block(
-                BlockStatus {
-                    id: "blk1".into(),
-                    config: BlockConfig {
-                        name: "Focus".into(),
-                        lock,
-                        ..Default::default()
-                    },
-                    active: true,
-                    enforcing: true,
-                    locked: true,
-                    ..Default::default()
-                },
+                make!(
+                    BlockStatus, id: "blk1",
+                    config: make!(BlockConfig, name: "Focus", lock: lock), active: true,
+                    enforcing: true, locked: true,
+                ),
                 challenge_text,
             )
         }
@@ -101,11 +96,9 @@ mod unix_pty_tests {
                                 let req: Request = serde_json::from_str(&line).unwrap();
                                 let resp = match req {
                                     Request::Status { .. } => {
-                                        let status = Status {
-                                            version: "test".into(),
-                                            blocks: vec![block.clone()],
-                                            ..Default::default()
-                                        };
+                                        let status = make!(
+                                            Status, version: "test", blocks: [block.clone()],
+                                        );
                                         Response::ok(status)
                                     }
                                     Request::UnlockChallenge { .. } => {
@@ -347,21 +340,11 @@ mod unix_pty_tests {
 
     #[test]
     fn unlock_settings_cooldown_hint_and_confirm_on_idle_block() {
-        let idle_block = BlockStatus {
-            id: "blk1".into(),
-            config: BlockConfig {
-                name: "Focus".into(),
-                lock: LockKind::Cooldown,
-                cooldown_minutes: 15,
-                ..Default::default()
-            },
-            active: false,
-            enforcing: false,
-            protected: true,
-            locked: true,
-            settings_locked: true,
-            ..Default::default()
-        };
+        let idle_block = make!(
+            BlockStatus, id: "blk1",
+            config: make!( BlockConfig, name: "Focus", lock: LockKind::Cooldown, cooldown_minutes: 15, ),
+            active: false, enforcing: false, protected: true, locked: true, settings_locked: true,
+        );
         let daemon = MockDaemon::start_with_block(idle_block.clone(), "");
         let (mut master, slave) = open_pty();
         let mut child =

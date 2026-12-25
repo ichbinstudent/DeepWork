@@ -11,27 +11,13 @@ use crate::util::tests::run_on_gtk_thread;
 
 fn make_block(id: &str, name: &str, active: bool, locked: bool) -> BlockStatus {
     let now = deepwork_core::now();
-    BlockStatus {
-        id: id.into(),
-        config: BlockConfig {
-            name: name.into(),
-            websites: vec!["example.com".into()],
-            lock: if locked {
-                LockKind::Random
-            } else {
-                LockKind::None
-            },
-            ..Default::default()
-        },
-        active,
-        enforcing: active,
-        locked,
-        window_start: active.then_some(now - 60.0),
-        window_end: active.then_some(now + 1800.0),
-        session_until: if active { now + 1800.0 } else { 0.0 },
-        effective_website_count: 1,
-        ..Default::default()
-    }
+    make!(
+        BlockStatus, id: id,
+        config: make!( BlockConfig, name: name, websites: ["example.com"], lock: if locked {LockKind::Random } else {LockKind::None }, ),
+        active: active, enforcing: active, locked: locked,
+        window_start: active.then_some(now - 60.0), window_end: active.then_some(now + 1800.0),
+        session_until: if active {now + 1800.0 } else {0.0 }, effective_website_count: 1,
+    )
 }
 
 fn make_status(config_version: u64, blocks: Vec<BlockStatus>) -> Status {
@@ -672,14 +658,7 @@ fn macos_caps() -> Capabilities {
 }
 
 fn status_with_hardcore(now: f64, until: f64) -> Status {
-    Status {
-        now,
-        hardcore: HardcoreStatus {
-            until,
-            warnings: vec![],
-        },
-        ..Default::default()
-    }
+    make!(Status, now: now, hardcore: HardcoreStatus {until, warnings: vec![], })
 }
 
 #[test]
@@ -792,11 +771,7 @@ fn settings_visible_when_any_interactive_or_active_section_exists() {
     );
 
     // Linux even without encrypted_dns / https_filter (e.g. missing nftables).
-    let linux_no_nft = Capabilities {
-        os: "Linux".into(),
-        freeze: true,
-        ..Default::default()
-    };
+    let linux_no_nft = make!(Capabilities, os: "Linux", freeze: true);
     assert!(page_visible("settings", &linux_no_nft, Some(&s_idle)));
     assert!(page_visible("freeze", &linux_no_nft, Some(&s_idle)));
 }
@@ -2449,14 +2424,11 @@ fn browser_policy_banner_prioritizes_warnings_and_hides_when_clean() {
     assert_eq!(browser_policy_banner(&BrowserPolicyStatus::default()), None);
 
     // All warnings active -> policy error takes highest priority.
-    let mut bp = BrowserPolicyStatus {
-        error: Some("write failed".into()),
-        firefox_skipped_non_admin: true,
-        firefox_restart_required: true,
-        chromium_blocked_truncated: 4,
+    let mut bp = make!(
+        BrowserPolicyStatus, error: Some("write failed".into()), firefox_skipped_non_admin: true,
+        firefox_restart_required: true, chromium_blocked_truncated: 4,
         firefox_exceptions_suppressed: 2,
-        ..Default::default()
-    };
+    );
     let b = browser_policy_banner(&bp).expect("error banner");
     assert!(b.title.contains("Couldn't update browser policies"));
     assert_eq!(b.priority, gtk::AccessibleAnnouncementPriority::High);
@@ -2474,10 +2446,7 @@ fn browser_policy_banner_prioritizes_warnings_and_hides_when_clean() {
     assert_eq!(b.priority, gtk::AccessibleAnnouncementPriority::High);
 
     // The block is over, but Firefox still has it.
-    let over = BrowserPolicyStatus {
-        firefox_restart_to_unblock: true,
-        ..Default::default()
-    };
+    let over = make!(BrowserPolicyStatus, firefox_restart_to_unblock: true);
     let b = browser_policy_banner(&over).expect("unblock banner");
     assert!(b.title.contains("Restart Firefox to open"));
     assert_eq!(b.priority, gtk::AccessibleAnnouncementPriority::Medium);
@@ -2519,10 +2488,7 @@ fn browser_policy_banner_shows_announces_opens_settings_and_hides_when_resolved(
 
         // Activate restart_required warning while on Focus page.
         let mut warned = make_status(2, vec![]);
-        warned.browser_policies = BrowserPolicyStatus {
-            firefox_restart_required: true,
-            ..Default::default()
-        };
+        warned.browser_policies = make!(BrowserPolicyStatus, firefox_restart_required: true);
         store.set_status(Ok(warned.clone()), false);
         assert!(banner.is_revealed());
         assert!(banner.title().contains("Restart Firefox"));

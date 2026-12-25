@@ -9,23 +9,13 @@ struct TestKey {
 }
 
 fn block(id: &str, name: &str, active: bool) -> BlockStatus {
-    BlockStatus {
-        id: id.into(),
-        config: BlockConfig {
-            name: name.into(),
-            ..Default::default()
-        },
-        active,
-        ..Default::default()
-    }
+    make!(
+        BlockStatus, id: id, config: make!(BlockConfig, name: name), active: active,
+    )
 }
 
 fn status(config_version: u64, blocks: Vec<BlockStatus>) -> Status {
-    Status {
-        config_version,
-        blocks,
-        ..Default::default()
-    }
+    make!(Status, config_version: config_version, blocks: blocks)
 }
 
 fn check(tracker: &mut BlockListTracker<TestKey>, s: &Status) -> bool {

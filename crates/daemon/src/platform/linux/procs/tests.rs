@@ -651,14 +651,10 @@ fn autostart_clears_app_unit_only_for_system_exe() {
 
     // Unprivileged binary spoofing an /etc/xdg/autostart app_id must keep its app_unit
     // so allow-only blocks still terminate it.
-    let mut spoofed = Proc {
-        pid: 100,
-        exe: "/home/user/.local/bin/game".into(),
-        system_exe: false,
-        app_id: Some("nm-applet".into()),
-        app_unit: Some("app-gnome-nm-applet-100.scope".into()),
-        ..Default::default()
-    };
+    let mut spoofed = make!(
+        Proc, pid: 100, exe: "/home/user/.local/bin/game", system_exe: false,
+        app_id: Some("nm-applet".into()), app_unit: Some("app-gnome-nm-applet-100.scope".into()),
+    );
     clear_autostart_unit(&mut spoofed, &autostart);
     assert_eq!(
         spoofed.app_unit.as_deref(),
@@ -666,14 +662,10 @@ fn autostart_clears_app_unit_only_for_system_exe() {
     );
 
     // Genuine root-owned autostart binary clears its app_unit.
-    let mut real = Proc {
-        pid: 101,
-        exe: "/usr/bin/nm-applet".into(),
-        system_exe: true,
-        app_id: Some("nm-applet".into()),
-        app_unit: Some("app-gnome-nm-applet-101.scope".into()),
-        ..Default::default()
-    };
+    let mut real = make!(
+        Proc, pid: 101, exe: "/usr/bin/nm-applet", system_exe: true,
+        app_id: Some("nm-applet".into()), app_unit: Some("app-gnome-nm-applet-101.scope".into()),
+    );
     clear_autostart_unit(&mut real, &autostart);
     assert_eq!(real.app_unit, None);
 }
@@ -762,12 +754,7 @@ impl Sleeper {
             read_proc_identity(pid).expect("child process identity should be readable from /proc");
         assert_eq!(uid, self.uid);
         assert!(start_time > 0);
-        Proc {
-            pid,
-            ppid,
-            start_time,
-            ..Default::default()
-        }
+        make!(Proc, pid: pid, ppid: ppid, start_time: start_time)
     }
 
     fn wait_exit(&self, timeout: std::time::Duration) -> Option<libc::c_int> {
@@ -1507,89 +1494,52 @@ fn killer_enforce_terminates_flatpak_and_snap_spoofs_and_unverified_siblings() {
 
     let processes = vec![
         // Legitimate verified Flatpak app (spared).
-        Proc {
-            pid: 5000,
-            ppid: 2,
-            comm: "firefox".into(),
-            exe: "/app/bin/firefox".into(),
-            system_exe: true,
+        make!(
+            Proc, pid: 5000, ppid: 2, comm: "firefox", exe: "/app/bin/firefox", system_exe: true,
             app_id: Some("org.mozilla.firefox".into()),
             app_unit: Some("app-flatpak-org.mozilla.firefox-5000.scope".into()),
             verified_sandbox_id: fp_real_verified.then(|| "flatpak:org.mozilla.firefox".into()),
-            mnt_ns: Some(4026532001),
-            start_time: 1,
-            ..Default::default()
-        },
+            mnt_ns: Some(4026532001), start_time: 1,
+        ),
         // 5001: unshare -rm Flatpak spoof -> terminated.
-        Proc {
-            pid: 5001,
-            ppid: 2,
-            comm: "blocked-marker".into(),
-            exe: "/home/user/blocked-marker".into(),
-            system_exe: false,
-            app_id: Some("org.mozilla.firefox".into()),
+        make!(
+            Proc, pid: 5001, ppid: 2, comm: "blocked-marker", exe: "/home/user/blocked-marker",
+            system_exe: false, app_id: Some("org.mozilla.firefox".into()),
             app_unit: Some("app-flatpak-org.mozilla.firefox-5001.scope".into()),
             verified_sandbox_id: fp_spoof_verified.then(|| "flatpak:org.mozilla.firefox".into()),
-            mnt_ns: Some(4026539001),
-            start_time: 1,
-            ..Default::default()
-        },
+            mnt_ns: Some(4026539001), start_time: 1,
+        ),
         // 5002: unverified sibling in the SAME scope as legitimate Flatpak 5000 -> terminated.
-        Proc {
-            pid: 5002,
-            ppid: 2,
-            comm: "blocked-marker".into(),
-            exe: "/home/user/blocked-marker".into(),
-            system_exe: false,
-            app_id: Some("org.mozilla.firefox".into()),
+        make!(
+            Proc, pid: 5002, ppid: 2, comm: "blocked-marker", exe: "/home/user/blocked-marker",
+            system_exe: false, app_id: Some("org.mozilla.firefox".into()),
             app_unit: Some("app-flatpak-org.mozilla.firefox-5000.scope".into()),
-            verified_sandbox_id: None,
-            mnt_ns: Some(4026531840),
-            start_time: 1,
-            ..Default::default()
-        },
+            verified_sandbox_id: None, mnt_ns: Some(4026531840), start_time: 1,
+        ),
         // Legitimate verified Snap app (spared).
-        Proc {
-            pid: 6000,
-            ppid: 2,
-            comm: "obsidian".into(),
-            exe: snap_real_path,
-            system_exe: true,
+        make!(
+            Proc, pid: 6000, ppid: 2, comm: "obsidian", exe: snap_real_path, system_exe: true,
             app_id: Some("obsidian_obsidian".into()),
             app_unit: Some("snap.obsidian.obsidian-6000.scope".into()),
             verified_sandbox_id: snap_real_verified.then(|| "snap:obsidian_obsidian".into()),
-            mnt_ns: Some(4026532002),
-            start_time: 1,
-            ..Default::default()
-        },
+            mnt_ns: Some(4026532002), start_time: 1,
+        ),
         // 6001: squashfs-root Snap spoof with user-owned binary -> terminated.
-        Proc {
-            pid: 6001,
-            ppid: 2,
-            comm: "blocked-marker".into(),
-            exe: "/home/user/blocked-marker".into(),
-            system_exe: false,
-            app_id: Some("obsidian_obsidian".into()),
+        make!(
+            Proc, pid: 6001, ppid: 2, comm: "blocked-marker", exe: "/home/user/blocked-marker",
+            system_exe: false, app_id: Some("obsidian_obsidian".into()),
             app_unit: Some("snap.obsidian.obsidian-6000.scope".into()),
             verified_sandbox_id: snap_spoof_verified.then(|| "snap:obsidian_obsidian".into()),
-            mnt_ns: Some(4026539002),
-            start_time: 1,
-            ..Default::default()
-        },
+            mnt_ns: Some(4026539002), start_time: 1,
+        ),
     ];
 
     let killed = Arc::new(Mutex::new(Vec::new()));
     let mut killer = Killer::new(Box::new(FakeTable(processes, killed.clone())));
-    let rules = AppRules {
-        allow_only: vec![(
-            vec![
-                "flatpak:org.mozilla.firefox".into(),
-                "snap:obsidian_obsidian".into(),
-            ],
-            "Focus".into(),
-        )],
-        ..Default::default()
-    };
+    let rules = make!(
+        AppRules,
+        allow_only: vec![( vec![ "flatpak:org.mozilla.firefox".into(), "snap:obsidian_obsidian".into(), ], "Focus".into(), )],
+    );
     killer.enforce(&rules);
     assert_eq!(*killed.lock().unwrap(), vec![5001, 5002, 6001]);
 

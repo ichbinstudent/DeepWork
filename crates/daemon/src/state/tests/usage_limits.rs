@@ -8,15 +8,10 @@ fn usage_limit_metering_activates_enforcement_and_emits_events() {
         Capabilities::all("Linux"),
     );
     let r = d.handle(
-        Request::create(BlockConfig {
-            name: "Social".into(),
-            websites: vec!["reddit.com".into()],
-            apps: vec!["discord".into()],
-            usage_limit_enabled: true,
-            usage_limit_minutes: 15,
-            lock: LockKind::Random,
-            ..Default::default()
-        }),
+        Request::create(make!(
+            BlockConfig, name: "Social", websites: ["reddit.com"], apps: ["discord"],
+            usage_limit_enabled: true, usage_limit_minutes: 15, lock: LockKind::Random,
+        )),
         T,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -92,13 +87,10 @@ fn usage_limit_rolls_over_at_local_midnight() {
     );
     d.follow_zone_with(zone.clone(), T);
     let r = d.handle(
-        Request::create(BlockConfig {
-            name: "Chat".into(),
-            apps: vec!["discord".into()],
-            usage_limit_enabled: true,
+        Request::create(make!(
+            BlockConfig, name: "Chat", apps: ["discord"], usage_limit_enabled: true,
             usage_limit_minutes: 10,
-            ..Default::default()
-        }),
+        )),
         T,
     );
     let id = r.data.as_str().unwrap().to_string();
@@ -133,13 +125,10 @@ fn usage_limit_clock_jump_and_monotonic_delta_safety() {
     );
     d.follow_zone_with(fixed_zone(0), T);
     let r = d.handle(
-        Request::create(BlockConfig {
-            name: "Social".into(),
-            websites: vec!["reddit.com".into()],
-            usage_limit_enabled: true,
+        Request::create(make!(
+            BlockConfig, name: "Social", websites: ["reddit.com"], usage_limit_enabled: true,
             usage_limit_minutes: 10,
-            ..Default::default()
-        }),
+        )),
         T,
     );
     let id = r.data.as_str().unwrap().to_string();
@@ -166,13 +155,10 @@ fn usage_limit_persists_across_restart() {
         Capabilities::all("Linux"),
     );
     let r = d.handle(
-        Request::create(BlockConfig {
-            name: "Social".into(),
-            apps: vec!["discord".into()],
-            usage_limit_enabled: true,
+        Request::create(make!(
+            BlockConfig, name: "Social", apps: ["discord"], usage_limit_enabled: true,
             usage_limit_minutes: 10,
-            ..Default::default()
-        }),
+        )),
         T,
     );
     let id = r.data.as_str().unwrap().to_string();
@@ -192,15 +178,10 @@ fn usage_limit_persists_across_restart() {
 #[test]
 fn locked_usage_limited_block_rejects_disabling_or_raising_limit() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Social".into(),
-            websites: vec!["reddit.com".into()],
-            usage_limit_enabled: true,
-            usage_limit_minutes: 30,
-            lock: LockKind::Random,
-            protect_until: T + DAY,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "Social", websites: ["reddit.com"], usage_limit_enabled: true,
+            usage_limit_minutes: 30, lock: LockKind::Random, protect_until: T + DAY,
+        ),
         None,
     );
 
@@ -236,13 +217,10 @@ fn platform_capability_checks_for_usage_limits() {
 
     // Website-only usage limit is refused with ErrorCode::Unsupported.
     let r = d_win.handle(
-        Request::create(BlockConfig {
-            name: "WebOnly".into(),
-            websites: vec!["reddit.com".into()],
-            usage_limit_enabled: true,
+        Request::create(make!(
+            BlockConfig, name: "WebOnly", websites: ["reddit.com"], usage_limit_enabled: true,
             usage_limit_minutes: 15,
-            ..Default::default()
-        }),
+        )),
         T,
     );
     assert!(!r.ok);
@@ -250,13 +228,10 @@ fn platform_capability_checks_for_usage_limits() {
 
     // App usage limit is allowed on Windows.
     let r = d_win.handle(
-        Request::create(BlockConfig {
-            name: "AppsOnly".into(),
-            apps: vec!["discord".into()],
-            usage_limit_enabled: true,
+        Request::create(make!(
+            BlockConfig, name: "AppsOnly", apps: ["discord"], usage_limit_enabled: true,
             usage_limit_minutes: 15,
-            ..Default::default()
-        }),
+        )),
         T,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -270,13 +245,10 @@ fn platform_capability_checks_for_usage_limits() {
     let mut d_mac = Daemon::new(Persisted::default(), "boot-1".into(), mac_caps);
 
     let r = d_mac.handle(
-        Request::create(BlockConfig {
-            name: "MacBlock".into(),
-            websites: vec!["reddit.com".into()],
-            usage_limit_enabled: true,
+        Request::create(make!(
+            BlockConfig, name: "MacBlock", websites: ["reddit.com"], usage_limit_enabled: true,
             usage_limit_minutes: 15,
-            ..Default::default()
-        }),
+        )),
         T,
     );
     assert!(!r.ok);
@@ -286,15 +258,10 @@ fn platform_capability_checks_for_usage_limits() {
 #[test]
 fn metering_usage_limit_locks_edits_delete_and_import_without_protect_until() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Social".into(),
-            websites: vec!["reddit.com".into()],
-            usage_limit_enabled: true,
-            usage_limit_minutes: 30,
-            lock: LockKind::Random,
-            protect_until: 0.0,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "Social", websites: ["reddit.com"], usage_limit_enabled: true,
+            usage_limit_minutes: 30, lock: LockKind::Random, protect_until: 0.0,
+        ),
         None,
     );
     d.tick(T, 1.0, 1.0);
@@ -374,15 +341,10 @@ fn strict_and_hardcore_metering_blocks_lock_today_and_unlock_at_midnight() {
             T,
         );
         let r = d.handle(
-            Request::create(BlockConfig {
-                name: "Focus".into(),
-                websites: vec!["reddit.com".into()],
-                usage_limit_enabled: true,
-                usage_limit_minutes: 30,
-                lock,
-                protect_until: 0.0,
-                ..Default::default()
-            }),
+            Request::create(make!(
+                BlockConfig, name: "Focus", websites: ["reddit.com"], usage_limit_enabled: true,
+                usage_limit_minutes: 30, lock: lock, protect_until: 0.0,
+            )),
             T,
         );
         assert!(r.ok, "{:?}", r.error);
@@ -442,15 +404,10 @@ fn strict_and_hardcore_metering_blocks_lock_today_and_unlock_at_midnight() {
 #[test]
 fn restart_lock_initializes_boot_id_on_first_metered_usage_and_lifts_after_reboot() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Social".into(),
-            websites: vec!["reddit.com".into()],
-            usage_limit_enabled: true,
-            usage_limit_minutes: 30,
-            lock: LockKind::Restart,
-            protect_until: 0.0,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "Social", websites: ["reddit.com"], usage_limit_enabled: true,
+            usage_limit_minutes: 30, lock: LockKind::Restart, protect_until: 0.0,
+        ),
         None,
     );
     d.tick(T, 1.0, 1.0);
@@ -484,15 +441,10 @@ fn restart_lock_initializes_boot_id_on_first_metered_usage_and_lifts_after_reboo
 #[test]
 fn unlocked_metering_block_enforces_exit_cooldown_for_weakening_and_delete() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Social".into(),
-            websites: vec!["reddit.com".into()],
-            usage_limit_enabled: true,
-            usage_limit_minutes: 30,
-            lock: LockKind::None,
-            protect_until: 0.0,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "Social", websites: ["reddit.com"], usage_limit_enabled: true,
+            usage_limit_minutes: 30, lock: LockKind::None, protect_until: 0.0,
+        ),
         None,
     );
     d.tick(T, 1.0, 1.0);
@@ -583,11 +535,7 @@ fn idle_and_locked_ticks_pause_focus_stats_and_metered_usage() {
     // Create one enforcing focus block and two usage-limited blocks (app + website).
     let focus_id = d
         .handle(
-            Request::create(BlockConfig {
-                name: "Focus".into(),
-                websites: vec!["news.example".into()],
-                ..Default::default()
-            }),
+            Request::create(make!(BlockConfig, name: "Focus", websites: ["news.example"])),
             T,
         )
         .data
@@ -598,13 +546,10 @@ fn idle_and_locked_ticks_pause_focus_stats_and_metered_usage() {
 
     let app_limit_id = d
         .handle(
-            Request::create(BlockConfig {
-                name: "Chat".into(),
-                apps: vec!["discord".into()],
-                usage_limit_enabled: true,
+            Request::create(make!(
+                BlockConfig, name: "Chat", apps: ["discord"], usage_limit_enabled: true,
                 usage_limit_minutes: 10,
-                ..Default::default()
-            }),
+            )),
             T,
         )
         .data
@@ -614,13 +559,10 @@ fn idle_and_locked_ticks_pause_focus_stats_and_metered_usage() {
 
     let web_limit_id = d
         .handle(
-            Request::create(BlockConfig {
-                name: "SocialWeb".into(),
-                websites: vec!["reddit.com".into()],
-                usage_limit_enabled: true,
-                usage_limit_minutes: 10,
-                ..Default::default()
-            }),
+            Request::create(make!(
+                BlockConfig, name: "SocialWeb", websites: ["reddit.com"],
+                usage_limit_enabled: true, usage_limit_minutes: 10,
+            )),
             T,
         )
         .data
@@ -666,14 +608,10 @@ fn locked_usage_limit_fails_closed_when_input_unavailable_and_tracks_kernel_idle
     use crate::platform::UserActivity;
 
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "StrictChat".into(),
-            apps: vec!["discord".into()],
-            usage_limit_enabled: true,
-            usage_limit_minutes: 10,
-            lock: LockKind::Strict,
-            ..Default::default()
-        },
+        make!(
+            BlockConfig, name: "StrictChat", apps: ["discord"], usage_limit_enabled: true,
+            usage_limit_minutes: 10, lock: LockKind::Strict,
+        ),
         None,
     );
     let metered = HashSet::from([id]);
@@ -732,53 +670,37 @@ fn rule_aware_usage_limit_validation_across_platforms() {
     let cases_rejected_everywhere = [
         (
             "Empty",
-            BlockConfig {
-                name: "Empty".into(),
-                usage_limit_enabled: true,
-                usage_limit_minutes: 15,
-                ..Default::default()
-            },
+            make!(
+                BlockConfig, name: "Empty", usage_limit_enabled: true, usage_limit_minutes: 15,
+            ),
         ),
         (
             "PathOnly",
-            BlockConfig {
-                name: "PathOnly".into(),
-                websites: vec!["youtube.com/shorts".into()],
-                usage_limit_enabled: true,
-                usage_limit_minutes: 15,
-                ..Default::default()
-            },
+            make!(
+                BlockConfig, name: "PathOnly", websites: ["youtube.com/shorts"],
+                usage_limit_enabled: true, usage_limit_minutes: 15,
+            ),
         ),
         (
             "WildcardOnly",
-            BlockConfig {
-                name: "WildcardOnly".into(),
-                websites: vec!["reddit.com/r/*/top".into()],
-                usage_limit_enabled: true,
-                usage_limit_minutes: 15,
-                ..Default::default()
-            },
+            make!(
+                BlockConfig, name: "WildcardOnly", websites: ["reddit.com/r/*/top"],
+                usage_limit_enabled: true, usage_limit_minutes: 15,
+            ),
         ),
         (
             "WindowTitleOnly",
-            BlockConfig {
-                name: "WindowTitleOnly".into(),
-                window_titles: vec!["*sports*".into()],
-                usage_limit_enabled: true,
-                usage_limit_minutes: 15,
-                ..Default::default()
-            },
+            make!(
+                BlockConfig, name: "WindowTitleOnly", window_titles: ["*sports*"],
+                usage_limit_enabled: true, usage_limit_minutes: 15,
+            ),
         ),
         (
             "PathAndWindowTitle",
-            BlockConfig {
-                name: "PathAndWindowTitle".into(),
-                websites: vec!["youtube.com/shorts".into()],
-                window_titles: vec!["*sports*".into()],
-                usage_limit_enabled: true,
-                usage_limit_minutes: 15,
-                ..Default::default()
-            },
+            make!(
+                BlockConfig, name: "PathAndWindowTitle", websites: ["youtube.com/shorts"],
+                window_titles: ["*sports*"], usage_limit_enabled: true, usage_limit_minutes: 15,
+            ),
         ),
     ];
 
@@ -801,11 +723,9 @@ fn rule_aware_usage_limit_validation_across_platforms() {
 
     // Enabling usage limit on an existing path-only block via UpdateBlock also fails.
     let create_path = d_linux.handle(
-        Request::create(BlockConfig {
-            name: "ExistingPath".into(),
-            websites: vec!["youtube.com/shorts".into()],
-            ..Default::default()
-        }),
+        Request::create(make!(
+            BlockConfig, name: "ExistingPath", websites: ["youtube.com/shorts"],
+        )),
         T,
     );
     assert!(create_path.ok, "{:?}", create_path.error);
@@ -813,13 +733,10 @@ fn rule_aware_usage_limit_validation_across_platforms() {
     let enable_r = d_linux.handle(
         Request::update(
             path_id,
-            BlockConfig {
-                name: "ExistingPath".into(),
-                websites: vec!["youtube.com/shorts".into()],
-                usage_limit_enabled: true,
-                usage_limit_minutes: 20,
-                ..Default::default()
-            },
+            make!(
+                BlockConfig, name: "ExistingPath", websites: ["youtube.com/shorts"],
+                usage_limit_enabled: true, usage_limit_minutes: 20,
+            ),
         ),
         T,
     );
@@ -827,13 +744,10 @@ fn rule_aware_usage_limit_validation_across_platforms() {
     assert_eq!(enable_r.error_code, Some(ErrorCode::Unsupported));
 
     // Mixed bare domain + URL path: succeeds on Linux, rejected on Windows and macOS.
-    let mixed_web = BlockConfig {
-        name: "MixedWeb".into(),
-        websites: vec!["reddit.com".into(), "youtube.com/shorts".into()],
-        usage_limit_enabled: true,
-        usage_limit_minutes: 20,
-        ..Default::default()
-    };
+    let mixed_web = make!(
+        BlockConfig, name: "MixedWeb", websites: ["reddit.com", "youtube.com/shorts"],
+        usage_limit_enabled: true, usage_limit_minutes: 20,
+    );
     let r_linux = d_linux.handle(Request::create(mixed_web.clone()), T);
     assert!(r_linux.ok, "{:?}", r_linux.error);
     for (os_label, daemon) in [("Windows", &mut d_win), ("macOS", &mut d_mac)] {
@@ -845,15 +759,11 @@ fn rule_aware_usage_limit_validation_across_platforms() {
     }
 
     // Mixed app + website + window title: succeeds on Linux and Windows, rejected on macOS.
-    let mixed_app_web = BlockConfig {
-        name: "MixedAppWeb".into(),
-        apps: vec!["discord".into()],
-        websites: vec!["youtube.com/shorts".into(), "reddit.com".into()],
-        window_titles: vec!["*sports*".into()],
-        usage_limit_enabled: true,
-        usage_limit_minutes: 20,
-        ..Default::default()
-    };
+    let mixed_app_web = make!(
+        BlockConfig, name: "MixedAppWeb", apps: ["discord"],
+        websites: ["youtube.com/shorts", "reddit.com"], window_titles: ["*sports*"],
+        usage_limit_enabled: true, usage_limit_minutes: 20,
+    );
     assert!(
         d_linux
             .handle(Request::create(mixed_app_web.clone()), T,)
@@ -867,18 +777,12 @@ fn rule_aware_usage_limit_validation_across_platforms() {
 
 #[test]
 fn persisted_block_with_existing_usage_limit_remains_editable_without_meterable_rules() {
-    let legacy = Block::new(BlockConfig {
-        name: "LegacyPathLimit".into(),
-        websites: vec!["youtube.com/shorts".into()],
-        usage_limit_enabled: true,
-        usage_limit_minutes: 30,
-        ..Default::default()
-    });
+    let legacy = Block::new(make!(
+        BlockConfig, name: "LegacyPathLimit", websites: ["youtube.com/shorts"],
+        usage_limit_enabled: true, usage_limit_minutes: 30,
+    ));
     let id = legacy.id.clone();
-    let persisted = Persisted {
-        blocks: vec![legacy],
-        ..Default::default()
-    };
+    let persisted = make!(Persisted, blocks: [legacy]);
     let mut d = Daemon::new(persisted, "boot-1".into(), Capabilities::all("Linux"));
 
     let mut edited = (*d.p.blocks[0].config).clone();
@@ -911,14 +815,10 @@ fn periodic_usage_limit_exhausts_and_resets_at_next_local_hour() {
     );
     d.follow_zone_with(zone.clone(), start_t);
     let r = d.handle(
-        Request::create(BlockConfig {
-            name: "Hourly".into(),
-            apps: vec!["discord".into()],
-            usage_limit_enabled: true,
-            usage_limit_minutes: 10,
-            usage_limit_period_minutes: 60,
-            ..Default::default()
-        }),
+        Request::create(make!(
+            BlockConfig, name: "Hourly", apps: ["discord"], usage_limit_enabled: true,
+            usage_limit_minutes: 10, usage_limit_period_minutes: 60,
+        )),
         start_t,
     );
     assert!(r.ok, "{:?}", r.error);
@@ -960,16 +860,11 @@ fn periodic_usage_limit_carries_over_across_clock_jump_and_locks_period() {
     );
     d.follow_zone_with(zone.clone(), T);
     let r = d.handle(
-        Request::create(BlockConfig {
-            name: "LockedHourly".into(),
-            websites: vec!["reddit.com".into()],
-            usage_limit_enabled: true,
-            usage_limit_minutes: 10,
-            usage_limit_period_minutes: 120,
-            lock: LockKind::Random,
-            protect_until: T + DAY,
-            ..Default::default()
-        }),
+        Request::create(make!(
+            BlockConfig, name: "LockedHourly", websites: ["reddit.com"],
+            usage_limit_enabled: true, usage_limit_minutes: 10, usage_limit_period_minutes: 120,
+            lock: LockKind::Random, protect_until: T + DAY,
+        )),
         T,
     );
     assert!(r.ok, "{:?}", r.error);

@@ -20,13 +20,7 @@ fn kills_are_counted() {
 
 #[test]
 fn update_stats_tracks_stats_dirty() {
-    let (mut d, id) = daemon_with(
-        BlockConfig {
-            lock: LockKind::None,
-            ..sites()
-        },
-        None,
-    );
+    let (mut d, id) = daemon_with(make!(BlockConfig, ..sites(), lock: LockKind::None), None);
     d.config_dirty = false;
     d.runtime_dirty = false;
     d.stats_dirty = false;
@@ -169,11 +163,7 @@ fn website_blocks_overflow_updates_totals_and_dirty_flag() {
 
     // Attributed overflow increments per-block totals and open session count.
     let (mut d_attr, id) = daemon_with(
-        BlockConfig {
-            name: "Allowlist".into(),
-            lock: LockKind::None,
-            ..sites()
-        },
+        make!(BlockConfig, ..sites(), name: "Allowlist", lock: LockKind::None),
         None,
     );
     assert!(d_attr.handle(Request::start(&id, 30), T,).ok);
@@ -197,23 +187,12 @@ fn website_blocks_overflow_updates_totals_and_dirty_flag() {
 
 #[test]
 fn concurrent_block_transitions_emit_distinct_sequence_numbers() {
-    let b1 = Block::new(BlockConfig {
-        name: "First".into(),
-        websites: vec!["example.com".into()],
-        ..Default::default()
-    });
-    let b2 = Block::new(BlockConfig {
-        name: "Second".into(),
-        websites: vec!["example.org".into()],
-        ..Default::default()
-    });
+    let b1 = Block::new(make!(BlockConfig, name: "First", websites: ["example.com"]));
+    let b2 = Block::new(make!(BlockConfig, name: "Second", websites: ["example.org"]));
     let id1 = b1.id.clone();
     let id2 = b2.id.clone();
     let mut d = Daemon::new(
-        Persisted {
-            blocks: vec![b1, b2],
-            ..Default::default()
-        },
+        make!(Persisted, blocks: [b1, b2]),
         "boot-1".into(),
         Capabilities::all("test"),
     );
@@ -234,12 +213,10 @@ fn record_site_blocks_emits_events_and_respects_max_events() {
         vec![
             SiteBlockEvent {
                 host: "reddit.com".into(),
-                meta: Some(BlockMeta {
-                    block_name: "Deep Focus".into(),
-                    unblock_at: Some(T + 1800.0),
+                meta: Some(make!(
+                    BlockMeta, block_name: "Deep Focus", unblock_at: Some(T + 1800.0),
                     break_available: true,
-                    ..BlockMeta::default()
-                }),
+                )),
             },
             SiteBlockEvent {
                 host: "example.com".into(),
@@ -280,19 +257,14 @@ fn record_site_blocks_emits_events_and_respects_max_events() {
 #[test]
 fn record_site_blocks_formats_single_and_merged_allowlist_metadata() {
     let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
-    let single_meta = BlockMeta {
-        block_name: "Docs Only".into(),
-        unblock_at: Some(T + 1800.0),
-        break_available: true,
-        ..BlockMeta::default()
-    };
+    let single_meta = make!(
+        BlockMeta, block_name: "Docs Only", unblock_at: Some(T + 1800.0), break_available: true,
+    );
     let mut merged_meta = single_meta.clone();
-    merged_meta.merge(&BlockMeta {
-        block_name: "Strict Study".into(),
-        unblock_at: Some(T + 3600.0),
+    merged_meta.merge(&make!(
+        BlockMeta, block_name: "Strict Study", unblock_at: Some(T + 3600.0),
         break_available: false,
-        ..BlockMeta::default()
-    });
+    ));
 
     d.record_site_blocks(
         T,
@@ -358,12 +330,10 @@ fn record_site_blocks_includes_custom_message_in_notification_body() {
 #[test]
 fn transition_events_include_block_id_and_block_name() {
     let (mut d, id) = daemon_with(
-        BlockConfig {
-            name: "Deep Work".into(),
-            lock: LockKind::Strict,
+        make!(
+            BlockConfig, ..sites(), name: "Deep Work", lock: LockKind::Strict,
             allowance_minutes: 30,
-            ..sites()
-        },
+        ),
         None,
     );
 
@@ -408,13 +378,10 @@ fn transition_events_include_block_id_and_block_name() {
 
     // Usage limit reached -> usage_limit_reached
     let (mut d_usage, usage_id) = daemon_with(
-        BlockConfig {
-            name: "Social Quota".into(),
-            lock: LockKind::None,
-            usage_limit_enabled: true,
-            usage_limit_minutes: 1,
-            ..sites()
-        },
+        make!(
+            BlockConfig, ..sites(), name: "Social Quota", lock: LockKind::None,
+            usage_limit_enabled: true, usage_limit_minutes: 1,
+        ),
         None,
     );
     // Exhaust daily quota directly on the block runtime state, then tick.

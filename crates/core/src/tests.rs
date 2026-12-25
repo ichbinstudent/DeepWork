@@ -212,11 +212,7 @@ fn capabilities_deserialization_is_backwards_compatible() {
     );
 
     // Unsupported OS reports None coverage.
-    let none = Capabilities {
-        os: "Plan 9".into(),
-        websites: true,
-        ..Default::default()
-    };
+    let none = make!(Capabilities, os: "Plan 9", websites: true);
     assert_eq!(
         none.website_allowlist_coverage(),
         WebsiteAllowlistCoverage::None
