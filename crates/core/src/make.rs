@@ -11,6 +11,12 @@ impl<T> Field<T> for T {
     }
 }
 
+impl<T> Field<std::sync::Arc<T>> for T {
+    fn field(self) -> std::sync::Arc<T> {
+        self.into()
+    }
+}
+
 impl Field<String> for &str {
     fn field(self) -> String {
         self.into()

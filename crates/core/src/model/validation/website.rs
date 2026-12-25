@@ -31,10 +31,14 @@ impl<T: Borrow<str> + Ord> DomainSet for BTreeSet<T> {
     }
 }
 
+/// A domain and the ones it's a subdomain of.
+pub fn domain_suffixes(domain: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(domain), |domain| Some(domain.split_once('.')?.1))
+}
+
 /// Whether `domain` matches any domain of `set`, as [`domain_matches`].
 pub fn domain_matches_set<S: DomainSet + ?Sized>(domain: &str, set: &S) -> bool {
-    std::iter::successors(Some(domain), |domain| Some(domain.split_once('.')?.1))
-        .any(|domain| set.contains_domain(domain))
+    domain_suffixes(domain).any(|domain| set.contains_domain(domain))
 }
 
 /// The host of a URL's part before the path: without `user@`, `:port`, dots

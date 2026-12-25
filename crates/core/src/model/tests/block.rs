@@ -1,32 +1,38 @@
-use super::super::*;
-use super::{MON, block, ts, validate_config, validate_config_at, weakening_reasons};
+use super::*;
 use crate::lists::TargetOs;
 
-#[test]
-fn skip_suppresses_schedule() {
-    let mut b = block(make!(BlockConfig, schedule: [[0, WEEK_MINUTES]], schedule_enabled: true));
-    let now = ts(2026, 11, MON, 12, 0);
-    assert!(b.in_window(now) && !b.on_break(now));
-    b.rt.skip_until = now + 60.0;
-    assert!(!(b.in_window(now) && !b.on_break(now)));
-    assert!(b.in_window(now + 61.0) && !b.on_break(now + 61.0));
+const RHYTHM: &str = r#""break_every": 25, "break_length": 5"#;
+
+fn config(json: &str) -> BlockConfig {
+    changed(&BlockConfig::default(), json)
 }
 
-#[test]
-fn pomodoro_cycles() {
-    let mut b = block(make!(BlockConfig, break_every: 25, break_length: 5));
-    b.rt.session_start = 0.0 + 1.0;
-    b.rt.session_until = 1.0 + 7200.0;
-    assert_eq!(b.pomodoro(1.0 + 60.0), Some((false, 24.0 * 60.0)));
-    assert!(b.on_break(1.0 + 26.0 * 60.0));
-    assert!(!(b.in_window(1.0 + 26.0 * 60.0) && !b.on_break(1.0 + 26.0 * 60.0)));
-    assert!(b.in_window(1.0 + 31.0 * 60.0) && !b.on_break(1.0 + 31.0 * 60.0));
+fn session(b: &Block, start: f64, minutes: f64) -> Block {
+    let until = start + minutes * 60.0;
+    with(
+        b,
+        "",
+        &format!(r#""session_start": {start}, "cycle_start": {start}, "session_until": {until}"#),
+    )
+}
+
+/// Phase, cycle, cycles until a long break, minutes left and minutes of the break.
+fn rhythm(b: &Block, now: f64) -> String {
+    let Some(p) = b.pomodoro_detail(now) else {
+        return "-".into();
+    };
+    assert_eq!(b.on_break(now), p.phase.is_break());
+    let [left, length] = [p.seconds_until_switch, p.break_total_seconds].map(|s| s / 60.0);
+    format!(
+        "{:?} {}/{} {left} {length}",
+        p.phase, p.cycle, p.cycles_per_long_break
+    )
 }
 
 #[test]
 fn allowance_accounting() {
-    let mut b = block(make!(BlockConfig, allowance_minutes: 10));
-    let now = ts(2026, 11, MON, 12, 0);
+    let mut b = block(config(r#""allowance_minutes": 10"#));
+    let now = at("16 12:00");
     assert_eq!(b.allowance_left(now), 600.0);
     b.rt.allowance_used.insert(today_key(now), 540.0);
     assert_eq!(b.allowance_left(now), 60.0);
@@ -35,254 +41,166 @@ fn allowance_accounting() {
 
 #[test]
 fn filter_lists() {
-    let base = validate_config(make!(
-        BlockConfig, websites: ["reddit.com", "example.org"], lists: ["social"],
-    ))
-    .unwrap();
+    let base = config(r#""websites": ["reddit.com", "example.org"], "lists": ["social"]"#);
+    let base = validate_config(base).unwrap();
     assert!(base.effective_websites().contains("instagram.com"));
     assert!(base.effective_websites().contains("example.org"));
     assert!(!base.blocks_nothing_with(&[]));
-    assert!(validate_config(make!(BlockConfig, lists: ["nope"])).is_err());
+    assert!(validate_config(config(r#""lists": ["nope"]"#)).is_err());
+    let weaker = |json| weakening_reasons(&base, &changed(&base, json), false);
     // reddit.com is still covered by the social list, so dropping it is fine
-    let mut w = base.clone();
-    w.websites = vec!["example.org".into()];
-    assert!(weakening_reasons(&base, &w, false).is_empty());
-    // dropping the list is not
-    let mut w = base.clone();
-    w.lists.clear();
+    assert!(weaker(r#""websites": ["example.org"]"#).is_empty());
     assert_eq!(
-        weakening_reasons(&base, &w, false),
+        weaker(r#""lists": []"#),
         ["remove websites", "remove applications"]
     );
-    // adding one is
-    let mut w = base.clone();
-    w.lists.push("games".into());
-    assert!(weakening_reasons(&base, &w, false).is_empty());
-    assert!(w.effective_apps().iter().any(|a| a == "steam"));
+    assert!(weaker(r#""lists": ["social", "games"]"#).is_empty());
+    assert!(
+        config(r#""lists": ["social", "games"]"#)
+            .effective_apps()
+            .contains(&"steam".into())
+    );
 }
 
 #[test]
-fn block_config_defaults_to_random_lock_and_preserves_persisted_none() {
+fn older_files_have_defaults() {
     assert_eq!(BlockConfig::default().lock, LockKind::Random);
+    let read = |json| serde_json::from_str::<BlockConfig>(json).unwrap();
+    assert_eq!(
+        read(r#"{"name": "Unlocked", "lock": "none"}"#).lock,
+        LockKind::None
+    );
+    // Without a lock is from before there were locks.
+    let old = read(r#"{"name": "Legacy", "websites": ["example.com"], "apps": ["steam"]}"#);
+    let expected = config(
+        r#""name": "Legacy", "websites": ["example.com"], "apps": ["steam"], "lock": "none""#,
+    );
+    assert_eq!(old, expected);
+    assert_eq!(old.cooldown_minutes, DEFAULT_COOLDOWN_MINUTES);
 
-    let explicit_none: BlockConfig =
-        serde_json::from_str(r#"{"name":"Unlocked","lock":"none"}"#).unwrap();
-    assert_eq!(explicit_none.lock, LockKind::None);
+    let old = r#"{"id": "abc", "config": {"name": "Legacy", "allowance_minutes": 10}, "rt": {}}"#;
+    let old: Block = serde_json::from_str(old).unwrap();
+    assert_eq!(
+        (old.config.allowance_minutes, &old.rt),
+        (10, &BlockRuntime::default())
+    );
+    assert!(!old.config.usage_limit_enabled && old.config.usage_limit_minutes == 0);
 
-    let legacy_omitted: BlockConfig = serde_json::from_str(r#"{"name":"Legacy"}"#).unwrap();
-    assert_eq!(legacy_omitted.lock, LockKind::None);
-    assert_eq!(legacy_omitted.website_mode, WebsiteMode::Block);
-    assert!(legacy_omitted.website_exceptions.is_empty());
+    // New fields aren't written while they're empty.
+    let json = serde_json::to_string(&BlockConfig::default()).unwrap();
+    assert!(!json.contains("one_off_sessions"));
+}
+
+/// Which websites a block denies. `VPN` is a website of the list that comes with
+/// every hardcore block.
+#[test]
+fn denied_websites() {
+    let vpn = crate::lists::get(HARDCORE_LIST).unwrap().websites[0];
+    let table = r#"
+        # Only these are allowed, but those of lists stay blocked
+        "website_mode": "allow", "websites": ["docs.rs"], "lists": ["social"]       | instagram.com | docs.rs
+        "lists": ["social"], "website_exceptions": ["instagram.com"]                | facebook.com | instagram.com
+        # Exceptions don't open the list of hardcore blocks
+        "lock": "hardcore", "lists": ["social"], "website_exceptions": ["VPN", "instagram.com"] | VPN facebook.com | instagram.com
+        "lock": "hardcore", "websites": ["sub.VPN"], "website_exceptions": ["VPN"]  | VPN | sub.VPN
+        # Subdomains go with their domain
+        "websites": ["a.org", "b.a.org", "c.b.a.org", "nota.org"], "website_exceptions": ["a.org"] | nota.org | a.org b.a.org c.b.a.org
+        # An exception for a path leaves the domain, one for a domain opens its paths
+        "websites": ["youtube.com", "reddit.com/r/all"], "website_exceptions": ["youtube.com/@mitocw"] | youtube.com reddit.com/r/all |
+        "websites": ["reddit.com/r/all"], "website_exceptions": ["reddit.com"]      | | reddit.com/r/all
+    "#;
+    for [json, denied, open] in rows(&table.replace("VPN", vpn)) {
+        let config = config(json);
+        let websites = config.effective_websites();
+        assert!(
+            denied.split_whitespace().all(|w| websites.contains(w)),
+            "{json}: {websites:?}"
+        );
+        assert!(
+            !open.split_whitespace().any(|w| websites.contains(w)),
+            "{json}: {websites:?}"
+        );
+        assert_eq!(config.blocks_nothing_with(&[]), denied.is_empty(), "{json}");
+    }
+    let allow = config(r#""website_mode": "allow""#);
+    assert_eq!(allow.allowed_websites(), Some(&[][..]));
 }
 
 #[test]
-fn website_allowlist_and_exceptions_behavior() {
-    // Allowlist mode with empty domain list still blocks (does not count as empty).
-    let empty_allow = make!(BlockConfig, website_mode: WebsiteMode::Allow, websites: vec![]);
-    assert!(!empty_allow.blocks_nothing_with(&[]));
-    assert!(empty_allow.effective_websites().is_empty());
-    assert_eq!(empty_allow.allowed_websites(), Some(&[][..]));
-
-    // Allowlist mode keeps included filter list websites in effective_websites (denied).
-    let allow_with_list = make!(
-        BlockConfig, website_mode: WebsiteMode::Allow, websites: ["docs.rs", "rust-lang.org"],
-        lists: ["social"],
-    );
-    let eff = allow_with_list.effective_websites();
-    assert!(!eff.contains("docs.rs"));
-    assert!(eff.contains("instagram.com"));
-
-    // Block mode subtracts website_exceptions (including subdomains) from filter lists.
-    let social_with_exception = make!(
-        BlockConfig, website_mode: WebsiteMode::Block, lists: ["social"],
-        website_exceptions: ["instagram.com"],
-    );
-    let eff = social_with_exception.effective_websites();
-    assert!(!eff.contains("instagram.com"));
-    assert!(eff.contains("facebook.com"));
-
-    // Hardcore blocks never allow website_exceptions to exclude HARDCORE_LIST domains.
-    let vpn_domain = crate::lists::get(HARDCORE_LIST).unwrap().websites[0];
-    let hardcore = make!(
-        BlockConfig, lock: LockKind::Hardcore, website_mode: WebsiteMode::Block,
-        lists: ["social"], website_exceptions: vec![vpn_domain.into(), "instagram.com".into()],
-    );
-    let eff = hardcore.effective_websites();
-    assert!(eff.contains(vpn_domain));
-    assert!(!eff.contains("instagram.com"));
-}
-
-#[test]
-fn effective_websites_handles_subdomain_exceptions_and_hardcore_lists() {
-    let vpn_domain = crate::lists::get(HARDCORE_LIST).unwrap().websites[0];
-    let cfg = make!(
-        BlockConfig, lock: LockKind::Hardcore, website_mode: WebsiteMode::Block,
-        websites: vec![ "example.com".into(), "sub.example.com".into(), "deep.sub.example.com".into(), "notexample.com".into(), format!("sub.{vpn_domain}"), ],
-        lists: ["social"], website_exceptions: vec!["example.com".into(), vpn_domain.into()],
-    );
-
-    let eff = cfg.effective_websites();
-    assert!(!eff.contains("example.com"));
-    assert!(!eff.contains("sub.example.com"));
-    assert!(!eff.contains("deep.sub.example.com"));
-    assert!(eff.contains("notexample.com"));
-    assert!(eff.contains(vpn_domain));
-    assert!(!eff.contains(&format!("sub.{vpn_domain}")));
-    assert!(eff.contains("facebook.com"));
-}
-
-#[test]
-fn blocks_nothing_matches_effective_sets_across_modes_exceptions_and_hardcore() {
-    let assert_matches_reference = |label: &str, cfg: &BlockConfig| {
-        let expected = cfg.effective_websites().is_empty()
-            && cfg.allowed_websites().is_none()
-            && cfg.effective_apps().is_empty()
-            && cfg.allowed_apps().is_none();
-        assert_eq!(cfg.blocks_nothing_with(&[]), expected, "{label}");
-    };
-
-    // Empty default block blocks nothing.
-    let empty = BlockConfig::default();
-    assert!(empty.blocks_nothing_with(&[]));
-    assert_matches_reference("empty default", &empty);
-
-    // Empty allowlists still block everything not listed.
-    let empty_web_allow = make!(BlockConfig, website_mode: WebsiteMode::Allow);
-    assert!(!empty_web_allow.blocks_nothing_with(&[]));
-    assert_matches_reference("empty website allowlist", &empty_web_allow);
-
-    let empty_app_allow = make!(BlockConfig, app_mode: AppMode::Allow);
-    assert!(!empty_app_allow.blocks_nothing_with(&[]));
-    assert_matches_reference("empty app allowlist", &empty_app_allow);
-
-    let empty_both_allow = make!(
-        BlockConfig, website_mode: WebsiteMode::Allow, app_mode: AppMode::Allow,
-    );
-    assert!(!empty_both_allow.blocks_nothing_with(&[]));
-    assert_matches_reference("empty website and app allowlist", &empty_both_allow);
-
-    // Websites all covered by website_exceptions (exact and subdomain) -> blocks nothing.
-    let all_excepted = make!(
-        BlockConfig, websites: ["example.com", "sub.example.com", "news.org"],
-        website_exceptions: ["example.com", "news.org"],
-    );
-    assert!(all_excepted.blocks_nothing_with(&[]));
-    assert_matches_reference("all websites excepted", &all_excepted);
-
-    // Hardcore lock ignores website_exceptions for HARDCORE_LIST, so it still blocks.
-    let all_excepted_hardcore = make!(
-        BlockConfig, ..all_excepted.clone(), lock: LockKind::Hardcore,
-    );
-    assert!(!all_excepted_hardcore.blocks_nothing_with(&[]));
-    assert_matches_reference(
-        "all websites excepted with hardcore",
-        &all_excepted_hardcore,
-    );
-
-    // Partially excepted websites still block.
-    let partially_excepted = make!(
-        BlockConfig, websites: ["example.com", "other.com"], website_exceptions: ["example.com"],
-    );
-    assert!(!partially_excepted.blocks_nothing_with(&[]));
-    assert_matches_reference("partially excepted websites", &partially_excepted);
-
-    // All websites excepted but an app is configured -> still blocks.
-    let excepted_with_app = make!(BlockConfig, ..all_excepted.clone(), apps: ["steam"]);
-    assert!(!excepted_with_app.blocks_nothing_with(&[]));
-    assert_matches_reference("excepted websites with app", &excepted_with_app);
-
-    // Unknown filter list id -> blocks nothing.
-    let unknown_list = make!(BlockConfig, lists: ["nonexistent-list-id"]);
-    assert!(unknown_list.blocks_nothing_with(&[]));
-    assert_matches_reference("unknown filter list", &unknown_list);
-
-    // Every built-in filter list with all of its websites excepted (normal & hardcore).
+fn blocks_that_block_nothing() {
+    let nothing = r#"
+        "name": "Empty"
+        "lists": ["nonexistent-list-id"]
+        "websites": ["a.com", "sub.a.com", "b.org"], "website_exceptions": ["a.com", "b.org"]
+    "#;
+    // Empty lists of what's allowed block everything.
+    let something = r#"
+        "website_mode": "allow"
+        "app_mode": "allow"
+        "website_mode": "allow", "app_mode": "allow"
+        "websites": ["a.com", "b.org"], "website_exceptions": ["a.com"]
+        "websites": ["a.com"], "website_exceptions": ["a.com"], "apps": ["steam"]
+        "websites": ["a.com"], "website_exceptions": ["a.com"], "lock": "hardcore"
+        "window_titles": ["*sports*"]
+        "url_patterns": ["*bet*"]
+    "#;
+    for (table, expected) in [(nothing, true), (something, false)] {
+        for [json] in rows(table) {
+            assert_eq!(config(json).blocks_nothing_with(&[]), expected, "{json}");
+        }
+    }
+    // Built-in lists with all of their websites excepted.
     for list in crate::lists::LISTS {
-        let exceptions: Vec<String> = list.websites.iter().map(|s| (*s).to_string()).collect();
-        let cfg = make!(
-            BlockConfig, lists: vec![list.id.into()], website_exceptions: exceptions.clone(),
+        let websites = list
+            .websites
+            .iter()
+            .map(|w| w.to_string())
+            .collect::<Vec<_>>();
+        let config = make!(BlockConfig, lists: [list.id], website_exceptions: websites);
+        assert_eq!(
+            config.blocks_nothing_with(&[]),
+            list.apps.is_empty(),
+            "{}",
+            list.id
         );
-        assert_matches_reference(&format!("list {} excepted normal", list.id), &cfg);
-        assert_eq!(cfg.blocks_nothing_with(&[]), list.apps.is_empty());
-
-        let hardcore_cfg = make!(BlockConfig, ..cfg, lock: LockKind::Hardcore);
-        assert_matches_reference(
-            &format!("list {} excepted hardcore", list.id),
-            &hardcore_cfg,
+        assert!(
+            !changed(&config, r#""lock": "hardcore""#).blocks_nothing_with(&[]),
+            "{}",
+            list.id
         );
-        assert!(!hardcore_cfg.blocks_nothing_with(&[]));
     }
 }
 
 #[test]
-fn path_exceptions_keep_parent_domain_in_effective_websites_and_blocks_nothing_false() {
-    let cfg = make!(
-        BlockConfig, websites: ["youtube.com", "reddit.com/r/all"],
-        website_exceptions: ["youtube.com/@mitocw"],
-    );
-    let eff = cfg.effective_websites();
-    assert!(eff.contains("youtube.com"));
-    assert!(eff.contains("reddit.com/r/all"));
-    assert!(!cfg.blocks_nothing_with(&[]));
-
-    // A bare domain exception still excludes path rules under that domain.
-    let excluded_path = make!(
-        BlockConfig, websites: ["reddit.com/r/all"], website_exceptions: ["reddit.com"],
-    );
-    assert!(excluded_path.effective_websites().is_empty());
-    assert!(excluded_path.blocks_nothing_with(&[]));
-}
-
-#[test]
-fn unique_copy_name_handles_collisions_case_and_length_cap() {
+fn names_of_copies() {
     assert_eq!(unique_copy_name("Social", ["Social"]), "Social (Copy)");
     assert_eq!(
         unique_copy_name("Social", ["Social", "Social (Copy)"]),
         "Social (Copy 2)"
     );
-    // Case-insensitive collision avoidance.
-    assert_eq!(
-        unique_copy_name("  Social  ", ["social", "SOCIAL (COPY)", "social (copy 2)"]),
-        "Social (Copy 3)"
-    );
-    // Empty or whitespace-only base name falls back to "Untitled block".
+    let taken = ["social", "SOCIAL (COPY)", "social (copy 2)"];
+    assert_eq!(unique_copy_name("  Social  ", taken), "Social (Copy 3)");
     assert_eq!(
         unique_copy_name("   ", ["Untitled block"]),
         "Untitled block (Copy)"
     );
 
-    // 80-character ASCII name: truncates prefix before suffix so repeated copies stay distinct.
-    let long = "a".repeat(MAX_BLOCK_NAME_CHARS);
-    let copy1 = unique_copy_name(&long, [long.as_str()]);
-    assert_eq!(copy1.chars().count(), MAX_BLOCK_NAME_CHARS);
-    assert!(copy1.ends_with(" (Copy)"));
-    let copy2 = unique_copy_name(&long, [long.as_str(), copy1.as_str()]);
-    assert_eq!(copy2.chars().count(), MAX_BLOCK_NAME_CHARS);
-    assert!(copy2.ends_with(" (Copy 2)"));
-    assert_ne!(copy1.to_lowercase(), copy2.to_lowercase());
-    // Validation preserves the generated copy names unchanged.
-    assert_eq!(
-        validate_config_at(make!(BlockConfig, name: copy1.clone()), 1000.0)
-            .unwrap()
-            .name,
-        copy1
-    );
-    assert_eq!(
-        validate_config_at(make!(BlockConfig, name: copy2.clone()), 1000.0)
-            .unwrap()
-            .name,
-        copy2
-    );
-
-    // Multi-byte UTF-8 name respects character limit without panicking.
-    let utf8_long = "🔥".repeat(MAX_BLOCK_NAME_CHARS);
-    let utf8_copy = unique_copy_name(&utf8_long, [utf8_long.as_str()]);
-    assert_eq!(utf8_copy.chars().count(), MAX_BLOCK_NAME_CHARS);
-    assert!(utf8_copy.ends_with(" (Copy)"));
+    // Long names are cut before the number, so that copies stay different.
+    for letter in ["a", "🔥"] {
+        let long = letter.repeat(MAX_BLOCK_NAME_CHARS);
+        let first = unique_copy_name(&long, [long.as_str()]);
+        let second = unique_copy_name(&long, [long.as_str(), first.as_str()]);
+        for (name, end) in [(first, " (Copy)"), (second, " (Copy 2)")] {
+            assert_eq!(name.chars().count(), MAX_BLOCK_NAME_CHARS);
+            assert!(name.ends_with(end), "{name}");
+            let valid = validate_config(make!(BlockConfig, name: name.clone())).unwrap();
+            assert_eq!(valid.name, name);
+        }
+    }
 }
 
 #[test]
-fn duplicate_preserves_rules_and_resets_protect_until() {
+fn copies_keep_the_rules_but_no_dates() {
     let source = BlockConfig {
         name: "Deep Work".into(),
         color: "purple".into(),
@@ -313,405 +231,198 @@ fn duplicate_preserves_rules_and_resets_protect_until() {
         block_message: "Ship the milestone".into(),
         redirect_url: "https://tasks.example.com".into(),
     };
-
-    let copy = source.duplicate(["Deep Work"]);
-    assert_eq!(copy.name, "Deep Work (Copy)");
-    assert_eq!(copy.protect_until, 0.0);
-    assert_eq!(copy.block_message, source.block_message);
-    assert_eq!(copy.redirect_url, source.redirect_url);
-    assert!(copy.one_off_sessions.is_empty());
-    assert_eq!(copy.color, source.color);
-    assert_eq!(copy.websites, source.websites);
-    assert_eq!(copy.website_mode, source.website_mode);
-    assert_eq!(copy.website_exceptions, source.website_exceptions);
-    assert_eq!(copy.apps, source.apps);
-    assert_eq!(copy.app_mode, source.app_mode);
-    assert_eq!(copy.window_titles, source.window_titles);
-    assert_eq!(copy.lists, source.lists);
-    assert_eq!(copy.schedule, source.schedule);
-    assert_eq!(copy.schedule_enabled, source.schedule_enabled);
-    assert_eq!(copy.lock, source.lock);
-    assert_eq!(copy.random_length, source.random_length);
-    assert_eq!(copy.cooldown_minutes, source.cooldown_minutes);
-    assert_eq!(copy.allowance_minutes, source.allowance_minutes);
-    assert_eq!(copy.usage_limit_enabled, source.usage_limit_enabled);
-    assert_eq!(copy.usage_limit_minutes, source.usage_limit_minutes);
-    assert_eq!(copy.break_every, source.break_every);
-    assert_eq!(copy.break_length, source.break_length);
-    assert_eq!(copy.long_break_length, source.long_break_length);
-    assert_eq!(copy.long_break_every, source.long_break_every);
-
-    let renamed = source.duplicate_with_name("Weekend Work");
-    assert_eq!(renamed.name, "Weekend Work");
-    assert_eq!(renamed.protect_until, 0.0);
-    assert_eq!(renamed.websites, source.websites);
-    assert_eq!(renamed.window_titles, source.window_titles);
-    assert_eq!(renamed.lock, source.lock);
+    let copy = changed(
+        &source,
+        r#""name": "Deep Work (Copy)", "protect_until": 0.0, "one_off_sessions": []"#,
+    );
+    assert_eq!(source.duplicate(["Deep Work"]), copy);
+    assert_eq!(
+        source.duplicate_with_name("Weekend"),
+        changed(&copy, r#""name": "Weekend""#)
+    );
 }
 
 #[test]
-fn usage_limit_window_and_local_midnight_rollover() {
-    let zone = fixed_zone(-5 * 3600); // UTC-5
-    // 2027-01-15 23:55:00 local (UTC-5) = 2027-01-16 04:55:00 UTC
-    let t_before_midnight = "2027-01-16T04:55:00Z"
-        .parse::<jiff::Timestamp>()
-        .unwrap()
-        .as_second() as f64;
-    let t_midnight = "2027-01-16T05:00:00Z"
-        .parse::<jiff::Timestamp>()
-        .unwrap()
-        .as_second() as f64;
-
-    let mut b = Block::new(make!(
-        BlockConfig, name: "Social", websites: ["reddit.com"], usage_limit_enabled: true,
-        usage_limit_minutes: 15,
+fn usage_limit_starts_over_at_midnight() {
+    pin_zone(fixed_zone(-5 * 3600));
+    let (evening, midnight) = (at("16 23:55"), at("17 00:00"));
+    let mut b = Block::new(config(
+        r#""usage_limit_enabled": true, "usage_limit_minutes": 15"#,
     ));
     assert!(b.usage_limit_active());
-    assert_eq!(b.usage_left_in(t_before_midnight, &zone), 900.0);
-    assert!(!b.usage_exhausted_in(t_before_midnight, &zone));
-    assert!(b.usage_window_in(t_before_midnight, &zone).is_none());
-
-    let day_key = today_key_in(t_before_midnight, &zone);
-    assert_eq!(day_key, "2027-01-15");
-    b.rt.usage_used.insert(day_key, 900.0);
-
-    assert_eq!(b.usage_left_in(t_before_midnight, &zone), 0.0);
-    assert!(b.usage_exhausted_in(t_before_midnight, &zone));
-    let (start, end) = b.usage_window_in(t_before_midnight, &zone).unwrap();
-    assert!(start < t_before_midnight);
-    assert_eq!(end, t_midnight);
-
-    // At local midnight, quota rolls over to a fresh day.
-    assert!(!b.usage_exhausted_in(t_midnight, &zone));
-    assert_eq!(b.usage_left_in(t_midnight, &zone), 900.0);
-    assert!(b.usage_window_in(t_midnight, &zone).is_none());
-}
-
-#[test]
-fn legacy_block_json_deserializes_usage_defaults() {
-    let legacy = r#"{"id":"abc","config":{"name":"Legacy","allowance_minutes":10},"rt":{}}"#;
-    let b: Block = serde_json::from_str(legacy).unwrap();
-    assert_eq!(b.config.allowance_minutes, 10);
-    assert!(!b.config.usage_limit_enabled);
-    assert_eq!(b.config.usage_limit_minutes, 0);
-    assert!(b.rt.usage_used.is_empty());
-}
-
-#[test]
-fn window_titles_only_block_is_active_and_legacy_json_deserializes() {
-    let titles_only = make!(BlockConfig, window_titles: ["*sports*"]);
-    assert!(!titles_only.blocks_nothing_with(&[]));
-
-    // Legacy JSON without `window_titles` deserializes cleanly with an empty list.
-    let legacy = r#"{"name": "Legacy", "websites": ["example.com"], "apps": ["steam"]}"#;
-    let parsed: BlockConfig = serde_json::from_str(legacy).unwrap();
-    assert_eq!(parsed.name, "Legacy");
-    assert!(parsed.window_titles.is_empty());
-    assert_eq!(parsed.long_break_length, 0);
-    assert_eq!(parsed.long_break_every, 0);
-    assert!(parsed.one_off_sessions.is_empty());
-}
-
-#[test]
-fn pomodoro_super_cycle_transitions_and_resets_across_multiple_cycles() {
-    let mut b = Block::new(make!(
-        BlockConfig, break_every: 25, break_length: 5, long_break_length: 15, long_break_every: 4,
-    ));
-    let start = 1_800_000_000.0;
-    let window = Some((start, start + 10.0 * 3600.0));
-    b.rt.cycle_start = start;
-
-    // Super-cycle: 3 * (25 + 5) + (25 + 15) = 90 + 40 = 130 minutes.
-    let at = |mins: f64| {
-        b.pomodoro_detail_for_window(start + mins * 60.0, window)
-            .unwrap()
-    };
-
-    // Cycle 1: focus [0, 25), short break [25, 30)
-    let c1_focus = at(0.0);
-    assert_eq!(c1_focus.phase, PomodoroPhase::Focus);
-    assert_eq!(c1_focus.cycle, 1);
-    assert_eq!(c1_focus.cycles_per_long_break, 4);
-    assert_eq!(c1_focus.break_total_seconds, 0.0);
-    assert!((c1_focus.seconds_until_switch - 25.0 * 60.0).abs() < 1e-6);
-
-    let c1_break = at(26.0);
-    assert_eq!(c1_break.phase, PomodoroPhase::ShortBreak);
-    assert_eq!(c1_break.cycle, 1);
-    assert_eq!(c1_break.break_total_seconds, 5.0 * 60.0);
-    assert!((c1_break.seconds_until_switch - 4.0 * 60.0).abs() < 1e-6);
-
-    // Cycle 2: focus [30, 55), short break [55, 60)
-    assert_eq!(at(30.0).phase, PomodoroPhase::Focus);
-    assert_eq!(at(30.0).cycle, 2);
-    assert_eq!(at(55.0).phase, PomodoroPhase::ShortBreak);
-    assert_eq!(at(55.0).cycle, 2);
-
-    // Cycle 3: focus [60, 85), short break [85, 90)
-    assert_eq!(at(60.0).phase, PomodoroPhase::Focus);
-    assert_eq!(at(60.0).cycle, 3);
-    assert_eq!(at(89.0).phase, PomodoroPhase::ShortBreak);
-    assert_eq!(at(89.0).cycle, 3);
-
-    // Cycle 4: focus [90, 115), LONG break [115, 130)
-    let c4_focus = at(90.0);
-    assert_eq!(c4_focus.phase, PomodoroPhase::Focus);
-    assert_eq!(c4_focus.cycle, 4);
-    assert!((c4_focus.seconds_until_switch - 25.0 * 60.0).abs() < 1e-6);
-
-    let c4_long = at(115.0);
-    assert_eq!(c4_long.phase, PomodoroPhase::LongBreak);
-    assert_eq!(c4_long.cycle, 4);
-    assert_eq!(c4_long.cycles_per_long_break, 4);
-    assert_eq!(c4_long.break_total_seconds, 15.0 * 60.0);
-    assert!((c4_long.seconds_until_switch - 15.0 * 60.0).abs() < 1e-6);
     assert_eq!(
-        b.pomodoro_for_window(start + 120.0 * 60.0, window),
-        Some((true, 10.0 * 60.0))
+        (b.usage_left(evening), b.usage_exhausted(evening)),
+        (900.0, false)
     );
+    assert_eq!(b.usage_window(evening), None);
 
-    // Second super-cycle starts at 130m: cycle resets to 1.
-    let sc2_c1 = at(130.0);
-    assert_eq!(sc2_c1.phase, PomodoroPhase::Focus);
-    assert_eq!(sc2_c1.cycle, 1);
-    assert!((sc2_c1.seconds_until_switch - 25.0 * 60.0).abs() < 1e-6);
+    b.rt.usage_used.insert("2026-11-16".into(), 900.0);
+    assert_eq!(
+        (b.usage_left(evening), b.usage_exhausted(evening)),
+        (0.0, true)
+    );
+    assert_eq!(b.usage_window(evening), Some((at("16 00:00"), midnight)));
 
-    // Second super-cycle long break at 130 + 115 = 245m.
-    let sc2_long = at(245.0);
-    assert_eq!(sc2_long.phase, PomodoroPhase::LongBreak);
-    assert_eq!(sc2_long.cycle, 4);
-    assert_eq!(sc2_long.break_total_seconds, 15.0 * 60.0);
+    assert_eq!(
+        (b.usage_left(midnight), b.usage_exhausted(midnight)),
+        (900.0, false)
+    );
+    assert_eq!(b.usage_window(midnight), None);
 }
 
 #[test]
-fn pomodoro_without_long_breaks_matches_two_parameter_behavior() {
-    let start = 1_800_000_000.0;
-    let window = Some((start, start + 5.0 * 3600.0));
-    for (long_len, long_every) in [(0, 0), (15, 0), (0, 4)] {
-        let mut b = Block::new(make!(
-            BlockConfig, break_every: 25, break_length: 5, long_break_length: long_len,
-            long_break_every: long_every,
-        ));
-        b.rt.cycle_start = start;
-        // 4th break at 115m is still a 5m short break.
-        let d = b
-            .pomodoro_detail_for_window(start + 115.0 * 60.0, window)
-            .unwrap();
-        assert_eq!(d.phase, PomodoroPhase::ShortBreak);
-        assert_eq!(d.cycle, 4);
-        assert_eq!(d.cycles_per_long_break, 0);
-        assert_eq!(d.break_total_seconds, 5.0 * 60.0);
-        assert!((d.seconds_until_switch - 5.0 * 60.0).abs() < 1e-6);
+fn focus_and_breaks() {
+    const START: f64 = 1_800_000_000.0;
+    let table = r#"
+        25 5 0 0  | 1    | Focus 1/0 24 0
+        25 5 0 0  | 26   | ShortBreak 1/0 4 5
+        25 5 0 0  | 31   | Focus 2/0 24 0
+        # Three short breaks, then a long one
+        25 5 15 4 | 0    | Focus 1/4 25 0
+        25 5 15 4 | 26   | ShortBreak 1/4 4 5
+        25 5 15 4 | 30   | Focus 2/4 25 0
+        25 5 15 4 | 55   | ShortBreak 2/4 5 5
+        25 5 15 4 | 60   | Focus 3/4 25 0
+        25 5 15 4 | 89   | ShortBreak 3/4 1 5
+        25 5 15 4 | 90   | Focus 4/4 25 0
+        25 5 15 4 | 115  | LongBreak 4/4 15 15
+        25 5 15 4 | 120  | LongBreak 4/4 10 15
+        25 5 15 4 | 130  | Focus 1/4 25 0
+        25 5 15 4 | 245  | LongBreak 4/4 15 15
+        # Long breaks need a length and a number
+        25 5 0 0  | 115  | ShortBreak 4/0 5 5
+        25 5 15 0 | 115  | ShortBreak 4/0 5 5
+        25 5 0 4  | 115  | ShortBreak 4/0 5 5
+        # Only long breaks
+        20 5 12 1 | 20   | LongBreak 1/1 12 12
+        20 5 12 1 | 32   | Focus 1/1 20 0
+        0 0 0 0   | 26   | -
+    "#;
+    for [settings, minute, expected] in rows(table) {
+        let n: Vec<u32> = settings.split(' ').map(|n| n.parse().unwrap()).collect();
+        let b = make!(
+            BlockConfig, break_every: n[0], break_length: n[1], long_break_length: n[2],
+            long_break_every: n[3],
+        );
+        let b = session(&Block::new(b), START, 600.0);
+        let now = START + minute.parse::<f64>().unwrap() * 60.0;
+        assert_eq!(rhythm(&b, now), expected, "{settings} after {minute}");
+        assert_eq!(b.enforcing(now), !expected.contains("Break"));
     }
 }
 
+/// A rhythm chosen for a session holds while that session runs, and a weaker
+/// one only while nothing else would keep the block on.
 #[test]
-fn pomodoro_long_break_every_one_uses_long_break_every_cycle() {
-    let mut b = Block::new(make!(
-        BlockConfig, break_every: 20, break_length: 5, long_break_length: 12, long_break_every: 1,
-    ));
-    let start = 1_800_000_000.0;
-    let window = Some((start, start + 3.0 * 3600.0));
-    b.rt.cycle_start = start;
+fn rhythm_of_a_session() {
+    let start = at("16 10:00");
+    let minutes = |n: f64| start + n * 60.0;
+    let chosen = |b: &Block, json: &str| with(b, "", &format!(r#""pomodoro_override": {json}"#));
+    let long =
+        r#"{"break_every": 25, "break_length": 5, "long_break_length": 15, "long_break_every": 4}"#;
+    let b = chosen(&session(&Block::new(config("")), start, 60.0), long);
+    assert_eq!(rhythm(&b, minutes(26.0)), "ShortBreak 1/4 4 5");
+    assert_eq!(
+        b.pomodoro_detail_in(minutes(61.0), (start, minutes(120.0))),
+        None
+    );
 
-    let d_break = b
-        .pomodoro_detail_for_window(start + 20.0 * 60.0, window)
-        .unwrap();
-    assert_eq!(d_break.phase, PomodoroPhase::LongBreak);
-    assert_eq!(d_break.cycle, 1);
-    assert_eq!(d_break.cycles_per_long_break, 1);
-    assert_eq!(d_break.break_total_seconds, 12.0 * 60.0);
+    let weak = r#"{"break_every": 1, "break_length": 1440}"#;
+    let planned = format!(
+        r#""one_off_sessions": [[{}, {}]]"#,
+        minutes(10.0),
+        minutes(90.0)
+    );
+    let limit = r#""usage_limit_enabled": true, "usage_limit_minutes": 10"#;
+    let used = r#""usage_used": {"2026-11-16:p60:0010": 600.0}, "pause_until": 0.0"#;
+    let hourly = format!(r#"{limit}, "usage_limit_period_minutes": 60"#);
+    for (json, rt, on_break_after, strict_after) in [
+        (
+            r#""schedule": [[610, 720]], "schedule_enabled": true"#,
+            "",
+            Some(2.0),
+            15.0,
+        ),
+        (&planned, "", Some(2.0), 15.0),
+        (&hourly, used, None, 2.0),
+    ] {
+        let b = with(&session(&Block::new(config(json)), start, 180.0), "", rt);
+        let b = chosen(&b, weak);
+        assert!(on_break_after.is_none_or(|m| b.on_break(minutes(m)) && !b.enforcing(minutes(m))));
+        assert_eq!(
+            b.effective_pomodoro(minutes(strict_after)),
+            PomodoroOverride::disabled()
+        );
+        assert!(
+            !b.on_break(minutes(strict_after)) && b.enforcing(minutes(strict_after)),
+            "{json}"
+        );
+    }
 
-    let d_next = b
-        .pomodoro_detail_for_window(start + 32.0 * 60.0, window)
-        .unwrap();
-    assert_eq!(d_next.phase, PomodoroPhase::Focus);
-    assert_eq!(d_next.cycle, 1);
+    // No breaks instead of some is stricter, so that's always possible.
+    let json = format!(r#"{RHYTHM}, "schedule": [[600, 720]], "schedule_enabled": true"#);
+    let b = session(&Block::new(config(&json)), start, 60.0);
+    assert!(b.on_break(minutes(26.0)));
+    let b = chosen(&b, "{}");
+    assert_eq!(
+        b.effective_pomodoro(minutes(26.0)),
+        PomodoroOverride::disabled()
+    );
+    assert!(b.enforcing(minutes(26.0)));
 }
 
 #[test]
-fn pomodoro_override_applies_only_while_manual_session_is_active() {
-    let mut b = Block::new(make!(BlockConfig, break_every: 0, break_length: 0));
-    let start = 1_800_000_000.0;
-    b.rt.session_start = start;
-    b.rt.session_until = start + 60.0 * 60.0;
-    b.rt.cycle_start = start;
-    b.rt.pomodoro_override = Some(PomodoroOverride {
-        break_every: 25,
-        break_length: 5,
-        long_break_length: 15,
-        long_break_every: 4,
-    });
-
-    // During manual session: override is active.
-    let d = b.pomodoro_detail(start + 26.0 * 60.0).unwrap();
-    assert_eq!(d.phase, PomodoroPhase::ShortBreak);
-    assert_eq!(d.cycle, 1);
-
-    // After manual session ends: falls back to BlockConfig (off).
-    assert!(
-        b.pomodoro_detail_for_window(start + 61.0 * 60.0, Some((start, start + 120.0 * 60.0)))
-            .is_none()
-    );
-}
-
-#[test]
-fn weakening_pomodoro_override_is_ignored_during_non_manual_windows() {
-    let start = 1_800_000_000.0;
-    let mow = minute_of_week(start) as u32;
-    let extreme_ov = PomodoroOverride {
-        break_every: 1,
-        break_length: 1440,
-        long_break_length: 0,
-        long_break_every: 0,
-    };
-
-    // 1. Overlapping weekly schedule suppresses a weakening override.
-    let mut weekly = Block::new(make!(
-        BlockConfig, schedule: [[mow + 10, mow + 120]], schedule_enabled: true,
-    ));
-    weekly.rt.session_start = start;
-    weekly.rt.session_until = start + 180.0 * 60.0;
-    weekly.rt.cycle_start = start;
-    weekly.rt.pomodoro_override = Some(extreme_ov);
-    // Before schedule starts (manual-only): weakening override is active.
-    assert!(weekly.on_break(start + 2.0 * 60.0));
-    assert!(!(weekly.in_window(start + 2.0 * 60.0) && !weekly.on_break(start + 2.0 * 60.0)));
-    // Once weekly schedule starts: falls back to saved BlockConfig (no breaks).
-    assert_eq!(
-        weekly.effective_pomodoro(start + 15.0 * 60.0),
-        PomodoroOverride::disabled()
-    );
-    assert!(!weekly.on_break(start + 15.0 * 60.0));
-    assert!(weekly.in_window(start + 15.0 * 60.0) && !weekly.on_break(start + 15.0 * 60.0));
-
-    // 2. Overlapping one-off session suppresses a weakening override.
-    let mut one_off = Block::new(make!(
-        BlockConfig, one_off_sessions: [[start + 10.0 * 60.0, start + 90.0 * 60.0]],
-    ));
-    one_off.rt.session_start = start;
-    one_off.rt.session_until = start + 180.0 * 60.0;
-    one_off.rt.cycle_start = start;
-    one_off.rt.pomodoro_override = Some(extreme_ov);
-    assert!(one_off.on_break(start + 2.0 * 60.0));
-    assert!(!one_off.on_break(start + 15.0 * 60.0));
-    assert!(one_off.in_window(start + 15.0 * 60.0) && !one_off.on_break(start + 15.0 * 60.0));
-
-    // 3. Overlapping daily-usage-exhausted window suppresses a weakening override.
-    let mut usage = Block::new(make!(
-        BlockConfig, usage_limit_enabled: true, usage_limit_minutes: 10,
-    ));
-    usage.rt.session_start = start;
-    usage.rt.session_until = start + 180.0 * 60.0;
-    usage.rt.cycle_start = start;
-    usage.rt.pomodoro_override = Some(extreme_ov);
-    usage.rt.usage_used.insert(today_key(start), 10.0 * 60.0);
-    assert_eq!(
-        usage.effective_pomodoro(start + 2.0 * 60.0),
-        PomodoroOverride::disabled()
-    );
-    assert!(!usage.on_break(start + 2.0 * 60.0));
-    assert!(usage.in_window(start + 2.0 * 60.0) && !usage.on_break(start + 2.0 * 60.0));
-
-    // 4. Stricter override (disabling breaks on a Pomodoro-configured block)
-    // remains allowed during an overlapping non-manual window.
-    let mut stricter = Block::new(make!(
-        BlockConfig, break_every: 25, break_length: 5, schedule: [[mow, mow + 120]],
-        schedule_enabled: true,
-    ));
-    stricter.rt.session_start = start;
-    stricter.rt.session_until = start + 60.0 * 60.0;
-    stricter.rt.cycle_start = start;
-    stricter.rt.pomodoro_override = Some(PomodoroOverride::disabled());
-    assert_eq!(
-        stricter.effective_pomodoro(start + 26.0 * 60.0),
-        PomodoroOverride::disabled()
-    );
-    assert!(!stricter.on_break(start + 26.0 * 60.0));
-    assert!(stricter.in_window(start + 26.0 * 60.0) && !stricter.on_break(start + 26.0 * 60.0));
-}
-
-#[test]
-fn one_off_sessions_normalize_merge_cap_and_legacy_compat() {
-    let normalized = normalize_one_off_sessions(&[
+fn planned_sessions() {
+    let messy = [
         [2000.0, 2600.0],
         [1000.0, 1500.0],
-        [1400.0, 1800.0], // overlaps [1000, 1500]
-        [1800.0, 1900.0], // touches merged [1000, 1800]
-        [500.0, 500.0],   // zero-length -> dropped
-        [600.0, 500.0],   // inverted -> dropped
-        [-10.0, 100.0],   // non-positive start -> dropped
+        [1400.0, 1800.0],
+        [1800.0, 1900.0],
+        [500.0, 500.0],
+        [600.0, 500.0],
+        [-10.0, 100.0],
         [f64::NAN, 100.0],
-    ]);
-    assert_eq!(normalized, vec![[1000.0, 1900.0], [2000.0, 2600.0]]);
+        [100.0, f64::INFINITY],
+    ];
+    assert_eq!(
+        normalize_one_off_sessions(&messy),
+        [[1000.0, 1900.0], [2000.0, 2600.0]]
+    );
 
-    // Empty one_off_sessions is omitted on serialization.
-    let empty_cfg = BlockConfig::default();
-    let json = serde_json::to_string(&empty_cfg).unwrap();
-    assert!(!json.contains("one_off_sessions"));
+    let start = at("16 10:00");
+    let hour = |n: usize| {
+        [
+            start + n as f64 * 7200.0,
+            start + n as f64 * 7200.0 + 3600.0,
+        ]
+    };
+    let many: Vec<_> = (0..=MAX_ONE_OFF_SESSIONS).map(hour).collect();
+    assert!(validate_config_at(make!(BlockConfig, one_off_sessions: many), start - 60.0).is_err());
 
-    // Validation enforces MAX_ONE_OFF_SESSIONS cap.
-    let mut too_many = Vec::new();
-    for i in 0..=MAX_ONE_OFF_SESSIONS {
-        let start = 1_800_000_000.0 + (i as f64) * 7200.0;
-        too_many.push([start, start + 3600.0]);
+    let (first, second) = (hour(0), hour(1));
+    let b = Block::new(make!(BlockConfig, one_off_sessions: [first, second]));
+    for (now, window, upcoming) in [
+        (start - 60.0, None, vec![first, second]),
+        (start + 60.0, Some(first), vec![second]),
+        (first[1], None, vec![second]),
+        (second[1], None, vec![]),
+    ] {
+        assert_eq!(b.window(now), window.map(Into::into));
+        assert_eq!(b.next_sched_start(now), upcoming.first().map(|s| s[0]));
+        assert_eq!(b.upcoming_one_off_sessions(now), upcoming);
     }
-    let cfg = make!(
-        BlockConfig, name: "Many", websites: ["example.com"], one_off_sessions: too_many,
-    );
-    assert!(validate_config_at(cfg, 1_799_000_000.0).is_err());
-}
 
-#[test]
-fn one_off_sessions_combine_window_next_start_and_weakening() {
-    let utc = fixed_zone(0);
-    let start1 = 1_800_000_000.0;
-    let end1 = start1 + 3600.0;
-    let start2 = start1 + 7200.0;
-    let end2 = start2 + 1800.0;
-
-    let b = Block::new(make!(
-        BlockConfig, name: "OneOff", websites: ["reddit.com"],
-        one_off_sessions: [[start1, end1], [start2, end2]],
-    ));
-
-    // Before start1: inactive, next_sched_start returns start1.
-    assert!(b.window(start1 - 60.0).is_none());
-    assert_eq!(b.next_sched_start_in(start1 - 60.0, &utc), Some(start1));
+    // Shorter or fewer is weaker, longer or more isn't.
+    let weaker = |sessions: &[[f64; 2]]| {
+        let new = make!(BlockConfig, ..(*b.config).clone(), one_off_sessions: sessions.to_vec());
+        weakening_reasons(&b.config, &new, false)
+    };
+    assert_eq!(weaker(&[first]), ["remove scheduled sessions"]);
     assert_eq!(
-        b.upcoming_one_off_sessions(start1 - 60.0),
-        vec![[start1, end1], [start2, end2]]
+        weaker(&[[start, first[1] - 60.0], second]),
+        ["remove scheduled sessions"]
     );
-
-    // During [start1, end1): active, next_sched_start returns start2.
-    assert_eq!(b.window(start1 + 60.0), Some((start1, end1)));
-    assert_eq!(b.next_sched_start_in(start1 + 60.0, &utc), Some(start2));
-    assert_eq!(
-        b.upcoming_one_off_sessions(start1 + 60.0),
-        vec![[start2, end2]]
-    );
-
-    // After end1 and before start2: inactive.
-    assert!(b.window(end1).is_none());
-    assert_eq!(b.next_sched_start_in(end1, &utc), Some(start2));
-
-    // Weakening rules: removing or shortening a one-off session is weakening;
-    // adding or extending one is allowed.
-    let old = (*b.config).clone();
-    let mut removed = old.clone();
-    removed.one_off_sessions.pop();
-    assert!(weakening_reasons(&old, &removed, false).contains(&"remove scheduled sessions"));
-
-    let mut shortened = old.clone();
-    shortened.one_off_sessions[0][1] -= 60.0;
-    assert!(weakening_reasons(&old, &shortened, false).contains(&"remove scheduled sessions"));
-
-    let mut extended = old.clone();
-    extended.one_off_sessions[0][1] += 600.0;
-    extended
-        .one_off_sessions
-        .push([start2 + 7200.0, start2 + 9000.0]);
-    assert!(weakening_reasons(&old, &extended, false).is_empty());
+    assert!(weaker(&[[start, first[1] + 600.0], second, hour(2)]).is_empty());
 }
 
 #[test]

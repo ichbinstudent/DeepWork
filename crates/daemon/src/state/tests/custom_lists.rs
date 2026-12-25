@@ -1,6 +1,6 @@
 use super::*;
 use crate::persist::{PersistedConfig, Saver, load};
-use deepwork_core::model::{MAX_WEBSITES, today_key_in};
+use deepwork_core::model::MAX_WEBSITES;
 use std::sync::RwLock;
 
 fn list(name: &str, websites: &[&str]) -> CustomList {
@@ -227,10 +227,9 @@ fn weakening_a_list_takes_a_while() {
 
     // The same while a block counts the time, or runs only in the chosen zone.
     let (mut d, list) = with_list(both, open(limited(BlockConfig::default(), 30)));
-    let zone = d.effective_zone();
-    d.rt().usage_used.insert(today_key_in(T, &zone), 120.0);
+    d.rt().usage_used.insert(today_key(T), 120.0);
     assert!(!d.p.blocks[0].in_window(T));
-    assert!(d.p.blocks[0].usage_metering_protected_in(T, &zone));
+    assert!(d.p.blocks[0].usage_metering_protected(T));
     d.refuse(update(&list, &["reddit.com"]), T + 5.0, Cooldown);
     d.ok(
         update(&list, &["reddit.com"]),
@@ -242,13 +241,11 @@ fn weakening_a_list_takes_a_while() {
         T + 100.0 + EXIT_COOLDOWN_SECONDS,
     );
 
-    let east = fixed_zone(utc_offset(&system_zone(), T) + 5 * 3600);
-    let m = minute_of_week_in(T, &east) as u32;
-    let pinned = make!(BlockConfig, schedule: [[m - 60, m + 60]], schedule_enabled: true);
+    let schedule = window_in(&east(), -60, 60);
+    let pinned = make!(BlockConfig, schedule: schedule, schedule_enabled: true);
     let (mut d, list) = with_list(both, open(pinned));
-    assert!(d.p.blocks[0].sched_window_in(T, &east).is_some());
     assert!(d.p.blocks[0].sched_window(T).is_none());
-    d.zone = Some(east);
+    d.zone = Some(east());
     d.refuse(update(&list, &["reddit.com"]), T + 1.0, Cooldown);
     d.refuse(Request::delete(ID), T + 2.0, Cooldown);
 }

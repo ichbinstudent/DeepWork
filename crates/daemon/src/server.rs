@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use deepwork_core::model::{TimeZone, hash_password, pin_zone, system_zone, verify_password};
+use deepwork_core::model::{TimeZone, hash_password, system_zone, verify_password};
 use deepwork_core::protocol::{ErrorCode, MAX_IPC_FRAME, Request, Response};
 use serde::Deserialize;
 
@@ -237,32 +237,18 @@ fn dispatch_request_with_clock(
         return encode_ok_wire(deepwork_core::VERSION);
     }
 
-    if matches!(
-        req,
-        Request::Status { .. }
-            | Request::Events { .. }
-            | Request::Stats { .. }
-            | Request::SessionHistory { .. }
-            | Request::ExportConfig { .. }
-            | Request::ExtensionState { .. }
-            | Request::ExtensionBlockRendered { .. }
-    ) {
-        let (now, mono, zone) = clock();
-        pin_zone(zone.clone());
-        {
-            let d = daemon.read().held();
-            if !d.needs_clock_sync(now, mono) && !d.needs_zone_update(&zone, now) {
-                return d
-                    .handle_read_to_wire(&req, now)
-                    .expect("read-only request handled under read lock");
-            }
-        }
-        let mut d = daemon.write().held();
-        d.sync_clock_and_zone(now, mono, zone);
-        return d
-            .handle_read_to_wire(&req, now)
-            .expect("read-only request handled under write lock");
+    let (now, mono, zone) = clock();
+    let mut d = daemon.read().held();
+    let needs_sync = d.needs_clock_sync(now, mono) || d.needs_zone_update(&zone, now);
+    if needs_sync {
+        drop(d);
+        daemon.write().held().sync_clock_and_zone(now, mono, zone);
+        d = daemon.read().held();
     }
+    if let Some(answer) = d.handle_read_to_wire(&req, now) {
+        return answer;
+    }
+    drop(d);
 
     let wire = match req {
         Request::Unlock {
@@ -274,7 +260,7 @@ fn dispatch_request_with_clock(
             let step = {
                 let mut d = daemon.write().held();
                 d.sync_clock_and_zone(now, mono, zone);
-                d.begin_unlock_synced(&id, &response, scope, now)
+                d.begin_unlock(&id, &response, scope, now)
             };
             let resp = match step {
                 UnlockStep::Done(resp) => resp,
@@ -285,7 +271,7 @@ fn dispatch_request_with_clock(
                     let (now2, mono2, zone2) = clock();
                     let mut d = daemon.write().held();
                     d.sync_clock_and_zone(now2, mono2, zone2);
-                    d.finish_password_unlock_synced(&id, &hash, matched, scope, now2)
+                    d.finish_password_unlock(&id, &hash, matched, scope, now2)
                 }
             };
             encode_wire(&resp)
@@ -307,7 +293,7 @@ fn dispatch_request_with_clock(
             let (now, mono, zone) = clock();
             let mut d = daemon.write().held();
             d.sync_clock_and_zone(now, mono, zone);
-            d.handle_prehashed_to_wire_synced(other, prehashed, now)
+            d.handle_prehashed(other, prehashed, now)
         }
     };
 

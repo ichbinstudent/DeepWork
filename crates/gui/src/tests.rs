@@ -344,7 +344,7 @@ fn no_window_shadow_css_targets_csd_windows() {
 fn locked_blocks_require_confirmation_for_tray_start_and_add_time() {
     for lock in LockKind::ALL {
         let mut idle = block(false, false);
-        idle.config.lock = lock;
+        idle.config_mut().lock = lock;
         let expected_start = if lock == LockKind::None {
             TrayStartDecision::Execute(120)
         } else {
@@ -353,7 +353,7 @@ fn locked_blocks_require_confirmation_for_tray_start_and_add_time() {
         assert_eq!(tray_start_decision(&idle, 120, false), expected_start);
 
         let mut active = block(true, lock != LockKind::None);
-        active.config.lock = lock;
+        active.config_mut().lock = lock;
         let expected_add = if lock == LockKind::None {
             TrayStartDecision::Execute(60)
         } else {
@@ -364,7 +364,7 @@ fn locked_blocks_require_confirmation_for_tray_start_and_add_time() {
 
     // An active block marked locked requires confirmation even if lock is None.
     let mut locked_none = block(true, true);
-    locked_none.config.lock = LockKind::None;
+    locked_none.config_mut().lock = LockKind::None;
     assert_eq!(
         tray_start_decision(&locked_none, 15, true),
         TrayStartDecision::Confirm(15)
@@ -374,7 +374,7 @@ fn locked_blocks_require_confirmation_for_tray_start_and_add_time() {
 #[test]
 fn tray_skip_schedule_decision_opens_dialog_for_active_or_locked_blocks() {
     let mut idle_unlocked = block(false, false);
-    idle_unlocked.config.lock = LockKind::None;
+    idle_unlocked.config_mut().lock = LockKind::None;
     assert_eq!(
         tray_skip_schedule_decision(&idle_unlocked),
         TraySkipScheduleDecision::Execute
@@ -382,7 +382,7 @@ fn tray_skip_schedule_decision_opens_dialog_for_active_or_locked_blocks() {
 
     // Idle block with a configured lock that is not currently locked executes directly.
     let mut idle_configured_lock = block(false, false);
-    idle_configured_lock.config.lock = LockKind::Random;
+    idle_configured_lock.config_mut().lock = LockKind::Random;
     assert_eq!(
         tray_skip_schedule_decision(&idle_configured_lock),
         TraySkipScheduleDecision::Execute
@@ -397,7 +397,7 @@ fn tray_skip_schedule_decision_opens_dialog_for_active_or_locked_blocks() {
 
     // Active unlocked block opens the exit-cooldown dialog.
     let mut active_unlocked = block(true, false);
-    active_unlocked.config.lock = LockKind::None;
+    active_unlocked.config_mut().lock = LockKind::None;
     assert_eq!(
         tray_skip_schedule_decision(&active_unlocked),
         TraySkipScheduleDecision::Dialog

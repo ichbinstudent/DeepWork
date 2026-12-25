@@ -7,8 +7,7 @@ use crate::util::tests::{pump_events, run_on_gtk_thread};
 use adw::prelude::*;
 use deepwork_core::client::ClientError;
 use deepwork_core::model::{
-    EXIT_COOLDOWN_GRACE, Settings, WEEK_MINUTES, minute_of_week_in, system_zone,
-    validate_freeze_schedule,
+    EXIT_COOLDOWN_GRACE, Settings, WEEK_MINUTES, minute_of_week, validate_freeze_schedule,
 };
 use deepwork_core::protocol::{
     ErrorCode, FreezeBlockGuard, FreezeBlockGuardReason, FreezeGuardStatus, Status,
@@ -25,7 +24,7 @@ fn freeze_presets_pass_validation() {
 #[test]
 fn next_freeze_display_handles_disabled_imminent_and_skipped_states() {
     let now = (1_800_000_000.0_f64 / 60.0).floor() * 60.0;
-    let m = minute_of_week_in(now, &system_zone()).floor() as u32;
+    let m = minute_of_week(now) as u32;
     assert!(m + 240 <= WEEK_MINUTES);
 
     let settings = make!(
@@ -432,7 +431,7 @@ fn schedule_section_surfaces_guard_notice_disables_skip_and_shows_restore() {
         assert_eq!(section.guard_box.accessible_role(), AccessibleRole::Status);
 
         let now = (deepwork_core::now() / 60.0).floor() * 60.0;
-        let m = minute_of_week_in(now, &system_zone()).floor() as u32;
+        let m = minute_of_week(now) as u32;
         let ranges = if m + 120 <= WEEK_MINUTES {
             vec![[m + 30, m + 90]]
         } else {

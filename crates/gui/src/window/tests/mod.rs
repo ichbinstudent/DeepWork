@@ -31,7 +31,7 @@ pub(crate) fn block(id: &str, name: &str) -> BlockStatus {
 }
 
 pub(crate) fn locked(mut block: BlockStatus) -> BlockStatus {
-    (block.locked, block.config.lock) = (true, LockKind::Random);
+    (block.locked, block.config_mut().lock) = (true, LockKind::Random);
     block
 }
 
@@ -641,10 +641,9 @@ fn browser_policy_banner_shows_announces_opens_settings_and_hides_when_resolved(
     });
 }
 
-fn with_sites(block: BlockStatus, sites: &[&str]) -> BlockStatus {
-    let websites: Vec<String> = sites.iter().map(|s| s.to_string()).collect();
-    let config = make!(BlockConfig, ..block.config.clone(), websites: websites);
-    make!(BlockStatus, ..block, config: config)
+fn with_sites(mut block: BlockStatus, sites: &[&str]) -> BlockStatus {
+    block.config_mut().websites = sites.iter().map(|s| s.to_string()).collect();
+    block
 }
 
 #[test]
@@ -652,9 +651,9 @@ fn focus_search_filters_idle_blocks_shows_empty_state_and_preserves_query_on_pol
     run_on_gtk_thread(|| {
         let video = with_sites(block("b1", "Video Sites"), &["youtube.com"]);
         let mut social = block("b2", "Social Media");
-        social.config.lists = vec!["social".into()];
+        social.config_mut().lists = vec!["social".into()];
         let mut games = locked(block("b3", "Games"));
-        games.config.apps = vec!["steam".into()];
+        games.config_mut().apps = vec!["steam".into()];
         let blocks = [video.clone(), social, games];
         let ctx = test_ctx(blocks.clone());
         let focus = ctx.window.stack_page("focus");

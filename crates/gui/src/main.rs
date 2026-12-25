@@ -42,6 +42,7 @@ use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use deepwork_core::client::ClientError;
+use deepwork_core::model::freeze_restore_window;
 use deepwork_core::protocol::ErrorCode;
 use gtk::{gdk, gio, glib};
 
@@ -689,13 +690,8 @@ impl App {
             }
             Action::ResumeFreezeSchedule => {
                 let locks_now = self.store.status().is_some_and(|s| {
-                    deepwork_core::model::freeze_restore_window_at(
-                        &s.settings,
-                        s.freeze_skip_until,
-                        deepwork_core::now(),
-                        &deepwork_core::model::current_zone(),
-                    )
-                    .is_some()
+                    let now = deepwork_core::now();
+                    freeze_restore_window(&s.settings, s.freeze_skip_until, now).is_some()
                 });
                 if locks_now {
                     let ctx = self.show(Some("freeze"));

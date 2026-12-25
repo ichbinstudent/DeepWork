@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -11,14 +10,13 @@ use super::lock::{
     EXIT_COOLDOWN_MAX_LIFETIME, ExitCooldownAction, HARDCORE_LIST, LockKind, random_text,
 };
 use super::schedule::{
-    CompiledSchedule, TimeZone, current_zone, next_schedule_start_from, next_schedule_start_in,
-    schedule_window_in, today_key, usage_period_bounds_in, usage_period_key_in,
+    Window, merged, next_schedule_window, schedule_window, today_key, usage_period,
 };
 use super::validation::{
     domain_matches_set, is_bare_domain_rule, is_path_or_wildcard_rule, pomodoro_weakened,
     website_rule_covered_by, website_rule_host,
 };
-
+use crate::is_default;
 /// What a block's own website rules mean.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -119,14 +117,9 @@ pub struct PomodoroOverride {
 }
 
 impl PomodoroOverride {
-    /// Disabled Pomodoro rhythm (no automatic breaks).
-    pub const fn disabled() -> Self {
-        Self {
-            break_every: 0,
-            break_length: 0,
-            long_break_length: 0,
-            long_break_every: 0,
-        }
+    /// No automatic breaks.
+    pub fn disabled() -> Self {
+        Self::default()
     }
 
     pub fn is_enabled(self) -> bool {
@@ -137,7 +130,7 @@ impl PomodoroOverride {
         self.is_enabled() && self.long_break_length > 0 && self.long_break_every > 0
     }
 
-    /// Clamp fields to the same safe bounds enforced by [`super::validate_config_with_lists_at`].
+    /// The same with every value within the limits of a block's settings.
     pub fn sanitized(self) -> Self {
         Self {
             break_every: self.break_every.min(MAX_POMODORO_MINUTES),
@@ -154,15 +147,9 @@ pub const COLORS: &[&str] = &[
 
 /// The colour the fewest blocks use, so that new blocks are easy to tell apart.
 pub fn least_used_color<'a>(used: impl IntoIterator<Item = &'a str>) -> &'static str {
-    let mut counts = [0usize; COLORS.len()];
-    for color in used {
-        if let Some(i) = COLORS.iter().position(|c| *c == color) {
-            counts[i] += 1;
-        }
-    }
-    let fewest = counts.iter().min().copied().unwrap_or(0);
-    let i = counts.iter().position(|&n| n == fewest).unwrap_or(0);
-    COLORS[i]
+    let used: Vec<&str> = used.into_iter().collect();
+    let count = |color: &&&str| used.iter().filter(|c| c == color).count();
+    COLORS.iter().min_by_key(count).copied().unwrap_or("blue")
 }
 
 /// User-editable settings of a block.
@@ -180,17 +167,16 @@ pub struct BlockConfig {
     /// Extension-enforced URL patterns (regex `/pattern/` or host-keyword wildcards
     /// such as `*gambling*`). Never written to `/etc/hosts`, SNI filters, or browser
     /// enterprise policies.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub url_patterns: Vec<String>,
     /// Extension-enforced URL pattern exceptions overriding [`Self::url_patterns`].
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub url_pattern_exceptions: Vec<String>,
     /// Apps to block, or with [`AppMode::Allow`] the only ones allowed.
     pub apps: Vec<String>,
     pub app_mode: AppMode,
     /// Wildcard patterns (case-insensitive, `*` matches any characters) for
     /// visible top-level window titles to politely close.
-    #[serde(default)]
     pub window_titles: Vec<String>,
     /// Ids of built-in filter lists (see [`crate::lists`]).
     pub lists: Vec<String>,
@@ -199,8 +185,9 @@ pub struct BlockConfig {
     pub schedule_enabled: bool,
     /// Sorted, non-overlapping `[start_ts, end_ts]` Unix timestamp pairs for
     /// one-off scheduled sessions.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub one_off_sessions: Vec<[f64; 2]>,
+    // Blocks without this field are older than locks.
     #[serde(default)]
     pub lock: LockKind,
     pub random_length: u32,
@@ -214,28 +201,23 @@ pub struct BlockConfig {
     /// the next period boundary (0 = off).
     pub usage_limit_minutes: u32,
     /// Fixed usage quota reset period in minutes (default 1440 = daily midnight reset).
-    #[serde(
-        default = "default_usage_limit_period_minutes",
-        skip_serializing_if = "is_default_usage_limit_period_minutes"
-    )]
+    #[serde(skip_serializing_if = "is_daily")]
     pub usage_limit_period_minutes: u32,
     /// Pomodoro: focus minutes before a break (0 = off).
     pub break_every: u32,
     /// Pomodoro: break minutes.
     pub break_length: u32,
     /// Pomodoro: long break minutes after `long_break_every` focus cycles (0 = off).
-    #[serde(default)]
     pub long_break_length: u32,
     /// Pomodoro: focus cycles before a long break (0 = off).
-    #[serde(default)]
     pub long_break_every: u32,
     /// Settings cannot be weakened before this timestamp.
     pub protect_until: f64,
     /// Optional per-block custom message shown on HTTP block pages and HTTPS notifications.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub block_message: String,
     /// Optional per-block HTTP/HTTPS redirect URL for blocked plain HTTP requests.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub redirect_url: String,
 }
 
@@ -285,134 +267,80 @@ impl BlockConfig {
         }
     }
 
-    /// Effective usage limit reset period in minutes, defaulting `0` to daily (`1440`)
-    /// and clamping to the supported range.
+    /// How often the usage limit starts over: every day if nothing is set, and
+    /// always within the supported range.
     pub fn effective_usage_limit_period_minutes(&self) -> u32 {
-        if self.usage_limit_period_minutes == 0 {
-            DEFAULT_USAGE_LIMIT_PERIOD_MINUTES
-        } else {
-            self.usage_limit_period_minutes.clamp(
+        match self.usage_limit_period_minutes {
+            0 => DEFAULT_USAGE_LIMIT_PERIOD_MINUTES,
+            minutes => minutes.clamp(
                 MIN_USAGE_LIMIT_PERIOD_MINUTES,
                 MAX_USAGE_LIMIT_PERIOD_MINUTES,
-            )
+            ),
         }
     }
-    /// Websites this block denies: its own (unless [`WebsiteMode::Allow`]) plus
-    /// those of every included built-in filter list, minus non-hardcore
-    /// [`BlockConfig::website_exceptions`] in [`WebsiteMode::Block`].
+
+    /// [`Self::effective_websites_with`] without lists of the user's own.
     pub fn effective_websites(&self) -> BTreeSet<String> {
         self.effective_websites_with(&[])
     }
 
-    /// Websites this block denies, resolving both built-in filter lists and
-    /// reusable [`CustomList`] entries.
+    /// Websites this block denies (see [`Self::denied_websites`]).
     pub fn effective_websites_with(&self, custom_lists: &[CustomList]) -> BTreeSet<String> {
-        let mut out = BTreeSet::new();
-        self.visit_effective_websites_tagged(custom_lists, |site, _| {
-            out.insert(site.to_string());
-        });
-        out
+        self.denied_websites(custom_lists)
+            .map(|(site, _)| site.to_string())
+            .collect()
     }
 
-    /// Iterate this block's effective denied websites (own rules in
-    /// [`WebsiteMode::Block`], built-in filter lists, and referenced
-    /// [`CustomList`] entries) after applying bare-domain and path/wildcard
-    /// exceptions, tagging whether each entry came from the block's own
-    /// `websites` list (`true`) vs a filter list (`false`).
+    /// Websites this block denies: its own in [`WebsiteMode::Block`], then
+    /// those of the included built-in and custom lists, without the exceptions.
+    /// Tells whether a website is one of the block's own.
     ///
-    /// Entries from [`HARDCORE_LIST`] are immune to [`BlockConfig::website_exceptions`]
-    /// when `self.lock == LockKind::Hardcore`.
-    ///
-    /// Stops early if `f` returns [`ControlFlow::Break`].
-    pub fn try_visit_effective_websites_tagged<'a, B>(
+    /// On hardcore blocks nothing is excepted from [`HARDCORE_LIST`].
+    pub fn denied_websites<'a>(
         &'a self,
         custom_lists: &'a [CustomList],
-        mut f: impl FnMut(&'a str, bool) -> ControlFlow<B>,
-    ) -> ControlFlow<B> {
-        let use_exceptions =
-            self.website_mode == WebsiteMode::Block && !self.website_exceptions.is_empty();
-        let bare_exceptions: HashSet<&str> = if use_exceptions {
-            self.website_exceptions
-                .iter()
-                .filter(|w| is_bare_domain_rule(w))
-                .map(String::as_str)
-                .collect()
+    ) -> impl Iterator<Item = (&'a str, bool)> + 'a {
+        let blocks = self.website_mode == WebsiteMode::Block;
+        let exceptions = if blocks {
+            &self.website_exceptions[..]
         } else {
-            HashSet::new()
+            &[]
         };
-        let path_exceptions: Vec<&str> = if use_exceptions {
-            self.website_exceptions
-                .iter()
-                .filter(|w| is_path_or_wildcard_rule(w))
-                .map(String::as_str)
-                .collect()
-        } else {
-            Vec::new()
+        let domains: HashSet<&str> = exceptions
+            .iter()
+            .filter(|w| is_bare_domain_rule(w))
+            .map(String::as_str)
+            .collect();
+        let excepted = move |site: &str| {
+            !exceptions.is_empty()
+                && (domain_matches_set(website_rule_host(site), &domains)
+                    || is_path_or_wildcard_rule(site)
+                        && exceptions.iter().any(|e| {
+                            is_path_or_wildcard_rule(e) && website_rule_covered_by(site, e)
+                        }))
         };
-        let excluded = |w: &str| {
-            if !use_exceptions {
-                return false;
-            }
-            if domain_matches_set(website_rule_host(w), &bare_exceptions) {
-                return true;
-            }
-            is_path_or_wildcard_rule(w)
-                && path_exceptions
-                    .iter()
-                    .any(|ex| website_rule_covered_by(w, ex))
-        };
-
-        if self.website_mode == WebsiteMode::Block {
-            for w in &self.websites {
-                if !excluded(w.as_str())
-                    && let ControlFlow::Break(b) = f(w.as_str(), true)
-                {
-                    return ControlFlow::Break(b);
-                }
-            }
-        }
-        for l in self.effective_lists() {
-            let apply_exc = !(self.lock == LockKind::Hardcore && l.id == HARDCORE_LIST);
-            for &w in l.websites {
-                if (!apply_exc || !excluded(w))
-                    && let ControlFlow::Break(b) = f(w, false)
-                {
-                    return ControlFlow::Break(b);
-                }
-            }
-        }
-        if !custom_lists.is_empty() {
-            for id in &self.lists {
-                if let Some(cl) = custom_lists.iter().find(|c| c.id == *id) {
-                    for w in &cl.websites {
-                        if !excluded(w.as_str())
-                            && let ControlFlow::Break(b) = f(w.as_str(), false)
-                        {
-                            return ControlFlow::Break(b);
-                        }
-                    }
-                }
-            }
-        }
-        ControlFlow::Continue(())
-    }
-
-    /// Non-short-circuiting wrapper around
-    /// [`BlockConfig::try_visit_effective_websites_tagged`].
-    pub fn visit_effective_websites_tagged<'a>(
-        &'a self,
-        custom_lists: &'a [CustomList],
-        mut f: impl FnMut(&'a str, bool),
-    ) {
-        let _ = self.try_visit_effective_websites_tagged(custom_lists, |site, is_user| {
-            f(site, is_user);
-            ControlFlow::<()>::Continue(())
+        let own = if blocks { &self.websites[..] } else { &[] };
+        let built_in = self.effective_lists().into_iter().flat_map(|list| {
+            let strict = self.lock == LockKind::Hardcore && list.id == HARDCORE_LIST;
+            list.websites.iter().map(move |site| (*site, false, strict))
         });
+        let custom = self
+            .lists
+            .iter()
+            .filter_map(|id| custom_lists.iter().find(|c| c.id == *id));
+        let custom =
+            custom.flat_map(|c| c.websites.iter().map(|site| (site.as_str(), false, false)));
+        let all = own
+            .iter()
+            .map(|site| (site.as_str(), true, false))
+            .chain(built_in)
+            .chain(custom);
+        all.filter(move |&(site, _, strict)| strict || !excepted(site))
+            .map(|(site, own, _)| (site, own))
     }
 
-    /// With [`WebsiteMode::Allow`], the domains of the only websites that may
-    /// be reached (websites of [`BlockConfig::effective_websites`] stay blocked
-    /// all the same).
+    /// With [`WebsiteMode::Allow`], the only websites that may be reached
+    /// (those of [`Self::effective_websites`] stay blocked all the same).
     pub fn allowed_websites(&self) -> Option<&[String]> {
         (self.website_mode == WebsiteMode::Allow).then_some(&self.websites[..])
     }
@@ -422,14 +350,16 @@ impl BlockConfig {
     /// (deduplicated, ignoring case).
     pub fn effective_apps(&self) -> Vec<String> {
         let mut seen = BTreeSet::new();
-        let own = match self.app_mode {
-            AppMode::Block => &self.apps[..],
-            AppMode::Allow => &[],
+        let own = if self.app_mode == AppMode::Block {
+            &self.apps[..]
+        } else {
+            &[]
         };
         let lists = self.effective_lists().into_iter();
+        let listed = lists.flat_map(|l| l.apps.iter().map(|a| a.rule.to_string()));
         own.iter()
             .cloned()
-            .chain(lists.flat_map(|l| l.apps.iter().map(|a| a.rule.to_string())))
+            .chain(listed)
             .filter(|a| seen.insert(a.to_lowercase()))
             .collect()
     }
@@ -456,12 +386,15 @@ impl BlockConfig {
         counted
     }
 
+    /// How many website rules the block has itself.
+    pub fn website_rules(&self) -> usize {
+        self.websites.len() + self.website_exceptions.len()
+    }
+
     /// How many websites and apps this block covers on this computer.
     pub fn counts(&self, custom_lists: &[CustomList]) -> (usize, usize) {
-        (
-            self.effective_websites_with(custom_lists).len(),
-            self.counted_apps(crate::lists::TargetOs::current()).len(),
-        )
+        let apps = self.counted_apps(crate::lists::TargetOs::current());
+        (self.effective_websites_with(custom_lists).len(), apps.len())
     }
 
     /// With [`AppMode::Allow`], the rules of the only apps that may run
@@ -480,121 +413,40 @@ impl BlockConfig {
     }
 
     pub fn blocks_nothing_with(&self, custom_lists: &[CustomList]) -> bool {
-        if self.allowed_websites().is_some() || self.allowed_apps().is_some() {
-            return false;
-        }
-        if !self.apps.is_empty() || !self.window_titles.is_empty() || !self.url_patterns.is_empty()
-        {
-            return false;
-        }
-        if self.lock == LockKind::Hardcore
-            && crate::lists::get(HARDCORE_LIST)
-                .is_some_and(|hc| !hc.apps.is_empty() || !hc.websites.is_empty())
-        {
-            return false;
-        }
-        if self
-            .lists
-            .iter()
-            .filter_map(|id| crate::lists::get(id))
-            .any(|l| !l.apps.is_empty())
-        {
-            return false;
-        }
-        if self.website_exceptions.is_empty() {
-            if !self.websites.is_empty() {
-                return false;
-            }
-            if self
-                .lists
-                .iter()
-                .filter_map(|id| crate::lists::get(id))
-                .any(|l| !l.websites.is_empty())
-            {
-                return false;
-            }
-            return !self.lists.iter().any(|id| {
-                custom_lists
-                    .iter()
-                    .find(|c| c.id == *id)
-                    .is_some_and(|c| !c.websites.is_empty())
-            });
-        }
-        let excluded = |d: &str| {
-            self.website_exceptions
-                .iter()
-                .any(|ex| website_rule_covered_by(d, ex))
-        };
-        if self.websites.iter().any(|d| !excluded(d)) {
-            return false;
-        }
-        for l in self.lists.iter().filter_map(|id| crate::lists::get(id)) {
-            if l.websites.iter().any(|d| !excluded(d)) {
-                return false;
-            }
-        }
-        for id in &self.lists {
-            if let Some(cl) = custom_lists.iter().find(|c| c.id == *id)
-                && cl.websites.iter().any(|d| !excluded(d))
-            {
-                return false;
-            }
-        }
-        true
+        self.allowed_websites().is_none()
+            && self.allowed_apps().is_none()
+            && self.window_titles.is_empty()
+            && self.url_patterns.is_empty()
+            && self.effective_apps().is_empty()
+            && self.denied_websites(custom_lists).next().is_none()
     }
 
-    /// Return a duplicated config ready for creating a new block:
-    /// clones all curated rules, schedules, and lock settings, resets
-    /// `protect_until` to `0.0`, and assigns a unique copy name.
+    /// A copy for a new block: with all rules, the weekly schedule and the lock,
+    /// but without planned sessions and the "protect until" date.
     pub fn duplicate<'a>(&self, existing_names: impl IntoIterator<Item = &'a str>) -> Self {
-        let mut copy = self.clone();
-        copy.name = unique_copy_name(&self.name, existing_names);
-        copy.one_off_sessions.clear();
-        copy.protect_until = 0.0;
-        copy
+        self.duplicate_with_name(unique_copy_name(&self.name, existing_names))
     }
 
-    /// Return a duplicated config with an explicit name, resetting
-    /// `protect_until` to `0.0`.
+    /// [`Self::duplicate`] with a name of the user's choice.
     pub fn duplicate_with_name(&self, name: impl Into<String>) -> Self {
-        let mut copy = self.clone();
-        copy.name = name.into();
-        copy.one_off_sessions.clear();
-        copy.protect_until = 0.0;
-        copy
-    }
-}
-
-/// Normalize one-off scheduled `[start_ts, end_ts]` pairs: drop invalid or
-/// non-positive intervals, sort ascending by start time, and merge overlapping
-/// or touching ranges.
-pub fn normalize_one_off_sessions(sessions: &[[f64; 2]]) -> Vec<[f64; 2]> {
-    let mut valid: Vec<[f64; 2]> = sessions
-        .iter()
-        .copied()
-        .filter(|&[start, end]| start.is_finite() && end.is_finite() && start > 0.0 && end > start)
-        .collect();
-    valid.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
-    let mut merged: Vec<[f64; 2]> = Vec::with_capacity(valid.len());
-    for pair in valid {
-        if let Some(last) = merged.last_mut()
-            && pair[0] <= last[1]
-        {
-            last[1] = last[1].max(pair[1]);
-        } else {
-            merged.push(pair);
+        Self {
+            name: name.into(),
+            one_off_sessions: vec![],
+            protect_until: 0.0,
+            ..self.clone()
         }
     }
-    merged
 }
 
-/// Build a unique copy name derived from `base` that does not collide
-/// (case-insensitively) with any name in `existing_names`, while staying
-/// within [`MAX_BLOCK_NAME_CHARS`] characters.
-///
-/// Appends ` (Copy)` first, then ` (Copy 2)`, ` (Copy 3)`, ..., truncating
-/// the base name before the suffix so collisions never reoccur after
-/// 80-character validation trimming.
+/// Sorts planned sessions, joins those that touch or overlap, and drops invalid ones.
+pub fn normalize_one_off_sessions(sessions: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let valid = |s: &[f64; 2]| s[0] > 0.0 && s[1] > s[0] && s[1].is_finite();
+    merged(sessions.iter().copied().filter(valid).collect())
+}
+
+/// A name for a copy of `base` that isn't taken yet (ignoring case): with
+/// ` (Copy)`, ` (Copy 2)` and so on after it. Long names are cut before that,
+/// so that validation doesn't cut off what makes the copy's name different.
 pub fn unique_copy_name<'a>(
     base: &str,
     existing_names: impl IntoIterator<Item = &'a str>,
@@ -603,51 +455,77 @@ pub fn unique_copy_name<'a>(
         .into_iter()
         .map(|n| n.trim().to_lowercase())
         .collect();
-    let trimmed = base.trim();
-    let base_name = if trimmed.is_empty() {
+    let base = if base.trim().is_empty() {
         "Untitled block"
     } else {
-        trimmed
+        base.trim()
     };
-
-    let build_candidate = |suffix: &str| -> String {
-        let suffix_chars = suffix.chars().count();
-        let max_prefix = MAX_BLOCK_NAME_CHARS.saturating_sub(suffix_chars);
-        let prefix: String = base_name.chars().take(max_prefix).collect();
-        let prefix = prefix.trim_end();
-        format!("{prefix}{suffix}")
-    };
-
-    let first = build_candidate(" (Copy)");
-    if !existing.contains(&first.to_lowercase()) {
-        return first;
-    }
-    for n in 2usize.. {
-        let candidate = build_candidate(&format!(" (Copy {n})"));
-        if !existing.contains(&candidate.to_lowercase()) {
-            return candidate;
+    let mut suffix = " (Copy)".to_string();
+    for n in 2.. {
+        let prefix: String = base
+            .chars()
+            .take(MAX_BLOCK_NAME_CHARS - suffix.len())
+            .collect();
+        let name = format!("{}{suffix}", prefix.trim_end());
+        if !existing.contains(&name.to_lowercase()) {
+            return name;
         }
+        suffix = format!(" (Copy {n})");
     }
-    unreachable!("unbounded copy counter always finds an unused name")
+    unreachable!("there is always a free number")
 }
 
-/// State for an armed per-action exit cooldown on an active `LockKind::None` block.
-///
-/// Deserializes backward-compatibly from legacy runtime files that stored only a
-/// plain `f64` deadline per action.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+/// Waiting time before an action on a running block without a lock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StoredExitCooldown")]
 pub struct ExitCooldown {
-    /// Timestamp when the cooldown becomes (or last became) ready.
+    /// When the wait is (or was last) over.
     pub until: f64,
-    /// Initial ready timestamp when the cooldown was first armed, used to bound
-    /// total armed lifetime across extensions.
+    /// When the first wait was over: limits how long it can be extended.
     pub first_ready_at: f64,
-    /// Number of times this ready window has been extended.
+    /// How often the time to act was extended.
     pub extensions: u32,
 }
 
+/// Old versions stored just the time at which the wait is over.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredExitCooldown {
+    Until(f64),
+    Full {
+        until: f64,
+        #[serde(default)]
+        first_ready_at: f64,
+        #[serde(default)]
+        extensions: u32,
+    },
+}
+
+impl From<StoredExitCooldown> for ExitCooldown {
+    fn from(stored: StoredExitCooldown) -> Self {
+        match stored {
+            StoredExitCooldown::Full {
+                until,
+                first_ready_at,
+                extensions,
+            } if first_ready_at > 0.0 => Self {
+                until,
+                first_ready_at,
+                extensions,
+            },
+            StoredExitCooldown::Full {
+                until, extensions, ..
+            } => Self {
+                extensions,
+                ..Self::new(until)
+            },
+            StoredExitCooldown::Until(until) => Self::new(until),
+        }
+    }
+}
+
 impl ExitCooldown {
-    /// Creates a newly armed exit cooldown ready at `until`.
+    /// A new wait until `until`.
     pub const fn new(until: f64) -> Self {
         Self {
             until,
@@ -656,59 +534,21 @@ impl ExitCooldown {
         }
     }
 
-    /// Returns `true` if this cooldown has not yet expired past its grace window.
+    /// Whether it's still running or its time to act isn't over.
     pub fn is_valid(self, now: f64) -> bool {
         self.until > 0.0 && now <= self.until + EXIT_COOLDOWN_GRACE
     }
 
-    /// Returns `true` if the countdown has finished and the grace window is open.
+    /// Whether the wait is over and the action is possible.
     pub fn is_ready(self, now: f64) -> bool {
-        self.until > 0.0 && now >= self.until && now <= self.until + EXIT_COOLDOWN_GRACE
+        self.is_valid(now) && now >= self.until
     }
 
-    /// Returns `true` if this ready cooldown may still be extended within the
-    /// extension count and total lifetime bounds.
+    /// Whether the time to act may be extended (once more).
     pub fn can_extend(self, now: f64) -> bool {
         self.is_ready(now)
             && self.extensions < EXIT_COOLDOWN_MAX_EXTENSIONS
             && now < self.first_ready_at + EXIT_COOLDOWN_MAX_LIFETIME
-    }
-}
-
-impl<'de> Deserialize<'de> for ExitCooldown {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Repr {
-            Legacy(f64),
-            Full {
-                until: f64,
-                #[serde(default)]
-                first_ready_at: f64,
-                #[serde(default)]
-                extensions: u32,
-            },
-        }
-
-        match Repr::deserialize(deserializer)? {
-            Repr::Legacy(until) => Ok(Self::new(until)),
-            Repr::Full {
-                until,
-                first_ready_at,
-                extensions,
-            } => Ok(Self {
-                until,
-                first_ready_at: if first_ready_at > 0.0 {
-                    first_ready_at
-                } else {
-                    until
-                },
-                extensions,
-            }),
-        }
     }
 }
 
@@ -721,7 +561,6 @@ pub struct BlockRuntime {
     /// A scheduled window was stopped early; ignore the schedule until then.
     pub skip_until: f64,
     /// Schedule is temporarily paused or next occurrence skipped until this timestamp.
-    #[serde(default)]
     pub schedule_paused_until: f64,
     /// Temporary unlock window for stopping an active session.
     pub session_unlocked_until: f64,
@@ -734,7 +573,6 @@ pub struct BlockRuntime {
     /// Local date key (`YYYY-MM-DD`) where the active allowance break was debited.
     pub pause_key: String,
     /// Cooldown deadline before another break may start on locked blocks.
-    #[serde(default)]
     pub break_cooldown_until: f64,
     /// Where the pomodoro rhythm of the current window started: its start,
     /// or when the rhythm last changed. Moving the window's start (more
@@ -743,7 +581,7 @@ pub struct BlockRuntime {
     pub cycle_start: f64,
     /// Ad-hoc Pomodoro rhythm override active only while the current manual
     /// session (`session_until > now`) is running.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "is_default")]
     pub pomodoro_override: Option<PomodoroOverride>,
     /// Boot in which the current window was locked (restart lock).
     pub lock_boot_id: String,
@@ -755,85 +593,56 @@ pub struct BlockRuntime {
     /// Initial maturity timestamp when the current [`LockKind::Cooldown`] unlock
     /// request first became ready, used to bound total armed lifetime across
     /// claim-window extensions (`0.0` = unset / fallback to `cooldown_unlock_at`).
-    #[serde(default)]
     pub cooldown_unlock_first_ready_at: f64,
     /// Number of times the current [`LockKind::Cooldown`] unlock claim window has
     /// been extended.
-    #[serde(default)]
     pub cooldown_unlock_extensions: u32,
     /// End of the short undo grace window after starting a `Strict` or
     /// `Hardcore` session (`0.0` = not in grace window).
     pub undo_grace_until: f64,
     /// Per-action exit cooldown state for an active `LockKind::None` block.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub exit_cooldowns: BTreeMap<ExitCooldownAction, ExitCooldown>,
     /// date (YYYY-MM-DD) -> seconds of allowance used.
     pub allowance_used: BTreeMap<String, f64>,
     /// date (YYYY-MM-DD) -> seconds of active usage metered toward the daily usage limit.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "is_default")]
     pub usage_used: BTreeMap<String, f64>,
 }
 
 impl BlockRuntime {
-    /// Returns `true` if any [`LockKind::Cooldown`] unlock state is currently set.
-    pub fn has_cooldown_unlock(&self) -> bool {
-        self.cooldown_unlock_at != 0.0
-            || self.cooldown_unlock_first_ready_at != 0.0
-            || self.cooldown_unlock_extensions != 0
+    /// Ends a break of the allowance.
+    pub fn end_pause(&mut self) {
+        (self.pause_until, self.pause_grant) = (0.0, 0.0);
+        self.pause_key.clear();
     }
 
-    /// Clears any pending or ready [`LockKind::Cooldown`] unlock state.
-    /// Returns `true` if any cooldown unlock field was previously set.
+    /// Forgets a [`LockKind::Cooldown`] unlock that was requested. Tells
+    /// whether there was one.
     pub fn clear_cooldown_unlock(&mut self) -> bool {
-        let had = self.has_cooldown_unlock();
-        self.cooldown_unlock_at = 0.0;
-        self.cooldown_unlock_first_ready_at = 0.0;
-        self.cooldown_unlock_extensions = 0;
-        had
+        let requested = std::mem::take(&mut self.cooldown_unlock_at) != 0.0;
+        let was_ready = std::mem::take(&mut self.cooldown_unlock_first_ready_at) != 0.0;
+        let extended = std::mem::take(&mut self.cooldown_unlock_extensions) != 0;
+        requested || was_ready || extended
     }
 
-    /// Effective initial ready timestamp for an armed cooldown unlock, falling
-    /// back to `cooldown_unlock_at` for legacy runtime files that predate
-    /// `cooldown_unlock_first_ready_at`.
+    /// When the wait for a cooldown unlock was over for the first time (old
+    /// versions didn't store it).
     pub fn cooldown_effective_first_ready_at(&self) -> f64 {
-        if self.cooldown_unlock_first_ready_at > 0.0 {
-            self.cooldown_unlock_first_ready_at
-        } else {
-            self.cooldown_unlock_at
+        match self.cooldown_unlock_first_ready_at {
+            at if at > 0.0 => at,
+            _ => self.cooldown_unlock_at,
         }
     }
 
-    /// Returns `true` if the active cooldown unlock claim window is open and
-    /// may still be extended within the extension count and total lifetime bounds.
+    /// Whether a cooldown unlock can be confirmed now and the time for that may
+    /// be extended (once more).
     pub fn can_extend_cooldown(&self, now: f64) -> bool {
-        self.cooldown_unlock_at > 0.0
-            && now >= self.cooldown_unlock_at
-            && now < self.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW
+        let ready_at = self.cooldown_unlock_at;
+        ready_at > 0.0
+            && (ready_at..ready_at + COOLDOWN_CLAIM_WINDOW).contains(&now)
             && self.cooldown_unlock_extensions < COOLDOWN_CLAIM_MAX_EXTENSIONS
             && now < self.cooldown_effective_first_ready_at() + COOLDOWN_CLAIM_MAX_LIFETIME
-    }
-}
-
-/// Transparent `serde` helper for `Arc<T>` without enabling `serde/rc`.
-pub mod arc_serde {
-    use std::sync::Arc;
-
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub fn serialize<S, T>(value: &Arc<T>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-        T: Serialize,
-    {
-        value.as_ref().serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D, T>(deserializer: D) -> Result<Arc<T>, D::Error>
-    where
-        D: Deserializer<'de>,
-        T: Deserialize<'de>,
-    {
-        T::deserialize(deserializer).map(Arc::new)
     }
 }
 
@@ -841,7 +650,6 @@ pub mod arc_serde {
 #[serde(default)]
 pub struct Block {
     pub id: String,
-    #[serde(with = "arc_serde")]
     pub config: Arc<BlockConfig>,
     pub password_hash: String,
     pub rt: BlockRuntime,
@@ -861,419 +669,168 @@ impl Block {
         self.rt.session_until > now
     }
 
-    pub fn sched_window(&self, now: f64) -> Option<(f64, f64)> {
-        self.sched_window_in(now, &current_zone())
-    }
-
-    /// Effective schedule suppression deadline (`max(skip_until, schedule_paused_until)`).
+    /// Until when the weekly schedule is off: a window was stopped early, or
+    /// the schedule is paused.
     pub fn schedule_suppressed_until(&self) -> f64 {
-        let skip = if self.rt.skip_until.is_finite() {
-            self.rt.skip_until
+        let until = [self.rt.skip_until, self.rt.schedule_paused_until];
+        until
+            .into_iter()
+            .filter(|t| t.is_finite())
+            .fold(0.0, f64::max)
+    }
+
+    /// The window of the weekly schedule that `now` is in.
+    pub fn sched_window(&self, now: f64) -> Option<Window> {
+        let on = self.config.schedule_enabled && self.schedule_suppressed_until() <= now;
+        if on {
+            schedule_window(&self.config.schedule, now)
         } else {
-            0.0
-        };
-        let paused = if self.rt.schedule_paused_until.is_finite() {
-            self.rt.schedule_paused_until
-        } else {
-            0.0
-        };
-        skip.max(paused).max(0.0)
-    }
-
-    /// [`Block::sched_window`] as if the system were in another time zone.
-    pub fn sched_window_in(&self, now: f64, zone: &TimeZone) -> Option<(f64, f64)> {
-        if !self.config.schedule_enabled || self.schedule_suppressed_until() > now {
-            return None;
+            None
         }
-        schedule_window_in(&self.config.schedule, now, zone)
     }
 
-    /// [`Block::sched_window`] using a precomputed [`CompiledSchedule`] and
-    /// `mow = minute_of_week_in(now, zone)`.
-    pub fn sched_window_at(
-        &self,
-        now: f64,
-        compiled: &CompiledSchedule,
-        mow: f64,
-    ) -> Option<(f64, f64)> {
-        if !self.config.schedule_enabled || self.schedule_suppressed_until() > now {
-            return None;
-        }
-        compiled.window_at_mow(now, mow)
+    /// The planned session that `now` is in.
+    pub fn one_off_window(&self, now: f64) -> Option<Window> {
+        let is_on = |[start, end]: &[f64; 2]| *start <= now && *end > now;
+        self.one_off_sessions().find(is_on).map(Window::from)
     }
 
-    /// Active one-off scheduled window `(start_ts, end_ts)` covering `now`, if any.
-    pub fn one_off_window(&self, now: f64) -> Option<(f64, f64)> {
-        self.config
-            .one_off_sessions
-            .iter()
-            .copied()
-            .find(|&[start, end]| start.is_finite() && end.is_finite() && start <= now && end > now)
-            .map(|[start, end]| (start, end))
+    fn one_off_sessions(&self) -> impl Iterator<Item = [f64; 2]> {
+        let finite = |s: &[f64; 2]| s[0].is_finite() && s[1].is_finite();
+        self.config.one_off_sessions.iter().copied().filter(finite)
     }
 
-    /// Earliest upcoming one-off scheduled session start strictly after `now`.
-    pub fn next_one_off_start(&self, now: f64) -> Option<f64> {
-        self.config
-            .one_off_sessions
-            .iter()
-            .copied()
-            .filter(|&[start, end]| {
-                start.is_finite() && end.is_finite() && start > now && end > start
-            })
-            .map(|[start, _]| start)
-            .min_by(f64::total_cmp)
-    }
-
-    /// All upcoming one-off scheduled sessions `[start_ts, end_ts]` starting after `now`.
+    /// The planned sessions that start after `now`.
     pub fn upcoming_one_off_sessions(&self, now: f64) -> Vec<[f64; 2]> {
-        self.config
-            .one_off_sessions
-            .iter()
-            .copied()
-            .filter(|&[start, end]| {
-                start.is_finite() && end.is_finite() && start > now && end > start
-            })
+        self.one_off_sessions()
+            .filter(|&[start, end]| start > now && end > start)
             .collect()
     }
 
-    /// Timestamp of the next upcoming weekly recurring schedule start after `now`,
-    /// ignoring starts covered by `skip_until` or `schedule_paused_until`.
-    pub fn next_weekly_sched_start_in(&self, now: f64, zone: &TimeZone) -> Option<f64> {
+    /// Next start of the weekly schedule after `now` at which it isn't off.
+    pub fn next_weekly_sched_start(&self, now: f64) -> Option<f64> {
         if !self.config.schedule_enabled {
             return None;
         }
-        let start = next_schedule_start_in(&self.config.schedule, now, zone)?;
-        let suppressed_until = self.schedule_suppressed_until();
-        if suppressed_until > start {
-            return next_schedule_start_from(&self.config.schedule, suppressed_until, true, zone);
-        }
-        Some(start)
-    }
-
-    /// [`Block::next_weekly_sched_start_in`] using a precomputed [`CompiledSchedule`]
-    /// and `mow = minute_of_week_in(now, zone)`.
-    pub fn next_weekly_sched_start_at(
-        &self,
-        now: f64,
-        compiled: &CompiledSchedule,
-        mow: f64,
-        zone: &TimeZone,
-    ) -> Option<f64> {
-        if !self.config.schedule_enabled {
-            return None;
-        }
-        let start = compiled.next_start_at_mow(now, mow, false)?;
-        let suppressed_until = self.schedule_suppressed_until();
-        if suppressed_until > start {
-            return compiled.next_start_from_in(suppressed_until, true, zone);
-        }
-        Some(start)
-    }
-
-    /// Timestamp of the next upcoming scheduled window start after `now`
-    /// (weekly schedule or one-off session) in the given time zone, ignoring
-    /// weekly starts covered by `skip_until` or `schedule_paused_until`.
-    pub fn next_sched_start_in(&self, now: f64, zone: &TimeZone) -> Option<f64> {
-        let weekly = self.next_weekly_sched_start_in(now, zone);
-        let one_off = self.next_one_off_start(now);
-        match (weekly, one_off) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
-    }
-
-    /// [`Block::next_sched_start_in`] using a precomputed [`CompiledSchedule`]
-    /// and `mow = minute_of_week_in(now, zone)`.
-    pub fn next_sched_start_at(
-        &self,
-        now: f64,
-        compiled: &CompiledSchedule,
-        mow: f64,
-        zone: &TimeZone,
-    ) -> Option<f64> {
-        let weekly = self.next_weekly_sched_start_at(now, compiled, mow, zone);
-        let one_off = self.next_one_off_start(now);
-        match (weekly, one_off) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
-    }
-
-    /// [`Block::next_sched_start_in`] using a precomputed [`CompiledSchedule`].
-    pub fn next_sched_start_compiled_in(
-        &self,
-        now: f64,
-        compiled: &CompiledSchedule,
-        zone: &TimeZone,
-    ) -> Option<f64> {
-        let weekly = if self.config.schedule_enabled {
-            compiled
-                .next_start_from_in(now, false, zone)
-                .and_then(|start| {
-                    let suppressed_until = self.schedule_suppressed_until();
-                    if suppressed_until > start {
-                        compiled.next_start_from_in(suppressed_until, true, zone)
-                    } else {
-                        Some(start)
-                    }
-                })
+        let next = |at, inclusive| next_schedule_window(&self.config.schedule, at, inclusive);
+        let off_until = self.schedule_suppressed_until();
+        let (start, _) = next(now, false)?;
+        if off_until > start {
+            next(off_until, true).map(|w| w.0)
         } else {
-            None
-        };
-        let one_off = self.next_one_off_start(now);
-        match (weekly, one_off) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+            Some(start)
         }
     }
 
-    /// The enforcement window `(start, end)` covering `now`, if any.
-    pub fn window(&self, now: f64) -> Option<(f64, f64)> {
-        self.combine_window(now, self.sched_window(now))
+    /// Next start of the weekly schedule or a planned session after `now`.
+    pub fn next_sched_start(&self, now: f64) -> Option<f64> {
+        let planned = self
+            .upcoming_one_off_sessions(now)
+            .into_iter()
+            .map(|s| s[0]);
+        planned
+            .chain(self.next_weekly_sched_start(now))
+            .min_by(f64::total_cmp)
     }
 
-    /// [`Block::window`] using a precomputed [`CompiledSchedule`] and
-    /// `mow = minute_of_week_in(now, zone)`.
-    pub fn window_at(&self, now: f64, compiled: &CompiledSchedule, mow: f64) -> Option<(f64, f64)> {
-        self.combine_window(now, self.sched_window_at(now, compiled, mow))
-    }
-
-    fn combine_window(&self, now: f64, sched: Option<(f64, f64)>) -> Option<(f64, f64)> {
-        let session = self.session_active(now).then_some((
-            if self.rt.session_start > 0.0 {
-                self.rt.session_start
-            } else {
-                now
-            },
-            self.rt.session_until,
-        ));
-        let one_off = self.one_off_window(now);
-        let usage = self.usage_window(now);
-        let merge = |a: Option<(f64, f64)>, b: Option<(f64, f64)>| match (a, b) {
-            (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
-            (a, b) => a.or(b),
+    /// The window `now` is in, from the first to the last of all that overlap:
+    /// session, weekly schedule, planned session, usage limit.
+    pub fn window(&self, now: f64) -> Option<Window> {
+        let start = if self.rt.session_start > 0.0 {
+            self.rt.session_start
+        } else {
+            now
         };
-        merge(merge(merge(session, sched), one_off), usage)
+        let session = self
+            .session_active(now)
+            .then_some((start, self.rt.session_until));
+        let windows = [
+            session,
+            self.sched_window(now),
+            self.one_off_window(now),
+            self.usage_window(now),
+        ];
+        windows
+            .into_iter()
+            .flatten()
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
     }
 
     pub fn in_window(&self, now: f64) -> bool {
         self.window(now).is_some()
     }
 
-    /// Whether any non-manual enforcement window (weekly schedule, one-off
-    /// session, or daily usage exhaustion) is active at `now`.
+    /// Whether anything but a session started by hand is on: the schedule, a
+    /// planned session or a used up limit.
     pub fn non_manual_window_active(&self, now: f64) -> bool {
-        self.non_manual_window_active_in(now, &current_zone())
+        self.sched_window(now)
+            .or_else(|| self.one_off_window(now))
+            .or_else(|| self.usage_window(now))
+            .is_some()
     }
 
-    /// [`Block::non_manual_window_active`] evaluated in `zone`.
-    pub fn non_manual_window_active_in(&self, now: f64, zone: &TimeZone) -> bool {
-        self.sched_window_in(now, zone).is_some()
-            || self.one_off_window(now).is_some()
-            || self.usage_window_in(now, zone).is_some()
-    }
-
-    /// [`Block::non_manual_window_active`] using a precomputed [`CompiledSchedule`],
-    /// `mow = minute_of_week_in(now, zone)`, and `zone`.
-    pub fn non_manual_window_active_at(
-        &self,
-        now: f64,
-        compiled: &CompiledSchedule,
-        mow: f64,
-        zone: &TimeZone,
-    ) -> bool {
-        self.sched_window_at(now, compiled, mow).is_some()
-            || self.one_off_window(now).is_some()
-            || self.usage_window_in(now, zone).is_some()
-    }
-
-    /// Active Pomodoro rhythm at `now`, given whether a non-manual window
-    /// (weekly schedule, one-off session, or daily usage exhaustion) is active.
-    ///
-    /// A weakening manual-session override applies only when no non-manual
-    /// window is active; stricter overrides (such as disabling breaks) remain
-    /// allowed during overlapping windows.
-    pub fn effective_pomodoro_for_window(
-        &self,
-        now: f64,
-        non_manual_active: bool,
-    ) -> PomodoroOverride {
-        let base = self.config.pomodoro_config();
-        if self.session_active(now)
-            && let Some(ov) = self.rt.pomodoro_override
-            && (!non_manual_active || !pomodoro_weakened(base, ov))
-        {
-            ov
-        } else {
-            base
-        }
-    }
-
-    /// Active Pomodoro rhythm at `now`: a weakening manual-session override
-    /// applies only when no scheduled, one-off, or daily-usage-exhausted window
-    /// is active; otherwise the saved [`BlockConfig`] rhythm applies.
+    /// The Pomodoro rhythm at `now`. One chosen for the session applies instead
+    /// of the block's own, but not a weaker one while the block would be on
+    /// without the session as well.
     pub fn effective_pomodoro(&self, now: f64) -> PomodoroOverride {
-        self.effective_pomodoro_for_window(now, self.non_manual_window_active(now))
+        self.effective_pomodoro_with(self.config.pomodoro_config(), now)
     }
 
-    /// [`Block::effective_pomodoro`] evaluated in `zone`.
-    pub fn effective_pomodoro_in(&self, now: f64, zone: &TimeZone) -> PomodoroOverride {
-        self.effective_pomodoro_for_window(now, self.non_manual_window_active_in(now, zone))
-    }
-
-    /// [`Block::effective_pomodoro`] using a precomputed [`CompiledSchedule`],
-    /// `mow = minute_of_week_in(now, zone)`, and `zone`.
-    pub fn effective_pomodoro_at(
-        &self,
-        now: f64,
-        compiled: &CompiledSchedule,
-        mow: f64,
-        zone: &TimeZone,
-    ) -> PomodoroOverride {
-        self.effective_pomodoro_for_window(
-            now,
-            self.non_manual_window_active_at(now, compiled, mow, zone),
-        )
-    }
-
-    /// Detailed Pomodoro state when Pomodoro breaks are active at `now`.
-    pub fn pomodoro_detail(&self, now: f64) -> Option<PomodoroDetail> {
-        let non_manual_active = self.non_manual_window_active(now);
-        if !self
-            .effective_pomodoro_for_window(now, non_manual_active)
-            .is_enabled()
-        {
-            return None;
-        }
-        self.pomodoro_detail_for_window_scoped(now, self.window(now), non_manual_active)
-    }
-
-    /// [`Block::pomodoro_detail`] computed from an already-resolved active `window`.
-    pub fn pomodoro_detail_for_window(
-        &self,
-        now: f64,
-        window: Option<(f64, f64)>,
-    ) -> Option<PomodoroDetail> {
-        self.pomodoro_detail_for_window_scoped(now, window, self.non_manual_window_active(now))
-    }
-
-    /// [`Block::pomodoro_detail`] computed from an already-resolved active
-    /// `window` and `non_manual_active` flag.
-    pub fn pomodoro_detail_for_window_scoped(
-        &self,
-        now: f64,
-        window: Option<(f64, f64)>,
-        non_manual_active: bool,
-    ) -> Option<PomodoroDetail> {
-        let cfg = self.effective_pomodoro_for_window(now, non_manual_active);
-        if !cfg.is_enabled() {
-            return None;
-        }
-        let focus = cfg.break_every as f64 * 60.0;
-        let short_break = cfg.break_length as f64 * 60.0;
-        let (start, _) = window?;
-        // A rhythm pinned earlier in this window wins over the window's start.
-        let start = if (start..=now).contains(&self.rt.cycle_start) {
-            self.rt.cycle_start
-        } else {
-            start
+    /// [`Self::effective_pomodoro`] if the block's own rhythm were `own`.
+    pub fn effective_pomodoro_with(&self, own: PomodoroOverride, now: f64) -> PomodoroOverride {
+        let chosen = self
+            .rt
+            .pomodoro_override
+            .filter(|_| self.session_active(now));
+        let allowed = |c: &PomodoroOverride| {
+            !pomodoro_weakened(own, *c) || !self.non_manual_window_active(now)
         };
-        let elapsed = now - start;
-        if cfg.has_long_breaks() {
-            let n = cfg.long_break_every;
-            let long_break = cfg.long_break_length as f64 * 60.0;
-            let short_slot = focus + short_break;
-            let short_slots_total = (n - 1) as f64 * short_slot;
-            let super_cycle = short_slots_total + focus + long_break;
-            let pos = elapsed.rem_euclid(super_cycle);
-            if pos < short_slots_total {
-                let idx = ((pos / short_slot).floor() as u32).min(n - 2);
-                let within = pos - idx as f64 * short_slot;
-                let cycle = idx + 1;
-                if within < focus {
-                    Some(PomodoroDetail {
-                        phase: PomodoroPhase::Focus,
-                        seconds_until_switch: focus - within,
-                        break_total_seconds: 0.0,
-                        cycle,
-                        cycles_per_long_break: n,
-                    })
-                } else {
-                    Some(PomodoroDetail {
-                        phase: PomodoroPhase::ShortBreak,
-                        seconds_until_switch: (short_slot - within).max(0.0),
-                        break_total_seconds: short_break,
-                        cycle,
-                        cycles_per_long_break: n,
-                    })
-                }
-            } else {
-                let within = pos - short_slots_total;
-                if within < focus {
-                    Some(PomodoroDetail {
-                        phase: PomodoroPhase::Focus,
-                        seconds_until_switch: focus - within,
-                        break_total_seconds: 0.0,
-                        cycle: n,
-                        cycles_per_long_break: n,
-                    })
-                } else {
-                    Some(PomodoroDetail {
-                        phase: PomodoroPhase::LongBreak,
-                        seconds_until_switch: (focus + long_break - within).max(0.0),
-                        break_total_seconds: long_break,
-                        cycle: n,
-                        cycles_per_long_break: n,
-                    })
-                }
-            }
-        } else {
-            let slot = focus + short_break;
-            let cycle = (elapsed.max(0.0) / slot).floor() as u32 + 1;
-            let pos = elapsed.rem_euclid(slot);
-            if pos < focus {
-                Some(PomodoroDetail {
-                    phase: PomodoroPhase::Focus,
-                    seconds_until_switch: focus - pos,
-                    break_total_seconds: 0.0,
-                    cycle,
-                    cycles_per_long_break: 0,
-                })
-            } else {
-                Some(PomodoroDetail {
-                    phase: PomodoroPhase::ShortBreak,
-                    seconds_until_switch: (slot - pos).max(0.0),
-                    break_total_seconds: short_break,
-                    cycle,
-                    cycles_per_long_break: 0,
-                })
-            }
+        chosen.filter(allowed).unwrap_or(own)
+    }
+
+    /// Where in the Pomodoro rhythm the block is at `now`.
+    pub fn pomodoro_detail(&self, now: f64) -> Option<PomodoroDetail> {
+        self.pomodoro_detail_in(now, self.window(now)?)
+    }
+
+    /// [`Self::pomodoro_detail`] if `now` were in `window`.
+    pub fn pomodoro_detail_in(&self, now: f64, window: Window) -> Option<PomodoroDetail> {
+        let rhythm = self.effective_pomodoro(now);
+        if !rhythm.is_enabled() {
+            return None;
         }
-    }
-
-    /// `(on_break, seconds_until_switch)` when pomodoro breaks are configured.
-    pub fn pomodoro(&self, now: f64) -> Option<(bool, f64)> {
-        self.pomodoro_detail(now)
-            .map(|d| (d.phase.is_break(), d.seconds_until_switch))
-    }
-
-    /// [`Block::pomodoro`] computed from an already-resolved active `window`.
-    pub fn pomodoro_for_window(&self, now: f64, window: Option<(f64, f64)>) -> Option<(bool, f64)> {
-        self.pomodoro_detail_for_window(now, window)
-            .map(|d| (d.phase.is_break(), d.seconds_until_switch))
-    }
-
-    /// [`Block::pomodoro`] computed from an already-resolved active `window`
-    /// and `non_manual_active` flag.
-    pub fn pomodoro_for_window_scoped(
-        &self,
-        now: f64,
-        window: Option<(f64, f64)>,
-        non_manual_active: bool,
-    ) -> Option<(bool, f64)> {
-        self.pomodoro_detail_for_window_scoped(now, window, non_manual_active)
-            .map(|d| (d.phase.is_break(), d.seconds_until_switch))
+        // A rhythm pinned earlier in this window wins over the window's start.
+        let pinned = Some(self.rt.cycle_start).filter(|at| (window.0..=now).contains(at));
+        let elapsed = now - pinned.unwrap_or(window.0);
+        let seconds = |minutes: u32| minutes as f64 * 60.0;
+        let (focus, short) = (seconds(rhythm.break_every), seconds(rhythm.break_length));
+        let slot = focus + short;
+        // How far it is in this cycle, and which one of how many it is.
+        let (within, cycle, cycles) = if rhythm.has_long_breaks() {
+            let cycles = rhythm.long_break_every;
+            let round = (cycles - 1) as f64 * slot + focus + seconds(rhythm.long_break_length);
+            let pos = elapsed.rem_euclid(round);
+            let done = ((pos / slot).floor() as u32).min(cycles - 1);
+            (pos - done as f64 * slot, done + 1, cycles)
+        } else {
+            (
+                elapsed.rem_euclid(slot),
+                (elapsed.max(0.0) / slot).floor() as u32 + 1,
+                0,
+            )
+        };
+        let (phase, length) = match cycle == cycles {
+            _ if within < focus => (PomodoroPhase::Focus, 0.0),
+            true => (PomodoroPhase::LongBreak, seconds(rhythm.long_break_length)),
+            false => (PomodoroPhase::ShortBreak, short),
+        };
+        Some(PomodoroDetail {
+            phase,
+            seconds_until_switch: (focus + length - within).max(0.0),
+            break_total_seconds: length,
+            cycle,
+            cycles_per_long_break: cycles,
+        })
     }
 
     pub fn paused(&self, now: f64) -> bool {
@@ -1281,42 +838,25 @@ impl Block {
     }
 
     pub fn on_break(&self, now: f64) -> bool {
-        self.paused(now) || self.pomodoro(now).is_some_and(|p| p.0)
-    }
-
-    /// [`Block::on_break`] computed from an already-resolved active `window`.
-    pub fn on_break_for_window(&self, now: f64, window: Option<(f64, f64)>) -> bool {
-        self.paused(now) || self.pomodoro_for_window(now, window).is_some_and(|p| p.0)
-    }
-
-    /// [`Block::on_break`] computed from an already-resolved active `window`
-    /// and `non_manual_active` flag.
-    pub fn on_break_for_window_scoped(
-        &self,
-        now: f64,
-        window: Option<(f64, f64)>,
-        non_manual_active: bool,
-    ) -> bool {
         self.paused(now)
             || self
-                .pomodoro_for_window_scoped(now, window, non_manual_active)
-                .is_some_and(|p| p.0)
+                .pomodoro_detail(now)
+                .is_some_and(|p| p.phase.is_break())
     }
 
-    /// Whether the block is actively enforcing for an already-resolved active `window`.
-    pub fn enforcing_for_window(&self, now: f64, window: Option<(f64, f64)>) -> bool {
-        window.is_some() && !self.on_break_for_window(now, window)
+    /// Whether the block blocks right now.
+    pub fn enforcing(&self, now: f64) -> bool {
+        self.in_window(now) && !self.on_break(now)
     }
 
-    /// Whether the block is actively enforcing for an already-resolved active `window`
-    /// and `non_manual_active` flag.
-    pub fn enforcing_for_window_scoped(
-        &self,
-        now: f64,
-        window: Option<(f64, f64)>,
-        non_manual_active: bool,
-    ) -> bool {
-        window.is_some() && !self.on_break_for_window_scoped(now, window, non_manual_active)
+    /// Whether the block's kind of lock holds: one that a restart opens only
+    /// does in the boot in which it was closed.
+    fn lock_holds(&self, closed_in: &str, boot_id: &str) -> bool {
+        match self.config.lock {
+            LockKind::None => false,
+            LockKind::Restart => closed_in.is_empty() || closed_in == boot_id,
+            _ => true,
+        }
     }
 
     /// The "protect settings until" date is in force. It follows the lock
@@ -1324,47 +864,19 @@ impl Block {
     /// locks can lift it temporarily through [`Block::settings_locked`]'s
     /// unlock window.
     pub fn protection_active(&self, now: f64, boot_id: &str) -> bool {
-        if self.config.protect_until <= now {
-            return false;
-        }
-        match self.config.lock {
-            LockKind::Restart => {
-                self.rt.protect_boot_id.is_empty() || self.rt.protect_boot_id == boot_id
-            }
-            _ => true,
-        }
+        self.config.protect_until > now
+            && (self.config.lock == LockKind::None
+                || self.lock_holds(&self.rt.protect_boot_id, boot_id))
     }
 
-    /// Whether a newly started `Strict` or `Hardcore` session is still within
-    /// its short undo grace window.
-    ///
-    /// Undo grace applies only to standalone manual sessions and ends as soon
-    /// as a scheduled, one-off, or daily usage window is active.
+    /// Whether a `Strict` or `Hardcore` session was started by hand a moment
+    /// ago, so that it can still be undone. Not while the block would be on
+    /// without the session as well.
     pub fn in_undo_grace(&self, now: f64) -> bool {
-        self.in_undo_grace_in(now, &current_zone())
-    }
-
-    /// [`Block::in_undo_grace`] evaluated in `zone`.
-    pub fn in_undo_grace_in(&self, now: f64, zone: &TimeZone) -> bool {
         self.config.lock.is_strict()
             && self.rt.undo_grace_until > now
             && self.session_active(now)
-            && !self.non_manual_window_active_in(now, zone)
-    }
-
-    /// [`Block::in_undo_grace`] using a precomputed [`CompiledSchedule`],
-    /// `mow = minute_of_week_in(now, zone)`, and `zone`.
-    pub fn in_undo_grace_at(
-        &self,
-        now: f64,
-        compiled: &CompiledSchedule,
-        mow: f64,
-        zone: &TimeZone,
-    ) -> bool {
-        self.config.lock.is_strict()
-            && self.rt.undo_grace_until > now
-            && self.session_active(now)
-            && !self.non_manual_window_active_at(now, compiled, mow, zone)
+            && !self.non_manual_window_active(now)
     }
 
     /// Whether a cooldown unlock request is currently counting down.
@@ -1372,99 +884,37 @@ impl Block {
         self.config.lock == LockKind::Cooldown && self.rt.cooldown_unlock_at > now
     }
 
-    /// End of the active claim window if a cooldown countdown has finished and
-    /// can currently be confirmed.
+    /// Until when a cooldown unlock whose wait is over can be confirmed.
     pub fn cooldown_claim_until(&self, now: f64) -> Option<f64> {
-        if self.config.lock != LockKind::Cooldown || self.rt.cooldown_unlock_at <= 0.0 {
-            return None;
-        }
-        let claim_end = self.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW;
-        (now >= self.rt.cooldown_unlock_at && now < claim_end).then_some(claim_end)
+        let ready_at = self.rt.cooldown_unlock_at;
+        let until = ready_at + COOLDOWN_CLAIM_WINDOW;
+        let ready = self.config.lock == LockKind::Cooldown && ready_at > 0.0;
+        (ready && (ready_at..until).contains(&now)).then_some(until)
     }
 
-    /// Clears all pending cooldown unlock state on this block's runtime.
-    pub fn clear_cooldown_unlock(&mut self) -> bool {
-        self.rt.clear_cooldown_unlock()
-    }
-
-    /// Whether the active cooldown unlock claim window may still be extended.
+    /// Whether the time to confirm a cooldown unlock may be extended.
     pub fn cooldown_can_extend(&self, now: f64) -> bool {
         self.config.lock == LockKind::Cooldown && self.rt.can_extend_cooldown(now)
     }
 
     fn running_locked(&self, now: f64, boot_id: &str) -> bool {
-        self.running_locked_for_window(now, boot_id, self.in_window(now), self.in_undo_grace(now))
-    }
-
-    fn running_locked_for_window(
-        &self,
-        _now: f64,
-        boot_id: &str,
-        in_window: bool,
-        in_undo_grace: bool,
-    ) -> bool {
-        in_window
-            && !in_undo_grace
-            && match self.config.lock {
-                LockKind::None => false,
-                LockKind::Restart => {
-                    self.rt.lock_boot_id.is_empty() || self.rt.lock_boot_id == boot_id
-                }
-                _ => true,
-            }
+        self.lock_holds(&self.rt.lock_boot_id, boot_id)
+            && self.in_window(now)
+            && !self.in_undo_grace(now)
     }
 
     /// Whether the running session may NOT be stopped right now.
     pub fn session_locked(&self, now: f64, boot_id: &str) -> bool {
-        self.running_locked(now, boot_id) && self.rt.session_unlocked_until <= now
-    }
-
-    /// [`Block::session_locked`] computed from already-resolved `in_window` and
-    /// `in_undo_grace` flags.
-    pub fn session_locked_for_window(
-        &self,
-        now: f64,
-        boot_id: &str,
-        in_window: bool,
-        in_undo_grace: bool,
-    ) -> bool {
-        self.running_locked_for_window(now, boot_id, in_window, in_undo_grace)
-            && self.rt.session_unlocked_until <= now
-    }
-
-    /// Whether active daily usage metering locks the block's settings right now.
-    fn metering_locked(&self, now: f64, boot_id: &str) -> bool {
-        self.usage_metering_protected(now)
-            && match self.config.lock {
-                LockKind::None => false,
-                LockKind::Restart => {
-                    self.rt.lock_boot_id.is_empty() || self.rt.lock_boot_id == boot_id
-                }
-                _ => true,
-            }
+        self.rt.session_unlocked_until <= now && self.running_locked(now, boot_id)
     }
 
     /// Whether the block's settings may NOT be weakened or deleted right now.
     pub fn settings_locked(&self, now: f64, boot_id: &str) -> bool {
-        (self.running_locked(now, boot_id)
-            || self.protection_active(now, boot_id)
-            || self.metering_locked(now, boot_id))
-            && self.rt.settings_unlocked_until <= now
-    }
-
-    /// [`Block::settings_locked`] computed from already-resolved `in_window`
-    /// and `in_undo_grace` flags.
-    pub fn settings_locked_for_window(
-        &self,
-        now: f64,
-        boot_id: &str,
-        in_window: bool,
-        in_undo_grace: bool,
-    ) -> bool {
-        (self.running_locked_for_window(now, boot_id, in_window, in_undo_grace)
-            || self.protection_active(now, boot_id)
-            || self.metering_locked(now, boot_id))
-            && self.rt.settings_unlocked_until <= now
+        self.rt.settings_unlocked_until <= now
+            && (self.protection_active(now, boot_id)
+                || self.running_locked(now, boot_id)
+                || self.lock_holds(&self.rt.lock_boot_id, boot_id)
+                    && self.usage_metering_protected(now))
     }
 
     /// Whether either the active session or settings protection is currently locked.
@@ -1472,142 +922,75 @@ impl Block {
         self.session_locked(now, boot_id) || self.settings_locked(now, boot_id)
     }
 
-    /// [`Block::locked`] computed from already-resolved `in_window` and
-    /// `in_undo_grace` flags.
-    pub fn locked_for_window(
-        &self,
-        now: f64,
-        boot_id: &str,
-        in_window: bool,
-        in_undo_grace: bool,
-    ) -> bool {
-        self.session_locked_for_window(now, boot_id, in_window, in_undo_grace)
-            || self.settings_locked_for_window(now, boot_id, in_window, in_undo_grace)
-    }
-
     /// End of the current hardcore window: while it runs, nobody gets
     /// administrator rights. Breaks don't count as an end, and the initial
     /// undo grace window defers admin revocation until it expires.
     pub fn hardcore_until(&self, now: f64) -> Option<f64> {
-        if self.config.lock != LockKind::Hardcore || self.in_undo_grace(now) {
-            return None;
-        }
-        self.window(now).map(|w| w.1)
-    }
-
-    /// [`Block::hardcore_until`] computed from an already-resolved active
-    /// `window` and `in_undo_grace` flag.
-    pub fn hardcore_until_for_window(
-        &self,
-        _now: f64,
-        window: Option<(f64, f64)>,
-        in_undo_grace: bool,
-    ) -> Option<f64> {
-        if self.config.lock != LockKind::Hardcore || in_undo_grace {
-            return None;
-        }
-        window.map(|w| w.1)
+        let hardcore = self.config.lock == LockKind::Hardcore && !self.in_undo_grace(now);
+        self.window(now).filter(|_| hardcore).map(|w| w.1)
     }
 
     pub fn allowance_left(&self, now: f64) -> f64 {
-        if self.config.allowance_minutes == 0 {
-            return 0.0;
-        }
         let used = self
             .rt
             .allowance_used
             .get(&today_key(now))
             .copied()
             .unwrap_or(0.0);
-        (self.config.allowance_minutes as f64 * 60.0 - used).max(0.0)
+        match self.config.allowance_minutes {
+            0 => 0.0,
+            minutes => (minutes as f64 * 60.0 - used).max(0.0),
+        }
     }
 
-    /// Whether this block has an active periodic usage limit configured.
+    /// Whether this block has a usage limit.
     pub fn usage_limit_active(&self) -> bool {
         self.config.usage_limit_enabled && self.config.usage_limit_minutes > 0
     }
 
-    /// Bucket key in [`BlockRuntime::usage_used`] for `now` in `zone`.
-    pub fn usage_period_key_in(&self, now: f64, zone: &TimeZone) -> String {
-        usage_period_key_in(
-            now,
-            self.config.effective_usage_limit_period_minutes(),
-            zone,
-        )
+    /// Key of the current period in [`BlockRuntime::usage_used`].
+    pub fn usage_period_key(&self, now: f64) -> String {
+        usage_period(now, self.config.effective_usage_limit_period_minutes()).0
     }
 
-    /// Active usage seconds metered in the current period in `zone`.
-    pub fn usage_used_today_in(&self, now: f64, zone: &TimeZone) -> f64 {
-        let key = self.usage_period_key_in(now, zone);
+    fn usage_used(&self, now: f64) -> f64 {
         self.rt
             .usage_used
-            .get(&key)
+            .get(&self.usage_period_key(now))
             .copied()
             .unwrap_or(0.0)
             .max(0.0)
     }
 
-    /// Remaining daily usage seconds before automatic enforcement activates.
+    /// Seconds left of the usage limit in this period.
     pub fn usage_left(&self, now: f64) -> f64 {
-        self.usage_left_in(now, &current_zone())
-    }
-
-    /// [`Block::usage_left`] in `zone`.
-    pub fn usage_left_in(&self, now: f64, zone: &TimeZone) -> f64 {
         if !self.usage_limit_active() {
             return 0.0;
         }
-        let limit = self.config.usage_limit_minutes as f64 * 60.0;
-        (limit - self.usage_used_today_in(now, zone)).max(0.0)
+        (self.config.usage_limit_minutes as f64 * 60.0 - self.usage_used(now)).max(0.0)
     }
 
-    /// Whether today's daily usage quota is actively metering and should
-    /// protect block settings (unless skipped via `skip_until`).
+    /// Whether some of this period's limit is used, which protects the block's
+    /// settings (unless the block was stopped until a later time).
     pub fn usage_metering_protected(&self, now: f64) -> bool {
-        self.usage_metering_protected_in(now, &current_zone())
+        self.usage_limit_active() && self.rt.skip_until <= now && self.usage_used(now) > 0.0
     }
 
-    /// [`Block::usage_metering_protected`] in `zone`.
-    pub fn usage_metering_protected_in(&self, now: f64, zone: &TimeZone) -> bool {
-        self.usage_limit_active()
-            && self.usage_used_today_in(now, zone) > 0.0
-            && self.rt.skip_until <= now
-    }
-
-    /// Whether today's daily usage quota has been exhausted.
+    /// Whether this period's usage limit is used up.
     pub fn usage_exhausted(&self, now: f64) -> bool {
-        self.usage_exhausted_in(now, &current_zone())
+        self.usage_limit_active() && self.usage_left(now) == 0.0
     }
 
-    /// [`Block::usage_exhausted`] in `zone`.
-    pub fn usage_exhausted_in(&self, now: f64, zone: &TimeZone) -> bool {
-        self.usage_limit_active()
-            && self.usage_used_today_in(now, zone) >= self.config.usage_limit_minutes as f64 * 60.0
-    }
-
-    /// Enforcement window `(local_day_start, next_local_midnight)` when today's
-    /// daily usage quota is exhausted (unless skipped early via `skip_until`).
-    pub fn usage_window(&self, now: f64) -> Option<(f64, f64)> {
-        self.usage_window_in(now, &current_zone())
-    }
-
-    /// [`Block::usage_window`] in `zone`.
-    pub fn usage_window_in(&self, now: f64, zone: &TimeZone) -> Option<(f64, f64)> {
-        if !self.usage_exhausted_in(now, zone) || self.rt.skip_until > now {
+    /// The current period of the usage limit if it's used up (and the block
+    /// wasn't stopped until a later time).
+    pub fn usage_window(&self, now: f64) -> Option<Window> {
+        if self.rt.skip_until > now || !self.usage_exhausted(now) {
             return None;
         }
-        usage_period_bounds_in(
-            now,
-            self.config.effective_usage_limit_period_minutes(),
-            zone,
-        )
+        usage_period(now, self.config.effective_usage_limit_period_minutes()).1
     }
 }
 
-fn default_usage_limit_period_minutes() -> u32 {
-    DEFAULT_USAGE_LIMIT_PERIOD_MINUTES
-}
-
-fn is_default_usage_limit_period_minutes(v: &u32) -> bool {
-    *v == DEFAULT_USAGE_LIMIT_PERIOD_MINUTES
+fn is_daily(minutes: &u32) -> bool {
+    *minutes == DEFAULT_USAGE_LIMIT_PERIOD_MINUTES
 }

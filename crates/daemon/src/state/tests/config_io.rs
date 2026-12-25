@@ -1,5 +1,5 @@
 use super::*;
-use deepwork_core::model::{ExitCooldown, today_key_in};
+use deepwork_core::model::ExitCooldown;
 use deepwork_core::protocol::{BlockDayStats, FREEZE_SESSION_BLOCK_ID, SessionRecord};
 
 fn named(name: &str, websites: &[&str]) -> BlockConfig {
@@ -466,10 +466,9 @@ fn an_import_protects_metering_blocks_and_uses_the_time_zone() {
         usage_limit_enabled: true, usage_limit_minutes: 30,
     );
     d.ok(Request::create(metered), T);
-    let zone = d.effective_zone();
-    d.rt().usage_used.insert(today_key_in(T, &zone), 120.0);
+    d.rt().usage_used.insert(today_key(T), 120.0);
     assert!(!d.p.blocks[0].in_window(T));
-    assert!(d.p.blocks[0].usage_metering_protected_in(T, &zone));
+    assert!(d.p.blocks[0].usage_metering_protected(T));
     d.reject(replace(d.backup_of([])), T + 5.0, Locked);
     let mut weaker = d.backup_of([]);
     weaker.custom_lists = vec![make!(CustomList, ..list, id: list_id, websites: ["reddit.com"])];
@@ -477,15 +476,12 @@ fn an_import_protects_metering_blocks_and_uses_the_time_zone() {
     let weaker = d.backup(|c| c.websites.clear());
     waits(&mut d, weaker, T + 100.0);
 
-    let east = fixed_zone(utc_offset(&system_zone(), T) + 5 * 3600);
-    let m = minute_of_week_in(T, &east) as u32;
     let mut d = one(make!(
-        BlockConfig, ..named("Pinned", &["reddit.com", "x.com"]), schedule: [[m - 60, m + 60]],
-        schedule_enabled: true,
+        BlockConfig, ..named("Pinned", &["reddit.com", "x.com"]),
+        schedule: window_in(&east(), -60, 60), schedule_enabled: true,
     ));
-    assert!(d.p.blocks[0].sched_window_in(T, &east).is_some());
     assert!(d.p.blocks[0].sched_window(T).is_none());
-    d.zone = Some(east);
+    d.zone = Some(east());
     d.reject(replace(d.backup_of([])), T + 1.0, Locked);
     let weaker = d.backup(|c| c.websites.truncate(1));
     waits(&mut d, weaker, T + 2.0);

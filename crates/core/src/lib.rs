@@ -21,23 +21,17 @@ pub mod windows;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Parse a `MAJOR.MINOR.PATCH` semantic version string into numeric components.
+/// The numbers of a `MAJOR.MINOR.PATCH` version.
 pub fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = version.trim().split('.');
-    let parse_part = |part: Option<&str>| -> Option<u64> {
-        let part = part?;
-        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        part.parse().ok()
-    };
-    let major = parse_part(parts.next())?;
-    let minor = parse_part(parts.next())?;
-    let patch = parse_part(parts.next())?;
-    if parts.next().is_some() {
-        return None;
+    let digits = |part: &&str| part.bytes().all(|b| b.is_ascii_digit());
+    let parts = version
+        .trim()
+        .split('.')
+        .map(|part| Some(part).filter(digits)?.parse().ok());
+    match parts.collect::<Option<Vec<u64>>>()?[..] {
+        [major, minor, patch] => Some((major, minor, patch)),
+        _ => None,
     }
-    Some((major, minor, patch))
 }
 
 /// Compare two `MAJOR.MINOR.PATCH` semantic version strings numerically.
@@ -67,6 +61,11 @@ pub fn now() -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+/// For fields that are only written if they say something.
+pub fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 /// "a, b, and c"

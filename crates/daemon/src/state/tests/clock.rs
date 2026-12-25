@@ -1,26 +1,10 @@
-use super::super::clock::{
-    carry_over_daily_counter, preserve_scheduled_window, shift_block_config_timers,
-};
+use super::super::clock::{carry_over, preserve_scheduled_window, shift_block_config_timers};
 use super::*;
 use deepwork_core::model::{
-    EXIT_COOLDOWN_MAX_EXTENSIONS, EXIT_COOLDOWN_MAX_LIFETIME, current_zone, fixed_zone, pin_zone,
-    today_key_in, utc_offset, zones_differ,
+    EXIT_COOLDOWN_MAX_EXTENSIONS, EXIT_COOLDOWN_MAX_LIFETIME, current_zone, zones_differ,
 };
-use std::collections::BTreeMap;
 
 const HOUR: f64 = 3600.0;
-
-/// A zone five hours east of the computer's.
-fn east() -> TimeZone {
-    fixed_zone(utc_offset(&system_zone(), T) + 5 * 3600)
-}
-
-/// A window from some minutes after `T` to others.
-fn window_in(zone: &TimeZone, from: i32, to: i32) -> Vec<[u32; 2]> {
-    let now = minute_of_week_in(T, zone) as i32;
-    assert!(now + from >= 0 && now + to <= WEEK_MINUTES as i32);
-    vec![[from, to].map(|minute| (now + minute) as u32)]
-}
 
 fn scheduled(lock: LockKind, schedule: Vec<[u32; 2]>) -> BlockConfig {
     make!(BlockConfig, ..sites(), schedule: schedule, schedule_enabled: true, lock: lock)
@@ -114,7 +98,7 @@ fn sleeping_past_a_scheduled_window_ends_it() {
 fn time_zone_change_does_not_end_a_scheduled_window() {
     let start = || {
         let mut d = one(scheduled(LockKind::Strict, window_in(&east(), -60, 60)));
-        assert!(d.p.blocks[0].sched_window_in(T, &east()).is_some());
+        assert!(in_zone(&east(), || d.p.blocks[0].sched_window(T)).is_some());
         assert!(d.p.blocks[0].sched_window(T).is_none());
         // The service last saw the eastern zone; now the system's is back.
         d.zone = Some(east());
@@ -221,19 +205,14 @@ fn breaks_of_the_day_stay_used() {
     // At 11:00 UTC, each of the zones has another date.
     let midnight = T - (T % DAY);
     let mut now = midnight + 11.0 * HOUR;
-    let dates = [&west, &utc, &east].map(|zone| today_key_in(now, zone));
+    let dates = [&west, &utc, &east].map(|zone| in_zone(zone, || today_key(now)));
     assert!(dates[0] < dates[1] && dates[1] < dates[2]);
     let mut d = used_up(now);
     now += 601.0;
-    for (from, to, new_day) in [
-        (&utc, &east, true),
-        (&east, &west, true),
-        (&west, &utc, false),
-    ] {
-        (d.config_dirty, d.runtime_dirty) = (false, false);
-        pin_zone(to.clone());
-        d.zone_changed(from, now);
-        assert_eq!((d.runtime_dirty, d.config_dirty), (new_day, false));
+    for to in [&east, &west, &utc] {
+        d.config_dirty = false;
+        d.follow_zone(to.clone(), now);
+        assert!(!d.config_dirty);
         assert_eq!(d.p.blocks[0].allowance_left(now), 0.0);
         assert!(d.take_break(ID, 1, now).is_err());
         now += 1.0;
@@ -262,7 +241,7 @@ fn end_break_after_time_zone_change_does_not_inflate_allowance() {
     // Local noon, so that 14 hours in any direction lead to another date.
     let now = T - (T + offset as f64).rem_euclid(DAY) + 12.0 * HOUR;
     let before = fixed_zone(offset + if offset >= 0 { -14 * 3600 } else { 14 * 3600 });
-    let [old, new] = [&before, &zone].map(|zone| today_key_in(now, zone));
+    let [old, new] = [&before, &zone].map(|zone| in_zone(zone, || today_key(now)));
     assert_ne!(old, new);
 
     let mut d = one(make!(BlockConfig, ..sites(), allowance_minutes: 10, lock: LockKind::Strict));
@@ -411,18 +390,18 @@ fn clock_and_zone_are_saved_when_they_change() {
     let mut d = new(Persisted::default(), "boot-1", T);
     for (zone, dirty) in [(&utc, true), (&utc, false), (&east, true)] {
         d.runtime_dirty = false;
-        d.follow_zone_with(zone.clone(), T + 1.0);
+        d.follow_zone(zone.clone(), T + 1.0);
         assert_eq!(d.runtime_dirty, dirty);
     }
 }
 
 #[test]
-fn carry_over_daily_counter_keeps_the_higher_usage() {
+fn carrying_over_keeps_the_higher_usage() {
     let days = [("1", 300.0), ("2", 0.0), ("4", 500.0)];
     let mut used: BTreeMap<_, _> = days.map(|(day, used)| (day.to_string(), used)).into();
     let mut carry = |from, to| {
         let before = used.clone();
-        let changed = carry_over_daily_counter(&mut used, from, to);
+        let changed = carry_over(&mut used, from, to);
         assert_eq!(used != before, changed);
         changed.then(|| used[to])
     };
@@ -502,10 +481,10 @@ fn a_scheduled_window_becomes_a_session_when_the_time_changes() {
     // Another zone brings the start of the window, another time doesn't: the
     // session has been on for as long as before.
     let mut d = one(scheduled(LockKind::Random, window_in(&east(), -60, 60)));
-    let window = d.p.blocks[0].sched_window_in(T, &east()).unwrap();
+    let window = in_zone(&east(), || d.p.blocks[0].sched_window(T)).unwrap();
     (d.rt().session_start, d.rt().session_until) = (T - 120.0, T + 300.0);
-    pin_zone(system_zone());
-    d.zone_changed(&east(), T);
+    d.zone = Some(east());
+    d.follow_zone(system_zone(), T);
     assert_eq!(session(&mut d), window);
 
     let mut d = one(scheduled(LockKind::Random, window_around_t()));
@@ -530,17 +509,14 @@ fn freezing(schedule: Vec<[u32; 2]>) -> Daemon {
 #[test]
 fn a_planned_freeze_goes_on_when_the_time_changes() {
     let mut d = freezing(window_in(&east(), -60, 60));
-    let (_, end) = d
-        .scheduled_freeze_window_at(T, minute_of_week_in(T, &east()))
-        .unwrap();
-    pin_zone(system_zone());
-    d.zone_changed(&east(), T);
+    let (_, end) = in_zone(&east(), || d.scheduled_freeze(T)).unwrap();
+    d.zone = Some(east());
+    d.follow_zone(system_zone(), T);
     near(d.p.frozen_until, end);
     assert!(d.runtime_dirty && d.events.iter().any(|e| e.title.contains("Time zone")));
 
     let mut d = freezing(window_around_t());
-    let minute = deepwork_core::model::minute_of_week(T);
-    let (_, end) = d.scheduled_freeze_window_at(T, minute).unwrap();
+    let (_, end) = d.scheduled_freeze(T).unwrap();
     let skew = 3.0 * HOUR;
     assert!(d.adjust_for_clock_jump(T + skew + 1.0, skew + 1.0, 1.0));
     near(d.p.frozen_until, end + skew);
@@ -552,10 +528,10 @@ fn a_planned_freeze_goes_on_when_the_time_changes() {
 fn a_zone_further_west_waits_for_what_is_about_to_start() {
     let zone = system_zone();
     let saw_east = |mut d: Daemon| {
-        d.follow_zone_with(east(), T);
+        d.follow_zone(east(), T);
         d.runtime_dirty = false;
         let events = d.events.len();
-        d.follow_zone_with(zone.clone(), T + 1.0);
+        d.follow_zone(zone.clone(), T + 1.0);
         follows(&d, &east(), T + 1.0);
         assert!(!d.runtime_dirty && d.events.len() == events);
         d
@@ -564,12 +540,6 @@ fn a_zone_further_west_waits_for_what_is_about_to_start() {
 
     let soon = scheduled(LockKind::Strict, window_in(&east(), 3, 63));
     let mut d = saw_east(one(soon.clone()));
-    // Also when it's told directly.
-    let events = d.events.len();
-    pin_zone(zone.clone());
-    d.zone_changed(&east(), T + 2.0);
-    follows(&d, &east(), T + 2.0);
-    assert!(!d.runtime_dirty && d.events.len() == events);
     d.refuse(d.edit(|c| c.schedule_enabled = false), T + 3.0, ());
     d.refuse(Request::delete(ID), T + 4.0, ());
     // And after a restart of the service.
@@ -583,7 +553,7 @@ fn a_zone_further_west_waits_for_what_is_about_to_start() {
     follows(&restarted, &east(), T + 5.0);
     // Once it has started, it goes on as a session in the new zone.
     let start = in_minutes(3.0) + 1.0;
-    d.follow_zone_with(zone.clone(), start);
+    d.follow_zone(zone.clone(), start);
     follows(&d, &zone, start);
     near(d.rt().session_until, in_minutes(63.0));
     assert!(d.events.iter().any(|e| e.title.contains("Time zone")));
@@ -592,7 +562,7 @@ fn a_zone_further_west_waits_for_what_is_about_to_start() {
     let (d, password, _) = one_with_password(soon);
     let mut d = saw_east(d);
     d.ok(Request::unlock(ID, password, InSettings), T + 2.0);
-    d.follow_zone_with(zone.clone(), T + 3.0);
+    d.follow_zone(zone.clone(), T + 3.0);
     follows(&d, &zone, T + 3.0);
 
     // The same for a planned freeze, which can still be skipped.
@@ -601,12 +571,12 @@ fn a_zone_further_west_waits_for_what_is_about_to_start() {
     d.refuse(Request::SkipNextFreeze, T + 2.0, Cooldown);
     let ready = T + 2.0 + EXIT_COOLDOWN_SECONDS;
     d.ok(Request::SkipNextFreeze, ready);
-    d.follow_zone_with(zone.clone(), ready + 1.0);
+    d.follow_zone(zone.clone(), ready + 1.0);
     follows(&d, &zone, ready + 1.0);
 
     let mut d = saw_east(freezing(soon));
     let start = in_minutes(10.0) + 1.0;
-    d.follow_zone_with(zone.clone(), start);
+    d.follow_zone(zone.clone(), start);
     follows(&d, &zone, start);
     near(d.p.frozen_until, in_minutes(70.0));
     assert!(d.events.iter().any(|e| e.title.contains("Time zone")));

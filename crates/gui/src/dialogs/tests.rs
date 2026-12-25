@@ -549,7 +549,7 @@ fn non_interactive_unlock_explanation_covers_lock_kinds_and_contexts() {
     let (until, starts) = (format_time(protect_until), format_time(1_800_001_800.0));
     let active = |lock| {
         let mut b = make!(BlockStatus, ..block("b1", "Deep Focus", lock), active: true);
-        b.config.protect_until = protect_until;
+        b.config_mut().protect_until = protect_until;
         b
     };
     let protected = |lock| make!(BlockStatus, ..active(lock), active: false, protected: true);

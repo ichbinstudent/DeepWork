@@ -1,6 +1,8 @@
 use super::*;
+use crate::state::warnings::FREEZE_WARNING_ID;
 use crate::state::warnings::{WarningKey, WarningKind};
 use FreezeBlockGuardReason::{Active as IsActive, Locked as IsLocked};
+use deepwork_core::is_default;
 use deepwork_core::protocol::{FreezeBlockGuard, FreezeBlockGuardReason};
 
 /// The time some minutes after `START`.
@@ -129,7 +131,7 @@ fn a_skipped_freeze_can_be_resumed() {
     assert_eq!(d.status(START).freeze_skip_until, until);
     d.sent_warnings.insert(WarningKey {
         kind: WarningKind::FreezeStarting,
-        block_id: String::new(),
+        block_id: FREEZE_WARNING_ID.into(),
         target_sec: min(60.0) as i64,
         lead_minutes: 5,
     });
@@ -200,10 +202,10 @@ fn clock_changes_do_not_end_a_freeze() {
 #[test]
 fn locked_and_active_blocks_protect_the_plan() {
     let mut d = Daemon::fresh();
-    let status = serde_json::to_string(&d.status_wire(START, None)).unwrap();
+    let status = serde_json::to_string(&d.status(START)).unwrap();
     assert!(!status.contains("freeze_guard"), "{status}");
     d.ok(Request::set_settings(planned(&[[60, 120]])), START);
-    assert!(d.status(START).freeze_guard.is_default());
+    assert!(is_default(&d.status(START).freeze_guard));
     let guard = d.status(min(50.0)).freeze_guard;
     assert!(guard.weaken_blocked_by.is_none() && guard.skip_blocked_by.is_none());
     assert!(guard.imminent_cooldown_required);

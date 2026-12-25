@@ -1,6 +1,6 @@
 use super::*;
 use deepwork_core::model::{
-    Block, BlockConfig, LockKind, Settings, WEEK_MINUTES, fixed_zone, minute_of_week_in, pin_zone,
+    Block, BlockConfig, LockKind, Settings, WEEK_MINUTES, fixed_zone, minute_of_week, pin_zone,
     system_zone,
 };
 use deepwork_core::protocol::Capabilities;
@@ -309,7 +309,8 @@ fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
     let mono0 = 5_000.0;
     let utc = fixed_zone(0);
     let east = fixed_zone(5 * 3600);
-    let mow_utc = minute_of_week_in(t0, &utc).floor() as u32;
+    pin_zone(utc.clone());
+    let mow_utc = minute_of_week(t0).floor() as u32;
     assert!(mow_utc >= 120 && mow_utc + 120 <= WEEK_MINUTES);
     let window = vec![[mow_utc - 60, mow_utc + 60]];
 

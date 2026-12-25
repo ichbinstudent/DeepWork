@@ -3,10 +3,10 @@
 use deepwork_core::lists;
 use deepwork_core::model::{
     AppMode, BlockConfig, LockKind, MAX_COOLDOWN_MINUTES, MAX_SESSION_MINUTES,
-    MIN_COOLDOWN_MINUTES, TimeZone, is_custom_list_id, normalize_app_rule, normalize_website_rule,
+    MIN_COOLDOWN_MINUTES, is_custom_list_id, normalize_app_rule, normalize_website_rule,
     split_schedule_ranges,
 };
-use deepwork_core::until::{parse_until_spec_in, target_to_minutes};
+use deepwork_core::until::{parse_until_spec, target_to_minutes};
 
 use crate::USAGE;
 
@@ -111,22 +111,22 @@ impl Length<'_> {
     /// The minutes from `now`: at most `max`, and past `after` if it's a time.
     pub(crate) fn minutes(
         self,
-        (now, zone): (f64, &TimeZone),
+        now: f64,
         (max, max_label): (u32, &str),
         after: Option<f64>,
     ) -> Result<u32, String> {
         match self {
             Length::Minutes(minutes) => Ok(minutes),
             Length::Until(time) => {
-                let (_, until) = parse_until_spec_in(time, now, zone)?;
+                let (_, until) = parse_until_spec(time, now)?;
                 target_to_minutes(until, now, max, after, max_label)
             }
         }
     }
 
     /// The start and end of a session that starts `at` a time.
-    pub(crate) fn window(self, at: &str, now: f64, zone: &TimeZone) -> Result<(f64, f64), String> {
-        let (_, start) = parse_until_spec_in(at, now, zone)?;
+    pub(crate) fn window(self, at: &str, now: f64) -> Result<(f64, f64), String> {
+        let (_, start) = parse_until_spec(at, now)?;
         if !start.is_finite() || start <= now {
             return Err("Choose a start time in the future".into());
         }
@@ -135,9 +135,9 @@ impl Length<'_> {
             Length::Minutes(_) => {
                 return Err("Pick a duration between 1 minute and 30 days".into());
             }
-            Length::Until(time) => Some(parse_until_spec_in(time, start, zone)?.1),
+            Length::Until(time) => Some(parse_until_spec(time, start)?.1),
         };
-        let minutes = self.minutes((start, zone), (MAX_SESSION_MINUTES, "30 days"), None)?;
+        let minutes = self.minutes(start, (MAX_SESSION_MINUTES, "30 days"), None)?;
         Ok((start, end.unwrap_or(start + minutes as f64 * 60.0)))
     }
 }

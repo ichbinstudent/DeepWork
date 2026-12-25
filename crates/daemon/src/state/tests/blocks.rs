@@ -1,5 +1,5 @@
 use super::*;
-use crate::state::blocks::{commitment_locked_error, commitment_weakening_error};
+use crate::state::blocks::commitment_weakening_error;
 use deepwork_core::model::{EXIT_COOLDOWN_GRACE as GRACE, EXIT_COOLDOWN_SECONDS as WAIT};
 use deepwork_core::model::{
     EXIT_COOLDOWN_MAX_EXTENSIONS, EXIT_COOLDOWN_MAX_LIFETIME, ExitCooldown,
@@ -990,7 +990,7 @@ fn a_block_is_committed_in_any_time_zone() {
             .map(|zone| (zone, 1_772_956_800.0)),
     );
     for (zone, start) in zones {
-        let minute = minute_of_week_in(start, &zone) as u32;
+        let minute = in_zone(&zone, || minute_of_week(start)) as u32;
         let mut d = one(make!(
             BlockConfig, ..weekly(LockKind::Strict), schedule: [[minute, minute + 60]],
         ));
@@ -1299,7 +1299,14 @@ fn commitment_error_messages_match_lock_kind() {
         (LockKind::Random, ". Unlock its settings first.", unlock),
     ] {
         let cfg = make!(BlockConfig, name: "Focus", lock: lock);
-        let error = commitment_locked_error(&cfg, "paused", start, T);
+        let minute = minute_of_week(start) as u32;
+        let planned = make!(
+            BlockConfig, ..cfg.clone(), schedule: [[minute, minute + 60]], schedule_enabled: true,
+        );
+        let b = Block::new(planned);
+        let error = Daemon::fresh()
+            .check_not_committed(&b, "paused", T)
+            .unwrap_err();
         assert_eq!(
             (error.code, error.message),
             (Locked, format!("{committed}{paused}"))
@@ -1399,10 +1406,8 @@ fn settings_for_metering_and_the_block_page_are_guarded() {
         BlockConfig, ..sites(), lock: LockKind::None, usage_limit_enabled: true,
         usage_limit_minutes: 30,
     ));
-    let zone = d.effective_zone();
-    let today = deepwork_core::model::today_key_in(T, &zone);
-    d.rt().usage_used.insert(today, 60.0);
-    assert!(!d.p.blocks[0].in_window(T) && d.p.blocks[0].usage_metering_protected_in(T, &zone));
+    d.rt().usage_used.insert(today_key(T), 60.0);
+    assert!(!d.p.blocks[0].in_window(T) && d.p.blocks[0].usage_metering_protected(T));
     refused(&mut d, T);
     // Counting more is fine.
     (

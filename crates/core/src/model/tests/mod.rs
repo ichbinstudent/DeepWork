@@ -1,4 +1,5 @@
 use super::*;
+use crate::testing::{changed, rows};
 
 mod block;
 mod custom_lists;
@@ -7,26 +8,27 @@ mod schedule;
 mod settings;
 mod validation;
 
-// 2026-11-16 is a Monday.
-const MON: u32 = 16;
-
-/// Local timestamp for a given date and time.
-fn ts(y: i32, m: u32, d: u32, h: u32, min: u32) -> f64 {
-    jiff::civil::date(y as i16, m as i8, d as i8)
-        .at(h as i8, min as i8, 0, 0)
-        .to_zoned_datetime(jiff::tz::TimeZone::system())
+/// `"16 09:00"`: a time in November 2026 (the 16th is a Monday) in the pinned
+/// time zone; pins UTC if there's none.
+fn at(day_and_time: &str) -> f64 {
+    if super::schedule::PINNED_ZONE.with_borrow(Option::is_none) {
+        pin_zone(jiff::tz::TimeZone::UTC);
+    }
+    let time: jiff::civil::DateTime = format!("2026-11-{day_and_time}").parse().unwrap();
+    time.to_zoned_datetime(current_zone())
         .unwrap()
         .timestamp()
         .as_second() as f64
 }
 
-fn ts_in(y: i32, m: u32, d: u32, h: u32, min: u32, zone: &TimeZone) -> f64 {
-    jiff::civil::date(y as i16, m as i8, d as i8)
-        .at(h as i8, min as i8, 0, 0)
-        .to_zoned_datetime(zone.clone())
-        .unwrap()
-        .timestamp()
-        .as_second() as f64
+/// Hours of the week as minutes.
+fn hours(ranges: &[[u32; 2]]) -> Vec<[u32; 2]> {
+    ranges.iter().map(|r| r.map(|h| h * 60)).collect()
+}
+
+/// A block that is on in these hours of the week.
+fn weekly(ranges: &[[u32; 2]]) -> Block {
+    block(make!(BlockConfig, schedule: hours(ranges), schedule_enabled: true))
 }
 
 fn validate_config(c: BlockConfig) -> Result<BlockConfig, ValidationError> {
@@ -55,4 +57,14 @@ fn normalize_domain(raw: &str) -> Result<String, ValidationError> {
 
 fn block(cfg: BlockConfig) -> Block {
     Block::new(validate_config(cfg).unwrap())
+}
+
+/// `block` with other fields: JSON of its config and its runtime state.
+fn with(block: &Block, config: &str, rt: &str) -> Block {
+    let config = std::sync::Arc::new(changed(&*block.config, config));
+    Block {
+        config,
+        rt: changed(&block.rt, rt),
+        ..block.clone()
+    }
 }

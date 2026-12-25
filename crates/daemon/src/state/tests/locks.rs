@@ -1,7 +1,5 @@
 use super::*;
-use crate::state::locks::{
-    CHALLENGE_RATE_WINDOW, ChallengeContext, check_challenge_rate_limit, strict_challenge_refusal,
-};
+use crate::state::locks::{CHALLENGE_RATE_WINDOW, check_challenge_rate_limit};
 use deepwork_core::model::{COOLDOWN_CLAIM_MAX_EXTENSIONS, COOLDOWN_CLAIM_MAX_LIFETIME};
 
 /// A block that runs since `T`.
@@ -686,37 +684,33 @@ fn an_extended_countdown_moves_with_the_clock() {
 }
 
 #[test]
-fn strict_challenge_refusal_tells_the_most_important_reason() {
-    let commit = T + 300.0;
-    let until = format_time(T + 3600.0);
-    let refusal = |protected_only, metering_only, commitment_start| {
-        let error = strict_challenge_refusal(&ChallengeContext {
-            locked_for_scope: true,
-            lock: LockKind::Strict,
-            random_len: 1,
-            protected_only,
-            metering_only,
-            commitment_start,
-            until: until.clone(),
-        });
-        assert_eq!(error.code, Locked);
+fn strict_blocks_tell_the_most_important_reason() {
+    let refusal = |config: BlockConfig, used: f64| {
+        let mut d = one(config);
+        d.rt().usage_used.insert(today_key(START - 300.0), used);
+        let error = d.refuse(Request::challenge(ID, InSettings), START - 300.0, Locked);
         error
-            .message
             .strip_prefix("This block is strict")
             .unwrap()
             .to_string()
     };
-    let protected = format!(". Its settings stay protected until {until}.");
-    assert_eq!(refusal(true, true, Some(commit)), protected);
-    let metered = ". Its settings stay locked until its usage limit starts over.";
-    assert_eq!(refusal(false, true, Some(commit)), metered);
-    let at = format_time(commit);
-    let committed = format!(
-        " and starts soon (at {at}). It can't be skipped, paused, or weakened once committed."
+    let soon = weekly(LockKind::Strict);
+    let metered = with_lock(limited(sites(), 30), LockKind::Strict);
+    let protected = make!(BlockConfig, ..metered.clone(), protect_until: START + 3600.0);
+    let until = format_time(START + 3600.0);
+    let expected = format!(". Its settings stay protected until {until}.");
+    assert_eq!(refusal(protected, 60.0), expected);
+    let expected = ". Its settings stay locked until its usage limit starts over.";
+    assert_eq!(refusal(metered, 60.0), expected);
+    let expected = format!(
+        " and starts soon (at {}). It can't be skipped, paused, or weakened once committed.",
+        format_time(START)
     );
-    assert_eq!(refusal(false, false, Some(commit)), committed);
+    assert_eq!(refusal(soon, 0.0), expected);
+    let mut d = running(LockKind::Strict, 60);
+    let expected = "This block is strict. It ends when the time is up.";
     assert_eq!(
-        refusal(false, false, None),
-        ". It ends when the time is up."
+        d.refuse(Request::challenge(ID, InSession), T + 90.0, Locked),
+        expected
     );
 }

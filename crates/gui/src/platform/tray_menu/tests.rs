@@ -86,23 +86,23 @@ fn locked_block_shows_timer_and_unlock() {
 fn tray_menu_labels_include_lock_text_and_stay_ascii_safe() {
     let mut unlocked_active = block(true, false);
     unlocked_active.id = "u_act".into();
-    unlocked_active.config.name = "Work".into();
-    unlocked_active.config.lock = LockKind::None;
+    unlocked_active.config_mut().name = "Work".into();
+    unlocked_active.config_mut().lock = LockKind::None;
 
     let mut locked_active = block(true, true);
     locked_active.id = "l_act".into();
-    locked_active.config.name = "Social".into();
-    locked_active.config.lock = LockKind::Strict;
+    locked_active.config_mut().name = "Social".into();
+    locked_active.config_mut().lock = LockKind::Strict;
 
     let mut unlocked_idle = block(false, false);
     unlocked_idle.id = "u_idle".into();
-    unlocked_idle.config.name = "News".into();
-    unlocked_idle.config.lock = LockKind::None;
+    unlocked_idle.config_mut().name = "News".into();
+    unlocked_idle.config_mut().lock = LockKind::None;
 
     let mut locked_idle = block(false, false);
     locked_idle.id = "l_idle".into();
-    locked_idle.config.name = "Gaming".into();
-    locked_idle.config.lock = LockKind::Hardcore;
+    locked_idle.config_mut().name = "Gaming".into();
+    locked_idle.config_mut().lock = LockKind::Hardcore;
 
     let (_, items) = compute(
         Some(&status(vec![
@@ -268,25 +268,25 @@ fn accessible_desc_covers_all_six_icon_states() {
 fn tray_menu_handles_cooldown_states_and_undo_grace() {
     let mut cd_idle_req = block(true, true);
     cd_idle_req.id = "cd1".into();
-    cd_idle_req.config.name = "Focus".into();
-    cd_idle_req.config.lock = LockKind::Cooldown;
+    cd_idle_req.config_mut().name = "Focus".into();
+    cd_idle_req.config_mut().lock = LockKind::Cooldown;
 
     let mut cd_pending = block(true, true);
     cd_pending.id = "cd2".into();
-    cd_pending.config.name = "Pending".into();
-    cd_pending.config.lock = LockKind::Cooldown;
+    cd_pending.config_mut().name = "Pending".into();
+    cd_pending.config_mut().lock = LockKind::Cooldown;
     cd_pending.cooldown_unlock_at = 600.0;
 
     let mut cd_claim = block(true, true);
     cd_claim.id = "cd3".into();
-    cd_claim.config.name = "Ready".into();
-    cd_claim.config.lock = LockKind::Cooldown;
+    cd_claim.config_mut().name = "Ready".into();
+    cd_claim.config_mut().lock = LockKind::Cooldown;
     cd_claim.cooldown_claim_until = 200.0;
 
     let mut grace = block(true, false);
     grace.id = "g1".into();
-    grace.config.name = "StrictGrace".into();
-    grace.config.lock = LockKind::Strict;
+    grace.config_mut().name = "StrictGrace".into();
+    grace.config_mut().lock = LockKind::Strict;
     grace.undo_grace_until = 50.0;
 
     let (_, items) = compute(
@@ -389,7 +389,7 @@ fn tray_menu_tracks_session_lock_independently_of_settings_protection() {
 #[test]
 fn tray_menu_shows_break_cooldown_instead_of_take_break_action() {
     let mut b = block(true, true);
-    b.config.allowance_minutes = 10;
+    b.config_mut().allowance_minutes = 10;
     b.allowance_left = 300.0;
     b.break_cooldown_until = 180.0;
     let (_, items) = compute(Some(&status(vec![b])), None, 0.0, Some(true), false);
@@ -532,22 +532,22 @@ fn locked_blocks_use_ellipsis_for_duration_and_add_time_labels() {
     for (idx, lock) in LockKind::ALL.into_iter().enumerate() {
         let mut idle = block(false, false);
         idle.id = format!("idle_{idx}");
-        idle.config.name = format!("Idle {idx}");
-        idle.config.lock = lock;
+        idle.config_mut().name = format!("Idle {idx}");
+        idle.config_mut().lock = lock;
         blocks.push(idle);
 
         let mut active = block(true, lock != LockKind::None);
         active.id = format!("active_{idx}");
-        active.config.name = format!("Active {idx}");
-        active.config.lock = lock;
+        active.config_mut().name = format!("Active {idx}");
+        active.config_mut().lock = lock;
         blocks.push(active);
     }
 
     // Active block with LockKind::None but locked == true must still require confirmation.
     let mut active_locked_none = block(true, true);
     active_locked_none.id = "active_locked_none".into();
-    active_locked_none.config.name = "LockedNone".into();
-    active_locked_none.config.lock = LockKind::None;
+    active_locked_none.config_mut().name = "LockedNone".into();
+    active_locked_none.config_mut().lock = LockKind::None;
     blocks.push(active_locked_none);
 
     let (_, items) = compute(Some(&status(blocks)), None, 0.0, Some(true), false);
@@ -694,8 +694,7 @@ fn freeze_submenu_shows_skip_action_or_skipped_info_and_hides_when_frozen() {
     );
 
     // Skipped while inside the active window: Restore label includes ellipsis to indicate dialog.
-    let m = deepwork_core::model::minute_of_week_in(now, &deepwork_core::model::current_zone())
-        .floor() as u32;
+    let m = deepwork_core::model::minute_of_week(now) as u32;
     if m + 60 <= deepwork_core::model::WEEK_MINUTES {
         s.settings.freeze_schedule = vec![[m.saturating_sub(10), m + 50]];
         let (_, items) = compute(Some(&s), None, now, Some(true), false);
@@ -726,14 +725,14 @@ fn block_schedule_controls_cover_idle_active_paused_and_locked_states() {
     let make_scheduled = |id: &str, name: &str, active: bool, locked: bool| {
         let mut b = block(active, locked);
         b.id = id.into();
-        b.config.name = name.into();
-        b.config.lock = if locked {
+        b.config_mut().name = name.into();
+        b.config_mut().lock = if locked {
             LockKind::Random
         } else {
             LockKind::None
         };
-        b.config.schedule_enabled = true;
-        b.config.schedule = vec![[540, 1020]];
+        b.config_mut().schedule_enabled = true;
+        b.config_mut().schedule = vec![[540, 1020]];
         b
     };
 
@@ -748,7 +747,7 @@ fn block_schedule_controls_cover_idle_active_paused_and_locked_states() {
     active_paused.schedule_paused_until = now + 7200.0;
 
     let mut idle_disabled = make_scheduled("id", "IdleDisabled", false, false);
-    idle_disabled.config.schedule_enabled = false;
+    idle_disabled.config_mut().schedule_enabled = false;
 
     let (_, items) = compute(
         Some(&status(vec![

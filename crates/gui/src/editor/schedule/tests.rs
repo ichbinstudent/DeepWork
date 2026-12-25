@@ -75,10 +75,10 @@ fn is_overnight_range_detects_cross_midnight_and_rejects_errors() {
 
 fn scheduled_block(name: &str, lock: LockKind) -> BlockStatus {
     let mut b = BlockStatus::default();
-    b.config.name = name.to_string();
-    b.config.lock = lock;
-    b.config.schedule_enabled = true;
-    b.config.schedule = vec![[540, 1020]];
+    b.config_mut().name = name.to_string();
+    b.config_mut().lock = lock;
+    b.config_mut().schedule_enabled = true;
+    b.config_mut().schedule = vec![[540, 1020]];
     b
 }
 
@@ -375,7 +375,7 @@ fn editor_queued_sessions_sig_detects_session_and_lock_changes() {
     assert_ne!(sig2, sig3);
 
     // Switching from interactive to strict lock changes the signature.
-    b.config.lock = LockKind::Strict;
+    b.config_mut().lock = LockKind::Strict;
     let sig4 = EditorQueuedSessionsSig::from_status(&b);
     assert_ne!(sig3, sig4);
 }

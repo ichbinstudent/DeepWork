@@ -3,7 +3,6 @@ use super::locks::{
     CHALLENGE_MIN_INTERVAL, FIRST_GUESS_WAIT, FREE_GUESSES, MAX_CHALLENGE_REQUESTS, MAX_GUESS_WAIT,
     RANDOM_CHALLENGE_TTL, RANDOM_FREE_ATTEMPTS,
 };
-use super::plan::visit_effective_websites;
 use super::*;
 use ErrorCode::{Cooldown, InvalidInput, Locked, NotFound, Unsupported};
 use UnlockScope::{Session as InSession, Settings as InSettings};
@@ -14,7 +13,7 @@ use deepwork_core::model::{
     AppMode, BlockConfig, BlockRuntime, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE,
     EXIT_COOLDOWN_SECONDS, ExitCooldownAction, HARDCORE_BREAK, HARDCORE_LIST, LockKind,
     SESSION_UNLOCK_GRACE, SETTINGS_UNLOCK_GRACE as UNLOCK_GRACE, STRICT_UNDO_GRACE, UnlockScope,
-    WEEK_MINUTES, WebsiteMode, minute_of_week_in, random_text, system_zone, today_key,
+    WEEK_MINUTES, WebsiteMode, minute_of_week, random_text, system_zone, today_key,
 };
 use deepwork_core::protocol::{
     EXPORT_FORMAT_VERSION, ExportBlock, ExportBundle, ImportMode, ImportReport, Request, Status,
@@ -57,13 +56,33 @@ fn one_with_password(config: BlockConfig) -> (Daemon, String, String) {
     (d, password, wrong)
 }
 
+/// What `get` returns in a time zone.
+fn in_zone<T>(zone: &TimeZone, get: impl FnOnce() -> T) -> T {
+    pin_zone(zone.clone());
+    let got = get();
+    pin_zone(system_zone());
+    got
+}
+
+/// A zone five hours east of the computer's.
+fn east() -> TimeZone {
+    fixed_zone(utc_offset(&system_zone(), T) + 5 * 3600)
+}
+
+/// A window from some minutes after `T` to others.
+fn window_in(zone: &TimeZone, from: i32, to: i32) -> Vec<[u32; 2]> {
+    let now = in_zone(zone, || minute_of_week(T)) as i32;
+    assert!(now + from >= 0 && now + to <= WEEK_MINUTES as i32);
+    vec![[from, to].map(|minute| (now + minute) as u32)]
+}
+
 /// The start of [`weekly`]'s window: 2026-11-11 12:00 UTC, far from any change
 /// between summer and winter time.
 const START: f64 = 1_794_398_400.0;
 
 /// A block that is planned for an hour each week.
 fn weekly(lock: LockKind) -> BlockConfig {
-    let minute = deepwork_core::model::minute_of_week(START) as u32;
+    let minute = minute_of_week(START) as u32;
     make!(
         BlockConfig, ..sites(), schedule: [[minute, minute + 60]], schedule_enabled: true,
         lock: lock, random_length: 24, cooldown_minutes: 5,
@@ -144,7 +163,7 @@ impl Daemon {
 
     /// The answer in the time zone of the test instead of the computer's.
     fn in_zone(&mut self, req: Request, now: f64) -> deepwork_core::protocol::Response {
-        serde_json::from_slice(&self.handle_prehashed_to_wire_synced(req, None, now)).unwrap()
+        serde_json::from_slice(&self.handle_prehashed(req, None, now)).unwrap()
     }
 
     /// The kinds of the events since the last call.
@@ -203,6 +222,11 @@ impl Daemon {
 
     pub(crate) fn step(&mut self, now: f64) -> Arc<Plan> {
         self.tick(now, 1.0, 1.0)
+    }
+
+    pub(crate) fn status(&self, now: f64) -> Status {
+        self.pin();
+        self.status_for(now, None)
     }
 
     /// The first block as the app sees it.
@@ -335,8 +359,8 @@ fn tick_through(d: &mut Daemon, from: f64, to: f64) -> Arc<Plan> {
 
 /// A schedule window from one hour before `T` to one hour after.
 fn window_around_t() -> Vec<[u32; 2]> {
-    let m = deepwork_core::model::minute_of_week(T) as u32;
-    assert!(m >= 60 && m + 60 <= deepwork_core::model::WEEK_MINUTES);
+    let m = minute_of_week(T) as u32;
+    assert!(m >= 60 && m + 60 <= WEEK_MINUTES);
     vec![[m - 60, m + 60]]
 }
 

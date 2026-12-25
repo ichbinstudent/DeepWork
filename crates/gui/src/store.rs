@@ -10,7 +10,7 @@ use std::time::Duration;
 use gtk::glib;
 
 use deepwork_core::client::{self, Client, ClientError};
-use deepwork_core::model::{BlockConfig, CustomList};
+use deepwork_core::model::CustomList;
 use deepwork_core::protocol::{BlockStatus, Event, SessionHistoryPage, Stats, Status};
 
 type WorkerJob = Box<dyn FnOnce(&Client) + Send + 'static>;
@@ -397,48 +397,23 @@ impl Store {
         self.dispatch_status(false, |_| {}, |client, _| client.status(), |_| {});
     }
 
-    /// Merge cached `BlockConfig`s from the previous `Rc<Status>` into a slim
-    /// status update. Moves configs out without cloning when no subscriber
-    /// holds an extra `Rc` reference (the steady-state case).
+    /// Fills in the settings that a slim status update leaves out, if they are
+    /// the same as in the one before.
     fn merge_cached_configs(&self, slim: &mut Status) -> bool {
-        if slim.config_version == 0 {
-            return false;
-        }
-        let Some(prev_rc) = self.status.borrow_mut().take() else {
+        let prev = self.status.borrow_mut().take();
+        let same = |prev: &Rc<Status>| prev.config_version == slim.config_version;
+        let Some(prev) = prev.filter(|prev| slim.config_version != 0 && same(prev)) else {
             return false;
         };
-        if prev_rc.config_version != slim.config_version {
-            return false;
+        let known: HashMap<_, _> = prev.blocks.iter().map(|b| (&b.id, &b.config)).collect();
+        for b in &mut slim.blocks {
+            let Some(config) = known.get(&b.id) else {
+                return false;
+            };
+            b.config = Arc::clone(config);
         }
-        match Rc::try_unwrap(prev_rc) {
-            Ok(prev) => {
-                let mut map: HashMap<String, BlockConfig> =
-                    prev.blocks.into_iter().map(|b| (b.id, b.config)).collect();
-                for b in &mut slim.blocks {
-                    let Some(cfg) = map.remove(&b.id) else {
-                        return false;
-                    };
-                    b.config = cfg;
-                }
-                slim.custom_lists = prev.custom_lists;
-                true
-            }
-            Err(prev_rc) => {
-                let map: HashMap<&str, &BlockConfig> = prev_rc
-                    .blocks
-                    .iter()
-                    .map(|b| (b.id.as_str(), &b.config))
-                    .collect();
-                for b in &mut slim.blocks {
-                    let Some(cfg) = map.get(b.id.as_str()) else {
-                        return false;
-                    };
-                    b.config = (*cfg).clone();
-                }
-                slim.custom_lists = prev_rc.custom_lists.clone();
-                true
-            }
-        }
+        slim.custom_lists.clone_from(&prev.custom_lists);
+        true
     }
 
     pub(crate) fn set_stats(&self, stats: Stats) -> bool {

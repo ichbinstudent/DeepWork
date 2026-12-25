@@ -8,9 +8,7 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use deepwork_core::client::ClientError;
-use deepwork_core::model::{
-    EXIT_COOLDOWN_SECONDS, Settings, current_zone, freeze_restore_window_at,
-};
+use deepwork_core::model::{EXIT_COOLDOWN_SECONDS, Settings, freeze_restore_window};
 use deepwork_core::protocol::{ErrorCode, Status};
 
 use crate::announce::{Announcer, announce_widget};
@@ -799,12 +797,9 @@ impl ScheduleSection {
         let focus_guard = AsyncFocusGuard::capture(btn);
         self.sched_error.clear();
 
-        if let Some((_, end)) = freeze_restore_window_at(
-            &status.settings,
-            status.freeze_skip_until,
-            now,
-            &current_zone(),
-        ) {
+        if let Some((_, end)) =
+            freeze_restore_window(&status.settings, status.freeze_skip_until, now)
+        {
             let prompt = restore_confirmation_copy(end);
             let d = adw::AlertDialog::new(Some(prompt.heading), Some(&prompt.body));
             d.add_response("cancel", "Cancel");

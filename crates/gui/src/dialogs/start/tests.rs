@@ -160,11 +160,11 @@ fn describe_session_lock_selects_expected_summary_and_precedence() {
 #[test]
 fn summarize_checklist_selection_tracks_visible_unchecked_and_hidden_selected() {
     let mut work = make_block("b1", "Work", LockKind::None);
-    work.config.websites = vec!["slack.com".into()];
+    work.config_mut().websites = vec!["slack.com".into()];
     let mut study = make_block("b2", "Study", LockKind::None);
-    study.config.websites = vec!["slack.com".into()];
+    study.config_mut().websites = vec!["slack.com".into()];
     let mut social = make_block("b3", "Social", LockKind::None);
-    social.config.websites = vec!["reddit.com".into()];
+    social.config_mut().websites = vec!["reddit.com".into()];
     let blocks = [work, study, social];
 
     let mut selected = BTreeSet::new();

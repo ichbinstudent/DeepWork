@@ -67,7 +67,7 @@ fn offline_and_idle_states() {
 #[test]
 fn focus_single_and_multi_block_states() {
     let mut b1 = make_block("b1", "Deep Work", true, false);
-    b1.config.allowance_minutes = 15;
+    b1.config_mut().allowance_minutes = 15;
     b1.allowance_left = 600.0;
     b1.window_end = Some(1500.0);
 
@@ -201,7 +201,7 @@ fn mixed_phase_primary_break_overrides_background_enforcement() {
     // Primary unlocked focus while background block is locked -> primary phase_css_class is "active".
     let mut primary_unlocked = make_block("b3", "Writing", true, false);
     primary_unlocked.window_end = Some(3600.0);
-    primary_unlocked.config.allowance_minutes = 15;
+    primary_unlocked.config_mut().allowance_minutes = 15;
     primary_unlocked.allowance_left = 600.0;
     let unlocked_state = derive_mini_timer_state(
         Some(&make_status(vec![
@@ -649,7 +649,7 @@ fn mini_timer_multi_block_overflow_badge_tooltips_and_a11y_labels() {
         // Two-block session displays b2's name + "+1" badge and targets b2 in tooltips & a11y.
         let mut b2 = make_block("b2", "Social", true, true);
         b2.window_end = Some(now + 3600.0);
-        b2.config.allowance_minutes = 15;
+        b2.config_mut().allowance_minutes = 15;
         b2.allowance_left = 600.0;
         store.set_status(Ok(make_status(vec![b1.clone(), b2.clone()])), true);
         assert_eq!(mini.title_label.label(), "Social");

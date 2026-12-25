@@ -108,7 +108,11 @@ fn a_new_break_rhythm_starts_with_focus() {
             t,
         );
         let left = (every as f64 - 1.0) * 60.0;
-        assert_eq!(d.p.blocks[0].pomodoro(t + 60.0), Some((false, left)));
+        let detail = d.p.blocks[0].pomodoro_detail(t + 60.0).unwrap();
+        assert_eq!(
+            (detail.phase.is_break(), detail.seconds_until_switch),
+            (false, left)
+        );
         d.step(t + 60.0);
         assert!(d.block(t + 60.0).enforcing);
     }

@@ -1,5 +1,4 @@
 use std::collections::{BTreeSet, HashSet};
-use std::ops::ControlFlow;
 
 use super::super::*;
 use super::{
@@ -947,17 +946,8 @@ fn people_learn_which_rules_a_usage_limit_times() {
 
 #[test]
 fn lists_and_exceptions_count_for_usage_limits() {
-    let list = |websites: &[&str]| CustomList {
-        id: "custom:mine".into(),
-        name: "Mine".into(),
-        websites: websites.iter().map(ToString::to_string).collect(),
-        source_url: None,
-        last_refreshed: None,
-    };
-    let (path, both) = (
-        list(&["youtube.com/shorts"]),
-        list(&["example.org", "example.org/feed"]),
-    );
+    let path = make!(CustomList, id: "custom:mine", websites: ["youtube.com/shorts"]);
+    let both = make!(CustomList, id: "custom:mine", websites: ["example.org", "example.org/feed"]);
     let listed = r#""lists": ["custom:mine"]"#;
     let excepted = r#""websites": ["reddit.com", "x.com/a"], "website_exceptions": ["reddit.com"]"#;
     let (nothing, some) = ("URL path and wildcard rules don't", "Whole websites count");
@@ -979,10 +969,7 @@ fn lists_and_exceptions_count_for_usage_limits() {
         r#""websites": ["reddit.com", "youtube.com/shorts", "excluded.com", "news.ycombinator.com"],
         "website_exceptions": ["excluded.com"], "lists": ["custom:mine"]"#,
     );
-    let mut seen = Vec::new();
-    cfg.visit_effective_websites_tagged(std::slice::from_ref(&both), |site, own| {
-        seen.push((site.to_string(), own));
-    });
+    let denied: Vec<_> = cfg.denied_websites(std::slice::from_ref(&both)).collect();
     let expected = [
         ("reddit.com", true),
         ("youtube.com/shorts", true),
@@ -990,18 +977,7 @@ fn lists_and_exceptions_count_for_usage_limits() {
         ("example.org", false),
         ("example.org/feed", false),
     ];
-    assert_eq!(seen, expected.map(|(site, own)| (site.to_string(), own)));
-    // It stops when asked to.
-    let mut visited = 0;
-    let stopped = cfg.try_visit_effective_websites_tagged(&[], |site, _| {
-        visited += 1;
-        if is_bare_domain_rule(site) {
-            ControlFlow::Continue(())
-        } else {
-            ControlFlow::Break(visited)
-        }
-    });
-    assert_eq!(stopped, ControlFlow::Break(2));
+    assert_eq!(denied, expected);
 }
 
 /// Exceptions don't apply to the VPN list of a hardcore block.

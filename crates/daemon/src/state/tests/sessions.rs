@@ -1,6 +1,6 @@
 use super::*;
 use crate::platform::BlockedWebsiteCounts;
-use crate::state::sessions::merge_day_stats;
+use crate::state::sessions::{merge_day_stats, prune_sessions};
 use deepwork_core::protocol::{
     FREEZE_SESSION_BLOCK_ID as FREEZE, MAX_SESSION_NOTE_CHARS, SessionHistoryPage, SessionRecord,
     SessionTrigger,
@@ -9,7 +9,7 @@ use serde_json::json;
 
 fn with_sessions(saved: Persisted, sessions: Vec<SessionRecord>, now: f64) -> Daemon {
     let can = Capabilities::all("test");
-    Daemon::new_at_with_sessions(saved, sessions, "boot-1".into(), can, now)
+    Daemon::with_sessions(saved, sessions, "boot-1".into(), can, now)
 }
 
 fn day(stats: serde_json::Value) -> DayStats {
@@ -216,7 +216,7 @@ fn a_service_restart_does_not_split_a_session() {
     assert_eq!(d.new_events(), ["break_started"]);
     // Stopping and starting again without a restart makes a new session.
     d.close_session(ID, T + 150.0);
-    d.open_session(ID.into(), "Work".into(), SessionTrigger::Manual, T + 151.0);
+    d.open_session(ID, "Work", SessionTrigger::Manual, T + 151.0);
     assert_eq!(d.sessions.len(), 3);
 
     // One that was still open when the service didn't end as usual.
@@ -238,7 +238,7 @@ fn a_thousand_sessions_are_kept_and_exported() {
             )
         })
         .collect();
-    d.prune_sessions(T);
+    prune_sessions(&mut d.sessions, T);
     let ends = [d.sessions.first(), d.sessions.last()].map(|session| &*session.unwrap().id);
     assert_eq!((d.sessions.len(), ends), (1000, ["s-50", "s-1049"]));
 

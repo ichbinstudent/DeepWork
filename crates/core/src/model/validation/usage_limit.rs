@@ -1,5 +1,3 @@
-use std::ops::ControlFlow;
-
 use crate::model::{AppMode, BlockConfig, CustomList};
 use crate::protocol::Capabilities;
 
@@ -145,16 +143,13 @@ pub fn classify_usage_limit_meterability(
         url_patterns: !cfg.url_patterns.is_empty(),
         window_titles: !cfg.window_titles.is_empty(),
     };
-    let _ = cfg.try_visit_effective_websites_tagged(custom_lists, |site, _| {
+    for (site, _) in cfg.denied_websites(custom_lists) {
         let whole = is_bare_domain_rule(site);
         found.websites |= whole;
         found.paths |= !whole;
-        let done = found.websites && found.paths;
-        if done {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
+        if found.websites && found.paths {
+            break;
         }
-    });
+    }
     found
 }

@@ -132,10 +132,10 @@ fn glib_escape_escapes_pango_markup_characters() {
 fn schedule_paused_pill_and_idle_summary() {
     let now = 1_794_214_500.0;
     let mut b = BlockStatus::default();
-    b.config.name = "Work".into();
-    b.config.websites = vec!["reddit.com".into()];
-    b.config.schedule = vec![[540, 1020]];
-    b.config.schedule_enabled = true;
+    b.config_mut().name = "Work".into();
+    b.config_mut().websites = vec!["reddit.com".into()];
+    b.config_mut().schedule = vec![[540, 1020]];
+    b.config_mut().schedule_enabled = true;
 
     assert_eq!(schedule_paused_pill_text(&b, now), None);
 

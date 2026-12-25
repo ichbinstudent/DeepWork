@@ -9,7 +9,6 @@ use crate::browser::tests::{Procs, Store, sites};
 use crate::browser::{ChromiumFlavor, Layout};
 use crate::platform::{NetGuard, System, WindowGuard};
 use crate::procs::Proc;
-use crate::state::PlanAllowlist;
 use crate::webfilter::BlockMeta;
 
 #[derive(Default, Clone)]
@@ -420,10 +419,9 @@ fn the_web_filter_gets_changed_rules() {
     let mut plan = plan("bad.example");
     for (break_available, updates) in [(true, 1), (true, 1), (false, 2)] {
         meta.break_available = break_available;
-        plan.allow_domains = vec![PlanAllowlist {
+        plan.allow_domains = vec![deepwork_core::protocol::ExtensionAllowlist {
             block_id: "allow".into(),
-            domains: domains.clone(),
-            rules: domains.clone(),
+            rules: domains.iter().cloned().collect(),
             meta: meta.clone(),
         }];
         test.apply(&plan);

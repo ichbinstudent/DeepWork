@@ -512,7 +512,7 @@ fn open_with_draft_and_return(
             ),
             ..BlockConfig::default()
         },
-        |b| b.config.clone(),
+        |b| BlockConfig::clone(&b.config),
     );
     let target = existing
         .map(|b| EditorTarget::Block(b.id.clone()))

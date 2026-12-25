@@ -32,7 +32,7 @@ fn break_action_covers_all_transitions_and_boundaries() {
     assert_eq!(break_action(&b, now), BreakAction::None);
 
     // Allowance configured, but less than 60s left -> None.
-    b.config.allowance_minutes = 15;
+    b.config_mut().allowance_minutes = 15;
     b.allowance_left = 59.9;
     assert_eq!(break_action(&b, now), BreakAction::None);
 
@@ -68,7 +68,7 @@ fn break_action_covers_all_transitions_and_boundaries() {
     assert_eq!(break_action(&b, now), BreakAction::EndBreak);
 
     // Paused with zero allowance still offers EndBreak.
-    b.config.allowance_minutes = 0;
+    b.config_mut().allowance_minutes = 0;
     b.allowance_left = 0.0;
     assert_eq!(break_action(&b, now), BreakAction::EndBreak);
 }

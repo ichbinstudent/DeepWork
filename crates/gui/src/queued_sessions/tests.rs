@@ -116,7 +116,7 @@ fn derive_cancel_mode_distinguishes_unlocked_interactive_and_strict_locks() {
 
     // Interactive locks prompt for unlock.
     for lock in [LockKind::Password, LockKind::Random, LockKind::Cooldown] {
-        b.config.lock = lock;
+        b.config_mut().lock = lock;
         b.settings_locked = true;
         b.commitment_locked = false;
         let mode = derive_cancel_mode(&b);
@@ -149,7 +149,7 @@ fn derive_cancel_mode_distinguishes_unlocked_interactive_and_strict_locks() {
 
     // Strict, Hardcore, and Restart locks show non-interactive locked indicator + explanation.
     for lock in [LockKind::Strict, LockKind::Hardcore, LockKind::Restart] {
-        b.config.lock = lock;
+        b.config_mut().lock = lock;
         b.settings_locked = true;
         b.commitment_locked = false;
         let mode = derive_cancel_mode(&b);
@@ -174,7 +174,7 @@ fn derive_cancel_mode_distinguishes_unlocked_interactive_and_strict_locks() {
     }
 
     // Protected settings with LockKind::None shows Protected indicator.
-    b.config.lock = LockKind::None;
+    b.config_mut().lock = LockKind::None;
     b.settings_locked = true;
     b.commitment_locked = false;
     b.protected = true;

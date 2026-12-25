@@ -362,11 +362,11 @@ fn non_unlockable_locks_keep_blocking_explain_alert_dialog() {
             (LockKind::None, "Settings are protected"),
         ] {
             let mut b = make!(BlockStatus, ..running("blk-nonunlock", "Deep Focus"), locked: true);
-            b.config.lock = lock;
+            b.config_mut().lock = lock;
             let mut scope = UnlockScope::Session;
             if lock == LockKind::None {
                 b = make!(BlockStatus, ..block("blk-nonunlock", "Deep Focus"), locked: true, protected: true);
-                b.config.protect_until = deepwork_core::now() + 3600.0;
+                b.config_mut().protect_until = deepwork_core::now() + 3600.0;
                 scope = UnlockScope::Settings;
             }
             let ctx = test_ctx([b.clone()]);
@@ -389,8 +389,8 @@ mod service {
             BlockStatus, ..make("blk-locked", "Deep Focus"), locked: true, session_locked: active,
             settings_locked: true,
         );
-        b.config.lock = lock;
-        b.config.cooldown_minutes = 5;
+        b.config_mut().lock = lock;
+        b.config_mut().cooldown_minutes = 5;
         b
     }
 

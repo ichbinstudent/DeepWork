@@ -1,6 +1,7 @@
 //! What the Focus ("dashboard") page shows, worked out from the service's status.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use deepwork_core::lists::TargetOs;
 use deepwork_core::model::{BlockConfig, domain_matches_set};
@@ -122,7 +123,7 @@ impl RowKey {
 
 /// Tells when the rows of the page need to be built again.
 #[derive(Default)]
-pub(crate) struct DashboardSig(Option<(u64, Vec<BlockConfig>, Vec<RowKey>)>);
+pub(crate) struct DashboardSig(Option<(u64, Vec<Arc<BlockConfig>>, Vec<RowKey>)>);
 
 impl DashboardSig {
     pub(crate) fn changed(&mut self, status: &Status, now: f64) -> bool {

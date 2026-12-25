@@ -1,9 +1,8 @@
 //! Pure state models and schedule helpers for the Freeze page.
 
 use deepwork_core::model::{
-    CompiledSchedule, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_SECONDS, Settings, current_zone,
-    freeze_restore_window_at, freeze_schedule_weakening, normalize_schedule,
-    validate_freeze_schedule,
+    EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_SECONDS, Settings, freeze_restore_window,
+    freeze_schedule_weakening, next_schedule_window, normalize_schedule, validate_freeze_schedule,
 };
 use deepwork_core::protocol::{FreezeBlockGuard, FreezeBlockGuardReason, FreezeGuardStatus};
 use deepwork_core::{describe_schedule, format_duration, format_time};
@@ -302,19 +301,17 @@ pub(super) fn next_freeze_display(
     {
         return None;
     }
-    let compiled = CompiledSchedule::new(&settings.freeze_schedule);
-    let zone = current_zone();
+    let next = |at, inclusive| next_schedule_window(&settings.freeze_schedule, at, inclusive);
     if freeze_skip_until > now {
-        let next_at = compiled.next_start_from_in(freeze_skip_until, true, &zone);
-        let subtitle = match next_at {
-            Some(ts) => format!(
+        let subtitle = match next(freeze_skip_until, true) {
+            Some((ts, _)) => format!(
                 "Skipped until {} · resumes {}",
                 format_time(freeze_skip_until),
                 format_time(ts)
             ),
             None => format!("Skipped until {}", format_time(freeze_skip_until)),
         };
-        let restore_locks_until = freeze_restore_window_at(settings, freeze_skip_until, now, &zone)
+        let restore_locks_until = freeze_restore_window(settings, freeze_skip_until, now)
             .map(|(_, end)| end.ceil() as u64);
         return Some(NextFreezeDisplay {
             title: "Next freeze skipped".into(),
@@ -325,7 +322,7 @@ pub(super) fn next_freeze_display(
             imminent: false,
         });
     }
-    let next_at = compiled.next_start_from_in(now, false, &zone)?;
+    let (next_at, _) = next(now, false)?;
     let remaining = (next_at - now).max(0.0);
     let imminent = remaining <= IMMINENT_FREEZE_SECS;
     Some(NextFreezeDisplay {

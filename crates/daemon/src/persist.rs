@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use deepwork_core::model::{Block, BlockConfig, BlockRuntime, CustomList, Settings, arc_serde};
+use deepwork_core::model::{Block, BlockConfig, BlockRuntime, CustomList, Settings};
 use deepwork_core::protocol::{SessionRecord, StateRecoveryOutcome, StateRecoveryStatus, Stats};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -33,7 +33,6 @@ const SAVE_CHANNEL_BOUND: usize = 64;
 #[serde(default)]
 pub(crate) struct BlockDef {
     pub id: String,
-    #[serde(with = "arc_serde")]
     pub config: Arc<BlockConfig>,
     pub password_hash: String,
 }
@@ -47,7 +46,6 @@ pub(crate) struct PersistedConfig {
     #[serde(default)]
     pub custom_lists: Vec<CustomList>,
     pub settings: Settings,
-    #[serde(with = "arc_serde")]
     pub lock_order: Arc<BTreeMap<String, u64>>,
     pub next_lock_order: u64,
 }

@@ -1,7 +1,7 @@
 use super::*;
 use deepwork_core::model::{
     BlockConfig, DAY, LockKind, STRICT_UNDO_GRACE, Settings, WEEK_MINUTES, fixed_zone,
-    minute_of_week_in, pin_zone, system_zone,
+    minute_of_week, pin_zone, system_zone,
 };
 use deepwork_core::protocol::{Capabilities, Request, SessionRecord, SessionTrigger};
 #[cfg(unix)]
@@ -285,7 +285,8 @@ fn restart_on_different_boot_backward_clock_jump_preserves_scheduled_block_and_f
     let utc = fixed_zone(0);
     // Align to an exact minute boundary at 12:00 UTC so m - 60..m + 60 fits cleanly within the week.
     let base = 1_800_000_000.0 - (1_800_000_000.0 % DAY) + 12.0 * 3600.0;
-    let m = minute_of_week_in(base, &utc).floor() as u32;
+    pin_zone(utc.clone());
+    let m = minute_of_week(base).floor() as u32;
     assert!(m >= 60 && m + 120 <= WEEK_MINUTES);
     let window = vec![[m - 30, m + 60]]; // 90-minute window, 60m remaining at `base`
     let mono0 = 5_000.0;

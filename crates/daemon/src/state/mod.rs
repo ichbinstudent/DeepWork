@@ -23,13 +23,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use deepwork_core::model::{
-    Block, CompiledSchedule, CustomList, LockKind, MAX_FREEZE_MINUTES, MAX_SESSION_MINUTES,
-    PomodoroOverride, Settings, TimeZone, UnlockScope, current_zone, fixed_zone, minute_of_week_in,
-    today_key, utc_offset,
+    Block, CustomList, LockKind, MAX_FREEZE_MINUTES, MAX_SESSION_MINUTES, Settings, TimeZone,
+    UnlockScope, ValidationError, Window, fixed_zone, next_schedule_window, pin_zone,
+    schedule_window, today_key, utc_offset,
 };
 use deepwork_core::protocol::{
-    BrowserPolicyStatus, Capabilities, DayStats, ErrorCode, Event, HardcoreStatus, NetStatus,
-    Response, SessionRecord, StateRecoveryStatus, Stats,
+    BlockDayStats, BrowserPolicyStatus, Capabilities, DayStats, ErrorCode, Event,
+    ExtensionAllowlist, HardcoreStatus, NetStatus, Response, SessionRecord, StateRecoveryStatus,
+    Stats,
 };
 use serde::{Deserialize, Serialize};
 
@@ -94,14 +95,11 @@ pub struct Persisted {
     /// formats were numbered, same as 1).
     pub format: u32,
     pub blocks: Vec<Block>,
-    #[serde(default)]
     pub custom_lists: Vec<CustomList>,
     pub frozen_until: f64,
     /// End of a skipped upcoming scheduled freeze window (`0.0` = none).
-    #[serde(default)]
     pub freeze_skip_until: f64,
     /// Pending pre-freeze exit cooldown deadline (`0.0` = none).
-    #[serde(default)]
     pub freeze_exit_cooldown_until: f64,
     pub stats: Stats,
     pub settings: Settings,
@@ -112,35 +110,23 @@ pub struct Persisted {
     pub hardcore_last: f64,
     /// Websites of locked blocks, numbered in the order they were first
     /// locked (see [`Plan::priority`]).
-    #[serde(with = "deepwork_core::model::arc_serde")]
     pub lock_order: Arc<BTreeMap<String, u64>>,
     pub next_lock_order: u64,
     /// Last synced wall-clock timestamp (Unix seconds) for cross-restart skew detection.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_wall: Option<f64>,
     /// Last synced boot-time monotonic seconds for same-boot cross-restart skew detection.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_mono: Option<f64>,
     /// Boot id when `last_wall` / `last_mono` were recorded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_boot_id: Option<String>,
     /// Last observed system time zone for cross-restart zone-change detection.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_zone: Option<PersistedZone>,
     /// Block id -> wrong passwords in a row, and when the next guess may come.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub guesses: BTreeMap<String, (u32, f64)>,
-}
-
-/// An active website allowlist entry in [`Plan`], paired with its block
-/// identifier and metadata for block pages, notifications, and throttling.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PlanAllowlist {
-    pub block_id: String,
-    pub domains: BTreeSet<String>,
-    /// Exact allowed website rules (including paths/wildcards) for the browser extension.
-    pub rules: BTreeSet<String>,
-    pub meta: BlockMeta,
 }
 
 /// What the enforcer should do right now.
@@ -180,7 +166,7 @@ pub struct Plan {
     /// [`WebsiteMode::Allow`]). Non-empty means website allowlist mode is
     /// active: a site is allowed only when *every* entry permits it and
     /// `domains` does not deny it.
-    pub allow_domains: Vec<PlanAllowlist>,
+    pub allow_domains: Vec<ExtensionAllowlist>,
     /// Effective allowed domains across `allow_domains` (excluding any domain
     /// denied by `domains`), ordered by lock priority for browser policies.
     pub allowed_priority: Vec<String>,
@@ -231,6 +217,7 @@ impl Plan {
     }
 }
 
+#[derive(Default)]
 pub struct Daemon {
     pub p: Persisted,
     pub boot_id: String,
@@ -299,51 +286,53 @@ pub struct Daemon {
     pub config_version: u64,
     /// Precomputed `(effective_website_count, effective_app_count)` per block id.
     block_counts: HashMap<String, (usize, usize)>,
-    /// Precomputed 3-week merged schedules per block id.
-    compiled_schedules: HashMap<String, CompiledSchedule>,
-    /// Precomputed 3-week merged recurring freeze schedule.
-    compiled_freeze_schedule: CompiledSchedule,
-    /// Reusable scratch buffer holding each block's active window during a tick.
-    tick_windows: Vec<Option<(f64, f64)>>,
     /// Live heartbeat and recent block-render tracker for the companion browser extension.
     extension: Mutex<extension::ExtensionTracker>,
 }
 
+/// Why a request is refused.
 #[derive(Debug)]
 struct RequestError {
     code: ErrorCode,
     message: String,
 }
 
-impl RequestError {
-    fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-}
-
 impl From<String> for RequestError {
     fn from(message: String) -> Self {
-        Self::new(ErrorCode::InvalidInput, message)
+        let code = ErrorCode::InvalidInput;
+        Self { code, message }
     }
 }
 
 impl From<&str> for RequestError {
     fn from(message: &str) -> Self {
-        Self::new(ErrorCode::InvalidInput, message)
+        message.to_string().into()
+    }
+}
+
+impl From<ValidationError> for RequestError {
+    fn from(error: ValidationError) -> Self {
+        error.0.into()
     }
 }
 
 type R<T> = Result<T, RequestError>;
 
+fn refuse<T>(code: ErrorCode, message: impl Into<String>) -> R<T> {
+    Err(RequestError {
+        code,
+        message: message.into(),
+    })
+}
+
 /// Outcome of the first phase of [`Request::Unlock`].
+///
+/// [`Request::Unlock`]: deepwork_core::protocol::Request::Unlock
 pub enum UnlockStep {
     /// Request finished (unlocked, refused, or non-password lock).
     Done(Response),
     /// Password verification must run outside the lock, then complete via
-    /// `Daemon::finish_password_unlock_synced`.
+    /// `Daemon::finish_password_unlock`.
     VerifyPassword { hash: String },
 }
 
@@ -354,26 +343,39 @@ fn wrap<T: Serialize>(r: R<T>) -> Response {
     }
 }
 
+/// When a locked block that isn't on starts, if that is within the horizon in
+/// which its lock already protects its settings (unless they were unlocked).
+fn commitment(b: &Block, horizon: f64, now: f64) -> Option<f64> {
+    let is_on = b.in_window(now) && !b.in_undo_grace(now);
+    if b.config.lock == LockKind::None || b.rt.settings_unlocked_until > now || is_on {
+        return None;
+    }
+    b.next_sched_start(now)
+        .filter(|start| start - now <= horizon)
+}
+
+/// Whether a block without a lock is on, or some of its usage limit is used:
+/// weakening it takes a wait.
+fn unlocked_active(b: &Block, now: f64) -> bool {
+    b.config.lock == LockKind::None && (b.in_window(now) || b.usage_metering_protected(now))
+}
+
+/// A time that is still to come, or 0.
+fn upcoming(until: f64, now: f64) -> f64 {
+    if until > now { until } else { 0.0 }
+}
+
 impl Daemon {
     #[cfg(test)]
     pub fn new(p: Persisted, boot_id: String, caps: Capabilities) -> Self {
-        Self::new_at_with_sessions(p, Vec::new(), boot_id, caps, deepwork_core::now())
-    }
-
-    pub fn new_with_sessions(
-        p: Persisted,
-        sessions: Vec<SessionRecord>,
-        boot_id: String,
-        caps: Capabilities,
-    ) -> Self {
-        Self::new_at_with_sessions(p, sessions, boot_id, caps, deepwork_core::now())
+        Self::new_at(p, boot_id, caps, deepwork_core::now())
     }
 
     pub(crate) fn new_at(p: Persisted, boot_id: String, caps: Capabilities, now: f64) -> Self {
-        Self::new_at_with_sessions(p, Vec::new(), boot_id, caps, now)
+        Self::with_sessions(p, Vec::new(), boot_id, caps, now)
     }
 
-    pub(crate) fn new_at_with_sessions(
+    pub(crate) fn with_sessions(
         mut p: Persisted,
         sessions: Vec<SessionRecord>,
         boot_id: String,
@@ -381,278 +383,120 @@ impl Daemon {
         now: f64,
     ) -> Self {
         p.format = STATE_FORMAT;
-        let block_ids: HashSet<&str> = p.blocks.iter().map(|b| b.id.as_str()).collect();
-        p.guesses.retain(|id, _| block_ids.contains(id.as_str()));
-        let max_deadline = now + MAX_GUESS_WAIT;
+        let blocks = &p.blocks;
+        p.guesses.retain(|id, _| blocks.iter().any(|b| b.id == *id));
         for (_, next) in p.guesses.values_mut() {
-            if !next.is_finite() || *next < 0.0 {
-                *next = 0.0;
-            } else if *next > max_deadline {
-                *next = max_deadline;
-            }
+            *next = if next.is_finite() {
+                next.clamp(0.0, now + MAX_GUESS_WAIT)
+            } else {
+                0.0
+            };
         }
-        let block_counts = p
-            .blocks
-            .iter()
-            .map(|b| (b.id.clone(), b.config.counts(&p.custom_lists)))
-            .collect();
-        let compiled_schedules = p
-            .blocks
-            .iter()
-            .map(|b| (b.id.clone(), CompiledSchedule::new(&b.config.schedule)))
-            .collect();
-        let compiled_freeze_schedule = CompiledSchedule::new(&p.settings.freeze_schedule);
-        let tick_windows = Vec::with_capacity(p.blocks.len());
-        let same_boot = !boot_id.is_empty() && p.last_boot_id.as_deref() == Some(boot_id.as_str());
+        let same_boot = !boot_id.is_empty() && p.last_boot_id.as_deref() == Some(&boot_id);
         let last_wall = p.last_wall.filter(|t| t.is_finite() && *t > 0.0);
-        let last_mono = if same_boot && crate::STEADY_IS_BOOT_TIME {
-            p.last_mono.filter(|t| t.is_finite() && *t >= 0.0)
-        } else {
-            None
-        };
-        let zone = p.last_zone.as_ref().map(PersistedZone::to_zone);
+        let last_mono = p
+            .last_mono
+            .filter(|t| same_boot && crate::STEADY_IS_BOOT_TIME && t.is_finite() && *t >= 0.0);
         let mut daemon = Self {
+            zone: p.last_zone.as_ref().map(PersistedZone::to_zone),
             p,
             boot_id,
-            config_dirty: false,
-            runtime_dirty: false,
-            stats_dirty: false,
-            sessions_dirty: false,
-            config_save_seq: 0,
-            runtime_save_seq: 0,
-            sessions_save_seq: 0,
             sessions,
-            next_session_seq: 0,
-            challenges: HashMap::new(),
-            random_backoff: HashMap::new(),
-            challenge_requests: HashMap::new(),
-            verifying: HashSet::new(),
-            events: VecDeque::new(),
             next_seq: 1,
-            was_enforcing: HashSet::new(),
-            was_active: HashSet::new(),
-            was_on_break: HashSet::new(),
-            was_locked: HashSet::new(),
-            was_frozen: false,
-            was_hardcore: false,
-            sent_warnings: HashSet::new(),
-            sent_usage_warnings: HashSet::new(),
-            active_metered_blocks: HashSet::new(),
-            announced_cooldowns: HashMap::new(),
-            cached_plan: None,
             plan_dirty: true,
-            plan_generation: 0,
-            zone,
             last_wall,
             last_mono,
             last_baseline_mark_mono: last_mono,
-            last_tick_mono: None,
-            skew_acc: 0.0,
-            clock_jumped_since_tick: false,
-            net: NetStatus::default(),
-            browser_policies: BrowserPolicyStatus::default(),
-            hardcore: HardcoreStatus::default(),
-            state_recovery: None,
             caps,
             config_version: 1,
-            block_counts,
-            compiled_schedules,
-            compiled_freeze_schedule,
-            tick_windows,
-            extension: Mutex::new(extension::ExtensionTracker::default()),
+            ..Self::default()
         };
-        if daemon.sessions.iter().any(|s| s.end_ts.is_none()) {
-            let recovery_ts = last_wall.unwrap_or(now);
-            daemon.finalize_open_sessions(recovery_ts);
-        }
+        daemon.recount(|_| true);
+        daemon.finalize_open_sessions(last_wall.unwrap_or(now));
         daemon.backfill_freeze_block_stats(now);
         daemon
     }
 
-    fn bump_config_version(&mut self) {
+    /// Makes schedules in this thread go by the time zone of the last tick.
+    fn pin(&self) {
+        if let Some(zone) = &self.zone {
+            pin_zone(zone.clone());
+        }
+    }
+
+    /// Blocks or settings changed.
+    fn config_changed(&mut self) {
         self.config_version = self.config_version.wrapping_add(1).max(1);
+        self.config_dirty = true;
+        self.plan_dirty = true;
     }
 
-    fn block_counts_for(&self, b: &Block) -> (usize, usize) {
-        self.block_counts
-            .get(&b.id)
-            .copied()
-            .unwrap_or_else(|| b.config.counts(&self.p.custom_lists))
+    /// What blocks are doing changed.
+    fn runtime_changed(&mut self) {
+        self.runtime_dirty = true;
+        self.plan_dirty = true;
     }
 
-    pub(super) fn effective_zone(&self) -> TimeZone {
-        self.zone.clone().unwrap_or_else(current_zone)
-    }
-
-    pub(super) fn block_window_at(&self, b: &Block, now: f64, mow: f64) -> Option<(f64, f64)> {
-        if let Some(compiled) = self.compiled_schedules.get(&b.id) {
-            b.window_at(now, compiled, mow)
-        } else {
-            b.window(now)
+    /// Counts what some of the blocks cover after a change.
+    fn recount(&mut self, which: impl Fn(&Block) -> bool) {
+        let lists = &self.p.custom_lists;
+        for b in self.p.blocks.iter().filter(|b| which(b)) {
+            self.block_counts
+                .insert(b.id.clone(), b.config.counts(lists));
         }
     }
 
-    pub(super) fn block_in_undo_grace_at(
-        &self,
-        b: &Block,
-        now: f64,
-        mow: f64,
-        zone: &TimeZone,
-    ) -> bool {
-        if let Some(compiled) = self.compiled_schedules.get(&b.id) {
-            b.in_undo_grace_at(now, compiled, mow, zone)
-        } else {
-            b.in_undo_grace_in(now, zone)
-        }
+    fn commitment(&self, b: &Block, now: f64) -> Option<f64> {
+        commitment(b, self.p.settings.commitment_horizon_seconds(), now)
     }
 
-    pub(super) fn block_non_manual_window_active_at(
-        &self,
-        b: &Block,
-        now: f64,
-        mow: f64,
-        zone: &TimeZone,
-    ) -> bool {
-        match self.compiled_schedules.get(&b.id) {
-            Some(compiled) => b.non_manual_window_active_at(now, compiled, mow, zone),
-            None => b.non_manual_window_active_in(now, zone),
-        }
+    fn settings_locked(&self, b: &Block, now: f64) -> bool {
+        b.settings_locked(now, &self.boot_id) || self.commitment(b, now).is_some()
     }
 
-    pub(super) fn block_effective_pomodoro_at(
-        &self,
-        b: &Block,
-        now: f64,
-        mow: f64,
-        zone: &TimeZone,
-    ) -> PomodoroOverride {
-        b.effective_pomodoro_for_window(
-            now,
-            self.block_non_manual_window_active_at(b, now, mow, zone),
-        )
-    }
-
-    pub(super) fn next_sched_start_for(
-        &self,
-        b: &Block,
-        now: f64,
-        mow: f64,
-        zone: &TimeZone,
-    ) -> Option<f64> {
-        match self.compiled_schedules.get(&b.id) {
-            Some(compiled) => b.next_sched_start_at(now, compiled, mow, zone),
-            None => b.next_sched_start_in(now, zone),
-        }
-    }
-
-    fn in_sched_window_for(&self, b: &Block, now: f64, mow: f64, zone: &TimeZone) -> bool {
-        match self.compiled_schedules.get(&b.id) {
-            Some(compiled) => b.sched_window_at(now, compiled, mow),
-            None => b.sched_window_in(now, zone),
-        }
-        .is_some()
-    }
-
-    /// If `b` uses a non-`None` lock, is not yet in a scheduled or one-off
-    /// window (nor actively locked outside undo grace), and its next scheduled
-    /// or one-off window starts within the commitment horizon without an active
-    /// settings unlock grant, returns `Some(next_start)`.
-    pub(super) fn commitment_locked_at(
-        &self,
-        b: &Block,
-        now: f64,
-        mow: f64,
-        zone: &TimeZone,
-        in_window: bool,
-        in_undo_grace: bool,
-    ) -> Option<f64> {
-        if b.config.lock == LockKind::None
-            || b.rt.settings_unlocked_until > now
-            || (in_window && !in_undo_grace)
-            || self.in_sched_window_for(b, now, mow, zone)
-            || b.one_off_window(now).is_some()
-        {
-            return None;
-        }
-        let next_start = self.next_sched_start_for(b, now, mow, zone)?;
-        let remaining = next_start - now;
-        let horizon = self.p.settings.commitment_horizon_seconds();
-        (remaining > 0.0 && remaining <= horizon).then_some(next_start)
-    }
-
-    pub(super) fn block_settings_locked_at(
-        &self,
-        b: &Block,
-        now: f64,
-        mow: f64,
-        zone: &TimeZone,
-        in_window: bool,
-        in_undo_grace: bool,
-    ) -> bool {
-        b.settings_locked_for_window(now, &self.boot_id, in_window, in_undo_grace)
-            || self
-                .commitment_locked_at(b, now, mow, zone, in_window, in_undo_grace)
-                .is_some()
-    }
-
-    pub(super) fn block_locked_for(&self, b: &Block, scope: UnlockScope, now: f64) -> bool {
-        let zone = self.effective_zone();
-        let mow = minute_of_week_in(now, &zone);
-        let in_window = self.block_window_at(b, now, mow).is_some();
-        let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
+    fn block_locked_for(&self, b: &Block, scope: UnlockScope, now: f64) -> bool {
         match scope {
-            UnlockScope::Session => {
-                b.session_locked_for_window(now, &self.boot_id, in_window, in_undo_grace)
-            }
-            UnlockScope::Settings => {
-                self.block_settings_locked_at(b, now, mow, &zone, in_window, in_undo_grace)
-            }
+            UnlockScope::Session => b.session_locked(now, &self.boot_id),
+            UnlockScope::Settings => self.settings_locked(b, now),
         }
     }
 
-    pub(super) fn block_locked(&self, b: &Block, now: f64) -> bool {
-        let zone = self.effective_zone();
-        let mow = minute_of_week_in(now, &zone);
-        let in_window = self.block_window_at(b, now, mow).is_some();
-        let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
-        b.session_locked_for_window(now, &self.boot_id, in_window, in_undo_grace)
-            || self.block_settings_locked_at(b, now, mow, &zone, in_window, in_undo_grace)
-    }
-    fn block_blocks_nothing(&self, b: &Block) -> bool {
-        if b.config.allowed_websites().is_some()
-            || b.config.allowed_apps().is_some()
-            || !b.config.window_titles.is_empty()
-            || !b.config.url_patterns.is_empty()
-        {
-            return false;
-        }
-        match self.block_counts.get(&b.id) {
-            Some(&(websites, apps)) => websites == 0 && apps == 0,
-            None => b.config.blocks_nothing_with(&self.p.custom_lists),
-        }
+    fn block_locked(&self, b: &Block, now: f64) -> bool {
+        b.session_locked(now, &self.boot_id) || self.settings_locked(b, now)
     }
 
-    pub fn push_event(&mut self, now: f64, kind: &str, title: String, body: String) {
-        self.push_block_event(now, kind, title, body, None, None);
+    fn blocks_nothing(&self, b: &Block) -> bool {
+        let counts = self.block_counts.get(&b.id);
+        counts.is_none_or(|c| *c == (0, 0)) && b.config.blocks_nothing_with(&self.p.custom_lists)
     }
 
-    pub(super) fn push_block_event(
+    pub fn push_event(
         &mut self,
         now: f64,
         kind: &str,
-        title: String,
-        body: String,
-        block_id: Option<String>,
-        block_name: Option<String>,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) {
+        self.push_block_event(now, kind, title, body, None);
+    }
+
+    /// The same about a block, given by its ID and name.
+    fn push_block_event(
+        &mut self,
+        now: f64,
+        kind: &str,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        block: Option<(&str, &str)>,
     ) {
         self.events.push_back(Event {
             seq: self.next_seq,
             ts: now,
             kind: kind.into(),
-            title,
-            body,
-            block_id,
-            block_name,
+            title: title.into(),
+            body: body.into(),
+            block_id: block.map(|b| b.0.into()),
+            block_name: block.map(|b| b.1.into()),
         });
         self.next_seq += 1;
         while self.events.len() > MAX_EVENTS {
@@ -664,112 +508,70 @@ impl Daemon {
         self.p.stats.entry(today_key(now)).or_default()
     }
 
+    /// The part of today's numbers that is about one block.
+    fn block_day(&mut self, id: &str, now: f64) -> &mut BlockDayStats {
+        self.day(now).blocks.entry(id.into()).or_default()
+    }
+
+    fn find_block(&self, id: &str) -> R<&Block> {
+        let found = self.p.blocks.iter().find(|b| b.id == id);
+        found.map_or_else(|| refuse(ErrorCode::NotFound, "No such block"), Ok)
+    }
+
     fn block_mut(&mut self, id: &str) -> R<&mut Block> {
-        self.p
-            .blocks
-            .iter_mut()
-            .find(|b| b.id == id)
-            .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))
+        let found = self.p.blocks.iter_mut().find(|b| b.id == id);
+        found.map_or_else(|| refuse(ErrorCode::NotFound, "No such block"), Ok)
     }
 
-    pub(super) fn scheduled_freeze_window_at(&self, now: f64, mow: f64) -> Option<(f64, f64)> {
-        if !self.caps.freeze
-            || !self.p.settings.freeze_schedule_enabled
-            || self.compiled_freeze_schedule.is_empty()
-            || now < self.p.freeze_skip_until
-        {
-            return None;
-        }
-        self.compiled_freeze_schedule.window_at_mow(now, mow)
+    /// The weekly schedule for freezes, if it's on (and possible).
+    fn freeze_schedule(&self) -> Option<&[[u32; 2]]> {
+        let settings = &self.p.settings;
+        let on = self.caps.freeze && settings.freeze_schedule_enabled;
+        Some(&settings.freeze_schedule[..]).filter(|schedule| on && !schedule.is_empty())
     }
 
-    pub(super) fn effective_frozen_until_at(&self, now: f64, mow: f64) -> f64 {
-        let manual = if self.p.frozen_until > now {
-            self.p.frozen_until
-        } else {
-            0.0
-        };
-        let scheduled = self
-            .scheduled_freeze_window_at(now, mow)
-            .map_or(0.0, |(_, end)| end);
-        manual.max(scheduled)
+    /// The scheduled freeze that `now` is in.
+    fn scheduled_freeze(&self, now: f64) -> Option<Window> {
+        let skipped = now < self.p.freeze_skip_until;
+        schedule_window(self.freeze_schedule().filter(|_| !skipped)?, now)
     }
 
-    pub(super) fn effective_frozen_until(&self, now: f64) -> f64 {
-        let manual = if self.p.frozen_until > now {
-            self.p.frozen_until
-        } else {
-            0.0
-        };
-        if !self.caps.freeze
-            || !self.p.settings.freeze_schedule_enabled
-            || self.compiled_freeze_schedule.is_empty()
-            || now < self.p.freeze_skip_until
-        {
-            return manual;
-        }
-        let mow = minute_of_week_in(now, &current_zone());
-        let scheduled = self
-            .compiled_freeze_schedule
-            .window_at_mow(now, mow)
-            .map_or(0.0, |(_, end)| end);
-        manual.max(scheduled)
+    /// The first scheduled freeze that starts after `now` and isn't skipped.
+    fn next_scheduled_freeze(&self, now: f64) -> Option<Window> {
+        let skip = self.p.freeze_skip_until;
+        next_schedule_window(self.freeze_schedule()?, now.max(skip), skip > now)
     }
 
-    pub(super) fn is_frozen(&self, now: f64) -> bool {
+    fn effective_frozen_until(&self, now: f64) -> f64 {
+        let scheduled = self.scheduled_freeze(now).map_or(0.0, |w| w.1);
+        upcoming(self.p.frozen_until, now).max(scheduled)
+    }
+
+    fn is_frozen(&self, now: f64) -> bool {
         self.effective_frozen_until(now) > now
-    }
-
-    pub(super) fn next_scheduled_freeze_window(
-        &self,
-        now: f64,
-        zone: &TimeZone,
-        mow: f64,
-    ) -> Option<(f64, f64)> {
-        if !self.caps.freeze
-            || !self.p.settings.freeze_schedule_enabled
-            || self.compiled_freeze_schedule.is_empty()
-        {
-            return None;
-        }
-        if self.p.freeze_skip_until > now {
-            self.compiled_freeze_schedule
-                .next_window_from_in(self.p.freeze_skip_until, true, zone)
-        } else {
-            self.compiled_freeze_schedule
-                .next_window_at_mow(now, mow, false)
-        }
     }
 
     fn check_not_frozen(&self, now: f64) -> R<()> {
         if self.is_frozen(now) {
-            return Err(RequestError::new(
-                ErrorCode::Locked,
-                "Blocks can't be changed during a freeze",
-            ));
+            return refuse(ErrorCode::Locked, "Blocks can't be changed during a freeze");
         }
         Ok(())
     }
 }
 
 fn minutes_text(minutes: u32) -> String {
-    if minutes == 1 {
-        "1 minute".into()
-    } else {
-        format!("{minutes} minutes")
+    match minutes {
+        1 => "1 minute".into(),
+        _ => format!("{minutes} minutes"),
     }
 }
 
 /// "5 seconds", "1 minute", "5 minutes".
 fn seconds_text(secs: f64) -> String {
-    let secs = secs.ceil().max(1.0) as u64;
-    match secs {
+    match secs.ceil().max(1.0) as u32 {
         1 => "1 second".into(),
-        2..60 => format!("{secs} seconds"),
-        _ => match secs.div_ceil(60) {
-            1 => "1 minute".into(),
-            m => format!("{m} minutes"),
-        },
+        secs @ 2..60 => format!("{secs} seconds"),
+        secs => minutes_text(secs.div_ceil(60)),
     }
 }
 

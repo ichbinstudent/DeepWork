@@ -779,11 +779,12 @@ fn run_daemon(opts: &Options, config_path: &Path, socket: PathBuf) -> Result<(),
     };
 
     let caps = enforcer.capabilities();
-    let mut daemon_state = Daemon::new_with_sessions(
+    let mut daemon_state = Daemon::with_sessions(
         loaded.persisted,
         loaded.sessions,
         enforcer.boot_id(),
         caps.clone(),
+        deepwork_core::now(),
     );
     daemon_state.state_recovery = loaded.recovery;
     daemon_state.sync_clock_and_zone(
@@ -911,12 +912,7 @@ fn run_enforcement_loop(
             if !website_blocks.is_empty() {
                 d.record_website_blocks(wall, website_blocks);
             }
-            d.record_metered_usage_with_activity(
-                wall,
-                mono_dt,
-                outcome.active_metered_blocks,
-                user_active,
-            );
+            d.record_metered_usage(wall, mono_dt, &outcome.active_metered_blocks, user_active);
             if let Some(caps) = new_caps {
                 d.caps = caps;
             }

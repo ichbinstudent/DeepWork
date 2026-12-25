@@ -118,7 +118,7 @@ fn active(id: &str, name: &str) -> BlockStatus {
 
 fn with_lock(lock: LockKind) -> BlockStatus {
     let mut b = active("b1", "Deep");
-    b.config.lock = lock;
+    b.config_mut().lock = lock;
     b
 }
 
@@ -361,7 +361,7 @@ Warning: Website protection error: firewall down
 #[test]
 fn breaks() {
     let mut social = active("b1", "Social");
-    (social.config.allowance_minutes, social.allowance_left) = (15, 600.0);
+    (social.config_mut().allowance_minutes, social.allowance_left) = (15, 600.0);
     let status = make!(Status, now: NOW, blocks: [social]);
     let service = Service::new(status, |status, request| {
         let b = &mut status.blocks[0];
@@ -424,7 +424,7 @@ fn unlocking() {
     for lock in [LockKind::Random, LockKind::Password] {
         // The lock of the block counts if there is no other reason.
         for reason in [Some(lock), None] {
-            service.change(|b| (b.lock_reason, b.config.lock) = (reason, lock));
+            service.change(|b| (b.lock_reason, b.config_mut().lock) = (reason, lock));
             for (scope, what) in [
                 ("", session),
                 (" session", session),
@@ -441,7 +441,7 @@ fn unlocking() {
     }
     service.requests.lock().unwrap().clear();
 
-    service.change(|b| (b.lock_reason, b.config.lock) = (None, LockKind::Cooldown));
+    service.change(|b| (b.lock_reason, b.config_mut().lock) = (None, LockKind::Cooldown));
     service.check(
         r#"
 $ unlock Focus settings < -
@@ -534,7 +534,7 @@ exit 1
     for b in &blocks[1..4] {
         let name = b.config.name.as_str();
         let expected = make!(BlockConfig, ..config.clone(), name: name, protect_until: 0.0);
-        assert_eq!(b.config, expected);
+        assert_eq!(*b.config, expected);
     }
     // New blocks don't have a color that others have.
     assert_ne!(blocks[4].config.color, blocks[5].config.color);
@@ -704,7 +704,7 @@ Dismissed state recovery warning.
 #[test]
 fn diagnostics_have_no_private_details() {
     let mut secret = block("blk-private", "Secret Block Name");
-    secret.config.websites = vec!["private-site.example".into()];
+    secret.config_mut().websites = vec!["private-site.example".into()];
     let service = Service::with([secret]);
     service.status().version = "0.4.2".into();
     service.status().capabilities = Capabilities::all("Linux");
@@ -950,7 +950,7 @@ fn refused_changes_of_custom_lists() {
     let list = make!(CustomList, id: "custom:news", name: "News", websites: ["a.com", "b.com"]);
     let waits = |minutes: f64, list: &str, action| {
         let mut b = active("b1", "Focus");
-        b.config.lists = vec![list.into()];
+        b.config_mut().lists = vec![list.into()];
         b.exit_cooldown_until = NOW + minutes * 60.0;
         b.exit_cooldown_action = Some(action);
         b

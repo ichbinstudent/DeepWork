@@ -16,7 +16,7 @@ fn editor_save_alert_dialogs_restore_focus_on_cancel() {
         let (ed, _) = Editor::new(
             &ctx,
             Some(&existing),
-            existing.config.clone(),
+            BlockConfig::clone(&existing.config),
             &existing.config,
             None,
             true,
@@ -72,13 +72,13 @@ fn editor_save_alert_dialogs_restore_focus_on_cancel() {
         // 3. Strict lock protection confirmation cancel restores focus to Save button.
         assert!(save_btn.grab_focus());
         pump_events();
-        let mut protected_cfg = existing.config.clone();
+        let mut protected_cfg = BlockConfig::clone(&existing.config);
         protected_cfg.protect_until = deepwork_core::now() + 3600.0;
         let req = SaveRequest {
             ed: ed.clone(),
             btn: save_btn.clone(),
             cfg: protected_cfg,
-            original: existing.config.clone(),
+            original: BlockConfig::clone(&existing.config),
             hooks: HookSet::default(),
             password: None,
             id_opt: Some("b1".into()),

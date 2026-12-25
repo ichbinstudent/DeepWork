@@ -227,9 +227,8 @@ fn add_arguments() {
 
 #[test]
 fn lengths_and_windows() {
-    let zone = fixed_zone(0);
-    let minutes =
-        |time, max, after| Length::Until(time).minutes((NOW, &zone), (max, "12 hours"), after);
+    deepwork_core::model::pin_zone(fixed_zone(0));
+    let minutes = |time, max, after| Length::Until(time).minutes(NOW, (max, "12 hours"), after);
     let hours = |n: f64| NOW + n * 3600.0;
     assert_eq!(minutes("17:00", 10_000, None), Ok(180));
     // The next day.
@@ -242,7 +241,7 @@ fn lengths_and_windows() {
     let too_long = minutes("09:00", 12 * 60, None);
     assert_eq!(too_long, Err("Choose a time within 12 hours".into()));
 
-    let window = |length: Length<'_>, at| length.window(at, NOW, &zone);
+    let window = |length: Length<'_>, at| length.window(at, NOW);
     let (ninety, eleven) = (Length::Minutes(90), Length::Until("11:00"));
     assert_eq!(window(ninety, "15:00"), Ok((hours(1.0), hours(2.5))));
     // The end is on the day of the start.
@@ -398,11 +397,14 @@ fn status_of_a_block() {
         b.pomodoro = pomodoro.map(|left| (true, left));
     }
     fn limited(b: &mut BlockStatus) {
-        (b.config.usage_limit_enabled, b.config.usage_limit_minutes) = (true, 60);
+        (
+            b.config_mut().usage_limit_enabled,
+            b.config_mut().usage_limit_minutes,
+        ) = (true, 60);
         b.usage_left = 1800.0;
     }
     fn allowance(b: &mut BlockStatus, left: f64) {
-        (b.config.allowance_minutes, b.allowance_left) = (30, left);
+        (b.config_mut().allowance_minutes, b.allowance_left) = (30, left);
     }
     fn sessions(b: &mut BlockStatus, n: usize) {
         b.upcoming_sessions = vec![[NOW + 3600.0, NOW + 10800.0]; n];
@@ -480,7 +482,7 @@ fn status_shows_locks_and_what_is_blocked() {
             (Some(kind), LockKind::None),
         ] {
             let text = status_of(|b| {
-                (b.locked, b.lock_reason, b.config.lock) = (true, reason, lock);
+                (b.locked, b.lock_reason, b.config_mut().lock) = (true, reason, lock);
             });
             let expected = format!("   ({name})");
             assert!(
@@ -492,9 +494,10 @@ fn status_shows_locks_and_what_is_blocked() {
 
     let mut long = block("id1", "Deep focus and some more writing");
     long.config = make!(
-        BlockConfig, ..long.config, websites: ["reddit.com"], apps: ["steam", "discord"],
+        BlockConfig, ..BlockConfig::clone(&long.config), websites: ["reddit.com"], apps: ["steam", "discord"],
         lists: ["custom:a", "custom:b"], url_patterns: ["a/*"], window_titles: ["x", "y"],
-    );
+    )
+    .into();
     long.effective_website_count = 1;
     let mut work = block("id2", "Work");
     active(&mut work);

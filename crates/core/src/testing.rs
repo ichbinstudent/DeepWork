@@ -23,9 +23,13 @@ pub(crate) fn stopped_clock() -> Option<f64> {
     CLOCK.get()
 }
 
-/// The cells of a table: its lines, split at each `|`.
+/// The cells of a table: its lines, split at each `|`, without `# comments`.
 pub fn rows<const N: usize>(table: &str) -> impl Iterator<Item = [&str; N]> {
-    table.trim().lines().map(|line| {
+    let lines = table
+        .trim()
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("# "));
+    lines.map(|line| {
         let cells: Vec<&str> = line.split('|').map(str::trim).collect();
         cells.try_into().unwrap_or_else(|_| panic!("{line}"))
     })

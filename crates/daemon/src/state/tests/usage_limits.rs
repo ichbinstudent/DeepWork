@@ -1,6 +1,6 @@
 use super::*;
 use crate::platform::UserActivity;
-use deepwork_core::model::usage_period_bounds_in;
+use deepwork_core::model::usage_period;
 use std::time::Duration;
 
 fn chat() -> BlockConfig {
@@ -14,7 +14,7 @@ fn use_for(d: &mut Daemon, now: f64, seconds: f64) -> f64 {
     let mut t = now;
     while t < end {
         t += 5.0;
-        d.record_metered_usage(t, 5.0, ids.clone());
+        d.record_metered_usage(t, 5.0, &ids, true);
     }
     end
 }
@@ -60,7 +60,7 @@ fn a_block_starts_when_its_time_is_used_up() {
 fn the_time_starts_over_each_day_or_period() {
     for period in [1440, 60] {
         // Ticks go by the system's zone, wherever this runs.
-        let (_, end) = usage_period_bounds_in(T, period, &system_zone()).unwrap();
+        let (_, end) = usage_period(T, period).1.unwrap();
         let mut d = one(make!(
             BlockConfig, ..limited(chat(), 10), usage_limit_period_minutes: period,
         ));
@@ -84,18 +84,17 @@ fn clock_changes_and_sleep_do_not_change_the_time_used() {
     let mut d = one(limited(sites(), 10));
     d.step(T);
     // As after a sleep.
-    d.record_metered_usage(T + 3600.0, 3600.0, HashSet::from([ID.into()]));
+    d.record_metered_usage(T + 3600.0, 3600.0, &HashSet::from([ID.into()]), true);
     near(d.block(T).usage_left, 595.0);
 
     for (period, jump) in [(1440, 2.0 * DAY), (120, 6.0 * 3600.0)] {
-        let zone = system_zone();
         let mut d = one(make!(
             BlockConfig, ..limited(sites(), 10), usage_limit_period_minutes: period,
         ));
-        let key = d.p.blocks[0].usage_period_key_in(T, &zone);
+        let key = d.p.blocks[0].usage_period_key(T);
         d.rt().usage_used.insert(key, 600.0);
         assert!(d.tick(T + jump, jump, 1.0).domains.contains("reddit.com"));
-        assert!(d.p.blocks[0].usage_exhausted_in(T + jump, &zone));
+        assert!(d.p.blocks[0].usage_exhausted(T + jump));
     }
 }
 
@@ -134,7 +133,7 @@ fn a_locked_limit_can_only_get_stricter() {
 fn strict_and_hardcore_limits_are_locked_until_midnight() {
     for lock in [LockKind::Strict, LockKind::Hardcore] {
         let mut d = one(with_lock(limited(sites(), 30), lock));
-        let (_, midnight) = usage_period_bounds_in(T, 1440, &system_zone()).unwrap();
+        let (_, midnight) = usage_period(T, 1440).1.unwrap();
         d.step(midnight - 300.0);
         let t = use_for(&mut d, midnight - 300.0, 5.0);
         let status = d.block(t);
@@ -246,7 +245,7 @@ fn time_counts_only_while_the_user_is_there() {
     for (i, active) in [true, false, true].into_iter().enumerate() {
         let now = T + 5.0 * (i + 1) as f64;
         d.tick_with_activity(now, 5.0, 5.0, active);
-        d.record_metered_usage_with_activity(now, 5.0, limited.clone(), active);
+        d.record_metered_usage(now, 5.0, &limited, active);
         used += if active { 5.0 } else { 0.0 };
         near(d.p.stats[&today_key(now)].focus_seconds, used);
         for status in &d.status(now).blocks[..2] {

@@ -1,12 +1,9 @@
 use super::*;
 use crate::browser::{chromium_policy, firefox_policy};
-use crate::state::plan::{demote_excepted_domains_to_browser, resolve_active_path_exceptions};
+use crate::state::plan::path_exceptions;
+use crate::webfilter::AllowlistRule;
 use deepwork_core::lists;
-use deepwork_core::model::{
-    DEFAULT_WARNING_MINUTES, minute_of_week_call_count, schedule_compile_count,
-};
 use serde_json::{Value, json};
-use std::collections::HashSet;
 
 /// When strict blocks can't be undone anymore.
 const ARMED: f64 = T + STRICT_UNDO_GRACE + 1.0;
@@ -348,86 +345,30 @@ fn many_websites_do_not_slow_down_ticks() {
     );
 }
 
+/// A change of the schedule counts at once, also for a break that ends within a
+/// planned window.
 #[test]
-fn schedules_are_compiled_once() {
-    let monday = T - minute_of_week_in(T, &system_zone()) * 60.0;
+fn schedules_follow_the_block() {
+    let monday = T - minute_of_week(T) * 60.0;
     let at = |hour: f64| monday + hour * 3600.0;
-    let mut d = Daemon::fresh();
-    d.follow_zone_with(system_zone(), at(10.0));
-    let mut schedule: Vec<_> = (0..5)
-        .map(|day| [9, 17].map(|hour| day * 1440 + hour * 60))
-        .collect();
-    schedule.extend([[6 * 1440 + 22 * 60, WEEK_MINUTES], [0, 120]]);
-    for i in 0..MAX_BLOCKS {
-        let lock = if i % 3 == 0 {
-            LockKind::Strict
-        } else {
-            LockKind::None
-        };
-        let [every, length] = if i % 2 == 0 { [25, 5] } else { [0, 0] };
-        let config = make!(
-            BlockConfig, name: "Block", websites: [format!("site{i}.example.com")],
-            schedule: schedule.clone(), schedule_enabled: true, lock: lock, break_every: every,
-            break_length: length,
-        );
-        d.ok(Request::create(config), at(10.0));
-    }
-    assert_eq!(
-        (d.p.blocks.len(), d.compiled_schedules.len()),
-        (MAX_BLOCKS, MAX_BLOCKS)
-    );
-    assert_eq!(d.p.settings.warning_minutes, DEFAULT_WARNING_MINUTES);
-
-    let counts = || (schedule_compile_count(), minute_of_week_call_count());
-    let (compiled, minutes) = counts();
-    assert_eq!(d.step(at(10.0)).domains.len(), MAX_BLOCKS);
-    assert_eq!(counts(), (compiled, minutes + 1));
-    let status = Request::Status {
-        known_config_version: Some(d.config_version),
-    };
-    assert!(!d.handle_read_to_wire(&status, at(10.0)).unwrap().is_empty());
-    assert_eq!(counts(), (compiled, minutes + 2));
-    // Minutes before, with a warning for each.
-    assert!(d.step(at(9.0) - 300.0).domains.is_empty());
-    assert_eq!(counts(), (compiled, minutes + 3));
-    let status = d.block_status(&d.p.blocks[0], at(10.0));
-    assert!(status.active && status.enforcing && status.locked);
-    assert_eq!(schedule_compile_count(), compiled);
-    assert_eq!(status.id, d.block(at(10.0)).id);
-
-    // They follow the block, also for a break that ends within a planned one.
-    let mut d = Daemon::fresh();
-    d.follow_zone_with(system_zone(), at(9.0));
-    let config = make!(
+    let mut d = one(make!(
         BlockConfig, ..block("Deep", &["reddit.com"]), schedule: [[540, 600], [660, 720]],
         schedule_enabled: true, allowance_minutes: 60, break_every: 25, break_length: 5,
-    );
-    let id = d.id(Request::create(config), at(9.0));
-    assert!(d.compiled_schedules.contains_key(&id));
+    ));
     d.step(at(9.0));
     let paused = at(9.0) + 1080.0;
-    d.refuse(
-        Request::take_break(&id, 10),
-        paused - EXIT_COOLDOWN_SECONDS,
-        Cooldown,
-    );
-    d.ok(Request::take_break(&id, 10), paused);
-    let compiled = schedule_compile_count();
+    let pause = || Request::take_break(ID, 10);
+    d.refuse(pause(), paused - EXIT_COOLDOWN_SECONDS, Cooldown);
+    d.ok(pause(), paused);
     let now = at(9.0) + 1500.0;
     d.step(now);
-    assert_eq!(schedule_compile_count(), compiled);
     assert_eq!(d.event("block_warning").title, "Deep resumes soon");
-
     let later = |c: &mut BlockConfig| c.schedule = vec![[780, 840]];
     d.refuse(d.edit(later), now + 1.0, Cooldown);
     let now = now + 1.0 + EXIT_COOLDOWN_SECONDS;
     d.ok(d.edit(later), now);
-    let compiled = schedule_compile_count();
     d.step(now + 1.0);
-    assert_eq!(schedule_compile_count(), compiled);
     assert!(!d.block(now + 1.0).active && d.block(at(13.5)).active);
-    d.ok(Request::delete(&id), now + 2.0);
-    assert!(d.compiled_schedules.is_empty());
 }
 
 #[test]
@@ -500,8 +441,12 @@ fn only_what_all_blocks_allow_is_allowed() {
     ];
     assert_eq!(plan.allow_domains.len(), 2);
     for (list, (id, name, break_available, domains)) in plan.allow_domains.iter().zip(expected) {
-        assert_eq!((&list.block_id, list.domains.len()), (id, 3));
-        assert!(list.domains.iter().eq(&domains));
+        assert_eq!((&list.block_id, list.rules.len()), (id, 3));
+        assert!(
+            domains
+                .iter()
+                .all(|site| list.rules.iter().any(|rule| rule == site))
+        );
         let meta = make!(
             BlockMeta, block_id: id.clone(), block_name: name, unblock_at: Some(T + 3600.0),
             break_available: break_available
@@ -523,11 +468,7 @@ fn a_blocked_site_under_an_allowed_one_stays_blocked() {
     let allowlists = plan
         .allow_domains
         .iter()
-        .map(|allow| crate::webfilter::AllowlistRule {
-            id: allow.block_id.clone(),
-            domains: allow.domains.iter().cloned().collect(),
-            meta: allow.meta.clone(),
-        });
+        .map(|allow| AllowlistRule::new(&allow.block_id, &allow.rules, &allow.meta));
     let rules = crate::webfilter::WebRules {
         blocked: plan.domains.iter().cloned().collect(),
         allowlists: allowlists.collect(),
@@ -568,45 +509,6 @@ fn a_blocked_site_under_an_allowed_one_stays_blocked() {
 }
 
 #[test]
-fn visit_effective_websites_visits_the_effective_websites() {
-    let vpn = lists::get(HARDCORE_LIST).unwrap().websites[0];
-    let social = |config| make!(BlockConfig, ..config, lists: ["social"]);
-    let hardcore = |config| make!(BlockConfig, ..config, lock: LockKind::Hardcore);
-    let many = block(
-        "",
-        &[
-            "example.com",
-            "a.b.example.com",
-            "notexample.com",
-            "keep.org",
-        ],
-    );
-    let vpn_too = block(
-        "",
-        &["example.com", "sub.example.com", &format!("sub.{vpn}")],
-    );
-    for config in [
-        social(block("", &["reddit.com", "sub.reddit.com"])),
-        except(social(many), &["example.com", "instagram.com"]),
-        except(
-            hardcore(social(vpn_too)),
-            &[vpn, "example.com", "instagram.com"],
-        ),
-        except(
-            allow_only(social(block("", &["docs.rs"]))),
-            &["instagram.com"],
-        ),
-        except(hardcore(allow_only(block("", &["docs.rs"]))), &[vpn]),
-    ] {
-        let mut visited = BTreeSet::new();
-        visit_effective_websites(&config, |site| {
-            visited.insert(site.to_string());
-        });
-        assert_eq!(visited, config.effective_websites());
-    }
-}
-
-#[test]
 fn a_block_that_blocks_nothing_cannot_start_or_warn() {
     let excepted = except(
         block("", &["example.com", "sub.example.com"]),
@@ -632,13 +534,13 @@ fn a_block_that_blocks_nothing_cannot_start_or_warn() {
         if !hardcore {
             assert_eq!(d.block_counts.values().collect::<Vec<_>>(), [&(0, 0)]);
         }
-        assert_eq!(d.block_blocks_nothing(&d.p.blocks[0]), nothing);
+        assert_eq!(d.blocks_nothing(&d.p.blocks[0]), nothing);
         d.step(start + 300.0);
         assert_eq!(d.count("block_warning"), usize::from(!nothing));
         assert_eq!(d.handle(Request::start(ID, 10), start + 350.0).ok, !nothing);
         // Without the counts it's found out anew.
         d.block_counts.clear();
-        assert_eq!(d.block_blocks_nothing(&d.p.blocks[0]), nothing);
+        assert_eq!(d.blocks_nothing(&d.p.blocks[0]), nothing);
     }
 }
 
@@ -776,13 +678,7 @@ fn an_exception_counts_only_if_no_other_block_blocks_it() {
     assert!(plan.browser_exceptions.is_empty());
 
     let active = |blocks: &[BlockConfig], lists: &[CustomList]| {
-        let exceptions = blocks.iter().flat_map(|block| &block.website_exceptions);
-        let paths = exceptions
-            .filter(|site| site.contains('/'))
-            .cloned()
-            .collect();
-        let blocks: Vec<_> = blocks.iter().collect();
-        resolve_active_path_exceptions(paths, &HashSet::new(), &blocks, lists).join(" ")
+        path_exceptions(&blocks.iter().collect::<Vec<_>>(), lists).join(" ")
     };
     // One that no block needs isn't active either.
     let study = except(
@@ -837,27 +733,14 @@ fn an_exception_counts_only_if_no_other_block_blocks_it() {
 
 #[test]
 fn sites_with_exceptions_are_left_to_browsers() {
-    let kept = ["sub.docs.example.com", "other.example.com", "unrelated.org"];
+    let kept = ["other.example.com", "sub.docs.example.com", "unrelated.org"];
     let moved = ["docs.example.com", "example.com"];
-    let mut plan = Plan::default();
-    for site in kept.iter().chain(&moved) {
-        plan.domains.insert(site.to_string());
-        plan.domain_meta
-            .insert(site.to_string(), BlockMeta::default());
-    }
-    let mut own = HashSet::new();
-    let exceptions = ["docs.example.com/a", "docs.example.com/b"].map(String::from);
-    demote_excepted_domains_to_browser(&mut plan, &exceptions, &mut own);
-    let set = |sites: &[&str]| {
-        sites
-            .iter()
-            .map(|site| site.to_string())
-            .collect::<BTreeSet<_>>()
-    };
-    assert_eq!(plan.domains, set(&kept));
-    assert_eq!(
-        plan.domain_meta.into_keys().collect::<BTreeSet<_>>(),
-        set(&kept)
-    );
-    assert_eq!(own.into_iter().collect::<BTreeSet<_>>(), set(&moved));
+    let exceptions = ["docs.example.com/a", "docs.example.com/b"];
+    let all = except(block("Docs", &[&kept[..], &moved].concat()), &exceptions);
+    let (mut d, _) = running([all]);
+    let plan = d.step(T + 1.0);
+    assert!(plan.domains.iter().eq(&kept) && plan.domain_meta.keys().eq(&kept));
+    assert!(plan.browser_rule_meta.keys().eq(&moved));
+    assert_eq!(plan.browser_priority.len(), 5);
+    assert_eq!(plan.browser_exceptions, exceptions);
 }

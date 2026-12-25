@@ -199,8 +199,8 @@ fn editor_schedule_labels_and_inline_validation_error() {
 fn editor_schedule_spinbutton_a11y_and_pause_label() {
     run_on_gtk_thread(|| {
         let mut block = block("blk-sched", "Focus Block");
-        block.config.schedule_enabled = true;
-        block.config.schedule = vec![[540, 1020]];
+        block.config_mut().schedule_enabled = true;
+        block.config_mut().schedule = vec![[540, 1020]];
         let ctx = test_ctx([block.clone()]);
         let page = ctx.edit(&block);
         let pause = page.button("Pause schedule");
@@ -295,7 +295,7 @@ fn website_list_search_pagination_empty_state_and_clean_dirty_guard() {
     run_on_gtk_thread(|| {
         let old = "target-old.example.org";
         let mut block = block("blk-sites", "Large Block");
-        block.config.websites = sites(250, "example.com", 10, old);
+        block.config_mut().websites = sites(250, "example.com", 10, old);
         let ctx = test_ctx([block.clone()]);
         let page = ctx.edit(&block);
         let group = page.group("Websites");
@@ -347,8 +347,8 @@ fn locked_block_mode_search_enforces_tighten_only_for_sites_and_exceptions() {
             "old-exception.example.org",
         );
         let mut block = make!(BlockStatus, ..locked(running("blk-locked-block", "Strict Block")), settings_locked: true);
-        block.config.websites = sites(130, "example.com", 5, old);
-        block.config.website_exceptions = sites(130, "example.org", 3, exception);
+        block.config_mut().websites = sites(130, "example.com", 5, old);
+        block.config_mut().website_exceptions = sites(130, "example.org", 3, exception);
         let ctx = test_ctx([block.clone()]);
         let page = ctx.edit(&block);
         let group = page.group("Websites");
@@ -389,8 +389,8 @@ fn locked_block_mode_search_enforces_tighten_only_for_sites_and_exceptions() {
 fn locked_allow_mode_search_removes_older_allowed_website() {
     run_on_gtk_thread(|| {
         let mut block = make!(BlockStatus, ..locked(running("blk-locked-allow", "Allow Only")), settings_locked: true);
-        block.config.website_mode = WebsiteMode::Allow;
-        block.config.websites = sites(125, "example.com", 2, "docs.rs");
+        block.config_mut().website_mode = WebsiteMode::Allow;
+        block.config_mut().websites = sites(125, "example.com", 2, "docs.rs");
         let ctx = test_ctx([block.clone()]);
         let page = ctx.edit(&block);
         let group = page.group("Allowed websites");
@@ -417,7 +417,7 @@ fn editor_duplicates_locked_block_into_unlocked_draft() {
             BlockStatus, ..locked(running("blk-locked", "Work")), settings_locked: true,
             protected: true,
         );
-        locked.config.protect_until = deepwork_core::now() + 86_400.0;
+        locked.config_mut().protect_until = deepwork_core::now() + 86_400.0;
         let ctx = test_ctx([locked.clone()]);
         let page = ctx.edit(&locked);
         let duplicate: adw::ButtonRow = page.titled("Duplicate Block");
@@ -484,8 +484,9 @@ fn editor_exceptions_group_gates_on_website_lists_mode_and_saved_exceptions() {
         let ctx = test_ctx([]);
         let edit = |list: &str, exceptions: &[&str]| {
             let mut block = block("blk-exc", "With a list");
-            block.config.lists = vec![list.into()];
-            block.config.website_exceptions = exceptions.iter().map(|e| e.to_string()).collect();
+            block.config_mut().lists = vec![list.into()];
+            block.config_mut().website_exceptions =
+                exceptions.iter().map(|e| e.to_string()).collect();
             ctx.blocks_nav.pop();
             ctx.edit(&block)
         };
@@ -643,7 +644,7 @@ fn editor_window_titles_group_hides_when_unsupported_and_empty_and_after_removin
 
         // Rules from another computer can be removed.
         let mut migrated = block("blk-migrated", "Focus");
-        migrated.config.window_titles = vec!["YouTube".into()];
+        migrated.config_mut().window_titles = vec!["YouTube".into()];
         let (add, group, explained) = edit(macos_caps(), Some(&migrated));
         assert!(shown(&group) && !add.is_sensitive());
         assert!(explained.contains("macOS") && explained.contains("Existing rules are kept"));
@@ -735,9 +736,9 @@ fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
 
         // A limit that was saved without such a rule stays on.
         let mut legacy = block("blk-legacy", "Legacy");
-        legacy.config.websites = vec!["youtube.com/shorts".into()];
-        legacy.config.usage_limit_enabled = true;
-        legacy.config.usage_limit_minutes = 30;
+        legacy.config_mut().websites = vec!["youtube.com/shorts".into()];
+        legacy.config_mut().usage_limit_enabled = true;
+        legacy.config_mut().usage_limit_minutes = 30;
         for locked in [false, true] {
             legacy.settings_locked = locked;
             ctx.store.show(2 + locked as u64, [legacy.clone()]);
@@ -790,8 +791,8 @@ mod apps {
         run_on_gtk_thread(|| {
             let id = "org.mozilla.firefox";
             let mut block = block("blk-apps", "Focus");
-            block.config.apps = vec![id.into()];
-            block.config.lists = vec!["social".into()];
+            block.config_mut().apps = vec![id.into()];
+            block.config_mut().lists = vec!["social".into()];
             let ctx = test_ctx([block.clone()]);
             let (page, found) = edit(&ctx, &block);
             let row = || page.row(id).downcast::<adw::ActionRow>().unwrap();
@@ -822,7 +823,7 @@ mod apps {
     fn editor_choose_app_updates_app_rows_incrementally() {
         run_on_gtk_thread(|| {
             let mut block = block("blk-inc-apps", "Incremental Apps");
-            block.config.apps = vec!["existing-app".into()];
+            block.config_mut().apps = vec!["existing-app".into()];
             let ctx = test_ctx([block.clone()]);
             let (page, found) = edit(&ctx, &block);
             found(&[
@@ -877,7 +878,7 @@ mod apps {
 
             // A saved limit stays on without its app.
             let mut saved = block("blk-persisted-usage", "Persisted Usage");
-            saved.config = make!(
+            *saved.config_mut() = make!(
                 BlockConfig, name: "Persisted Usage", apps: ["discord"], usage_limit_enabled: true,
                 usage_limit_minutes: 30,
             );
@@ -929,7 +930,7 @@ fn editor_queued_one_off_sessions_section_syncs_live_and_handles_locks() {
         ctx.store.show(2, [queued.clone()]);
         assert_eq!(heading.label(), "Scheduled one-off sessions (2)");
         count(2, 0);
-        queued.config.lock = LockKind::Strict;
+        queued.config_mut().lock = LockKind::Strict;
         queued.settings_locked = true;
         ctx.store.show(3, [queued]);
         count(0, 2);

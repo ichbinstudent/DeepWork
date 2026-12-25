@@ -12,14 +12,14 @@ use deepwork_core::import::{
 #[cfg(target_os = "linux")]
 use deepwork_core::model::{AppMode, verify_linux_allow_rule};
 use deepwork_core::model::{
-    CompiledSchedule, LockKind, MAX_FREEZE_MINUTES, MAX_SESSION_MINUTES, Settings, current_zone,
-    freeze_restore_window_at, freeze_schedule_weakening, least_used_color,
-    parse_schedule_pause_until, validate_freeze_schedule,
+    LockKind, MAX_FREEZE_MINUTES, MAX_SESSION_MINUTES, Settings, freeze_restore_window,
+    freeze_schedule_weakening, least_used_color, next_schedule_window, parse_schedule_pause_until,
+    validate_freeze_schedule,
 };
 use deepwork_core::protocol::{
     BlockStatus, Capabilities, CooldownPhase, ErrorCode, ImportMode, Status, UnlockScope,
 };
-use deepwork_core::until::parse_until_spec_in;
+use deepwork_core::until::parse_until_spec;
 use deepwork_core::{describe_schedule, format_duration, format_time, now};
 
 use crate::CliExit;
@@ -296,10 +296,10 @@ impl Cli<'_> {
         };
         let (length, yes) = (args.length(minutes)?, args.has("--yes"));
         let b = self.block(key)?;
-        let (now, zone) = (now(), current_zone());
+        let now = now();
         let (name, lock) = (&b.config.name, b.config.lock.label());
         if let Some(at) = args.value("--at") {
-            let (start, end) = length.window(at, now, &zone)?;
+            let (start, end) = length.window(at, now)?;
             let (from, to) = (format_time(start), format_time(end));
             let duration = format_duration((end - start).max(0.0));
             let what = format!("{lock} block “{name}” for {duration} (from {from} to {to}).");
@@ -312,7 +312,7 @@ impl Cli<'_> {
         }
         let window_end = b.window_end.unwrap_or(0.0);
         let after = b.active.then_some(b.session_until.max(window_end));
-        let minutes = length.minutes((now, &zone), (MAX_SESSION_MINUTES, "30 days"), after)?;
+        let minutes = length.minutes(now, (MAX_SESSION_MINUTES, "30 days"), after)?;
         let seconds = minutes as f64 * 60.0;
         let (duration, end) = (format_duration(seconds), (now + seconds).max(window_end));
         let end = format_time(end);
@@ -341,7 +341,7 @@ impl Cli<'_> {
         let b = block(&status, key)?;
         let name = &b.config.name;
         let start = match at {
-            Some(at) => parse_until_spec_in(at, time(&status), &current_zone())?.1,
+            Some(at) => parse_until_spec(at, time(&status))?.1,
             None => match b.upcoming_sessions.first() {
                 Some([start, _]) => *start,
                 None => Err(format!("“{name}” has no upcoming scheduled sessions"))?,
@@ -623,7 +623,7 @@ impl Cli<'_> {
     fn freeze_now(&mut self, args: &Args<'_>) -> Done {
         let length = args.length(&args.rest)?;
         let max = (MAX_FREEZE_MINUTES, "12 hours");
-        let minutes = length.minutes((now(), &current_zone()), max, None)?;
+        let minutes = length.minutes(now(), max, None)?;
         let seconds = minutes as f64 * 60.0;
         let (duration, until) = (format_duration(seconds), format_time(now() + seconds));
         let question = format!(
@@ -654,9 +654,8 @@ impl Cli<'_> {
             let until = format_time(skipped);
             say!(self, "Next occurrence skipped until {until}.")?;
         }
-        let compiled = CompiledSchedule::new(&settings.freeze_schedule);
-        let next = compiled.next_start_from_in(skipped.max(now), skipped > now, &current_zone());
-        if let Some(next) = next.filter(|_| settings.freeze_schedule_enabled) {
+        let next = next_schedule_window(&settings.freeze_schedule, skipped.max(now), skipped > now);
+        if let Some((next, _)) = next.filter(|_| settings.freeze_schedule_enabled) {
             let (at, left) = (format_time(next), format_duration(next - now));
             say!(self, "Next scheduled freeze: {at} (in {left})")?;
         }
@@ -732,7 +731,7 @@ impl Cli<'_> {
         if skipped <= now {
             return say!(self, "No scheduled freeze is currently skipped.");
         }
-        let window = freeze_restore_window_at(&s.settings, skipped, now, &current_zone());
+        let window = freeze_restore_window(&s.settings, skipped, now);
         if let Some((_, end)) = window {
             let until = format_time(end);
             let question = format!(

@@ -317,12 +317,10 @@ impl Enforcer {
             if plan.block_doh {
                 blocked.extend(DOH_HOSTS.iter().map(|h| (*h).to_string()));
             }
-            let allowlists = plan.allow_domains.iter().map(|allow| AllowlistRule {
-                id: allow.block_id.clone(),
-                domains: allow.domains.iter().cloned().collect(),
-                meta: allow.meta.clone(),
-            });
-            let allowlists = allowlists.collect();
+            let allowlists = plan.allow_domains.iter();
+            let allowlists = allowlists
+                .map(|allow| AllowlistRule::new(&allow.block_id, &allow.rules, &allow.meta))
+                .collect();
             let meta = plan.domain_meta.clone().into_iter().collect();
             net.set_blocked(
                 WebRules {

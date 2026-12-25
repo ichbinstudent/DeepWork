@@ -195,7 +195,7 @@ fn counts_are_kept_until_the_version_or_the_blocks_change() {
 
     // Without versions, nothing is kept, and the service's counts may be missing.
     assert_eq!(cache.get_or_compute(0, &[&a]), counts(2, 1));
-    a.config.websites.push("c.com".into());
+    a.config_mut().websites.push("c.com".into());
     assert_eq!(cache.get_or_compute(0, &[&a]), counts(3, 1));
 }
 
@@ -627,10 +627,10 @@ fn schedule_menu_depends_on_pause_and_commitment() {
     for active in [false, true] {
         let block = scheduled("Deep Work", active);
         let mut without = block.clone();
-        without.config.schedule_enabled = false;
+        without.config_mut().schedule_enabled = false;
         assert!(menu(&without).is_none());
         without = block.clone();
-        without.config.schedule.clear();
+        without.config_mut().schedule.clear();
         assert!(menu(&without).is_none());
 
         let state = menu(&block).unwrap();
@@ -665,7 +665,7 @@ fn schedule_menu_depends_on_pause_and_commitment() {
             "Committed — starts soon and can't be paused or skipped",
         ),
     ] {
-        committed.config.lock = lock;
+        committed.config_mut().lock = lock;
         assert_eq!(menu(&committed).unwrap().tooltip, tooltip);
     }
 }
@@ -815,7 +815,7 @@ fn queued_sessions_can_be_cancelled_unless_the_block_is_locked() {
         buttons[1].emit_clicked();
         assert_eq!(*cancelled.borrow(), [second]);
 
-        (block.config.lock, block.settings_locked) = (LockKind::Strict, true);
+        (block.config_mut().lock, block.settings_locked) = (LockKind::Strict, true);
         let content = menu(&block).popover().unwrap().child().unwrap();
         assert!(content.all::<gtk::Button>().is_empty());
     });
