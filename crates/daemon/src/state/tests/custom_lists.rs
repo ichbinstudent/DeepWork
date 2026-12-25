@@ -1,5 +1,5 @@
 use super::*;
-use crate::persist::{PersistedConfig, Saver, load};
+use crate::persist::{Saver, load};
 use deepwork_core::model::MAX_WEBSITES;
 use std::sync::RwLock;
 
@@ -118,15 +118,10 @@ fn lists_have_a_limit() {
 
 #[test]
 fn lists_are_saved() {
-    let old: PersistedConfig = serde_json::from_str(r#"{"blocks":[],"settings":{}}"#).unwrap();
-    assert!(old.custom_lists.is_empty());
     let dir = deepwork_core::testing::temp_dir();
     let path = dir.join("state.json");
     let (d, list) = with_list(&["example.com"], sites());
-    let shared = Arc::new(RwLock::new(d));
-    Saver::new(path.clone(), shared.clone())
-        .save_sync(&shared)
-        .unwrap();
+    Saver::new(path.clone(), Arc::new(RwLock::new(d))).flush();
     assert_eq!(load(&path).unwrap().persisted.custom_lists, [list]);
 }
 

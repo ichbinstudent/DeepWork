@@ -6,12 +6,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
-use crate::persist::Saver;
-use crate::server::{Caller, Slot, UserId, handle_conn_with_saver, permitted};
-use crate::state::Daemon;
+use crate::server::{Caller, Server};
 
 /// Who is at the other end.
 #[cfg(target_os = "linux")]
@@ -42,12 +40,7 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
     (rc == 0).then_some(uid)
 }
 
-pub fn serve(
-    path: &Path,
-    daemon: Arc<RwLock<Daemon>>,
-    saver: Arc<Saver>,
-    allowed: Option<Vec<UserId>>,
-) -> std::io::Result<()> {
+pub fn serve(path: &Path, server: &Arc<Server>) -> std::io::Result<()> {
     let _ = fs::remove_file(path);
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -55,7 +48,6 @@ pub fn serve(
     let listener = UnixListener::bind(path)?;
     // Anyone may connect; each connection is checked by its peer uid.
     fs::set_permissions(path, fs::Permissions::from_mode(0o666))?;
-    let allowed = Arc::new(allowed);
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let Some(caller) = peer_uid(&stream).map(|uid| match uid {
@@ -64,20 +56,14 @@ pub fn serve(
         }) else {
             continue;
         };
-        let Some(slot) = Slot::take(&caller) else {
+        let Some(client) = server.connect(caller) else {
             continue;
         };
-        let daemon = daemon.clone();
-        let saver = saver.clone();
-        let allowed = allowed.clone();
         std::thread::spawn(move || {
-            let _slot = slot;
-            let ok = permitted(Some(&caller), allowed.as_deref());
             stream.set_read_timeout(Some(Duration::from_secs(60))).ok();
-            let Ok(writer) = stream.try_clone() else {
-                return;
-            };
-            handle_conn_with_saver(stream, writer, daemon, saver, Some(caller), ok);
+            if let Ok(writer) = stream.try_clone() {
+                client.serve(stream, writer);
+            }
         });
     }
     Ok(())

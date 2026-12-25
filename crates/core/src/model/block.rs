@@ -652,6 +652,7 @@ pub struct Block {
     pub id: String,
     pub config: Arc<BlockConfig>,
     pub password_hash: String,
+    #[serde(skip_serializing_if = "crate::is_default")]
     pub rt: BlockRuntime,
 }
 

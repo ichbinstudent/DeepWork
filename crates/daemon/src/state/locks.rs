@@ -351,11 +351,6 @@ impl Daemon {
         wrap(self.apply_password_unlock(id, expected_hash, matched, scope, now))
     }
 
-    /// Clean up the in-flight verification marker if verification aborts early.
-    pub fn cancel_password_unlock(&mut self, id: &str) {
-        self.verifying.remove(id);
-    }
-
     fn apply_password_unlock(
         &mut self,
         id: &str,

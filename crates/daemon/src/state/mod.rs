@@ -38,7 +38,7 @@ use crate::browser::Rules;
 use crate::procs::{AppRules, MeterAppRules};
 use crate::webfilter::{BlockMeta, WebRules};
 
-pub(crate) use requests::{encode_ok_wire, take_non_empty_password};
+pub(crate) use requests::{encode_ok_wire, take_non_empty_password, wire};
 
 use self::locks::{
     MAX_GUESS_WAIT, RANDOM_MIN_TYPING_FLOOR, RANDOM_SECONDS_PER_CHAR, RandomChallenge,
@@ -225,12 +225,6 @@ pub struct Daemon {
     pub runtime_dirty: bool,
     pub stats_dirty: bool,
     pub sessions_dirty: bool,
-    /// Monotonic counter incremented each time a config snapshot is taken.
-    pub(crate) config_save_seq: u64,
-    /// Monotonic counter incremented each time a runtime snapshot is taken.
-    pub(crate) runtime_save_seq: u64,
-    /// Monotonic counter incremented each time a sessions snapshot is taken.
-    pub(crate) sessions_save_seq: u64,
     /// Bounded session history persisted separately in `sessions.json`.
     pub sessions: Vec<SessionRecord>,
     next_session_seq: u64,

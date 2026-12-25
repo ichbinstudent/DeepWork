@@ -361,24 +361,19 @@ pub fn default_paths() -> Paths {
 /// Lowest uid of a person's account, unless told otherwise.
 pub const DEFAULT_UID_MIN: u32 = if cfg!(target_os = "macos") { 500 } else { 1000 };
 
-/// Listen for clients at `path` and serve them until the process ends.
+/// Listens for clients at `path` until the process ends.
 pub fn serve(
     path: &std::path::Path,
-    daemon: std::sync::Arc<std::sync::RwLock<crate::state::Daemon>>,
-    saver: std::sync::Arc<crate::persist::Saver>,
-    allowed: Option<Vec<crate::server::UserId>>,
+    server: &std::sync::Arc<crate::server::Server>,
 ) -> std::io::Result<()> {
     #[cfg(unix)]
-    return unix_ipc::serve(path, daemon, saver, allowed);
+    return unix_ipc::serve(path, server);
     #[cfg(windows)]
-    return windows::serve(path, daemon, saver, allowed);
+    return windows::serve(path, server);
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (path, daemon, saver, allowed);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "no IPC transport for this OS",
-        ))
+        let _ = (path, server);
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 

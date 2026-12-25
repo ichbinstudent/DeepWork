@@ -770,7 +770,7 @@ fn format_startup_banner(caps: &deepwork_core::protocol::Capabilities, socket: &
 
 fn run_daemon(opts: &Options, config_path: &Path, socket: PathBuf) -> Result<(), String> {
     let (state_file, mut enforcer) = prepare_runtime(opts)?;
-    let loaded = persist::load(&state_file).map_err(|e| e.to_string())?;
+    let loaded = persist::load(&state_file)?;
     // A sandbox without a config file is a developer's test: anyone may use it.
     let allowed = if opts.sandbox && !config_path.exists() {
         None
@@ -797,17 +797,14 @@ fn run_daemon(opts: &Options, config_path: &Path, socket: PathBuf) -> Result<(),
     #[cfg(unix)]
     install_shutdown_handlers();
 
-    {
-        let daemon = daemon.clone();
-        let saver = saver.clone();
-        let socket = socket.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = platform::serve(&socket, daemon, saver, allowed) {
-                eprintln!("deepwork: socket {} failed: {e}", socket.display());
-                std::process::exit(1);
-            }
-        });
-    }
+    let server = server::Server::new(daemon.clone(), saver.clone(), allowed);
+    let path = socket.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = platform::serve(&path, &server) {
+            eprintln!("deepwork: socket {} failed: {e}", path.display());
+            std::process::exit(1);
+        }
+    });
     eprintln!("{}", format_startup_banner(&caps, &socket));
 
     run_enforcement_loop(
@@ -920,7 +917,7 @@ fn run_enforcement_loop(
             d.browser_policies = enforcer.browser_policy_status();
             d.hardcore = enforcer.hardcore_status();
         }
-        saver.save_if_needed(daemon);
+        saver.save_if_needed();
 
         for _ in 0..10 {
             if should_stop() {
@@ -933,7 +930,7 @@ fn run_enforcement_loop(
         let mut d = daemon.write().held();
         d.finalize_open_sessions(deepwork_core::now());
     }
-    saver.flush(daemon);
+    saver.flush();
 }
 
 /// Whether [`steady_seconds`] measures time since OS boot (persisting across

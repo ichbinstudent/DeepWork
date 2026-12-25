@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -41,6 +42,16 @@ pub fn changed<T: Serialize + DeserializeOwned>(value: &T, fields: &str) -> T {
     let fields: serde_json::Map<_, _> = serde_json::from_str(&format!("{{{fields}}}")).unwrap();
     object.as_object_mut().unwrap().extend(fields);
     serde_json::from_value(object).unwrap()
+}
+
+/// Waits until `done`, for up to 10 seconds.
+#[track_caller]
+pub fn wait_for(mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed().as_secs() < 10, "still waiting");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// An empty folder that is removed with everything in it when it is dropped.

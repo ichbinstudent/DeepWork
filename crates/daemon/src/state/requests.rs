@@ -167,7 +167,7 @@ impl Daemon {
 }
 
 /// An answer as it's sent: a line of JSON.
-fn wire(answer: &impl Serialize) -> Vec<u8> {
+pub(crate) fn wire(answer: &impl Serialize) -> Vec<u8> {
     let mut out = serde_json::to_vec(answer).unwrap_or_default();
     out.push(b'\n');
     out
