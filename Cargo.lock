@@ -237,7 +237,7 @@ checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
 name = "deepwork"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "async-channel",
  "cpal",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "deepwork-core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "jiff",
  "pbkdf2",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "deepwork-daemon"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "deepwork-core",
  "libc",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "deepwork-vulkan-layer"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "windows",
 ]

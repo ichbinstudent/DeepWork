@@ -113,3 +113,10 @@ test("the packages contain every file of the extension's pages", () => {
     }
   }
 });
+
+test("the Firefox manifest declares the site names that go to the app", () => {
+  const { gecko } = readJson("../manifest.firefox.json").browser_specific_settings;
+  assert.deepEqual(gecko.data_collection_permissions, { required: ["browsingActivity"] });
+  // Firefox asks the user about it from 140 on, and from 142 on Android.
+  assert.ok(Number.parseInt(gecko.strict_min_version, 10) >= 142);
+});
