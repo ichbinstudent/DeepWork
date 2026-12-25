@@ -116,6 +116,8 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
 - **Tray icon on Windows**: It opens the app again after the window was closed from outside, for
   example by *End task*.
 - **Window titles in Store apps** (Windows) are found, also in programs that run as administrator.
+- **DeepWork couldn't be removed while its service was stopped**: The uninstallers and packages start
+  the service to ask whether a block is locked. If it doesn't start, the saved blocks decide.
 - **`install.sh`** waits until the service answers, finds `nft` in `/usr/sbin`, and refuses to install
   over a package. `--help` shows how to use the scripts instead of running them.
 - **Fedora package** asks for the right sound library.

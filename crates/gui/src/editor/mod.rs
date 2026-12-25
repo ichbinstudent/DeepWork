@@ -255,7 +255,7 @@ impl Editor {
                 .child(
                     &adw::ButtonContent::builder()
                         .label("Add lists")
-                        .icon_name("view-list-symbolic")
+                        .icon_name("dw-list-symbolic")
                         .build(),
                 )
                 .build(),

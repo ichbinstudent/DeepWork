@@ -29,15 +29,28 @@ if [[ ! -x "$BINDIR/deepworkctl" ]]; then
     exit 1
 fi
 
-lock_rc=0
-"$BINDIR/deepworkctl" locked 2>/dev/null || lock_rc=$?
+# Whether a block is locked (0) or not (1). Anything else: no answer.
+lock_state() {
+    lock_rc=0
+    "$BINDIR/deepworkctl" locked >/dev/null 2>&1 || lock_rc=$?
+}
+lock_state
+if [[ $lock_rc -gt 1 && -d /run/systemd/system ]]; then
+    # The service may have been stopped: start it and ask again.
+    $SUDO systemctl start deepwork.service >/dev/null 2>&1 || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        lock_state
+        [[ $lock_rc -gt 1 ]] || break
+        sleep 1
+    done
+fi
 if [[ $lock_rc -eq 0 ]]; then
     echo "A block is locked or a freeze is running. Uninstall again when it's over." >&2
     "$BINDIR/deepworkctl" status || true
     exit 1
 elif [[ $lock_rc -ne 1 ]]; then
-    echo "Cannot reach the DeepWork service to verify lock state (exit $lock_rc). Start deepwork.service and try again." >&2
-    exit 1
+    # --cleanup refuses by itself while a lock is on.
+    echo "The DeepWork service doesn't answer. Looking at the saved blocks instead." >&2
 fi
 
 pkill -x deepwork 2>/dev/null || true

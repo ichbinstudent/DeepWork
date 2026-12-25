@@ -49,7 +49,9 @@ Repository settings the pipeline uses:
 ## Manual checks before a release
 
 CI covers installing, blocking, updating and uninstalling on Windows 11 ARM64, Windows Server
-2025 x64, Debian 13 and Fedora 42. By hand, at least once per release:
+2025 x64, Debian 13 and Fedora 42. CI's Windows machines have a lot of extra software (such as
+the Visual C++ runtime): also try the installer on a Windows with nothing else on it. A virtual
+machine will do. By hand, at least once per release:
 
 - Windows 11 x64 and ARM64 on real hardware: install, the tray icon and its menu, notifications,
   a block in Chrome, Edge and Firefox, sleep and resume, a restart with a running block,
