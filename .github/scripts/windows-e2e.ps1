@@ -647,6 +647,8 @@ Remove-Item "$data\state\state.json" -ErrorAction SilentlyContinue
 Remove-Item "$data\state\state.json.bak" -ErrorAction SilentlyContinue
 Start-Service DeepWork
 Check (ServiceUp) 'the service runs without the lock'
+# The uninstaller starts a stopped service to ask it about locks.
+Check (Stop-DeepWork) 'the service stops again'
 Uninstall @('/PURGE=1') | Out-Null
 Check (-not (Test-Path $ctl)) 'programs removed'
 Check (-not (Test-Path $data)) 'data removed (/PURGE=1)'
