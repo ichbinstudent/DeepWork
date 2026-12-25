@@ -16,6 +16,8 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 ### Changed
 
 - **Browser extension**: When it isn't connected, it says what to do about it.
+- **Browser extension in Firefox**: It needs Firefox 142 or newer. It declares, as Mozilla requires,
+  that the DeepWork app on your computer gets the names of blocked sites you open.
 
 ### Fixed
 

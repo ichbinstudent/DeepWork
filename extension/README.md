@@ -18,7 +18,7 @@ steps, with buttons that copy the addresses and paths:
 - **Chrome, Chromium, Edge, Brave, Vivaldi**: open `chrome://extensions`, turn on **Developer mode**, choose
   **Load unpacked** and select the folder `browser-extension`. The extension's ID is always
   `affbhkbblidmmbokjacjjbeglikdnmmf`.
-- **Firefox (128+)**: open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on** and
+- **Firefox (142+)**: open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on** and
   select `manifest.json` in the folder `browser-extension-firefox`. Firefox removes the extension when it's
   closed; a permanent installation needs a package signed by Mozilla.
 

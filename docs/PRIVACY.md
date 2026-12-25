@@ -27,6 +27,9 @@ keeps no list of the pages. When it replaces a blocked page, it tells the DeepWo
 computer the name of that site, so that you don't get a notification about it as well. The service
 remembers the name for a few seconds.
 
+Firefox asks about this as "browsing activity" when you add the extension, because it counts what goes to
+an app on the same computer.
+
 The extension sends nothing over the network, and nobody else gets this information. Its use of
 information complies with the Chrome Web Store
 [User Data Policy](https://developer.chrome.com/docs/webstore/program-policies/user-data-faq),

@@ -1,5 +1,6 @@
-# The browser extension's package for the Chrome Web Store and Microsoft Edge
-# Add-ons: ./.github/scripts/package-extension.ps1 [-Output dist]
+# The browser extension's packages for the Chrome Web Store and Microsoft Edge
+# Add-ons, and for Firefox Add-ons:
+#   ./.github/scripts/package-extension.ps1 [-Output dist]
 param([string]$Output = 'dist')
 
 $ErrorActionPreference = 'Stop'
@@ -14,6 +15,12 @@ try {
     $manifest.PSObject.Properties.Remove('key')
     $manifest | ConvertTo-Json -Depth 10 | Set-Content -Encoding ascii (Join-Path $stage 'manifest.json')
     $zip = Join-Path $Output "deepwork-extension-$($manifest.version).zip"
+    Compress-Archive (Join-Path $stage '*') $zip -Force
+    Write-Host "Built $zip"
+
+    Copy-Item extension/manifest.firefox.json (Join-Path $stage 'manifest.json') -Force
+    $version = (Get-Content extension/manifest.firefox.json -Raw | ConvertFrom-Json).version
+    $zip = Join-Path $Output "deepwork-extension-firefox-$version.zip"
     Compress-Archive (Join-Path $stage '*') $zip -Force
     Write-Host "Built $zip"
 } finally {
