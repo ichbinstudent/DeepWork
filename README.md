@@ -387,7 +387,8 @@ $env:XDG_CONFIG_HOME = 'C:\tmp\dw'
 cargo run -p deepwork
 ```
 
-Without `XDG_CONFIG_HOME` the sandboxed app reads and changes your own app preferences.
+Without `XDG_CONFIG_HOME` the sandboxed app reads and changes your own app preferences. To try the sync
+with it, set `DEEPWORK_SYNC_HOME` to a folder, too.
 
 In `--sandbox` mode the daemon keeps its hosts file, policies and state under the given directory
 and doesn't run system commands. It can still close your own processes that match a running block,

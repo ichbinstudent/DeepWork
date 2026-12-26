@@ -5,7 +5,7 @@ Guidance for contributors and coding agents working in the DeepWork repository.
 ## Workspace & Toolchain
 
 - **Workspace members** (`Cargo.toml`):
-  - `crates/core` (`deepwork-core`): data model, locking/weakening rules, schedules, and wire protocol.
+  - `crates/core` (`deepwork-core`): data model, locking/weakening rules, schedules, wire protocol, and the sync between computers (used by the app and `deepworkctl`, not by the service).
   - `crates/daemon` (`deepwork-daemon`, `deepworkctl`): privileged service and CLI.
   - `crates/semantic` (`deepwork-semantic`): unprivileged program that rates window titles for Focus Coach with a language model; started by the app while a session runs.
   - `crates/gui` (`deepwork`): GTK4 / libadwaita desktop app and tray indicator (requires GTK `>= 4.14` and libadwaita `>= 1.7`).
