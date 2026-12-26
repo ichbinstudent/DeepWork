@@ -48,23 +48,28 @@ pub struct Button {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Coach {
     pub goal: String,
-    /// "Focused", "Drift detected", …
+    /// "Focused", "Drift detected", "Away", …
     pub phase: &'static str,
     pub class: &'static str,
     pub mood: CoachMood,
     /// What the coach says.
     pub line: String,
-    /// What a screen reader says. A short look elsewhere isn't worth a word.
+    /// What a screen reader says. A short look elsewhere isn't worth a word, and nobody
+    /// hears it while they're away.
     news: String,
 }
 
 impl Coach {
     fn new(coach: &CoachStatus, now: f64) -> Self {
-        let (phase, class) = visual_state_badge(coach.visual_state);
-        let news = match coach.visual_state {
-            CoachVisualState::Grace => visual_state_badge(CoachVisualState::Focused).0,
-            _ => phase,
+        let (phase, class) = if coach.is_away() {
+            ("Away", "break")
+        } else {
+            visual_state_badge(coach.visual_state)
         };
+        let (news, _) = visual_state_badge(match coach.visual_state {
+            CoachVisualState::Grace => CoachVisualState::Focused,
+            state => state,
+        });
         let words = live_words(coach, now);
         Self {
             goal: coach.intent.clone(),

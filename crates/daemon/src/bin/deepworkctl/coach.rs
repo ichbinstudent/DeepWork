@@ -21,14 +21,18 @@ fn format_coach_status(c: &CoachStatus, now: f64) -> String {
         100
     };
     let words = live_words(c, now);
+    let state = if c.is_away() {
+        "Away".into()
+    } else {
+        format!("{:?}", c.visual_state)
+    };
     let mut lines = vec![
         format!("Focus Coach active: “{}”", c.intent),
         format!("  {} {}", words.line, words.tip.unwrap_or_default())
             .trim_end()
             .into(),
         format!(
-            "  State: {:?} · {} left (until {})",
-            c.visual_state,
+            "  State: {state} · {} left (until {})",
             format_duration(left),
             format_time(c.planned_end_at)
         ),

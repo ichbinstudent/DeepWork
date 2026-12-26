@@ -156,7 +156,7 @@ pub fn live_words(status: &CoachStatus, now: f64) -> CoachWords {
         )
         .tip(distraction_tip(distraction_of(status, now)));
     }
-    if status.active_classification == ContextClassification::Idle {
+    if status.is_away() {
         return CoachWords::new(Asleep, "You're away. I'll be here when you're back.");
     }
 

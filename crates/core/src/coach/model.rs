@@ -466,6 +466,14 @@ pub struct CoachStatus {
     pub moments: Vec<CoachMoment>,
 }
 
+impl CoachStatus {
+    /// Whether nobody is at the computer. A question waits for an answer until then.
+    pub fn is_away(&self) -> bool {
+        self.pending_intervention.is_none()
+            && self.active_classification == ContextClassification::Idle
+    }
+}
+
 /// Compact Coach state exposed to the browser companion extension inside
 /// [`crate::protocol::ExtensionState`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

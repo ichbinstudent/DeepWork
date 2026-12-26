@@ -82,7 +82,7 @@ fn described(text: &str) -> BlockStatus {
 /// A Focus Coach session, described as "coach-drift", for example.
 fn coach(text: &str) -> CoachStatus {
     let visual_state = match text {
-        "coach-focused" => CoachVisualState::Focused,
+        "coach-focused" | "coach-away" => CoachVisualState::Focused,
         "coach-detour" => CoachVisualState::Grace,
         "coach-drift" => CoachVisualState::AmbientDrift,
         text => panic!("{text}"),
@@ -91,8 +91,9 @@ fn coach(text: &str) -> CoachStatus {
         intent: "Thesis".into(),
         planned_end_at: T + 2400.0,
         visual_state,
-        active_classification: match visual_state {
-            CoachVisualState::Focused => ContextClassification::OnTask,
+        active_classification: match text {
+            "coach-focused" => ContextClassification::OnTask,
+            "coach-away" => ContextClassification::Idle,
             _ => ContextClassification::Drift,
         },
         ..CoachStatus::default()
@@ -121,6 +122,7 @@ fn shows_the_block_that_ends_last() {
          frozen                  | Screen Frozen | Frozen locked  | 30:00   | | -; -; -
          coach-focused           | Thesis | Focused active        | 40:00   | | -; -; End and review
          coach-drift             | Thesis | Drift detected locked | 40:00   | | -; -; End and review
+         coach-away              | Thesis | Away break            | 40:00   | | -; -; End and review
          Work 25m, coach-drift   | Work   | Focus active          | 25:00   | | -; Add 15 minutes to Work; Stop block
          Work 25m                | Work   | Focus active          | 25:00   | | -; Add 15 minutes to Work; Stop block
          Work 25m allowance      | Work   | Focus active          | 25:00   | | Take a break (10 min left today); Add 15 minutes to Work; Stop block
@@ -424,6 +426,7 @@ fn announces_new_phases_while_the_main_window_is_hidden() {
              hidden  | 9 | Work 25m               |
              hidden  | 9 | Work 25m, coach-focused | Focus: Work. Focused: Thesis.
              hidden  | 9 | Work 25m, coach-detour |
+             hidden  | 9 | Work 25m, coach-away   |
              hidden  | 9 | coach-drift            | Drift detected: Thesis.
              hidden  | 9 | coach-detour           | Focused: Thesis.
              hidden  | 9 |                        | No active focus session.
