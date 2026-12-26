@@ -41,6 +41,26 @@ fn exit_cooldown_active(name: &str, until: f64, now: f64) -> R<()> {
     refuse(ErrorCode::Cooldown, message)
 }
 
+/// A session that somebody starts by hand, on this computer or on another one.
+pub(super) struct Start {
+    pub since: f64,
+    pub until: f64,
+    pub pomodoro: Option<PomodoroOverride>,
+    /// Whether a strict one can be undone for a moment.
+    pub can_undo: bool,
+}
+
+impl Start {
+    fn now(minutes: u32, pomodoro: Option<PomodoroOverride>, now: f64) -> Self {
+        Self {
+            since: now,
+            until: now + minutes as f64 * 60.0,
+            pomodoro,
+            can_undo: true,
+        }
+    }
+}
+
 impl Daemon {
     fn next_session_id(&mut self, now: f64) -> String {
         self.next_session_seq = self.next_session_seq.wrapping_add(1);
@@ -364,27 +384,22 @@ impl Daemon {
         Err(format!("“{name}” has nothing to block yet. Add a website or an app first.").into())
     }
 
-    /// Whether a block may start for so many minutes, and if so, whether that
-    /// takes a wait: its breaks could become more or longer.
-    fn check_start(
-        &self,
-        id: &str,
-        minutes: u32,
-        pomodoro: Option<PomodoroOverride>,
-        now: f64,
-    ) -> R<bool> {
-        if minutes == 0 || minutes > MAX_SESSION_MINUTES {
+    /// Whether a block may start, and if so, whether that takes a wait: its breaks
+    /// could become more or longer.
+    fn check_start(&self, id: &str, start: &Start, now: f64) -> R<bool> {
+        let seconds = (start.until - now).round();
+        if !(seconds > 0.0 && seconds <= MAX_SESSION_MINUTES as f64 * 60.0) {
             return Err(BAD_DURATION.into());
         }
         let b = self.find_block(id)?;
         let name = &b.config.name;
         let window = b.window(now);
         if b.config.lock == LockKind::Hardcore {
-            let end = now + minutes as f64 * 60.0;
-            self.check_hardcore_length(name, window.map_or(now, |w| w.0), end, now)?;
+            let since = window.map_or(now, |w| w.0);
+            self.check_hardcore_length(name, since, start.until, now)?;
         }
         self.check_not_empty(b)?;
-        let weakens = pomodoro.is_some_and(|new| {
+        let weakens = start.pomodoro.is_some_and(|new| {
             pomodoro_weakened(b.effective_pomodoro(now), new)
                 || pomodoro_weakened(b.config.pomodoro_config(), new)
         });
@@ -400,26 +415,26 @@ impl Daemon {
         Ok(weakens && unlocked_active(b, now))
     }
 
-    fn apply_start(
-        &mut self,
-        id: &str,
-        minutes: u32,
-        pomodoro: Option<PomodoroOverride>,
-        now: f64,
-    ) -> R<()> {
+    fn apply_start(&mut self, id: &str, start: Start, now: f64) -> R<()> {
+        let Start {
+            since,
+            until,
+            pomodoro,
+            can_undo,
+        } = start;
         let boot = self.boot_id.clone();
         let b = self.block_mut(id)?;
         let was_on = b.in_window(now);
         let was_in_session = b.session_active(now);
         let rhythm = b.effective_pomodoro(now);
         if !was_on {
-            b.rt.cycle_start = now;
+            b.rt.cycle_start = since;
         }
         if !was_in_session {
-            b.rt.session_start = now;
+            b.rt.session_start = since;
             b.rt.pomodoro_override = None;
         }
-        b.rt.session_until = b.rt.session_until.max(now + minutes as f64 * 60.0);
+        b.rt.session_until = b.rt.session_until.max(until);
         // Before the rest looks at it, so that a scheduled window or a used up
         // limit that is on again can't get a manual start's grace or breaks.
         b.rt.skip_until = 0.0;
@@ -431,7 +446,7 @@ impl Daemon {
         }
         if b.non_manual_window_active(now) {
             b.rt.undo_grace_until = 0.0;
-        } else if !was_on && b.config.lock.is_strict() {
+        } else if can_undo && !was_on && b.config.lock.is_strict() {
             let next = b.next_sched_start(now).unwrap_or(f64::INFINITY);
             let until = (now + STRICT_UNDO_GRACE).min(b.rt.session_until);
             b.rt.undo_grace_until = super::upcoming(until.min(next), now);
@@ -454,14 +469,18 @@ impl Daemon {
         now: f64,
     ) -> R<()> {
         let pomodoro = pomodoro.map(PomodoroOverride::sanitized);
-        if self.check_start(id, minutes, pomodoro, now)? {
-            self.require_exit_cooldown(id, ExitCooldownAction::Update, "Weakening", now)?;
-        }
-        self.apply_start(id, minutes, pomodoro, now)?;
+        self.start_session(id, Start::now(minutes, pomodoro, now), now)?;
         if let Some(setup) = coach {
             self.attach_coach_session(setup, vec![id.to_string()], minutes, now)?;
         }
         Ok(())
+    }
+
+    pub(super) fn start_session(&mut self, id: &str, start: Start, now: f64) -> R<()> {
+        if self.check_start(id, &start, now)? {
+            self.require_exit_cooldown(id, ExitCooldownAction::Update, "Weakening", now)?;
+        }
+        self.apply_start(id, start, now)
     }
 
     /// Starts all of these blocks, or none of them.
@@ -476,10 +495,10 @@ impl Daemon {
             return Err("Pick at least one block to start".into());
         }
         for id in ids {
-            self.check_start(id, minutes, None, now)?;
+            self.check_start(id, &Start::now(minutes, None, now), now)?;
         }
         ids.iter()
-            .try_for_each(|id| self.apply_start(id, minutes, None, now))?;
+            .try_for_each(|id| self.apply_start(id, Start::now(minutes, None, now), now))?;
         if let Some(setup) = coach {
             self.attach_coach_session(setup, ids.to_vec(), minutes, now)?;
         }
@@ -596,20 +615,30 @@ impl Daemon {
                 .one_off_sessions
                 .retain(|s| !is_on(s, now));
         }
-        (b.rt.session_start, b.rt.session_until) = (0.0, 0.0);
-        b.rt.pomodoro_override = None;
-        b.rt.undo_grace_until = 0.0;
-        b.rt.clear_cooldown_unlock();
-        b.rt.session_unlocked_until = 0.0;
-        b.rt.exit_cooldowns.clear();
-        b.rt.end_pause();
-        b.rt.break_cooldown_until = 0.0;
-        self.sent_warnings.retain(|k| k.block_id != id);
-        self.announced_cooldowns.remove(id);
-        self.runtime_changed();
+        self.end_session(id, now)?;
         if stops_one_off {
             self.config_changed();
         }
+        Ok(())
+    }
+
+    /// Ends a session that was started by hand. The block stays on if its schedule has
+    /// it on.
+    pub(super) fn end_session(&mut self, id: &str, now: f64) -> R<()> {
+        let b = self.block_mut(id)?;
+        (b.rt.session_start, b.rt.session_until) = (0.0, 0.0);
+        b.rt.pomodoro_override = None;
+        b.rt.undo_grace_until = 0.0;
+        if !b.in_window(now) {
+            b.rt.clear_cooldown_unlock();
+            b.rt.session_unlocked_until = 0.0;
+            b.rt.exit_cooldowns.clear();
+            b.rt.end_pause();
+            b.rt.break_cooldown_until = 0.0;
+            self.sent_warnings.retain(|k| k.block_id != id);
+            self.announced_cooldowns.remove(id);
+        }
+        self.runtime_changed();
         Ok(())
     }
 }

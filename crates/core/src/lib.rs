@@ -14,6 +14,7 @@ pub mod lists;
 pub mod model;
 pub mod procinfo;
 pub mod protocol;
+pub mod sync;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod until;

@@ -213,7 +213,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     (0..s.len())
@@ -233,14 +233,18 @@ pub fn hash_password(password: &str) -> String {
     format!("pbkdf2${}${}", hex(&salt), hex(&derive(password, &salt)))
 }
 
+fn hash_parts(stored: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (salt, digest) = stored.strip_prefix("pbkdf2$")?.split_once('$')?;
+    Some((unhex(salt)?, unhex(digest)?))
+}
+
+/// Whether [`hash_password`] could have made this.
+pub fn is_password_hash(text: &str) -> bool {
+    hash_parts(text).is_some_and(|(salt, digest)| salt.len() == 16 && digest.len() == 32)
+}
+
 pub fn verify_password(password: &str, stored: &str) -> bool {
-    let mut parts = stored.split('$');
-    let (Some("pbkdf2"), Some(salt), Some(digest), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    let (Some(salt), Some(digest)) = (unhex(salt), unhex(digest)) else {
+    let Some((salt, digest)) = hash_parts(stored) else {
         return false;
     };
     let got = derive(password, &salt);

@@ -32,6 +32,7 @@ mod plan;
 mod sessions;
 mod stats_events;
 mod status;
+mod sync;
 mod usage_limits;
 mod warnings;
 

@@ -24,7 +24,7 @@ const MAX_IMPORT_ID_LEN: usize = 128;
 /// slugs, and `FREEZE_SESSION_BLOCK_ID` while rejecting empty strings,
 /// whitespace, control characters, and formula-prefixed values (such as
 /// leading `=`, `+`, `-`, `@`).
-fn is_valid_import_id(id: &str) -> bool {
+pub(super) fn is_valid_import_id(id: &str) -> bool {
     let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     id.len() <= MAX_IMPORT_ID_LEN
         && id.starts_with(is_word)

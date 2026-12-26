@@ -17,6 +17,7 @@ mod schedules;
 mod sessions;
 mod settings;
 mod status;
+mod sync;
 mod tick;
 mod warnings;
 
@@ -25,7 +26,7 @@ use std::sync::{Arc, Mutex};
 
 use deepwork_core::model::{
     Block, CustomList, LockKind, MAX_FREEZE_MINUTES, MAX_SESSION_MINUTES, Settings, TimeZone,
-    UnlockScope, ValidationError, Window, fixed_zone, next_schedule_window, pin_zone,
+    UnlockScope, ValidationError, Window, fixed_zone, next_schedule_window, pin_zone, random_text,
     schedule_window, today_key, utc_offset,
 };
 use deepwork_core::protocol::{
@@ -95,6 +96,9 @@ pub struct Persisted {
     /// [`STATE_FORMAT`] of the release that wrote it (0: written before
     /// formats were numbered, same as 1).
     pub format: u32,
+    /// Tells this state from one that starts over with nothing. Empty until something
+    /// asks for it to sync.
+    pub store_id: String,
     pub blocks: Vec<Block>,
     pub custom_lists: Vec<CustomList>,
     pub frozen_until: f64,
@@ -277,6 +281,8 @@ pub struct Daemon {
     pub state_recovery: Option<StateRecoveryStatus>,
     /// What this OS supports; requests for anything else are refused.
     pub caps: Capabilities,
+    /// Another one each time the service starts, as `config_version` starts over.
+    run_id: String,
     /// Monotonic version bumped whenever block configs or settings change.
     pub config_version: u64,
     /// Precomputed `(effective_website_count, effective_app_count)` per block id.
@@ -407,6 +413,7 @@ impl Daemon {
             last_mono,
             last_baseline_mark_mono: last_mono,
             caps,
+            run_id: random_text(8),
             config_version: 1,
             ..Self::default()
         };

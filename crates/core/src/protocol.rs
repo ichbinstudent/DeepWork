@@ -20,6 +20,7 @@ use crate::model::{
     Settings,
 };
 pub use crate::model::{ExitCooldownAction, PomodoroPhase, UnlockScope};
+use crate::sync::SyncChange;
 
 #[cfg(target_os = "linux")]
 pub const DEFAULT_SOCKET: &str = "/run/deepwork/deepwork.sock";
@@ -313,6 +314,16 @@ pub enum Request {
         import_stats: bool,
     },
     DismissStateRecovery,
+    /// What other computers can have in common with this one, for the program that syncs.
+    SyncState {
+        /// Leaves out what the asker has already.
+        #[serde(default, skip_serializing_if = "is_default")]
+        known_config_tag: Option<String>,
+    },
+    /// Takes over a change from another computer, if the user could make it here, too.
+    SyncApply {
+        change: SyncChange,
+    },
     /// Read-only active website block snapshot for the companion browser extension.
     ExtensionState {
         #[serde(skip_serializing_if = "is_default")]
