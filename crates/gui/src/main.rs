@@ -47,6 +47,7 @@ use deepwork_core::protocol::{BlockStatus, ErrorCode, Event};
 use gtk::{gdk, gio, glib};
 
 use crate::audio::AudioController;
+use crate::coach::News;
 use crate::dnd::DndController;
 use crate::hotkeys::HotkeyController;
 use crate::mini_timer::{MiniTimer, MiniTimerCallbacks};
@@ -159,11 +160,13 @@ fn notice(event: &Event) -> Option<(NotificationUrgency, String, &'static str)> 
         "cooldown_ready" => (Warning, None, "app.open-focus"),
         "cooldown_expired" => (Info, None, "app.open-focus"),
         "hardcore_break" => (Warning, None, "app.show"),
-        "coach_ambient_drift" | "coach_high_switching" => {
-            (Info, Some("coach-ambient".into()), "app.open-focus")
-        }
-        "coach_hard_block" => (Warning, Some("coach-block".into()), "app.open-focus"),
-        "coach_session_ended" => (Info, Some("coach-ended".into()), "app.open-focus"),
+        "coach_ambient_drift"
+        | "coach_high_switching"
+        | "coach_welcome_back"
+        | "coach_break"
+        | "coach_last_minutes" => (Info, Some("coach".into()), "app.open-coach"),
+        "coach_hard_block" => (Warning, Some("coach-block".into()), "app.open-coach"),
+        "coach_session_ended" => (Info, Some("coach-ended".into()), "app.open-coach"),
         "clock" => (Info, None, "app.show"),
         _ => return None,
     };
@@ -212,16 +215,17 @@ fn about_version(version: &str) -> String {
     format!("{version}{beta}")
 }
 
-const APP_ACCELERATORS: [(&str, &str); 9] = [
+const APP_ACCELERATORS: [(&str, &str); 10] = [
     ("app.quit", "<Control>q"),
     ("app.shortcuts", "<Control>question"),
     ("window.close", "<Control>w"),
     ("win.new-block", "<Control>n"),
     ("win.focus-search", "<Control>f"),
     ("win.nav-focus", "<Control>1"),
-    ("win.nav-freeze", "<Control>2"),
-    ("win.nav-stats", "<Control>3"),
-    ("win.nav-settings", "<Control>4"),
+    ("win.nav-coach", "<Control>2"),
+    ("win.nav-freeze", "<Control>3"),
+    ("win.nav-stats", "<Control>4"),
+    ("win.nav-settings", "<Control>5"),
 ];
 
 /// Everything the app-level callbacks share.
@@ -298,6 +302,9 @@ impl App {
         ctx.window.present();
         if let Some(p) = page {
             ctx.go(p);
+        }
+        if let Some(mini) = &*self.mini_timer.borrow() {
+            mini.forget_news();
         }
         ctx
     }
@@ -392,6 +399,8 @@ impl App {
             })
         });
         for ev in events {
+            let news = News::of(&ev).filter(|_| prefs::load_coach_pops_up());
+            let ui = self.ui.borrow().clone();
             if ev.kind == "coach_session_ended" {
                 let session_id = ev
                     .body
@@ -399,8 +408,25 @@ impl App {
                     .next()
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
-                if let Some(ctx) = self.ui.borrow().clone().filter(|c| c.window.is_visible()) {
-                    coach::open_new_review(&ctx, session_id);
+                if session_id.as_deref().is_some_and(coach::was_reviewed) {
+                    continue;
+                }
+                // Behind other windows, nobody sees it.
+                let is_seen =
+                    |c: &Rc<Ctx>| c.window.is_active() || news.is_none() && c.window.is_visible();
+                if let Some(ctx) = ui.as_ref().filter(|ctx| is_seen(ctx)) {
+                    coach::open_new_review(ctx, session_id);
+                    continue;
+                }
+            }
+            if let Some(news) = news {
+                // The coach's page says it, too.
+                let is_open = |c: Rc<Ctx>| c.window.is_active() && c.current_page() == "coach";
+                if !ui.is_some_and(is_open) {
+                    self.ensure_mini_timer().say(news);
+                }
+                // Elsewhere, other windows may hide the mini timer.
+                if cfg!(windows) {
                     continue;
                 }
             }
@@ -533,18 +559,18 @@ impl App {
             Action::ToggleMiniTimer => self.toggle_mini_timer(),
             Action::ToggleAudioMute => drop(self.audio.toggle_muted()),
             Action::StartCoach => {
-                let ctx = self.show(Some("focus"));
-                coach::open_start_dialog(&ctx);
+                self.show(Some("coach")).plan_session.call(&());
             }
             Action::StopCoach => {
                 let app = self.clone();
                 spawn(async move {
                     if let Some(Some(review)) = app.request(|c| c.stop_coach_session()).await {
-                        let ctx = app.show(Some("focus"));
+                        let ctx = app.show(Some("coach"));
                         coach::show_new_review(&ctx, &review);
                     }
                 });
             }
+            Action::ReviewCoach => coach::open_latest_review(&self.show(Some("coach"))),
             Action::Quit => self.request_quit(),
         }
     }
@@ -631,9 +657,10 @@ fn present_about_dialog(gapp: &adw::Application) {
 
 fn register_app_actions(gapp: &adw::Application, app: &Rc<App>) {
     type Run = fn(&Rc<App>);
-    let actions: [(&str, Run); 8] = [
+    let actions: [(&str, Run); 9] = [
         ("show", |app| drop(app.show(None))),
         ("open-focus", |app| drop(app.show(Some("focus")))),
+        ("open-coach", |app| drop(app.show(Some("coach")))),
         ("open-freeze", |app| drop(app.show(Some("freeze")))),
         ("toggle-mini-timer", App::toggle_mini_timer),
         ("blocking-limits", |app| {
@@ -706,7 +733,7 @@ fn start_background_services(gapp: &adw::Application, app: &Rc<App>) {
             return;
         };
         if app.friction.needs_present(status.coach.as_ref()) {
-            let ctx = app.show(Some("focus"));
+            let ctx = app.show(Some("coach"));
             app.friction.sync(&ctx, status.coach.as_ref());
         } else if let Some(ctx) = app.ui.borrow().clone() {
             app.friction.sync(&ctx, status.coach.as_ref());

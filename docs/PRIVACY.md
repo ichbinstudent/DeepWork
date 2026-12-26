@@ -10,8 +10,8 @@ reporting and no ads, and it never sends anything about you anywhere.
 | Blocks (names, websites, apps, schedules, locks) and settings | `config.json` in `/var/lib/deepwork` (Linux) or `C:\ProgramData\DeepWork\state` (Windows) | root / administrators only |
 | Statistics: focus time per day, how often each blocked app was closed and each website was blocked | `runtime.json` next to it | the same |
 | Session history: when each block ran, and the notes you add | `sessions.json` next to it | the same |
-| Focus Coach history: session goals, context intervals (domain + window/tab title only; full URLs only for items you explicitly park), interventions, and Parking Lot. The context intervals are deleted after 90 days | `coach.db` (SQLite) next to it | the same (clearable at any time in Settings or `deepworkctl coach reset`) |
-| What Focus Coach learned: how often you gave which answer about a website or an app, per workflow tag, and your own rules for them. Answers without a rule of yours are deleted a year after the last one | in `coach.db`, too | the same (*Settings → Learned rules* or `deepworkctl coach reset --scope rules`) |
+| Focus Coach history: session goals, context intervals (domain + window/tab title only; full URLs only for items you explicitly park), interventions, and Parking Lot. The context intervals are deleted after 90 days | `coach.db` (SQLite) next to it | the same (you can delete it at any time on the *Coach* page or with `deepworkctl coach reset`) |
+| What Focus Coach learned: how often you gave which answer about a website or an app, per workflow tag, and your own rules for them. Answers without a rule of yours are deleted a year after the last one | in `coach.db`, too | the same (*Coach → Learned rules* or `deepworkctl coach reset --scope rules`) |
 | Lock passwords | with the blocks, as salted hashes (never the password itself) | the same |
 | Who may control DeepWork (user ids or SIDs) | Linux: `/etc/deepwork/config.json`; Windows: `C:\ProgramData\DeepWork\config.json` | readable by all users |
 | The service's log (starts, errors, closed connections; no browsing history) | Linux: the systemd journal; Windows: `C:\ProgramData\DeepWork\deepwork.log` | administrators (Linux: per journal settings) |
@@ -23,7 +23,8 @@ Outside of Focus Coach sessions, DeepWork doesn't record which websites you visi
 it doesn't keep it, and it never decrypts anything.
 
 Focus Coach works out what it learns and its insights on your computer, with simple formulas and
-without any online service.
+without any online service. What it says comes from fixed texts in DeepWork. What it noticed in a session,
+as listed on the *Coach* page, is only kept in memory until the session ends.
 
 If you turn on *Understand titles (local AI)* (off by default), a language model on your computer
 compares the titles of windows and tabs with your goal while a session runs. A program with only your
@@ -38,7 +39,7 @@ keeps no list of the pages. When it replaces a blocked page, it tells the DeepWo
 computer the name of that site, so that you don't get a notification about it as well. The service
 remembers the name for a few seconds.
 
-Only while you explicitly start an **Adaptive Focus Coach** session, the extension reports the active
+Only while you explicitly start a **Focus Coach** session, the extension reports the active
 tab's domain and title to the local DeepWork service on the same computer to detect context drift and
 tab spirals, and can close a tab you explicitly choose to park. Outside an active Focus Coach session,
 no tab telemetry is sent. Full URLs are never written to the context log and are saved locally only
@@ -57,9 +58,9 @@ including the Limited Use requirements.
 DeepWork makes DNS lookups for sites you block, so it can close connections that are already open to
 them. If you give a custom list a web address, DeepWork downloads the list from there when you fetch
 or refresh it, and that server sees your IP address as with any download. The same goes for the
-language model of Focus Coach: it comes from `huggingface.co`, once, when you click *Download* in the
-settings. DeepWork does nothing else on the network, and it doesn't check for updates.
+language model of Focus Coach: it comes from `huggingface.co`, once, when you click *Download* on
+the *Coach* page. DeepWork does nothing else on the network, and it doesn't check for updates.
 
 Uninstalling with "delete my data" (Linux: `--purge`, Windows: the uninstaller's question or
 `/PURGE=1`) removes everything listed above, except what is in your own user folder: the app's
-preferences and the language model. You can delete the model in *Settings* before, or its folder later.
+preferences and the language model. You can delete the model on the *Coach* page before, or its folder later.

@@ -405,7 +405,7 @@ struct Dashboard {
     ctx: Rc<Ctx>,
     page: Landmarks,
     hero: Hero,
-    coach_card: coach::CoachCard,
+    coach_row: coach::CoachRow,
     readiness: ReadinessCard,
     running_group: adw::PreferencesGroup,
     others_group: adw::PreferencesGroup,
@@ -493,8 +493,7 @@ impl Dashboard {
         }
         self.readiness
             .update(&status, &self.ctx.store.capabilities());
-        self.coach_card
-            .update(status.coach.as_ref(), &self.ctx.store.capabilities(), now);
+        self.coach_row.update(status.coach.as_ref(), now);
         for (subtitle, id) in self.live_rows.borrow().iter() {
             if let Some(b) = status.blocks.iter().find(|b| b.id == *id) {
                 subtitle.set_label(&live_line(b, now));
@@ -585,12 +584,12 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         new,
     };
     let hero = Hero::new(ctx, &create_actions, &page);
-    let coach_card = coach::CoachCard::new(ctx);
+    let coach_row = coach::CoachRow::new(ctx);
     let readiness = ReadinessCard::new(ctx, &page);
     let starters = StarterSection::new(ctx, &page.all());
     let content = vbox(28).build();
     append!(
-        content; hero.root, coach_card.root, readiness.root, starters.widget(), search.bar,
+        content; hero.root, coach_row.root, readiness.root, starters.widget(), search.bar,
         running_group, others_group, search.empty
     );
     let quick_start = QuickStart::default();
@@ -600,7 +599,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         ctx: ctx.clone(),
         page: page.clone(),
         hero,
-        coach_card,
+        coach_row,
         readiness,
         running_group,
         others_group,

@@ -127,6 +127,8 @@ pub struct Ctx {
     pub resume_freeze_schedule: Hook<()>,
     /// Shows a tab of the "Settings" page.
     pub settings_tab: Hook<str>,
+    /// Asks for a goal on the "Coach" page.
+    pub plan_session: Hook<()>,
 }
 
 impl Ctx {
@@ -161,6 +163,7 @@ impl Ctx {
             skip_next_freeze: Hook::default(),
             resume_freeze_schedule: Hook::default(),
             settings_tab: Hook::default(),
+            plan_session: Hook::default(),
         });
         let popped = weak!([ctx], |nav: &_, page: &_| ctx
             .on_blocks_nav_popped(nav, page));

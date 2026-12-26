@@ -8,28 +8,38 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ### Added
 
-- **Adaptive Focus Coach**: Start a session with a goal, and DeepWork notices when you drift away from it
-  or switch around a lot. It hints first, then asks, and only blocks if you carry on. What distracted
+- **Focus Coach**: An owl on a page of its own, *Coach*, that looks over your shoulder while you work on
+  a goal. It introduces itself in three short steps. When you drift away from your goal or switch around
+  a lot, it gives you a tip first, then asks, and only blocks if you carry on. It reminds you of breaks,
+  notes what it noticed, and tells you afterwards how it went and what to try next time. What distracted
   you can wait in the *Parking Lot* until the session is over. Ongoing calls, for example in Teams, don't
   count as a distraction. Everything stays on your computer.
+- **Focus Coach in a small window**: On Windows the mini-timer comes up with what the coach says, without
+  taking the keyboard, and goes again by itself. Elsewhere you get notifications, unless you turn on
+  *Coach → Pop up when I have something to say*.
 - **Focus Coach learns from your answers**: It asks later about websites and apps that belong to your
   work, and sooner about those you park, separately for each workflow tag. *Distracts me* teaches it a
-  website or an app it doesn't know. *Settings → Learned rules* shows what it learned, and lets you
+  website or an app it doesn't know. *Coach → Learned rules* shows what it learned, and lets you
   overrule or forget it.
-- **Focus Coach strictness**: A slider in *Settings* sets how soon it hints and asks: *Strict* after half
+- **Focus Coach strictness**: A slider sets how soon it hints and asks: *Strict* after half
   the time, *Lenient* after twice the time.
 - **Focus Coach understands titles** (off by default): A small language model on your computer compares
   the titles of windows and tabs with your goal. Focus Coach then also notices a distracting video or
   article on websites it doesn't know or usually leaves alone, and is quiet about one that belongs to your
-  goal. It only hints and asks about titles and never blocks for them. *Settings → Understand titles
-  (local AI)* downloads the model (33 MB) from huggingface.co. It understands German and English.
-- **Focus Coach insights**: After five sessions, *Statistics* shows how long your focus usually lasts,
+  goal. It only hints and asks about titles and never blocks for them. It downloads the model (33 MB)
+  from huggingface.co if you want that. The model understands German and English.
+- **Focus Coach insights**: After five sessions, the coach tells you how long your focus usually lasts,
   what distraction starts with, and at which time of day you are most focused. If your focus usually
   ends earlier, a new session offers a shorter duration. In the terminal: `deepworkctl coach insights`
   and `deepworkctl coach rules`.
 - **News list**: Google News is on it now.
-- **Mini-timer**: It shows Focus Coach sessions too, with your goal, the time left, and whether you're
-  on track. *Settings → General → Show when a session starts* opens it by itself.
+- **Mini-timer**: It shows Focus Coach sessions too, with your goal, the time left, and what the coach
+  says. *Settings → General → Show when a session starts* opens it by itself.
+
+### Changed
+
+- **Keyboard shortcuts**: `Ctrl+2` opens *Coach*. *Freeze*, *Statistics*, and *Settings* have moved to
+  `Ctrl+3` to `Ctrl+5`.
 
 ### Fixed
 

@@ -13,7 +13,7 @@ use crate::window::Ctx;
 /// Persist a `Settings` mutation asynchronously while guarding against
 /// concurrent saves, preserving keyboard focus, resyncing UI state from the
 /// daemon response, and reporting refusal/connection errors inline.
-pub(super) fn save_settings<W>(
+pub(in crate::pages) fn save_settings<W>(
     ctx: &Rc<Ctx>,
     in_flight: &Rc<Cell<bool>>,
     target: &W,

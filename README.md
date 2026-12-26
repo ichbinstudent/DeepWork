@@ -71,6 +71,11 @@ DeepWork 0.x is in **beta**. [Install](#install) ·
 
   A block includes a list by reference, so lists get new entries when DeepWork is updated.
   While a block is locked, lists can be added but not removed.
+- **Focus Coach**: tell the owl on the *Coach* page your goal, and it looks over your shoulder while you
+  work on it. It gives you tips when you drift away, asks whether something belongs to your goal, reminds
+  you of breaks, and tells you afterwards how it went. It learns from your answers. With an optional
+  language model on your computer it also understands the titles of videos and pages. Nothing it sees
+  leaves your computer.
 - **Custom lists**: your own website lists, shared between blocks and refreshed from a web address
   whenever you ask.
 - **Import** your own website lists from a file: plain domains, hosts files (`0.0.0.0 example.com`),

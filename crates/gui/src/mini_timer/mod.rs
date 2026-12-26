@@ -4,10 +4,12 @@
 //! On Windows it stays above other windows. Linux desktops with Wayland don't
 //! let apps do that. It keeps the app running, also on GNOME, which has no tray
 //! icons.
+//!
+//! When the coach has something to say, a hidden window comes up for a moment.
 
 mod state;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -16,19 +18,25 @@ use gtk::{AccessibleAnnouncementPriority as Priority, Align, glib};
 
 use crate::a11y;
 use crate::announce::{Announcer, announce_widget};
+use crate::coach::{News, speech};
 use crate::dialogs;
 use crate::platform::Action;
 use crate::platform::tray_menu::needs_confirmation;
 use crate::prefs;
 use crate::store::Store;
 use crate::util::{
-    dot, hbox, icon_button_labeled, pill, remove_window_shadow, set_control_name, spawn,
-    start_label, text_button, vbox, wrap_box,
+    Debounce, dot, hbox, icon_button_labeled, pill, remove_window_shadow, set_control_name, spawn,
+    start_label, text_button, vbox, wrap_box, wrap_label,
 };
+use crate::widgets::owl::Owl;
+#[cfg(any(windows, test))]
+pub use state::place;
 use state::{Button, State, View};
 
 const TITLE: &str = "DeepWork Mini Timer";
 const ANNOUNCE_KEY: &str = "mini_timer_phase";
+/// Long enough to notice what the coach says, and to read it.
+const NEWS_STAY_MS: u64 = 15_000;
 
 pub struct MiniTimerCallbacks {
     pub on_action: Rc<dyn Fn(Action)>,
@@ -44,6 +52,7 @@ pub struct MiniTimer {
     others: gtk::Label,
     phase: gtk::Label,
     countdown: gtk::Label,
+    body: adw::WrapBox,
     break_button: gtk::Button,
     add_button: gtk::Button,
     stop_button: gtk::Button,
@@ -51,6 +60,20 @@ pub struct MiniTimer {
     coach: gtk::Box,
     coach_phase: gtk::Label,
     coach_goal: gtk::Label,
+    /// What the coach says.
+    talk: gtk::Box,
+    owl: Owl,
+    line: gtk::Label,
+    tip: gtk::Label,
+    review: gtk::Button,
+    /// Counts more than how the session is going, until `news_over`.
+    news: RefCell<Option<News>>,
+    news_over: Debounce,
+    pointer: gtk::EventControllerMotion,
+    /// The window is only there for the news.
+    popped_up: Cell<bool>,
+    #[cfg(windows)]
+    has_place: Cell<bool>,
     view: RefCell<View>,
     announcer: RefCell<Announcer>,
     on: MiniTimerCallbacks,
@@ -146,8 +169,27 @@ impl MiniTimer {
             .css_classes(["mini-timer-goal"])
             .build();
         append!(coach; coach_phase, coach_goal);
+        let owl = Owl::new(36);
+        let line = wrap_label("").css_classes(["mini-timer-goal"]).build();
+        let tip = wrap_label("")
+            .css_classes(["mini-timer-goal", "muted-text"])
+            .build();
+        let review = text_button("Review", &["suggested-action", action]);
+        review.set_halign(Align::Start);
+        set_control_name(&review, "mini-timer-review");
+        let bubble = vbox(4)
+            .hexpand(true)
+            .css_classes(["mini-timer-bubble", "coach-bubble"])
+            .build();
+        append!(bubble; line, tip, review);
+        let talk = speech(&owl, &bubble, 2);
+        talk.set_margin_bottom(10);
+        talk.set_margin_start(12);
+        talk.set_margin_end(12);
+        let pointer = gtk::EventControllerMotion::new();
+        window.add_controller(pointer.clone());
         let root = vbox(0).build();
-        append!(root; gtk::WindowHandle::builder().child(&header).build(), body, coach);
+        append!(root; gtk::WindowHandle::builder().child(&header).build(), body, coach, talk);
         window.set_content(Some(&root));
 
         let mini = Rc::new(Self {
@@ -158,12 +200,24 @@ impl MiniTimer {
             others,
             phase,
             countdown,
+            body,
             break_button,
             add_button,
             stop_button,
             coach,
             coach_phase,
             coach_goal,
+            talk,
+            owl,
+            line,
+            tip,
+            review,
+            news: RefCell::default(),
+            news_over: Debounce::new(NEWS_STAY_MS),
+            pointer,
+            popped_up: Cell::default(),
+            #[cfg(windows)]
+            has_place: Cell::default(),
             view: RefCell::new(View::new(None, 0.0)),
             announcer: RefCell::new(Announcer::new()),
             on,
@@ -179,9 +233,18 @@ impl MiniTimer {
         press(&mini.break_button, |view| &view.break_button);
         press(&mini.add_button, |view| &view.add_button);
         press(&mini.stop_button, |view| &view.stop_button);
-        open.connect_clicked(weak!([mini], |_| (mini.on.on_action)(Action::Open(Some(
-            "focus"
-        )))));
+        open.connect_clicked(weak!([mini], |_| {
+            let is_news = mini.news.borrow().is_some();
+            let page = match mini.view.borrow().state {
+                State::Coach => "coach",
+                _ if is_news => "coach",
+                _ => "focus",
+            };
+            (mini.on.on_action)(Action::Open(Some(page)));
+        }));
+        mini.review.connect_clicked(weak!([mini], |_| {
+            (mini.on.on_action)(Action::ReviewCoach);
+        }));
         close.connect_clicked(weak!([mini], |_| mini.close()));
         let close = weak!([mini], || mini.close());
         mini.window.connect_close_request(move |_| {
@@ -190,8 +253,26 @@ impl MiniTimer {
         });
         mini.window.connect_map(weak!([mini], |_| {
             #[cfg(windows)]
-            keep_above();
+            {
+                mini.settle(!mini.has_place.get());
+                glib::idle_add_local_once(weak!([mini], || {
+                    mini.settle(!mini.has_place.replace(true));
+                }));
+            }
             mini.announce(&mini.view.borrow());
+        }));
+        // It grows with what the coach says, also over the edge of the screen.
+        #[cfg(windows)]
+        mini.window.connect_realize(weak!([mini], |window| {
+            let Some(surface) = window.surface() else {
+                return;
+            };
+            let size = Cell::new((0, 0));
+            surface.connect_layout(weak!([mini], |_, width, height| {
+                if size.replace((width, height)) != (width, height) {
+                    glib::idle_add_local_once(weak!([mini], || mini.settle(false)));
+                }
+            }));
         }));
         mini.refresh();
         // The time also goes on while the main window is hidden.
@@ -204,18 +285,96 @@ impl MiniTimer {
         if persist {
             prefs::save_mini_timer_enabled(true);
         }
+        self.popped_up.set(false);
         self.refresh();
-        self.window.present();
+        if persist {
+            self.window.present();
+        } else {
+            self.show_quietly();
+        }
         self.store.set_mini_timer_visible(true);
         self.announce(&self.view.borrow());
+    }
+
+    /// Shows the window to someone who is busy with another one.
+    fn show_quietly(&self) {
+        let show = || self.window.set_visible(true);
         #[cfg(windows)]
-        glib::idle_add_local_once(keep_above);
+        crate::platform::windows::without_taking_focus(show);
+        #[cfg(not(windows))]
+        show();
+        // Should it get the keyboard all the same, a key doesn't press a button.
+        GtkWindowExt::set_focus(&self.window, gtk::Widget::NONE);
+    }
+
+    /// Shows what the coach has to say. A hidden window comes up for it, and goes
+    /// again after a while.
+    pub fn say(self: &Rc<Self>, news: News) {
+        let words = &news.words;
+        let text = format!(
+            "{} {}",
+            words.line,
+            words.tip.as_deref().unwrap_or_default()
+        );
+        self.news.replace(Some(news));
+        if self.is_visible() {
+            self.refresh();
+        } else {
+            self.show(false);
+            self.popped_up.set(true);
+        }
+        announce_widget(&self.window, text.trim(), Priority::Medium);
+        self.end_news_later();
+    }
+
+    fn end_news_later(self: &Rc<Self>) {
+        self.news_over.run(weak!([mini = self], || mini.end_news()));
+    }
+
+    fn end_news(self: &Rc<Self>) {
+        if self.pointer.contains_pointer() {
+            self.end_news_later();
+        } else if !self.has_review() {
+            self.forget_news();
+        }
+    }
+
+    fn has_review(&self) -> bool {
+        self.news.borrow().as_ref().is_some_and(|n| n.has_review)
+    }
+
+    /// The user knows what the coach had to say.
+    pub fn forget_news(&self) {
+        self.news_over.cancel();
+        if self.news.take().is_none() {
+            return;
+        }
+        if self.popped_up.get() {
+            self.hide(false);
+            (self.on.on_closed)();
+        } else {
+            self.refresh();
+        }
+    }
+
+    /// Keeps the window above others and on the screen. In a corner it's in nobody's
+    /// way, and from there the user can move it.
+    #[cfg(windows)]
+    fn settle(&self, in_corner: bool) {
+        use crate::platform::windows::{place_window, set_window_topmost_by_title};
+        if self.window.is_mapped() {
+            set_window_topmost_by_title(TITLE, true);
+            place_window(TITLE, in_corner);
+        }
     }
 
     pub fn hide(&self, persist: bool) {
         if persist {
             prefs::save_mini_timer_enabled(false);
         }
+        self.news_over.cancel();
+        self.news.take();
+        self.popped_up.set(false);
         self.window.set_visible(false);
         self.store.set_mini_timer_visible(false);
     }
@@ -242,12 +401,20 @@ impl MiniTimer {
     }
 
     fn on_store_update(&self) {
-        let was_active = self.view.borrow().is_active();
+        let (was_active, had_coach) = {
+            let view = self.view.borrow();
+            (view.is_active(), view.coach.is_some())
+        };
         let view = View::new(self.store.status().as_deref(), deepwork_core::now());
-        if self.is_visible() {
-            self.apply(view);
-        } else if view.is_active() && !was_active && prefs::load_mini_timer_auto_show() {
+        // The next session makes the review of the one before old news.
+        if view.coach.is_some() && !had_coach && self.has_review() {
+            self.forget_news();
+        }
+        let is_wanted = view.is_active() && !was_active && prefs::load_mini_timer_auto_show();
+        if is_wanted && (self.popped_up.take() || !self.is_visible()) {
             self.show(false);
+        } else if self.is_visible() {
+            self.apply(view);
         } else {
             self.view.replace(view);
         }
@@ -300,6 +467,7 @@ impl MiniTimer {
                 widget.remove_css_class("error");
             }
         }
+        self.talk(&view);
         // Without a block, the session has the rows above to itself.
         let coach = view.coach.as_ref().filter(|_| view.state == State::Active);
         self.coach.set_visible(coach.is_some());
@@ -312,6 +480,33 @@ impl MiniTimer {
         }
         self.announce(&view);
         self.view.replace(view);
+    }
+
+    /// The news of the coach, or how the session is going.
+    fn talk(&self, view: &View) {
+        let news = self.news.borrow();
+        let words = match (&*news, &view.coach) {
+            (Some(news), _) => Some((news.words.mood, &news.words.line)),
+            (None, Some(coach)) => Some((coach.mood, &coach.line)),
+            (None, None) => None,
+        };
+        self.talk.set_visible(words.is_some());
+        // "Ready" is nothing next to the news that a session is over.
+        self.body
+            .set_visible(news.is_none() || view.state != State::Idle);
+        let Some((mood, line)) = words else { return };
+        self.owl.set(mood);
+        let tip = news.as_ref().and_then(|news| news.words.tip.as_deref());
+        let tip = tip.unwrap_or_default();
+        self.review
+            .set_visible(news.as_ref().is_some_and(|n| n.has_review));
+        self.tip.set_visible(!tip.is_empty());
+        if self.line.label() != line.as_str() || self.tip.label() != tip {
+            self.line.set_label(line);
+            self.tip.set_label(tip);
+            // Windows grow with their content, but don't shrink again.
+            self.window.set_default_height(1);
+        }
     }
 
     /// Says what has changed, unless the main window is there to do that.
@@ -369,11 +564,6 @@ impl MiniTimer {
             }
         }));
     }
-}
-
-#[cfg(windows)]
-fn keep_above() {
-    let _ = crate::platform::windows::set_window_topmost_by_title(TITLE, true);
 }
 
 #[cfg(test)]

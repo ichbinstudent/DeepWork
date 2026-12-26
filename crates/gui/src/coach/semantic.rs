@@ -21,7 +21,6 @@ use gtk::glib;
 use crate::prefs;
 use crate::store::Store;
 use crate::util::spawn;
-use crate::window::Hook;
 
 mod model;
 
@@ -55,8 +54,8 @@ pub struct SemanticCoach {
     download: RefCell<Option<Arc<model::Progress>>>,
     error: RefCell<Option<String>>,
     rater: RefCell<Option<Rater>>,
-    /// Tells the settings page that something changed.
-    pub changed: Hook<()>,
+    /// What shows its state.
+    listeners: RefCell<Vec<Rc<dyn Fn()>>>,
 }
 
 impl SemanticCoach {
@@ -84,8 +83,18 @@ impl SemanticCoach {
             download: RefCell::default(),
             error: RefCell::default(),
             rater: RefCell::default(),
-            changed: Hook::default(),
+            listeners: RefCell::default(),
         })
+    }
+
+    /// Calls `f` when something changed.
+    pub fn connect_changed(&self, f: impl Fn() + 'static) {
+        self.listeners.borrow_mut().push(Rc::new(f));
+    }
+
+    fn tell_changed(&self) {
+        let listeners = self.listeners.borrow().clone();
+        listeners.iter().for_each(|f| f());
     }
 
     /// Whether the user wants it and it's possible.
@@ -98,7 +107,7 @@ impl SemanticCoach {
         prefs::save_semantic_coach(on);
         self.error.take();
         self.follow_session();
-        self.changed.call(&());
+        self.tell_changed();
     }
 
     pub fn model(&self) -> ModelState {
@@ -126,14 +135,14 @@ impl SemanticCoach {
         let task = gtk::gio::spawn_blocking(with!([progress], move || {
             model::download(&folder, source, &progress)
         }));
-        self.changed.call(&());
+        self.tell_changed();
         glib::timeout_add_local(
             Duration::from_millis(250),
             with!([this = self], move || {
                 if this.download.borrow().is_none() {
                     return glib::ControlFlow::Break;
                 }
-                this.changed.call(&());
+                this.tell_changed();
                 glib::ControlFlow::Continue
             }),
         );
@@ -145,10 +154,10 @@ impl SemanticCoach {
             this.has_model.set(model::is_installed(&this.folder));
             match result {
                 Ok(()) => this.turn(true),
-                Err(_) if progress.is_cancelled() => this.changed.call(&()),
+                Err(_) if progress.is_cancelled() => this.tell_changed(),
                 Err(error) => {
                     this.error.replace(Some(error));
-                    this.changed.call(&());
+                    this.tell_changed();
                 }
             }
         });
@@ -165,7 +174,7 @@ impl SemanticCoach {
         self.has_model.set(model::is_installed(&self.folder));
         self.turn(self.is_on());
         self.error.replace(deleted.err());
-        self.changed.call(&());
+        self.tell_changed();
     }
 
     /// Starts or stops rating titles, as the service says whether a session runs.
@@ -219,7 +228,7 @@ async fn show_failure(
         coach
             .error
             .replace(Some(format!("Titles aren't rated: {error}")));
-        coach.changed.call(&());
+        coach.tell_changed();
     }
 }
 

@@ -58,7 +58,7 @@ pub(super) fn resolve_debug_shot_plan(
     }]
 }
 
-/// Development aid: `DEEPWORK_DEBUG_PAGE=stats`, `DEEPWORK_DEBUG_PAGES=focus,freeze,stats,settings`,
+/// Development aid: `DEEPWORK_DEBUG_PAGE=stats`, `DEEPWORK_DEBUG_PAGES=focus,coach,freeze,stats,settings`,
 /// `DEEPWORK_DEBUG_OPEN=edit|start|unlock|apps|new`, and `DEEPWORK_DEBUG_SHOT=/path.png`
 /// (or an output directory when `DEEPWORK_DEBUG_PAGES` is set) render the window to PNG(s)
 /// and quit. `DEEPWORK_DEBUG_FPS=1` redraws the window every frame for 3 seconds (about

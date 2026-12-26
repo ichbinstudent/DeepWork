@@ -1,3 +1,4 @@
+pub mod coach;
 pub mod dashboard;
 pub mod freeze;
 pub mod settings;

@@ -2,7 +2,9 @@ use super::*;
 use crate::announce::capture_announcements;
 use crate::util::tests::{Find, assert_accessible_label, pump_events, run_on_gtk_thread};
 use crate::window::tests::{block, running, test_app};
-use deepwork_core::coach::{CoachStatus, CoachVisualState};
+use deepwork_core::coach::{
+    CoachMood, CoachStatus, CoachVisualState, CoachWords, ContextClassification,
+};
 use deepwork_core::model::{LockKind, PomodoroDetail, PomodoroPhase};
 use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::testing::{rows, stop_clock};
@@ -89,6 +91,10 @@ fn coach(text: &str) -> CoachStatus {
         intent: "Thesis".into(),
         planned_end_at: T + 2400.0,
         visual_state,
+        active_classification: match visual_state {
+            CoachVisualState::Focused => ContextClassification::OnTask,
+            _ => ContextClassification::Drift,
+        },
         ..CoachStatus::default()
     }
 }
@@ -175,11 +181,96 @@ fn shows_the_coach_with_and_without_a_block() {
         assert_eq!(mini.coach_phase.label(), "Drift detected");
         assert!(mini.coach_phase.has_css_class("locked"));
         assert_eq!(mini.coach_goal.label(), "Thesis");
+        assert!(mini.talk.get_visible() && !mini.tip.get_visible());
+        assert_eq!(mini.owl.mood(), CoachMood::Concerned);
 
         store.set_status(Ok(status("Work 25m")), true);
         assert!(!mini.coach.get_visible());
         mini.hide(false);
     });
+}
+
+#[test]
+fn comes_up_with_what_the_coach_says() {
+    run_on_gtk_thread(|| {
+        stop_clock(T);
+        prefs::save_mini_timer_auto_show(false);
+        let store = Store::offline();
+        store.set_status(Ok(status("coach-focused")), true);
+        let (mini, log) = mini_timer(&store);
+        let news = |line: &str, has_review| News {
+            words: CoachWords {
+                mood: CoachMood::Concerned,
+                line: line.into(),
+                tip: Some("Take a break.".into()),
+            },
+            has_review,
+        };
+        let heard = capture_announcements(|| {
+            mini.say(news("One hour!", false));
+            pump_events();
+        });
+        assert!(heard.iter().any(|a| a.message == "One hour! Take a break."));
+        assert!(mini.is_visible() && store.mini_timer_visible());
+        assert_eq!(
+            (mini.line.label(), mini.tip.label()),
+            ("One hour!".into(), "Take a break.".into())
+        );
+        assert!(!mini.review.get_visible());
+        assert_eq!(mini.owl.mood(), CoachMood::Concerned);
+        assert!(gtk::prelude::GtkWindowExt::focus(&mini.window).is_none());
+
+        // It stays while the time goes on, and goes by itself then.
+        store.set_status(Ok(status("coach-focused")), true);
+        assert_eq!(mini.line.label(), "One hour!");
+        mini.end_news();
+        assert!(!mini.is_visible());
+        assert_eq!(log.take(), ["closed"]);
+
+        // A window that is there anyway stays.
+        mini.show(false);
+        mini.say(news("One hour!", false));
+        mini.end_news();
+        assert!(mini.is_visible() && log.take().is_empty());
+        assert!(mini.line.label() != "One hour!" && !mini.tip.get_visible());
+        mini.hide(false);
+
+        // Someone has to see that a session is over, until the next one starts.
+        store.set_status(Ok(status("")), true);
+        mini.say(news("That's it.", true));
+        mini.end_news();
+        assert!(mini.is_visible() && mini.review.get_visible());
+        mini.review.emit_clicked();
+        assert_eq!(log.take(), ["ReviewCoach"]);
+        store.set_status(Ok(status("coach-focused")), true);
+        assert!(!mini.is_visible());
+        assert_eq!(log.take(), ["closed"]);
+
+        // The window stays if it's wanted for the whole session.
+        store.set_status(Ok(status("")), true);
+        mini.say(news("That's it.", true));
+        prefs::save_mini_timer_auto_show(true);
+        store.set_status(Ok(status("coach-focused")), true);
+        prefs::save_mini_timer_auto_show(false);
+        assert!(mini.is_visible() && !mini.review.get_visible());
+        mini.say(news("One hour!", false));
+        mini.end_news();
+        assert!(mini.is_visible());
+        mini.hide(false);
+    });
+}
+
+#[test]
+fn stays_on_the_screen() {
+    let screen = [0, 0, 1000, 700];
+    for (window, margin, place_at) in [
+        ([100, 100, 360, 200], None, (100, 100)),
+        ([900, 650, 1160, 750], None, (740, 600)),
+        ([-50, -20, 210, 80], None, (0, 0)),
+        ([100, 100, 360, 200], Some(16), (724, 584)),
+    ] {
+        assert_eq!(place(window, screen, margin), place_at);
+    }
 }
 
 /// A mini timer that writes down what it asks the app for.

@@ -1,5 +1,5 @@
-//! "Adaptive Focus Coach" preference section: how strict it is, whether it understands
-//! titles, and what it keeps.
+//! The settings on the Coach page: how strict the coach is, whether it understands
+//! titles, and what it remembers.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -9,35 +9,80 @@ use deepwork_core::coach::CoachStrictness;
 use deepwork_core::protocol::Status;
 
 use crate::a11y;
-use crate::coach::{MODEL_SIZE, ModelState, SemanticCoach, reaction_times, settings_group};
+use crate::coach::{
+    MODEL_SIZE, ModelState, SemanticCoach, confirm_reset, open_rules_dialog, reaction_times,
+};
+use crate::prefs;
 use crate::util::{Debounce, FormError, WrappingActionRow, action_button_row, ignore_wheel};
 use crate::window::Ctx;
 
-use super::save::save_settings;
+use super::super::settings::save_settings;
 
 const TITLE: &str = "Strictness";
 
-pub(super) struct CoachSection {
+pub(super) struct CoachSettings {
     group: adw::PreferencesGroup,
     slider: Rc<StrictnessSlider>,
     titles: Rc<SemanticRows>,
 }
 
-impl CoachSection {
-    pub(super) fn new(ctx: &Rc<Ctx>) -> Self {
+impl CoachSettings {
+    pub(super) fn new(ctx: &Rc<Ctx>, introduce: impl Fn() + 'static) -> Self {
         let slider = StrictnessSlider::new(ctx);
-        let error = slider.error.list_row();
         let titles = SemanticRows::new(ctx, &ctx.semantic);
-        let group = settings_group(
-            ctx,
-            &widgets![
-                slider.row.row,
-                error,
-                titles.switch,
-                titles.model,
-                titles.error.list_row()
-            ],
+        let pops_up = adw::SwitchRow::builder()
+            .title("Pop up when I have something to say")
+            .subtitle(
+                "In the small window, which goes again by itself. Otherwise you get a notification",
+            )
+            .active(prefs::load_coach_pops_up())
+            .build();
+        pops_up.connect_active_notify(|row| prefs::save_coach_pops_up(row.is_active()));
+        let (rules, open_rules) = action_button_row(
+            "Learned rules",
+            "What I learned from your answers, and your own rules for websites and apps",
+            "Open…",
+            &[],
+            "Open learned rules",
         );
+        open_rules.connect_clicked(with!([ctx], move |_| open_rules_dialog(&ctx)));
+        let (introduction, show) = action_button_row(
+            "Introduction",
+            "Go through the first steps again",
+            "Show",
+            &[],
+            "Show the introduction",
+        );
+        show.connect_clicked(move |_| introduce());
+        let (reset, open_reset) = action_button_row(
+            "Reset Focus Coach data",
+            "Permanently delete sessions, context logs, learned rules, and parked items",
+            "Reset…",
+            &["destructive-action"],
+            "Reset Focus Coach data",
+        );
+        open_reset.connect_clicked(with!([ctx], move |_| confirm_reset(&ctx)));
+
+        let group = adw::PreferencesGroup::builder()
+            .title("How I work")
+            .description(
+                "Everything I see and learn stays on this computer: sessions, titles, rules, and \
+                 parked items.",
+            )
+            .build();
+        for row in widgets![
+            slider.row.row,
+            slider.error.list_row(),
+            pops_up,
+            titles.switch,
+            titles.model,
+            titles.error.list_row(),
+            rules,
+            introduction,
+            reset
+        ] {
+            group.add(row);
+        }
         Self {
             group,
             slider,
@@ -83,7 +128,7 @@ impl StrictnessSlider {
             scale.add_mark(
                 position as f64,
                 gtk::PositionType::Bottom,
-                Some(name(level)),
+                Some(strictness_name(level)),
             );
         }
         ignore_wheel(&scale);
@@ -130,7 +175,7 @@ impl StrictnessSlider {
     fn describe(&self) {
         let level = self.level();
         self.row.subtitle.set_label(&summary(level));
-        a11y::set_value_text(&self.scale, name(level));
+        a11y::set_value_text(&self.scale, strictness_name(level));
     }
 
     /// The slider passes through "Normal" on its way from one end to the other.
@@ -188,8 +233,8 @@ impl SemanticRows {
         let switch = adw::SwitchRow::builder()
             .title("Understand titles (local AI)")
             .subtitle(
-                "Compares window and tab titles with your goal. Notices distractions that no \
-                 list knows, and lets videos and pages about your goal pass. Runs only on this \
+                "I compare window and tab titles with your goal. So I notice distractions that no \
+                 list knows, and let videos and pages about your goal pass. Runs only on this \
                  computer, and only during a session.",
             )
             .build();
@@ -216,7 +261,7 @@ impl SemanticRows {
                 ModelState::Downloading(_) => semantic.cancel_download(),
                 ModelState::Installed => semantic.delete_model(),
             }));
-        semantic.changed.set(weak!([rows], |_: &()| rows.update()));
+        semantic.connect_changed(weak!([rows], || rows.update()));
         rows
     }
 
@@ -260,7 +305,7 @@ fn summary(level: CoachStrictness) -> String {
     format!("A hint after {hint} on a distraction, a question after {question}")
 }
 
-const fn name(level: CoachStrictness) -> &'static str {
+pub(super) const fn strictness_name(level: CoachStrictness) -> &'static str {
     match level {
         CoachStrictness::Lenient => "Lenient",
         CoachStrictness::Normal => "Normal",

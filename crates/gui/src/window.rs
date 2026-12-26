@@ -27,7 +27,7 @@ use crate::hotkeys::HotkeyController;
 use crate::pages;
 use crate::store::Store;
 
-pub use ctx::{Ctx, EditorReturnTarget, EditorTarget, Hook};
+pub use ctx::{Ctx, EditorReturnTarget, EditorTarget};
 pub use debug::{debug_run, save_shot};
 
 #[cfg(test)]
@@ -156,6 +156,7 @@ fn build_content_stack(ctx: &Rc<Ctx>) -> (gtk::Stack, adw::NavigationPage) {
         .vhomogeneous(false)
         .build();
     stack.add_named(&pages::dashboard::build(ctx), Some("focus"));
+    stack.add_named(&pages::coach::build(ctx), Some("coach"));
     stack.add_named(&pages::freeze::build(ctx), Some("freeze"));
     stack.add_named(&pages::stats::build(ctx), Some("stats"));
     stack.add_named(&pages::settings::build(ctx), Some("settings"));

@@ -22,7 +22,7 @@ pub(super) fn mini_timer_group() -> adw::PreferencesGroup {
         .title("Mini-timer")
         .description(
             "A small window with the time left. In a Focus Coach session it also shows your goal \
-             and whether you're on track.",
+             and what the coach says.",
         )
         .build();
     let auto_show = adw::SwitchRow::builder()

@@ -25,6 +25,12 @@ pub(super) const NAV: &[NavItem] = &[
         action: "nav-focus",
     },
     NavItem {
+        name: "coach",
+        title: "Coach",
+        icon: "dw-owl-symbolic",
+        action: "nav-coach",
+    },
+    NavItem {
         name: "freeze",
         title: "Freeze",
         icon: "dw-snowflake-symbolic",

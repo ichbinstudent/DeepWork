@@ -483,7 +483,7 @@ $testExit = Start-BlockExit 'Test'
 # bundle must be complete). Render every page in one launch.
 $shots = Join-Path $env:RUNNER_TEMP 'shots'
 New-Item -ItemType Directory -Force $shots | Out-Null
-$pages = @('focus', 'freeze', 'stats', 'settings')
+$pages = @('focus', 'coach', 'freeze', 'stats', 'settings')
 foreach ($page in $pages) {
     Remove-Item (Join-Path $shots "$page.png") -Force -ErrorAction SilentlyContinue
 }

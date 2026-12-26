@@ -1,44 +1,43 @@
-//! Adaptive Focus Coach UI:
-//! - Live Focus Coach dashboard card (standalone or linked to blocks)
-//! - Start Focus Coach dialog (Intent + Workflow Tag + optional blocks)
+//! Parts of the Focus Coach that the Coach page (`crate::pages::coach`) and others use:
+//! - The coach talking, and its row on the Focus page
 //! - Stage 2 Desktop Friction modal (5 Min / Park & Close / Belongs to Task)
 //! - Post-Session Review dialog with Parking Lot & `later.md` export
 //! - Insights across sessions and the list of learned rules
 //! - The language model that rates window titles
-//! - Privacy & database reset settings group
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::coach::{
-    CoachActionKind, CoachConfig, CoachIntervention, CoachResetScope, CoachSessionSetup,
-    CoachStatus, CoachStrictness, CoachVisualState, DEFAULT_COACH_DURATION_MINUTES,
-    MAX_INTENT_CHARS, MAX_PARKING_NOTE_CHARS, MAX_WORKFLOW_TAG_CHARS, ParkingItemStatus,
-    ParkingLotItem, PostSessionReview, TargetKind, WORKFLOW_TAG_PRESETS,
-    format_parking_lot_markdown,
+    CoachActionKind, CoachConfig, CoachIntervention, CoachMood, CoachResetScope, CoachSessionSetup,
+    CoachStatus, CoachStrictness, CoachVisualState, CoachWords, MAX_PARKING_NOTE_CHARS,
+    ParkingItemStatus, ParkingLotItem, PostSessionReview, TargetKind, WORKFLOW_TAG_PRESETS,
+    format_parking_lot_markdown, live_words, review_words,
 };
-use deepwork_core::model::MAX_SESSION_MINUTES;
-use deepwork_core::protocol::Capabilities;
 use deepwork_core::{format_duration, format_time};
 use gtk::{Align, gio};
 
 use crate::a11y;
-use crate::dialogs::{big_button, dialog_box, dialog_shell_with_footer};
+use crate::dialogs::{dialog_box, dialog_shell_with_footer};
 use crate::util::{
-    FormError, action_button_row, answer, boxed_list, file_dialog, file_name, glib_escape, hbox,
-    log_and_format_export_dialog_error, log_and_format_file_save_error, number_row, pill, plural,
-    present_dialog_with_focus, set_visible_with_fallback, spawn, text_button, vbox, wrap_box,
-    wrap_label, write_file,
+    WrappingActionRow, answer, boxed_list, file_dialog, file_name, glib_escape, hbox,
+    log_and_format_export_dialog_error, log_and_format_file_save_error, plural,
+    present_dialog_with_focus, set_control_name, spawn, text_button, vbox, wrap_box, wrap_label,
+    write_file,
 };
+use crate::widgets::owl::Owl;
 use crate::window::Ctx;
 
 mod insights;
 mod rules;
 pub mod semantic;
+mod talk;
 
-pub use insights::InsightsSection;
+pub use insights::{DurationHint, InsightsSection};
+pub use rules::{mark_as_distraction, open_rules_dialog};
 pub use semantic::{MODEL_SIZE, ModelState, SemanticCoach};
+pub use talk::{News, Talk, speech};
 
 /// Format a human-readable badge label and CSS class for [`CoachVisualState`].
 pub(crate) fn visual_state_badge(state: CoachVisualState) -> (&'static str, &'static str) {
@@ -52,28 +51,24 @@ pub(crate) fn visual_state_badge(state: CoachVisualState) -> (&'static str, &'st
     }
 }
 
-/// Format a concise live summary line for the active Coach card.
-pub(crate) fn format_live_summary(coach: &CoachStatus, now: f64) -> String {
-    let left = (coach.planned_end_at - now).max(0.0);
+/// How a session went so far, such as "#writing · 90% focused · 3 min distracted".
+pub fn format_live_summary(coach: &CoachStatus) -> String {
     let active = coach.focus_secs + coach.drift_secs;
     let ratio = if active > 0 {
         ((coach.focus_secs as f64 / active as f64) * 100.0).round() as u32
     } else {
         100
     };
-    let mut parts = vec![
-        format!("{} left", format_duration(left)),
-        format!("{ratio}% focus"),
-        format!("{:.1} switches/min", coach.switches_per_min),
-    ];
+    let mut parts = vec![format!("{ratio}% focused")];
+    if coach.drift_secs >= 60 {
+        let time = format_duration(coach.drift_secs as f64);
+        parts.push(format!("{time} distracted"));
+    }
     if let Some(tag) = coach.workflow_tag.as_deref().filter(|t| !t.is_empty()) {
         parts.insert(0, format!("#{tag}"));
     }
     if coach.parked_count > 0 {
         parts.push(format!("{} parked", coach.parked_count));
-    }
-    if let Some(target) = coach.active_target.as_deref() {
-        parts.push(format!("now: {target}"));
     }
     parts.join(" · ")
 }
@@ -132,287 +127,56 @@ impl OptionalCoachFields {
     }
 }
 
-/// Dashboard card displaying either a quick "Start Focus Coach" trigger or live
-/// status for the running Focus Coach session.
-pub struct CoachCard {
+/// The coach's row on the Focus page, which leads to its own page.
+pub struct CoachRow {
     pub root: adw::PreferencesGroup,
-    idle_row: adw::ActionRow,
-    start_btn: gtk::Button,
-    stop_btn: gtk::Button,
-    active_row: adw::ActionRow,
-    state_pill: gtk::Label,
-    /// Offers to mark what was last used as a distraction.
-    mark_row: adw::ActionRow,
-    mark_btn: gtk::Button,
-    fallback_row: adw::ActionRow,
+    owl: Owl,
+    title: gtk::Label,
+    line: gtk::Label,
+    open: gtk::Button,
 }
 
-impl CoachCard {
+impl CoachRow {
     pub fn new(ctx: &Rc<Ctx>) -> Self {
-        let root = adw::PreferencesGroup::builder()
-            .title("Adaptive Focus Coach")
-            .build();
-
-        let (idle_row, start_btn) = action_button_row(
-            "Start a Focus Coach session",
-            "Set a session goal to detect drift, high switching, and park distractions locally",
-            "Start Coach",
-            &["suggested-action"],
-            "Start Focus Coach session",
-        );
-        start_btn.connect_clicked(with!([ctx], move |_| open_start_dialog(&ctx)));
-
-        let parking_btn = text_button("Parking Lot", &["flat"]);
-        parking_btn.connect_clicked(with!([ctx], move |_| open_parking_lot_dialog(&ctx)));
-        let review_btn = text_button("Last Review", &["flat"]);
-        review_btn.connect_clicked(with!([ctx], move |_| open_latest_review(&ctx)));
-        let header_actions = hbox(4).build();
-        append!(header_actions; review_btn, parking_btn);
-        root.set_header_suffix(Some(&header_actions));
-
-        let active_row = adw::ActionRow::new();
-        let state_pill = pill("Focused", "active");
-        let stop_btn = text_button("End & Review", &["flat", "error"]);
-        stop_btn.connect_clicked(with!([ctx], move |_| {
-            spawn(with!([ctx], async move {
-                if let Some(Some(review)) = ctx.act(|c| c.stop_coach_session()).await {
-                    show_new_review(&ctx, &review);
-                }
-            }));
+        let row = WrappingActionRow::new("", Some("…"), false);
+        let owl = Owl::new(44);
+        row.add_prefix(&owl.area);
+        let open = text_button("", &[]);
+        set_control_name(&open, "open-coach");
+        open.connect_clicked(with!([ctx], move |_| {
+            ctx.go("coach");
+            ctx.plan_session.call(&());
         }));
-        active_row.add_suffix(&state_pill);
-        active_row.add_suffix(&stop_btn);
-        active_row.set_visible(false);
-
-        let (mark_row, mark_btn) = action_button_row(
-            "",
-            "Used last, and not seen as a distraction",
-            "Distracts me",
-            &["flat"],
-            "",
-        );
-        mark_row.set_use_markup(false);
-        mark_row.set_visible(false);
-        mark_btn.connect_clicked(with!([ctx], move |_| {
-            let status = ctx.store.status();
-            if let Some(coach) = status.as_ref().and_then(|status| status.coach.as_ref()) {
-                rules::mark_as_distraction(&ctx, coach);
-            }
-        }));
-
-        let fallback_row = adw::ActionRow::builder()
-            .title("Browser-only tracking active")
-            .subtitle(
-                "Desktop window titles aren't available in this session (e.g. Linux Wayland). \
-                 The browser companion extension still tracks tabs and drift.",
-            )
-            .visible(false)
-            .build();
-
-        root.add(&idle_row);
-        root.add(&active_row);
-        root.add(&mark_row);
-        root.add(&fallback_row);
-
+        row.add_action(&open);
+        let root = adw::PreferencesGroup::new();
+        root.add(&row.row);
         Self {
             root,
-            idle_row,
-            start_btn,
-            stop_btn,
-            active_row,
-            state_pill,
-            mark_row,
-            mark_btn,
-            fallback_row,
+            owl,
+            title: row.title,
+            line: row.subtitle,
+            open,
         }
     }
 
-    pub fn update(&self, coach: Option<&CoachStatus>, caps: &Capabilities, now: f64) {
-        let markable = coach.and_then(|c| c.markable_target.as_ref());
-        if let Some(target) = markable {
-            self.mark_row.set_title(&target.key);
-            a11y::set_label(&self.mark_btn, &format!("{} distracts me", target.key));
-        }
-        set_visible_with_fallback(
-            &self.mark_row,
-            markable.is_some(),
-            &widgets![self.stop_btn, self.start_btn],
-        );
-        match coach {
-            Some(c) => {
-                self.idle_row.set_visible(false);
-                self.active_row.set_visible(true);
-                self.active_row.set_title(&glib_escape(&c.intent));
-                self.active_row
-                    .set_subtitle(&glib_escape(&format_live_summary(c, now)));
-                let (label, class) = visual_state_badge(c.visual_state);
-                self.state_pill.set_label(label);
-                for old in ["active", "break", "locked"] {
-                    self.state_pill.remove_css_class(old);
-                }
-                self.state_pill.add_css_class(class);
-                self.fallback_row
-                    .set_visible(!c.desktop_tracking_available || !caps.foreground_context);
-            }
+    pub fn update(&self, coach: Option<&CoachStatus>, now: f64) {
+        let (title, words, open) = match coach {
+            Some(coach) => (&coach.intent[..], live_words(coach, now), "Show"),
             None => {
-                self.idle_row.set_visible(true);
-                self.active_row.set_visible(false);
-                self.fallback_row.set_visible(false);
+                let words = CoachWords {
+                    mood: CoachMood::Happy,
+                    line: "Tell me your goal, and I'll help you stay with it.".into(),
+                    tip: None,
+                };
+                ("Your focus coach", words, "Let's go")
             }
-        }
+        };
+        self.owl.set(words.mood);
+        self.title.set_label(title);
+        self.line.set_label(&words.line);
+        self.open.set_label(open);
+        a11y::set_label(&self.open, &format!("{open}: Coach"));
     }
-}
-
-/// Open the standalone "Start Focus Coach" dialog (works with or without static blocks).
-pub fn open_start_dialog(ctx: &Rc<Ctx>) {
-    let content = dialog_box(16);
-    let heading = a11y::heading_label("What are you focusing on?", 2, "title-4");
-    heading.set_wrap(true);
-    content.append(&heading);
-
-    let form = adw::PreferencesGroup::new();
-    let intent_row = adw::EntryRow::builder()
-        .title("Session goal (e.g. Revise the thesis outline)")
-        .build();
-    let tag_row = adw::EntryRow::builder()
-        .title("Workflow tag (optional)")
-        .build();
-    let duration_row = number_row(1.0, f64::from(MAX_SESSION_MINUTES), 5.0);
-    duration_row.set_title("Duration (minutes)");
-    duration_row.set_value(f64::from(DEFAULT_COACH_DURATION_MINUTES));
-    form.add(&intent_row);
-    form.add(&tag_row);
-    form.add(&duration_row);
-    let hint = insights::DurationHint::new(&tag_row, &duration_row);
-    form.add(&hint.row);
-    hint.load(ctx);
-    content.append(&form);
-
-    let chips = wrap_box(6, 6).build();
-    for preset in WORKFLOW_TAG_PRESETS {
-        let btn = text_button(preset, &["pill", "flat"]);
-        btn.connect_clicked(with!([tag_row], move |_| tag_row.set_text(preset)));
-        chips.append(&btn);
-    }
-    content.append(&chips);
-
-    // Optional link to idle blocks.
-    let status = ctx.store.status();
-    let idle_blocks: Vec<_> = status
-        .as_deref()
-        .map(|s| s.blocks.iter().filter(|b| !b.active).cloned().collect())
-        .unwrap_or_default();
-    let mut block_checks: Vec<(String, gtk::CheckButton)> = Vec::new();
-    if !idle_blocks.is_empty() {
-        let group = adw::PreferencesGroup::builder()
-            .title("Also start blocks (optional)")
-            .description("Leave unchecked to run Focus Coach standalone without static blocks.")
-            .build();
-        for b in &idle_blocks {
-            let check = gtk::CheckButton::builder().valign(Align::Center).build();
-            let row = adw::ActionRow::builder()
-                .title(glib_escape(&b.config.name))
-                .activatable_widget(&check)
-                .build();
-            row.add_suffix(&check);
-            group.add(&row);
-            block_checks.push((b.id.clone(), check));
-        }
-        content.append(&group);
-    }
-
-    let [hint_after, question_after] =
-        reaction_times(status.map_or_else(Default::default, |s| s.settings.coach_strictness));
-    let how = wrap_label(format!(
-        "Stay on a distracting site or app for {hint_after} and you get a hint, after \
-         {question_after} a question. It's only blocked if you carry on after that. Websites \
-         need the browser extension.",
-    ))
-    .css_classes(["muted-text", "caption"])
-    .build();
-    content.append(&how);
-
-    if !ctx.store.capabilities().foreground_context {
-        let note = wrap_label(
-            "Note: Desktop window titles are unavailable in this session (e.g. Wayland). \
-             Focus Coach will track active browser tabs via the companion extension.",
-        )
-        .css_classes(["muted-text", "caption"])
-        .build();
-        content.append(&note);
-    }
-
-    let error = FormError::unbound();
-    let go = big_button("Start Focus Coach", "suggested-action");
-    let dialog =
-        dialog_shell_with_footer("Focus Coach", 460, &content, &widgets![error.widget(), go]);
-    dialog.set_default_widget(Some(&go));
-
-    let block_checks = Rc::new(block_checks);
-    go.connect_clicked(with!(
-        [
-            ctx,
-            dialog,
-            intent_row,
-            tag_row,
-            duration_row,
-            block_checks,
-            error
-        ],
-        move |btn| {
-            let intent = intent_row.text().trim().to_string();
-            if intent.is_empty() {
-                error.set("Enter a short session goal first.");
-                return;
-            }
-            if intent.chars().count() > MAX_INTENT_CHARS {
-                error.set(&format!(
-                    "Session goal must be at most {MAX_INTENT_CHARS} characters."
-                ));
-                return;
-            }
-            let tag = {
-                let t = tag_row.text().trim().to_string();
-                if t.chars().count() > MAX_WORKFLOW_TAG_CHARS {
-                    error.set(&format!(
-                        "Workflow tag must be at most {MAX_WORKFLOW_TAG_CHARS} characters."
-                    ));
-                    return;
-                }
-                (!t.is_empty()).then_some(t)
-            };
-            error.clear();
-            let duration_minutes = duration_row.value().round().max(1.0) as u32;
-            let block_ids: Vec<String> = block_checks
-                .iter()
-                .filter(|(_, c)| c.is_active())
-                .map(|(id, _)| id.clone())
-                .collect();
-            let setup = CoachSessionSetup {
-                intent,
-                workflow_tag: tag,
-                duration_minutes,
-                block_ids,
-            };
-            btn.set_sensitive(false);
-            spawn(with!([ctx, dialog, btn, error], async move {
-                match ctx.store.run(move |c| c.start_coach_session(setup)).await {
-                    Ok(status) => {
-                        dialog.close();
-                        ctx.toast(&format!("Focus Coach started: {}", status.intent));
-                    }
-                    Err(e) => {
-                        btn.set_sensitive(true);
-                        error.set(&e.to_string());
-                    }
-                }
-            }));
-        }
-    ));
-
-    // `hint` stays as long as the dialog does.
-    dialog.connect_closed(move |_| hint.row.set_visible(false));
-    present_dialog_with_focus(&dialog, &ctx.window, Some(&intent_row));
 }
 
 /// Tracks which Stage 2 intervention ID is currently presented in a desktop modal
@@ -453,10 +217,13 @@ impl FrictionPresenter {
 /// Show the compact Stage 2 Desktop Friction modal for a desktop app or Chromium tab.
 pub fn show_friction_modal(ctx: &Rc<Ctx>, intervention: &CoachIntervention) {
     let content = dialog_box(14);
-    let question = format!("Does this belong to “{}”?", intervention.session_intent);
-    let heading = a11y::heading_label(&question, 2, "title-4");
-    heading.set_wrap(true);
-    content.append(&heading);
+    let talk = Talk::new(84, "title-4");
+    talk.say(&CoachWords {
+        mood: CoachMood::Asking,
+        line: format!("Does this belong to “{}”?", intervention.session_intent),
+        tip: Some(intervention.tip.clone()).filter(|tip| !tip.is_empty()),
+    });
+    content.append(&talk.widget);
 
     let detail_text = if intervention.title.is_empty() {
         intervention.display_label.clone()
@@ -467,8 +234,8 @@ pub fn show_friction_modal(ctx: &Rc<Ctx>, intervention: &CoachIntervention) {
     content.append(&detail);
     if intervention.by_meaning {
         let why = wrap_label(
-            "Noticed by its title. Your answer only counts for this title, and nothing gets \
-             blocked.",
+            "I noticed it by its title. Your answer only counts for this title, and nothing \
+             gets blocked.",
         )
         .css_classes(["muted-text", "caption"])
         .build();
@@ -495,8 +262,7 @@ pub fn show_friction_modal(ctx: &Rc<Ctx>, intervention: &CoachIntervention) {
     let buttons = vbox(8).build();
     append!(buttons; park_btn, snooze_btn, belongs_btn);
 
-    let dialog =
-        dialog_shell_with_footer("Focus Coach Check-in", 420, &content, &widgets![buttons]);
+    let dialog = dialog_shell_with_footer("Quick question", 420, &content, &widgets![buttons]);
     let answered = Rc::new(Cell::new(false));
     let id = intervention.id.clone();
     let snooze_mins = intervention.snooze_minutes.max(1);
@@ -609,6 +375,10 @@ thread_local! {
     static REVIEWED: RefCell<String> = RefCell::default();
 }
 
+pub fn was_reviewed(session_id: &str) -> bool {
+    REVIEWED.with_borrow(|last| last == session_id)
+}
+
 /// Shows the review of a session that has just ended, once: after "End & Review",
 /// both the answer and the service's event ask for it.
 pub fn show_new_review(ctx: &Rc<Ctx>, review: &PostSessionReview) {
@@ -632,37 +402,37 @@ fn open_review(ctx: &Rc<Ctx>, session_id: Option<String>, show: fn(&Rc<Ctx>, &Po
 fn show_review_dialog(ctx: &Rc<Ctx>, review: &PostSessionReview) {
     let content = dialog_box(16);
     let ratio = (review.focus_ratio * 100.0).round() as u32;
-    let headline = format!("{ratio}% focus · “{}”", review.intent);
-    let heading = a11y::heading_label(&headline, 2, "title-3");
-    heading.set_wrap(true);
-    content.append(&heading);
+    let talk = Talk::new(96, "title-3");
+    talk.say(&review_words(review));
+    let headline = wrap_label(format!("“{}”: {ratio}% focused", review.intent))
+        .css_classes(["heading"])
+        .build();
+    append!(content; talk.widget, headline);
 
     let stats_group = adw::PreferencesGroup::builder().title("Overview").build();
     let time_row = adw::ActionRow::builder()
-        .title("Focus / Drift / Idle")
-        .subtitle(glib_escape(&format!(
-            "{} focus · {} drift · {} idle",
+        .title("Your time")
+        .subtitle(format!(
+            "{} focused · {} distracted · {} away",
             format_duration(review.focus_secs as f64),
             format_duration(review.drift_secs as f64),
             format_duration(review.idle_secs as f64),
-        )))
+        ))
         .build();
-    let peak_suffix = review
-        .peak_switch_at
-        .map(|ts| {
-            format!(
-                " (peak {:.1}/min at {})",
-                review.peak_switches_per_min,
-                format_time(ts)
-            )
-        })
-        .unwrap_or_default();
+    let peak = review.peak_switch_at.map(|at| {
+        let per_minute = review.peak_switches_per_min;
+        format!(
+            ", up to {per_minute:.0} a minute around {}",
+            format_time(at)
+        )
+    });
     let switch_row = adw::ActionRow::builder()
-        .title("Context switches")
-        .subtitle(glib_escape(&format!(
-            "{}{peak_suffix}",
-            review.switch_count
-        )))
+        .title("Switches between windows")
+        .subtitle(format!(
+            "{}{}",
+            review.switch_count,
+            peak.unwrap_or_default()
+        ))
         .build();
     stats_group.add(&time_row);
     stats_group.add(&switch_row);
@@ -678,7 +448,7 @@ fn show_review_dialog(ctx: &Rc<Ctx>, review: &PostSessionReview) {
                 .subtitle(glib_escape(&format!(
                     "{} · {}{}",
                     format_duration(t.drift_secs as f64),
-                    plural(t.intervention_count as usize, "check-in", "check-ins"),
+                    plural(t.intervention_count as usize, "question", "questions"),
                     if t.by_meaning {
                         " · noticed by its title"
                     } else {
@@ -691,21 +461,16 @@ fn show_review_dialog(ctx: &Rc<Ctx>, review: &PostSessionReview) {
         content.append(&drift_group);
     }
 
-    let parking_group = adw::PreferencesGroup::builder()
-        .title("Parking Lot")
-        .description("Tabs and apps parked during the session.")
-        .build();
-    if review.parked_items.is_empty() {
-        let empty = adw::ActionRow::builder()
-            .title("No parked distractions")
+    if !review.parked_items.is_empty() {
+        let parking_group = adw::PreferencesGroup::builder()
+            .title("Parking Lot")
+            .description("What you put aside. Now is a good time for it")
             .build();
-        parking_group.add(&empty);
-    } else {
         for item in &review.parked_items {
             parking_group.add(&parking_item_row(ctx, item));
         }
+        content.append(&parking_group);
     }
-    content.append(&parking_group);
 
     let footer = hbox(8).halign(Align::End).build();
     if !review.parked_items.is_empty() {
@@ -722,7 +487,7 @@ fn show_review_dialog(ctx: &Rc<Ctx>, review: &PostSessionReview) {
     let done_btn = text_button("Done", &["pill", "suggested-action"]);
     footer.append(&done_btn);
 
-    let dialog = dialog_shell_with_footer("Post-Session Review", 500, &content, &widgets![footer]);
+    let dialog = dialog_shell_with_footer("How it went", 500, &content, &widgets![footer]);
     done_btn.connect_clicked(with!([dialog], move |_| {
         dialog.close();
     }));
@@ -862,53 +627,7 @@ pub fn reaction_times(strictness: CoachStrictness) -> [String; 2] {
     })
 }
 
-/// Settings group with how Focus Coach notices distractions, and what it keeps.
-pub fn settings_group(ctx: &Rc<Ctx>, detection: &[&gtk::Widget]) -> adw::PreferencesGroup {
-    let group = adw::PreferencesGroup::builder()
-        .title("Adaptive Focus Coach")
-        .description(
-            "All Focus Coach sessions, context logs, learned rules, and parked items are stored \
-             strictly locally on your device. No window titles or URLs ever leave your device.",
-        )
-        .build();
-    for row in detection {
-        group.add(*row);
-    }
-
-    let (parking_row, parking_btn) = action_button_row(
-        "Parking Lot",
-        "View and export tabs or apps parked during past sessions",
-        "Open…",
-        &[],
-        "Open Parking Lot",
-    );
-    parking_btn.connect_clicked(with!([ctx], move |_| open_parking_lot_dialog(&ctx)));
-    group.add(&parking_row);
-
-    let (rules_row, rules_btn) = action_button_row(
-        "Learned rules",
-        "What Focus Coach learned from your answers, and your own rules for websites and apps",
-        "Open…",
-        &[],
-        "Open learned rules",
-    );
-    rules_btn.connect_clicked(with!([ctx], move |_| rules::open_rules_dialog(&ctx)));
-    group.add(&rules_row);
-
-    let (reset_row, reset_btn) = action_button_row(
-        "Reset Focus Coach data",
-        "Permanently delete local Focus Coach sessions, context logs, learned rules, and parking \
-         lot items",
-        "Reset…",
-        &["destructive-action"],
-        "Reset Focus Coach data",
-    );
-    reset_btn.connect_clicked(with!([ctx], move |_| confirm_reset(&ctx)));
-    group.add(&reset_row);
-    group
-}
-
-fn confirm_reset(ctx: &Rc<Ctx>) {
+pub fn confirm_reset(ctx: &Rc<Ctx>) {
     let dialog = adw::AlertDialog::new(
         Some("Reset Focus Coach data?"),
         Some(
