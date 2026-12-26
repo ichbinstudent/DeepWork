@@ -83,14 +83,17 @@ test("background script reports tab events only while Coach is active and closes
   const sent = [];
   const removedTabs = [];
   const intervals = [];
+  let poll = null;
+  let browserInFront = true;
   const badges = [];
   const prevChrome = globalThis.chrome;
   const prevBrowser = globalThis.browser;
   const { setInterval, clearInterval } = globalThis;
 
   let nextTimerId = 1;
-  globalThis.setInterval = (_fn, ms) => {
+  globalThis.setInterval = (fn, ms) => {
     const id = nextTimerId++;
+    poll = fn;
     intervals.push(ms);
     return id;
   };
@@ -136,6 +139,7 @@ test("background script reports tab events only while Coach is active and closes
     },
     windows: {
       onFocusChanged: event("windowFocus"),
+      getLastFocused: async () => ({ id: 1, focused: browserInFront }),
     },
   };
 
@@ -197,6 +201,27 @@ test("background script reports tab events only while Coach is active and closes
     await new Promise((r) => setTimeout(r, 0));
     assert.deepEqual(removedTabs, [77]);
     assert.ok(sent.some((m) => m.cmd === "coach_ack_close" && m.command_id === "close-42"));
+
+    // Someone reads one page for minutes: no tab event, but every poll repeats the page.
+    for (let i = 0; i < 3; i++) {
+      sent.length = 0;
+      poll();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(
+        sent.map((m) => [m.cmd, m.domain]),
+        [
+          ["get_state", undefined],
+          ["coach_tab_event", "reddit.com"],
+        ],
+      );
+    }
+
+    // Another app is in front: the open page isn't what they look at.
+    browserInFront = false;
+    sent.length = 0;
+    poll();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(sent.map((m) => m.cmd), ["get_state"]);
   } finally {
     globalThis.setInterval = setInterval;
     globalThis.clearInterval = clearInterval;

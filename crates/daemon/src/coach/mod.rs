@@ -40,12 +40,9 @@ pub struct CoachTickOutcome {
     pub plan_dirty: bool,
 }
 
-/// Maximum age (seconds) of a browser tab event when correlating with an active
-/// desktop browser window.
-const BROWSER_CORRELATION_TTL: f64 = 25.0;
-/// Maximum age (seconds) of a browser tab event when desktop tracking is
-/// unavailable (e.g. Linux Wayland fallback).
-const EXTENSION_ONLY_TTL: f64 = 90.0;
+/// How long (seconds) a tab reported by the browser extension counts as the page
+/// in front. The extension repeats it every 2 seconds while its window is in front.
+const BROWSER_TAB_TTL: f64 = 25.0;
 
 pub struct CoachRuntime {
     store: CoachStore,
@@ -224,25 +221,16 @@ impl CoachRuntime {
         outcome
     }
 
+    /// Remember the tab for the next [`Self::tick`]. Only the tick knows whether the
+    /// browser is in front and someone is using the computer, so nothing counts here.
     pub fn record_tab_event(
         &mut self,
         event: CoachTabEvent,
         now: f64,
-    ) -> (Option<CoachExtensionState>, CoachTickOutcome) {
-        let browser = event.browser.clone();
-        self.latest_browser_tab = Some((now, event.clone()));
-        let mut outcome = CoachTickOutcome::default();
-        if let Some(engine) = self.engine.as_mut() {
-            let sample = sample_from_tab(&event, None);
-            let effects = engine.tick(now, 0.0, true, Some(&sample));
-            self.apply_effects(effects, &mut outcome);
-            let ext = self
-                .engine
-                .as_ref()
-                .map(|e| e.extension_state(browser.as_deref()));
-            return (ext, outcome);
-        }
-        (None, outcome)
+    ) -> Option<CoachExtensionState> {
+        let state = self.extension_state(event.browser.as_deref());
+        self.latest_browser_tab = Some((now, event));
+        state
     }
 
     pub fn handle_action(
@@ -332,10 +320,14 @@ impl CoachRuntime {
         now: f64,
         desktop_fg: Option<&DesktopForeground>,
     ) -> Option<ContextSample> {
+        let tab = self
+            .latest_browser_tab
+            .as_ref()
+            .filter(|(ts, _)| (now - ts).abs() <= BROWSER_TAB_TTL)
+            .map(|(_, tab)| tab);
         if let Some(fg) = desktop_fg {
             if is_browser_app(&fg.app_id)
-                && let Some((ts, tab)) = &self.latest_browser_tab
-                && (now - *ts).abs() <= BROWSER_CORRELATION_TTL
+                && let Some(tab) = tab
             {
                 return Some(sample_from_tab(tab, Some(fg.pid)));
             }
@@ -353,12 +345,7 @@ impl CoachRuntime {
         }
         // Fallback when OS desktop tracking is unavailable (e.g. Wayland):
         // rely on companion browser extension telemetry.
-        if let Some((ts, tab)) = &self.latest_browser_tab
-            && (now - *ts).abs() <= EXTENSION_ONLY_TTL
-        {
-            return Some(sample_from_tab(tab, None));
-        }
-        None
+        tab.map(|tab| sample_from_tab(tab, None))
     }
 
     fn apply_effects(&mut self, effects: Vec<CoachEffect>, outcome: &mut CoachTickOutcome) {

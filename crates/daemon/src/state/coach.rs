@@ -210,16 +210,10 @@ impl Daemon {
     ) -> Option<CoachExtensionState> {
         self.extension()
             .record_heartbeat(event.browser.as_deref(), event.version.as_deref(), now);
-        let (state, outcome) = {
-            let mut guard = self.coach_guard();
-            guard
-                .as_mut()
-                .expect("initialized")
-                .record_tab_event(event, now)
-        };
-        let minimize = self.apply_coach_outcome(now, outcome);
-        self.pending_minimize_pids.extend(minimize);
-        state
+        self.coach_guard()
+            .as_mut()
+            .expect("initialized")
+            .record_tab_event(event, now)
     }
 
     pub(super) fn extension_coach_action(

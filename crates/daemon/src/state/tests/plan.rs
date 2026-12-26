@@ -773,20 +773,18 @@ fn coach_stage3_hard_blocks_merge_into_plan_and_clear_on_session_stop() {
     );
     assert!(resp.ok, "{resp:?}");
 
-    d.handle(
-        Request::ExtensionCoachTabEvent {
-            event: CoachTabEvent {
-                tab_id: 5,
-                domain: "www.reddit.com".into(),
-                url: Some("https://www.reddit.com/r/all".into()),
-                title: "Reddit".into(),
-                browser: Some("Chrome".into()),
-                version: Some("0.5.0".into()),
-                event_kind: TabEventKind::Activated,
-            },
+    let on_reddit = Request::ExtensionCoachTabEvent {
+        event: CoachTabEvent {
+            tab_id: 5,
+            domain: "www.reddit.com".into(),
+            url: Some("https://www.reddit.com/r/all".into()),
+            title: "Reddit".into(),
+            browser: Some("Chrome".into()),
+            version: Some("0.5.0".into()),
+            event_kind: TabEventKind::Activated,
         },
-        T,
-    );
+    };
+    d.handle(on_reddit.clone(), T);
 
     // Advance past Stage 2 friction.
     let mut now = T + 1.0;
@@ -811,6 +809,7 @@ fn coach_stage3_hard_blocks_merge_into_plan_and_clear_on_session_stop() {
     assert!(snooze.ok, "{snooze:?}");
 
     now += 61.0;
+    d.handle(on_reddit, now);
     for _ in 0..6 {
         d.tick_coach(now, 1.0, true, None);
         now += 1.0;

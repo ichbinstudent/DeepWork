@@ -249,9 +249,7 @@ function syncPollInterval() {
     clearInterval(pollTimer);
     pollTimer = null;
   }
-  pollTimer = setInterval(() => {
-    requestState();
-  }, activePollIntervalMs);
+  pollTimer = setInterval(poll, activePollIntervalMs);
 }
 
 function updateCoachBadge(coachState) {
@@ -397,6 +395,28 @@ function queryAndReportActiveTab(eventKind) {
   }
 }
 
+// The service soon forgets a tab, because it can't tell whether the page is
+// still open. Someone who stays on one page causes no tab events, so repeat it.
+// Not while another app is in front: the page isn't what they look at then.
+async function reportFrontTab() {
+  if (!currentCoachState?.active || typeof api.windows?.getLastFocused !== "function") {
+    return;
+  }
+  try {
+    const front = await api.windows.getLastFocused();
+    if (front?.focused) {
+      queryAndReportActiveTab("activated");
+    }
+  } catch {
+    // Ignore: no window is open.
+  }
+}
+
+function poll() {
+  requestState();
+  reportFrontTab();
+}
+
 function forgetState() {
   currentState = null;
   currentCoachState = null;
@@ -488,9 +508,7 @@ function connectNative() {
 
 function startPolling() {
   if (pollTimer === null) {
-    pollTimer = setInterval(() => {
-      requestState();
-    }, activePollIntervalMs);
+    pollTimer = setInterval(poll, activePollIntervalMs);
   }
   try {
     api.alarms?.create(HEARTBEAT_ALARM, { periodInMinutes: 0.5 });
@@ -506,7 +524,7 @@ function startPolling() {
 
 api.alarms?.onAlarm.addListener((alarm) => {
   if (alarm?.name === HEARTBEAT_ALARM) {
-    requestState();
+    poll();
   }
 });
 
