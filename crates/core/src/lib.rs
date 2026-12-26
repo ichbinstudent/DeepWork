@@ -53,6 +53,17 @@ impl<T> Held<T> for LockResult<T> {
     }
 }
 
+/// Keeps Windows from opening a console window for a program without one of its own.
+pub fn without_console(command: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Current wall-clock time in unix seconds.
 pub fn now() -> f64 {
     #[cfg(any(test, feature = "testing"))]

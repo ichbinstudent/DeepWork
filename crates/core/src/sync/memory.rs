@@ -7,19 +7,29 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::file::{Item, Items, Seen};
-use super::{Computer, Folder, Place, SyncCode};
+use super::{Computer, Folder, Place, SyncCode, WebDav};
 
 /// Where the computers leave their files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PlaceConfig {
     Folder { path: PathBuf },
+    WebDav(WebDav),
 }
 
 impl PlaceConfig {
+    /// For people.
+    pub fn address(&self) -> String {
+        match self {
+            Self::Folder { path } => path.display().to_string(),
+            Self::WebDav(server) => server.address().into(),
+        }
+    }
+
     pub fn open(&self) -> Box<dyn Place> {
         match self {
             Self::Folder { path } => Box::new(Folder::new(path)),
+            Self::WebDav(server) => Box::new(server.clone()),
         }
     }
 }

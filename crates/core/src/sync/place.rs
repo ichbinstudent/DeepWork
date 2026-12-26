@@ -6,11 +6,11 @@ use std::time::UNIX_EPOCH;
 use super::file::owner;
 
 /// More than a file of ours ever has.
-const MAX_FILE: u64 = 32 << 20;
+pub(super) const MAX_FILE: u64 = 32 << 20;
 /// The folder in the one that the user picks.
-const FOLDER: &str = "DeepWork Sync";
-const README: &str = "README.txt";
-const README_TEXT: &str = "DeepWork keeps your blocks the same on all of your computers with the \
+pub(super) const FOLDER: &str = "DeepWork Sync";
+pub(super) const README: &str = "README.txt";
+pub(super) const README_TEXT: &str = "DeepWork keeps your blocks the same on all of your computers with the \
 files in this folder.\nEvery computer has one. They are encrypted, and only DeepWork can read \
 them.\n\nLeave them here as long as you use the sync. To stop it, turn it off in DeepWork.\n";
 
@@ -28,6 +28,10 @@ pub trait Place: Send {
     fn read(&self, name: &str) -> Result<Vec<u8>, String>;
     fn write(&self, name: &str, bytes: &[u8]) -> Result<(), String>;
     fn remove(&self, name: &str) -> Result<(), String>;
+    /// How many seconds to wait at least before looking for news again.
+    fn look_every(&self) -> f64 {
+        0.0
+    }
 }
 
 /// A folder that another program keeps the same on all computers.

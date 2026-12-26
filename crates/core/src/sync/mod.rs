@@ -1,7 +1,8 @@
 //! Keeps the blocks of several computers the same, without a server.
 //!
 //! Every computer writes one encrypted file into a place that all of them see, such
-//! as a folder that Syncthing, Nextcloud or a cloud drive keeps the same everywhere.
+//! as a folder that Syncthing or a cloud drive keeps the same everywhere, or one on a
+//! server of their own.
 //! It only ever writes its own file, so nothing can get in each other's way there.
 //! The [`Engine`] reads the files of the others and has the service take over what's
 //! new. It runs with the rights of the user, and the service decides what is allowed:
@@ -14,6 +15,8 @@ mod file;
 mod memory;
 mod merge;
 mod place;
+mod setup;
+mod webdav;
 
 use std::collections::BTreeMap;
 
@@ -29,6 +32,8 @@ pub use engine::{Engine, Found, OtherComputer, Problem, Report, Waiting, look_in
 pub use file::Computer;
 pub use memory::{Memory, PlaceConfig, memory_path};
 pub use place::{Entry, Folder, Place, shared_folder};
+pub use setup::{Where, known_folders, set_up, turn_off};
+pub use webdav::WebDav;
 
 /// A block as the computers share it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

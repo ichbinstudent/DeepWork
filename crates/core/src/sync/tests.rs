@@ -9,6 +9,9 @@ use super::merge::{Kind, join, merge, same};
 use super::*;
 use crate::testing::temp_dir;
 
+mod setup;
+mod webdav;
+
 const NOW: f64 = 1_800_000_000.0;
 
 #[test]

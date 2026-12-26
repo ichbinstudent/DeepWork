@@ -10,7 +10,7 @@ use std::time::Duration;
 use deepwork_core::coach::semantic::{MODEL_FILE, TOKENIZER_FILE};
 use sha2::{Digest, Sha256};
 
-use super::without_console;
+use deepwork_core::without_console;
 
 /// One version of <https://huggingface.co/Mozilla/moz-embeddings-de-en> (MIT License).
 /// The program that runs it was tested with exactly these files.

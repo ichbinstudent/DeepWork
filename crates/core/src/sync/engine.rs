@@ -102,6 +102,9 @@ pub struct Engine {
     memory: Memory,
     path: PathBuf,
     place: Box<dyn Place>,
+    /// When somebody looked there last, and what's wrong with it.
+    looked_at: f64,
+    place_problem: Option<String>,
     _lock: fs::File,
     /// Of this run of the program.
     run: String,
@@ -149,6 +152,8 @@ impl Engine {
             place: memory.place.open(),
             memory,
             path: path.into(),
+            looked_at: 0.0,
+            place_problem: None,
             _lock: lock,
             run: random_text(8),
             others: BTreeMap::new(),
@@ -165,6 +170,12 @@ impl Engine {
 
     pub fn memory(&self) -> &Memory {
         &self.memory
+    }
+
+    /// Leaves out the waits before looking or trying again.
+    pub fn hurry(&mut self) {
+        self.looked_at = 0.0;
+        self.refused.clear();
     }
 
     /// Whether sessions run on all computers.
@@ -194,7 +205,11 @@ impl Engine {
 
     /// Exchanges what changed on this computer and on the others.
     pub fn cycle(&mut self, service: &dyn Service, now: f64) -> Report {
-        let place = self.read_place();
+        let is_due = !(0.0..self.place.look_every()).contains(&(now - self.looked_at));
+        if is_due {
+            self.looked_at = now;
+            self.place_problem = self.read_place().err();
+        }
         if self.memory.is_joining {
             let is_alone = self.files().next().is_none();
             self.memory.is_joining = is_alone;
@@ -216,12 +231,15 @@ impl Engine {
             saved = self.memory.save(&self.path);
             self.is_changed = saved.is_err();
         }
-        let written = place
-            .and(saved)
-            .and_then(|()| self.write_own(now))
-            .map_err(Problem::Place);
+        if self.place_problem.is_none() && saved.is_ok() {
+            self.place_problem = self.write_own(now).err();
+        }
+        let place = self.place_problem.clone().or(saved.err());
         Report {
-            problem: written.err().or(problem).or_else(|| self.file_problem()),
+            problem: place
+                .map(Problem::Place)
+                .or(problem)
+                .or_else(|| self.file_problem()),
             others: self.other_computers(),
             waiting: self
                 .refused
@@ -854,7 +872,7 @@ fn is_run(key: &str) -> bool {
     Kind::of(key).is_some_and(|(kind, _)| kind.is_run())
 }
 
-fn lock(path: &Path) -> Result<fs::File, String> {
+pub(super) fn lock(path: &Path) -> Result<fs::File, String> {
     let path = path.with_extension("lock");
     let open = fs::OpenOptions::new()
         .write(true)
@@ -871,6 +889,7 @@ fn lock(path: &Path) -> Result<fs::File, String> {
 /// What is in a place before this computer syncs with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Found {
+    /// At least nothing that has fully arrived.
     Nothing,
     /// Files, but the code fits none of them.
     OtherCode,
@@ -886,14 +905,17 @@ pub fn look_into(place: &dyn Place, code: Option<&SyncCode>) -> Result<Found, St
     let Some(code) = code else {
         return Ok(Found::OtherCode);
     };
-    let computer = |name: &str| {
-        let bytes = place.read(name).ok()?;
-        let file = ComputerFile::open(code, owner(name)?, &bytes).ok()?;
-        Some(file.computer)
+    let open = |name: &str| {
+        let bytes = place.read(name).map_err(|_| Unreadable::Broken)?;
+        ComputerFile::open(code, owner(name).unwrap_or_default(), &bytes)
     };
-    let computers: Vec<_> = entries.iter().filter_map(|e| computer(&e.name)).collect();
+    let files: Vec<_> = entries.iter().map(|entry| open(&entry.name)).collect();
+    if files.contains(&Err(Unreadable::OtherCode)) && files.iter().all(Result::is_err) {
+        return Ok(Found::OtherCode);
+    }
+    let computers: Vec<_> = files.into_iter().flatten().map(|f| f.computer).collect();
     Ok(if computers.is_empty() {
-        Found::OtherCode
+        Found::Nothing
     } else {
         Found::Computers(computers)
     })
