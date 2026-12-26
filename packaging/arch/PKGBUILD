@@ -31,5 +31,6 @@ package() {
     install -Dm644 -t "$pkgdir/usr/share/man/man1" "$srcdir"/{deepwork.1,deepworkctl.1}
     install -Dm644 -t "$pkgdir/usr/share/man/man8" "$srcdir/deepwork-daemon.8"
     install -Dm755 -t "$pkgdir/usr/lib/deepwork" "$srcdir"/{postinst.sh,pre-remove.sh}
+    (cd "$upstream" && bash install-extension.sh /usr "$pkgdir")
     install -Dm644 "$srcdir/deepwork-remove.hook" "$pkgdir/usr/share/libalpm/hooks/deepwork-remove.hook"
 }

@@ -55,7 +55,12 @@ fn normalize_host(host: &str) -> String {
 }
 
 impl ExtensionTracker {
-    fn record_heartbeat(&mut self, browser: Option<&str>, version: Option<&str>, now: f64) {
+    pub(super) fn record_heartbeat(
+        &mut self,
+        browser: Option<&str>,
+        version: Option<&str>,
+        now: f64,
+    ) {
         self.last_seen.insert(browser_name(browser), now);
         if let Some(version) = version.map(str::trim).filter(|v| !v.is_empty()) {
             self.version = Some(version.chars().take(32).collect());
@@ -139,6 +144,7 @@ impl Daemon {
         let mut state = ExtensionState {
             now,
             plan_generation: self.plan_generation,
+            coach: self.coach_extension_state(browser),
             ..ExtensionState::default()
         };
         let Some(plan) = &self.cached_plan else {

@@ -437,6 +437,10 @@ pub fn load_mini_timer_auto_show() -> bool {
     load().mini_timer_auto_show
 }
 
+pub fn save_mini_timer_auto_show(on: bool) {
+    update(|p| p.mini_timer_auto_show = on);
+}
+
 pub fn last_duration_minutes() -> u32 {
     clamp_duration(load().last_duration_minutes)
 }

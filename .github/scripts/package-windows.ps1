@@ -79,10 +79,17 @@ New-Item -ItemType Directory $stage | Out-Null
 Copy-Item "$App/*" $stage -Recurse
 Copy-Item "$Bin/deepwork-daemon.exe", "$Bin/deepworkctl.exe", README.md, LICENSE $stage
 # The browser extension, and the files that let browsers start its connection to
-# the service (registered in windows\deepwork.iss).
-$extension = Join-Path $stage 'browser-extension'
-New-Item -ItemType Directory $extension | Out-Null
-Copy-Item extension/manifest.json, extension/*.html, extension/*.css, extension/*.js, extension/icons, extension/src $extension -Recurse
+# the service (registered in windows\deepwork.iss). Firefox needs a folder of its
+# own: browsers only take one with a manifest.json, and its manifest differs.
+foreach ($folder in @{ Name = 'browser-extension'; Manifest = 'manifest.json' },
+    @{ Name = 'browser-extension-firefox'; Manifest = 'manifest.firefox.json' }) {
+    $extension = Join-Path $stage $folder.Name
+    New-Item -ItemType Directory $extension | Out-Null
+    Copy-Item extension/*.html, extension/*.css, extension/*.js, extension/icons, extension/src $extension -Recurse
+    Copy-Item "extension/$($folder.Manifest)" (Join-Path $extension 'manifest.json')
+}
+# Only Firefox shows the coach's question in the page.
+Remove-Item (Join-Path $stage 'browser-extension/src/coach_overlay.js')
 Copy-Item extension/native-messaging/deepwork-native-host.cmd $stage
 foreach ($family in 'chromium', 'firefox') {
     $hostManifest = Get-Content "extension/native-messaging/io.github.ichbinstudent.deepwork.$family.json" -Raw | ConvertFrom-Json

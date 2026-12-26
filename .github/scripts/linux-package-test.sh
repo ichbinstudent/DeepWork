@@ -49,6 +49,22 @@ for f in THIRD-PARTY-NOTICES.txt deepworkctl.1.gz deepwork-daemon.8.gz; do
     grep -q "/$f$" <<<"$files" || fail "$f in the package"
 done
 ok "service unit, desktop metadata and notices installed"
+host=io.github.ichbinstudent.deepwork.json
+browsers=(/etc/opt/chrome /etc/chromium /etc/opt/edge /usr/lib/mozilla)
+if [[ $pkg == *.rpm ]]; then browsers+=(/usr/lib64/mozilla); fi
+for dir in "${browsers[@]}"; do
+    grep -q '"path": "/usr/lib/deepwork/deepwork-native-host.sh"' "$dir/native-messaging-hosts/$host" ||
+        fail "$dir lets browsers connect to the service"
+done
+# Browsers ask with a length and then JSON.
+reply=$(printf '\x0e\0\0\0{"cmd":"ping"}' | /usr/lib/deepwork/deepwork-native-host.sh 2>&1 | tr -d '\0') || true
+grep -q '"ok"' <<<"$reply" || fail "the browsers' connection starts: $reply"
+test -f /usr/share/deepwork/browser-extension/manifest.json || fail "browser extension"
+grep -q '"gecko"' /usr/share/deepwork/browser-extension-firefox/manifest.json || fail "browser extension for Firefox"
+overlay=src/coach_overlay.js
+test -f "/usr/share/deepwork/browser-extension-firefox/$overlay" || fail "Firefox's extension has $overlay"
+test ! -e "/usr/share/deepwork/browser-extension/$overlay" || fail "only Firefox's extension has $overlay"
+ok "browser extension and its connection installed"
 if grep -q 4242 /etc/deepwork/config.json 2>/dev/null; then
     ok "the installing user (SUDO_UID) may control DeepWork"
 elif [[ $purges == 1 ]]; then
@@ -119,6 +135,10 @@ remove || fail "remove"
 stop_service
 test ! -e /usr/bin/deepwork-daemon || fail "programs removed"
 ! grep -q 'example\.' /etc/hosts || fail "hosts file cleaned"
+for dir in "${browsers[@]}"; do
+    test ! -L "$dir/native-messaging-hosts/$host" || fail "$dir cleaned"
+done
+test ! -e /usr/lib/deepwork -a ! -e /usr/share/deepwork || fail "browser extension removed"
 ok "removed, hosts file clean"
 if command -v pkill >/dev/null; then
     ! kill -0 "$app" 2>/dev/null || fail "app closed"

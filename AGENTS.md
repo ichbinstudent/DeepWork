@@ -8,7 +8,7 @@ Guidance for contributors and coding agents working in the DeepWork repository.
   - `crates/core` (`deepwork-core`): data model, locking/weakening rules, schedules, and wire protocol.
   - `crates/daemon` (`deepwork-daemon`, `deepworkctl`): privileged service and CLI.
   - `crates/gui` (`deepwork`): GTK4 / libadwaita desktop app and tray indicator (requires GTK `>= 4.14` and libadwaita `>= 1.7`).
-  - `crates/vulkan-layer` (`deepwork-vulkan-layer`): a DLL between GTK and the graphics driver on Windows on ARM; keeps windows from flickering while they are resized.
+  - `crates/vulkan-layer` (`deepwork-vulkan-layer`): a DLL between GTK and the graphics driver on Windows on ARM; keeps windows from flickering while they are resized, and helper windows out of Alt+Tab.
 - **Rust edition / MSRV** (`Cargo.toml`): edition `2024`, `rust-version = "1.92"`.
 - **Pinned Rust toolchain** (`rust-toolchain.toml`):
   - `channel = "1.99.1"`

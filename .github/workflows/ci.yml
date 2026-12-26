@@ -235,6 +235,15 @@ jobs:
         run: ./.github/scripts/test-windows-e2e-stop-block.ps1
       - name: Test the browser extension
         run: node --test extension/tests/*.test.mjs
+      - name: Package the browser extensions
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./.github/scripts/package-extension.ps1 -Output dist/extension
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Windows'
+        with:
+          name: browser-extension
+          path: dist/extension/deepwork-extension-*.zip
       # Windows on ARM: compile-checked from the x64 runner.
       - name: Clippy (Windows on ARM)
         if: runner.os == 'Windows'
@@ -527,6 +536,11 @@ jobs:
         env:
           PACKAGE_CACHE_DIR: ${{ runner.temp }}/package-cache
         run: ./.github/scripts/package-windows.ps1 -Arch ${{ matrix.arch }} -Bin target/release -App app-bundle -Out dist -Fast
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-installer-${{ matrix.arch }}
+          path: dist/*-setup.exe
+          retention-days: 7
       - name: End-to-end test
         shell: pwsh
         env:

@@ -1,5 +1,6 @@
-//! A small Vulkan layer that stops windows from flickering while they are
-//! resized on Windows on ARM.
+//! A small Vulkan layer between GTK and the graphics driver on Windows on ARM.
+//! It stops windows from flickering while they are resized, and keeps GTK's
+//! helper windows out of Alt+Tab.
 //!
 //! GTK replaces a window's swapchain (the buffers it draws into) at every
 //! step of a resize. Microsoft's Vulkan on Direct3D 12 driver shows the new
@@ -7,6 +8,11 @@
 //! sits between GTK and the driver. It makes swapchains larger than asked
 //! for, and answers the next request with the same one as long as the window
 //! fits. GTK draws into the top left corner; Windows cuts off the rest.
+//!
+//! GTK draws each window and menu through a second, cloaked window without a
+//! title, which the real one owns. It doesn't hide that one when it hides the
+//! real one, and Alt+Tab then shows it instead. This layer marks it as a tool
+//! window, which Alt+Tab leaves out.
 
 mod api;
 mod swapchains;
@@ -24,9 +30,12 @@ use swapchains::Swapchains;
 static INSTANCES: LazyLock<Mutex<HashMap<usize, Instance>>> = LazyLock::new(Default::default);
 static DEVICES: LazyLock<Mutex<HashMap<usize, Device>>> = LazyLock::new(Default::default);
 
+const CREATE_WINDOW_SURFACE: &CStr = c"vkCreateWin32SurfaceKHR";
+
 struct Instance {
     get_proc: GetProcAddr,
     destroy: DestroyObject,
+    create_window_surface: Option<CreateWindowSurface>,
 }
 
 struct Device {
@@ -81,8 +90,14 @@ unsafe extern "system" fn get_instance_proc_addr(instance: Object, name: *const 
     }
     let next = lock(&INSTANCES)
         .get(&unsafe { key(instance) })
-        .map(|i| i.get_proc);
-    next.map_or(null_mut(), |next| unsafe { next(instance, name) })
+        .map(|i| (i.get_proc, i.create_window_surface.is_some()));
+    let Some((next, window_surfaces)) = next else {
+        return null_mut();
+    };
+    if window_surfaces && unsafe { CStr::from_ptr(name) } == CREATE_WINDOW_SURFACE {
+        return create_window_surface as Address;
+    }
+    unsafe { next(instance, name) }
 }
 
 unsafe extern "system" fn get_device_proc_addr(device: Object, name: *const c_char) -> Address {
@@ -134,7 +149,12 @@ unsafe extern "system" fn create_instance(
         if result == SUCCESS
             && let Some(destroy) = load(get_proc, *instance, c"vkDestroyInstance")
         {
-            lock(&INSTANCES).insert(key(*instance), Instance { get_proc, destroy });
+            let next = Instance {
+                get_proc,
+                destroy,
+                create_window_surface: load(get_proc, *instance, CREATE_WINDOW_SURFACE),
+            };
+            lock(&INSTANCES).insert(key(*instance), next);
         }
         result
     }
@@ -149,6 +169,42 @@ unsafe extern "system" fn destroy_instance(instance: Object, allocator: Allocato
         unsafe { (next.destroy)(instance, allocator) };
     }
 }
+
+/// GTK calls this for each of its helper windows before it shows them.
+unsafe extern "system" fn create_window_surface(
+    instance: Object,
+    info: *const WindowSurfaceCreateInfo,
+    allocator: Allocator,
+    surface: *mut u64,
+) -> i32 {
+    unsafe {
+        let next = lock(&INSTANCES)
+            .get(&key(instance))
+            .and_then(|i| i.create_window_surface);
+        let Some(create) = next else {
+            return INITIALIZATION_FAILED;
+        };
+        keep_out_of_alt_tab((*info).window);
+        create(instance, info, allocator, surface)
+    }
+}
+
+#[cfg(windows)]
+fn keep_out_of_alt_tab(window: *mut c_void) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_TOOLWINDOW,
+    };
+    let window = HWND(window);
+    // SAFETY: at worst the window is gone, and the calls fail.
+    unsafe {
+        let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        SetWindowLongPtrW(window, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW.0 as isize);
+    }
+}
+
+#[cfg(not(windows))]
+fn keep_out_of_alt_tab(_: *mut c_void) {}
 
 unsafe extern "system" fn create_device(
     physical: Object,
@@ -312,3 +368,6 @@ unsafe extern "system" fn release_swapchain_images(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -346,6 +346,26 @@ impl Daemon {
             }
         }
 
+        // Merge active Focus Coach Stage 3 hard blocks (ephemeral for this session).
+        let (coach_domains, coach_apps, coach_until, coach_intent) = self.coach_hard_blocks();
+        if !coach_domains.is_empty() || !coach_apps.is_empty() {
+            let coach_meta = BlockMeta {
+                block_id: "coach".into(),
+                block_name: "Focus Coach".into(),
+                unblock_at: coach_until,
+                break_available: false,
+                message: coach_intent.map(|i| format!("Fokus-Ziel: {i}")),
+                redirect_url: None,
+            };
+            for domain in &coach_domains {
+                plan.domains.insert(domain.clone());
+                add_meta(&mut plan.domain_meta, domain, &coach_meta);
+            }
+            for app in &coach_apps {
+                plan.apps.block.push((app.clone(), "Focus Coach".into()));
+            }
+        }
+
         // Stable: the rest stays in alphabetical order.
         let locked_at = |site: &String| {
             let order = self.p.lock_order.get(site);
@@ -375,7 +395,9 @@ impl Daemon {
         // Browsers only take so many rules: the ones from lists come last.
         plan.browser_priority = denied.into_iter().cloned().collect();
         plan.browser_priority.sort_by_cached_key(|site| {
-            let from_list = is_bare_domain_rule(site) && !own.contains(site.as_str());
+            let from_list = is_bare_domain_rule(site)
+                && !own.contains(site.as_str())
+                && !coach_domains.contains(site.as_str());
             (from_list, locked_at(site))
         });
         plan.allowed_priority = allowed;

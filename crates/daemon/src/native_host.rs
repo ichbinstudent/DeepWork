@@ -14,6 +14,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use deepwork_core::client::Client;
+use deepwork_core::coach::{CoachActionKind, CoachExtensionState, CoachTabEvent};
 use deepwork_core::protocol::{ExtensionState, Request, Response};
 use serde::Deserialize;
 
@@ -37,6 +38,25 @@ enum HostRequest {
     },
     BlockRendered {
         host: String,
+        #[serde(default)]
+        browser: Option<String>,
+        #[serde(default)]
+        version: Option<String>,
+    },
+    CoachTabEvent {
+        #[serde(flatten)]
+        event: CoachTabEvent,
+    },
+    CoachAction {
+        intervention_id: String,
+        action: CoachActionKind,
+        #[serde(default)]
+        browser: Option<String>,
+        #[serde(default)]
+        version: Option<String>,
+    },
+    CoachAckClose {
+        command_id: String,
         #[serde(default)]
         browser: Option<String>,
         #[serde(default)]
@@ -101,6 +121,27 @@ fn dispatch_bytes(payload: &[u8], forward: &mut impl FnMut(Request) -> Response)
             browser,
             version,
         },
+        HostRequest::CoachTabEvent { event } => Request::ExtensionCoachTabEvent { event },
+        HostRequest::CoachAction {
+            intervention_id,
+            action,
+            browser,
+            version,
+        } => Request::ExtensionCoachAction {
+            intervention_id,
+            action,
+            browser,
+            version,
+        },
+        HostRequest::CoachAckClose {
+            command_id,
+            browser,
+            version,
+        } => Request::ExtensionCoachAckClose {
+            command_id,
+            browser,
+            version,
+        },
     };
     forward(daemon_req)
 }
@@ -137,10 +178,18 @@ pub fn run(socket: &Path) -> Result<(), String> {
             Ok(state) => Response::ok(state),
             Err(e) => Response::err(e.to_string()),
         },
-        Request::ExtensionBlockRendered { .. } => match client.call::<bool>(&req) {
-            Ok(ok) => Response::ok(ok),
-            Err(e) => Response::err(e.to_string()),
-        },
+        Request::ExtensionBlockRendered { .. } | Request::ExtensionCoachAckClose { .. } => {
+            match client.call::<bool>(&req) {
+                Ok(ok) => Response::ok(ok),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Request::ExtensionCoachTabEvent { .. } | Request::ExtensionCoachAction { .. } => {
+            match client.call::<Option<CoachExtensionState>>(&req) {
+                Ok(state) => Response::ok(state),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
         _ => Response::err("Only read-only extension commands are permitted"),
     })
     .map_err(|e| format!("native messaging host error: {e}"))

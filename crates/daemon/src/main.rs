@@ -7,6 +7,7 @@
 extern crate deepwork_core;
 
 mod browser;
+mod coach;
 mod enforcer;
 mod hosts;
 mod native_host;
@@ -787,6 +788,12 @@ fn run_daemon(opts: &Options, config_path: &Path, socket: PathBuf) -> Result<(),
         deepwork_core::now(),
     );
     daemon_state.state_recovery = loaded.recovery;
+    match coach::CoachRuntime::open(&opts.state_dir, deepwork_core::now()) {
+        Ok(coach_rt) => daemon_state.set_coach(coach_rt),
+        Err(e) => {
+            eprintln!("deepwork: Focus Coach database unavailable ({e}); using in-memory fallback")
+        }
+    }
     daemon_state.sync_clock_and_zone(
         deepwork_core::now(),
         steady_seconds(),
@@ -855,6 +862,8 @@ fn run() {
 
 /// How often to look what the current sessions support (seconds).
 const CAPABILITIES_EVERY: f64 = 10.0;
+/// How often to sample desktop foreground window context for Focus Coach (seconds).
+const COACH_SAMPLE_EVERY: f64 = 2.0;
 
 fn run_enforcement_loop(
     daemon: &Arc<RwLock<Daemon>>,
@@ -865,26 +874,45 @@ fn run_enforcement_loop(
 ) {
     let mut prev_mono: Option<f64> = None;
     let mut caps_checked = f64::NEG_INFINITY;
+    let mut coach_sampled = f64::NEG_INFINITY;
+    let mut cached_fg: Option<coach::DesktopForeground> = None;
     while !should_stop() {
         let wall = deepwork_core::now();
         let mono = steady_seconds();
         let mono_dt = prev_mono.map(|p| (mono - p).max(0.0)).unwrap_or(0.0);
         prev_mono = Some(mono);
-        let needs_activity = {
+        let (needs_activity, coach_active) = {
             let d = daemon.read().held();
-            d.needs_user_activity(wall)
+            (d.needs_user_activity(wall), d.is_coach_active())
         };
         let activity = if needs_activity {
             enforcer.user_activity()
         } else {
             None
         };
-        let (plan, user_active) = {
+        if coach_active {
+            if mono - coach_sampled >= COACH_SAMPLE_EVERY {
+                coach_sampled = mono;
+                cached_fg = enforcer.foreground_context();
+            }
+        } else {
+            cached_fg = None;
+            coach_sampled = f64::NEG_INFINITY;
+        }
+        let (plan, user_active, minimize_pids) = {
             let mut d = daemon.write().held();
             let active = d.is_user_active(activity);
+            let minimize = if coach_active {
+                d.tick_coach(wall, mono_dt, active, cached_fg.as_ref())
+            } else {
+                Vec::new()
+            };
             let plan = d.tick_clock(wall, mono, active);
-            (plan, active)
+            (plan, active, minimize)
         };
+        for pid in minimize_pids {
+            enforcer.minimize_window(pid);
+        }
 
         let outcome = enforcer.apply_shared(&plan);
         let website_blocks = enforcer.drain_blocked_websites();
@@ -928,7 +956,9 @@ fn run_enforcement_loop(
     }
     {
         let mut d = daemon.write().held();
-        d.finalize_open_sessions(deepwork_core::now());
+        let now = deepwork_core::now();
+        d.shutdown_coach(now);
+        d.finalize_open_sessions(now);
     }
     saver.flush();
 }

@@ -2,6 +2,7 @@
 
 mod apps;
 mod confirm;
+mod extension;
 mod limits;
 mod lists;
 mod preferred_width;
@@ -21,6 +22,7 @@ use crate::window::Ctx;
 
 pub use apps::choose_app;
 pub use confirm::{confirm_freeze, confirm_stop};
+pub use extension::extension_setup;
 pub use limits::blocking_limits;
 pub use lists::{choose_lists, custom_list_buttons};
 pub use schedule_pause::{
@@ -40,7 +42,7 @@ pub(super) const DEBOUNCE: u64 = 300;
 /// `width` is for normal text and grows with the system's text size. Plain
 /// content is made scrollable, and the dialog keeps following its height as it
 /// changes. A `gtk::ScrolledWindow` is used as it is, with a fixed size.
-pub(super) fn dialog_shell(
+pub(crate) fn dialog_shell(
     title: &str,
     width: i32,
     content: &impl IsA<gtk::Widget>,
@@ -72,7 +74,7 @@ pub(super) fn dialog_shell(
 
 /// A [`dialog_shell`] whose `footer` (the main action) stays in view while the
 /// content scrolls.
-pub(super) fn dialog_shell_with_footer(
+pub(crate) fn dialog_shell_with_footer(
     title: &str,
     width: i32,
     content: &impl IsA<gtk::Widget>,
@@ -110,7 +112,7 @@ pub(super) fn presses(dialog: &adw::Dialog, buttons: &[&gtk::Button]) -> Receive
 }
 
 /// The content of a dialog: widgets below each other.
-pub(super) fn dialog_box(spacing: i32) -> gtk::Box {
+pub(crate) fn dialog_box(spacing: i32) -> gtk::Box {
     vbox(spacing)
         .margin_top(12)
         .margin_bottom(24)
@@ -141,7 +143,7 @@ pub(super) fn bind_spin_activate(spin: &adw::SpinRow, default_btn: &gtk::Button)
     });
 }
 
-pub(super) fn big_button(label: &str, class: &str) -> gtk::Button {
+pub(crate) fn big_button(label: &str, class: &str) -> gtk::Button {
     let b = gtk::Button::builder()
         .label(label)
         .halign(Align::Center)

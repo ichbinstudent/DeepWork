@@ -1,4 +1,5 @@
-//! A small floating window with the time left.
+//! A small floating window with the time left, and how the Focus Coach session
+//! is going.
 //!
 //! On Windows it stays above other windows. Linux desktops with Wayland don't
 //! let apps do that. It keeps the app running, also on GNOME, which has no tray
@@ -46,6 +47,10 @@ pub struct MiniTimer {
     break_button: gtk::Button,
     add_button: gtk::Button,
     stop_button: gtk::Button,
+    /// The Focus Coach session, below a block.
+    coach: gtk::Box,
+    coach_phase: gtk::Label,
+    coach_goal: gtk::Label,
     view: RefCell<View>,
     announcer: RefCell<Announcer>,
     on: MiniTimerCallbacks,
@@ -129,8 +134,20 @@ impl MiniTimer {
             .margin_end(8);
         let body = body.build();
         append!(body; status, controls);
+        let coach = hbox(6)
+            .margin_bottom(10)
+            .margin_start(12)
+            .margin_end(12)
+            .build();
+        let coach_phase = pill("", "");
+        let coach_goal = start_label("")
+            .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["mini-timer-goal"])
+            .build();
+        append!(coach; coach_phase, coach_goal);
         let root = vbox(0).build();
-        append!(root; gtk::WindowHandle::builder().child(&header).build(), body);
+        append!(root; gtk::WindowHandle::builder().child(&header).build(), body, coach);
         window.set_content(Some(&root));
 
         let mini = Rc::new(Self {
@@ -144,6 +161,9 @@ impl MiniTimer {
             break_button,
             add_button,
             stop_button,
+            coach,
+            coach_phase,
+            coach_goal,
             view: RefCell::new(View::new(None, 0.0)),
             announcer: RefCell::new(Announcer::new()),
             on,
@@ -274,11 +294,21 @@ impl MiniTimer {
             }
             widget.set_tooltip_text(Some(&button.tooltip));
             a11y::set_label(widget, &button.name);
-            if matches!(button.action, Action::Stop(_)) {
+            if matches!(button.action, Action::Stop(_) | Action::StopCoach) {
                 widget.add_css_class("error");
             } else {
                 widget.remove_css_class("error");
             }
+        }
+        // Without a block, the session has the rows above to itself.
+        let coach = view.coach.as_ref().filter(|_| view.state == State::Active);
+        self.coach.set_visible(coach.is_some());
+        if let Some(coach) = coach {
+            self.coach_phase.set_label(coach.phase);
+            self.coach_phase
+                .set_css_classes(&["pill-label", "mini-timer-pill", coach.class]);
+            self.coach_goal.set_label(&coach.goal);
+            self.coach_goal.set_tooltip_text(Some(&coach.goal));
         }
         self.announce(&view);
         self.view.replace(view);

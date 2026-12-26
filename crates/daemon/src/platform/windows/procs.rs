@@ -53,7 +53,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
+    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SW_MINIMIZE, ShowWindow, WM_CLOSE,
 };
 
 use deepwork_core::model::{is_protected_process, window_title_matches};
@@ -61,9 +61,9 @@ use deepwork_core::windows::{owned_by_system, sid_string};
 
 use crate::platform::session_guard::{
     HelperControl, SessionActivityReport, SessionGuardBackend, SessionGuardManager, SpawnedHelper,
-    run_session_guard_loop,
+    run_session_guard_loop_with_minimize,
 };
-use crate::platform::{ProcessTable, UserActivity, WindowClose, WindowGuard};
+use crate::platform::{ForegroundWindow, ProcessTable, UserActivity, WindowClose, WindowGuard};
 use crate::procs::Proc;
 
 /// `deepwork-daemon --close-windows PID,PID…`: ask these processes to close
@@ -1053,6 +1053,10 @@ impl SessionGuardBackend for WindowsGuardBackend {
         close_windows_by_title(rules)
     }
 
+    fn minimize_pid_local(&self, pid: u32) -> bool {
+        minimize_windows_for_pid(pid)
+    }
+
     fn spawn_helper(&self, session_id: u32) -> Result<SpawnedHelper, String> {
         spawn_persistent_session_helper(session_id)
     }
@@ -1111,17 +1115,30 @@ impl WindowGuard for WindowsWindowGuard {
     fn user_activity(&mut self) -> Option<UserActivity> {
         self.manager.user_activity()
     }
+
+    fn supports_foreground_context(&self) -> bool {
+        true
+    }
+
+    fn foreground_window(&mut self) -> Option<ForegroundWindow> {
+        self.manager.foreground_window()
+    }
+
+    fn minimize_pid(&mut self, pid: u32) -> bool {
+        self.manager.minimize_pid(pid)
+    }
 }
 
 /// The [`SESSION_GUARD`] persistent user-session helper command.
 pub fn session_guard_command() {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    if let Err(err) = run_session_guard_loop(
+    if let Err(err) = run_session_guard_loop_with_minimize(
         stdin.lock(),
         stdout.lock(),
         query_session_activity_in_current_session,
         close_windows_by_title,
+        minimize_windows_for_pid,
     ) {
         eprintln!("deepwork: session guard helper exited with error: {err}");
     }
@@ -1154,14 +1171,18 @@ fn query_session_activity_in_current_session() -> SessionActivityReport {
         }
     };
 
-    let foreground_pid = if locked {
-        None
+    let (foreground_pid, foreground_title) = if locked {
+        (None, None)
     } else {
-        foreground_window_pid()
+        match foreground_window_info() {
+            Some((pid, title)) => (Some(pid), Some(title)),
+            None => (None, None),
+        }
     };
 
     SessionActivityReport {
         foreground_pid,
+        foreground_title,
         idle_ms,
         locked,
     }
@@ -1201,7 +1222,23 @@ fn resolve_window_pid_with(
     pid
 }
 
-fn foreground_window_pid() -> Option<u32> {
+fn window_title(hwnd: HWND) -> String {
+    // SAFETY: GetWindowTextLengthW/GetWindowTextW handle invalid/closed HWNDs by returning 0.
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let written = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if written <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..written as usize])
+    }
+}
+
+fn foreground_window_info() -> Option<(u32, String)> {
     // SAFETY: GetForegroundWindow and GetWindowThreadProcessId handle null or
     // concurrently closed windows safely.
     let (hwnd, pid) = unsafe {
@@ -1216,7 +1253,45 @@ fn foreground_window_pid() -> Option<u32> {
     if pid == 0 {
         return None;
     }
-    Some(resolve_window_pid(hwnd, pid))
+    let resolved = resolve_window_pid(hwnd, pid);
+    let title = window_title(hwnd);
+    Some((resolved, title))
+}
+
+fn minimize_windows_for_pid(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: no preconditions.
+    let own_pid = unsafe { GetCurrentProcessId() };
+    if pid == own_pid || is_window_pid_protected(pid) {
+        return false;
+    }
+    struct Target {
+        pids: HashSet<u32>,
+        minimized: bool,
+    }
+    unsafe extern "system" fn each(window: HWND, param: LPARAM) -> i32 {
+        // SAFETY: pointer passed to EnumWindows below.
+        let target = unsafe { &mut *(param as *mut Target) };
+        // SAFETY: Win32 handles concurrently closed windows cleanly.
+        unsafe {
+            if IsWindowVisible(window) != 0
+                && (belongs(window, &target.pids) || hosts(window, &target.pids))
+            {
+                let _ = ShowWindow(window, SW_MINIMIZE);
+                target.minimized = true;
+            }
+        }
+        1
+    }
+    let mut target = Target {
+        pids: HashSet::from([pid]),
+        minimized: false,
+    };
+    // SAFETY: callback only accesses `target` during EnumWindows.
+    unsafe { EnumWindows(Some(each), &raw mut target as LPARAM) };
+    target.minimized
 }
 
 fn hosted_child_pid(window: HWND, host_pid: u32) -> Option<u32> {

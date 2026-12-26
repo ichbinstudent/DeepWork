@@ -6,6 +6,54 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ## [Unreleased]
 
+### Added
+
+- **Adaptive Focus Coach**: Start a session with a goal, and DeepWork notices when you drift away from it
+  or switch around a lot. It hints first, then asks, and only blocks if you carry on. What distracted
+  you can wait in the *Parking Lot* until the session is over. Everything stays on your computer.
+- **News list**: Google News is on it now.
+- **Mini-timer**: It shows Focus Coach sessions too, with your goal, the time left, and whether you're
+  on track. *Settings → General → Show when a session starts* opens it by itself.
+
+### Fixed
+
+- **Browser extension**: Its popup was only a narrow strip.
+
+## [0.6.0] - 2026-12-25
+
+### Added
+
+- **Browser extension on Linux**: The packages and `install.sh` include the extension and connect
+  browsers to DeepWork. Before, this took several steps by hand.
+- **Help with adding the extension**: *Set Up* next to *Browser extension* in Settings shows what to do
+  in your browser, and whether the extension is connected.
+
+### Changed
+
+- **Browser extension**: When it isn't connected, it says what to do about it.
+- **Browser extension in Firefox**: It needs Firefox 142 or newer. It declares, as Mozilla requires,
+  that the DeepWork app on your computer gets the names of blocked sites you open.
+
+### Fixed
+
+- **Browser extension in Firefox on Windows**: The installed folder only worked in Chrome, Edge and
+  Brave. Firefox now has its own.
+
+## [0.5.1] - 2026-12-25
+
+### Changed
+
+- **`deepworkctl`** shows the help of a command when it's used wrongly, and some error messages are
+  worded differently.
+
+### Fixed
+
+- **Adding a URL pattern closed the app**: The app crashed when a URL pattern or an exception to one
+  was added in the block editor, and changes to the block that weren't saved yet were lost.
+- **URL patterns that aren't added yet** stay in their fields when a block is unlocked in the editor.
+- **Ghost windows in Alt+Tab on Windows on ARM**: After closing the window to the tray, Alt+Tab still
+  showed it and its menus as windows without a name.
+
 ## [0.5.0] - 2026-12-25
 
 DeepWork is still in [beta](docs/PLATFORMS.md#beta).
@@ -552,7 +600,9 @@ First release, in beta.
 - An administrator can always end a block by stopping the service; see the
   [known limitations](https://github.com/ichbinstudent/DeepWork/blob/main/docs/PLATFORMS.md#known-limitations).
 
-[Unreleased]: https://github.com/ichbinstudent/DeepWork/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/ichbinstudent/DeepWork/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/ichbinstudent/DeepWork/compare/v0.5.1...v0.6.0
+[0.5.1]: https://github.com/ichbinstudent/DeepWork/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.3...v0.5.0
 [0.4.3]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.1...v0.4.2

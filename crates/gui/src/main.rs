@@ -15,6 +15,7 @@ mod apps;
 mod audio;
 mod backup;
 mod block_actions;
+mod coach;
 mod dialogs;
 mod dnd;
 mod editor;
@@ -158,6 +159,11 @@ fn notice(event: &Event) -> Option<(NotificationUrgency, String, &'static str)> 
         "cooldown_ready" => (Warning, None, "app.open-focus"),
         "cooldown_expired" => (Info, None, "app.open-focus"),
         "hardcore_break" => (Warning, None, "app.show"),
+        "coach_ambient_drift" | "coach_high_switching" => {
+            (Info, Some("coach-ambient".into()), "app.open-focus")
+        }
+        "coach_hard_block" => (Warning, Some("coach-block".into()), "app.open-focus"),
+        "coach_session_ended" => (Info, Some("coach-ended".into()), "app.open-focus"),
         "clock" => (Info, None, "app.show"),
         _ => return None,
     };
@@ -255,6 +261,8 @@ struct App {
     hook_failure_rx: RefCell<Option<async_channel::Receiver<hooks::HookFailure>>>,
     /// Per-event rate limiter for live hook failure alerts.
     hook_failure_throttle: RefCell<hooks::HookFailureThrottle>,
+    /// Tracks active Stage 2 Focus Coach friction dialogs so polls never duplicate them.
+    friction: coach::FrictionPresenter,
     /// When each notification that may still be on the screen was sent.
     #[cfg(not(windows))]
     sent: RefCell<HashMap<String, Instant>>,
@@ -282,6 +290,7 @@ impl App {
             hook_failure_throttle: RefCell::new(hooks::HookFailureThrottle::new(
                 hooks::HOOK_FAILURE_THROTTLE_INTERVAL,
             )),
+            friction: coach::FrictionPresenter::default(),
             #[cfg(not(windows))]
             sent: RefCell::default(),
         })
@@ -429,8 +438,28 @@ impl App {
             })
         });
         for ev in events {
+            if ev.kind == "coach_session_ended" {
+                let session_id = ev
+                    .body
+                    .split('|')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if let Some(ctx) = self.ui.borrow().clone().filter(|c| c.window.is_visible()) {
+                    coach::open_new_review(&ctx, session_id);
+                    continue;
+                }
+            }
             if let Some((urgency, id, action)) = notice(&ev) {
-                self.send(&id, &ev.title, &ev.body, urgency, action);
+                let body = if ev.kind == "coach_session_ended" {
+                    ev.body
+                        .split_once('|')
+                        .map(|(_, intent)| format!("Review ready for “{intent}”"))
+                        .unwrap_or_else(|| ev.body.clone())
+                } else {
+                    ev.body.clone()
+                };
+                self.send(&id, &ev.title, &body, urgency, action);
             }
         }
     }
@@ -549,6 +578,19 @@ impl App {
             Action::ToggleTimer => spawn(self.store.refresh()),
             Action::ToggleMiniTimer => self.toggle_mini_timer(),
             Action::ToggleAudioMute => drop(self.audio.toggle_muted()),
+            Action::StartCoach => {
+                let ctx = self.show(Some("focus"));
+                coach::open_start_dialog(&ctx);
+            }
+            Action::StopCoach => {
+                let app = self.clone();
+                spawn(async move {
+                    if let Some(Some(review)) = app.request(|c| c.stop_coach_session()).await {
+                        let ctx = app.show(Some("focus"));
+                        coach::show_new_review(&ctx, &review);
+                    }
+                });
+            }
             Action::Quit => self.request_quit(),
         }
     }
@@ -717,6 +759,20 @@ fn start_background_services(gapp: &adw::Application, app: &Rc<App>) {
 
     store.poll_in_background(weak!([app], |events| app.notify(events)));
 
+    // Watch for Stage 2 Focus Coach friction prompts destined for the desktop modal
+    // (desktop apps and Chromium tabs, since Firefox uses its in-page overlay).
+    store.subscribe(weak!([app], || {
+        let Some(status) = app.store.status() else {
+            return;
+        };
+        if app.friction.needs_present(status.coach.as_ref()) {
+            let ctx = app.show(Some("focus"));
+            app.friction.sync(&ctx, status.coach.as_ref());
+        } else if let Some(ctx) = app.ui.borrow().clone() {
+            app.friction.sync(&ctx, status.coach.as_ref());
+        }
+    }));
+
     let mini = app.ensure_mini_timer();
     if prefs::load_mini_timer_enabled() {
         mini.show(false);
@@ -802,6 +858,7 @@ fn main() -> glib::ExitCode {
     // One copy per user: a second one shows the first one's window instead.
     #[cfg(windows)]
     if std::env::var_os("DEEPWORK_DEBUG_SHOT").is_none()
+        && std::env::var_os("DEEPWORK_DEBUG_MINI_SHOT").is_none()
         && !sandboxed
         && std::env::var_os("DEEPWORK_DEBUG_FPS").is_none()
         && platform::windows::hand_over_to_running_copy(background)

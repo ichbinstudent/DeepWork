@@ -231,6 +231,30 @@ impl Enforcer {
         activity.or_else(|| windows.as_mut()?.user_activity())
     }
 
+    /// Active desktop foreground window (PID, normalized app name, window title),
+    /// or `None` when unsupported (e.g. Linux Wayland, locked screen).
+    pub fn foreground_context(&mut self) -> Option<crate::coach::DesktopForeground> {
+        let fg = self.platform.windows.as_mut()?.foreground_window()?;
+        let app_id = self
+            .killer
+            .as_mut()
+            .and_then(|k| k.resolve_app_id(fg.pid))
+            .unwrap_or_else(|| format!("pid-{}", fg.pid));
+        Some(crate::coach::DesktopForeground {
+            pid: fg.pid,
+            app_id,
+            title: fg.title,
+        })
+    }
+
+    /// Best-effort minimize visible windows owned by `pid` (Focus Coach Stage 2).
+    pub fn minimize_window(&mut self, pid: u32) -> bool {
+        self.platform
+            .windows
+            .as_mut()
+            .is_some_and(|w| w.minimize_pid(pid))
+    }
+
     #[cfg(test)]
     pub fn apply(&mut self, plan: &Plan) -> ApplyOutcome {
         self.apply_shared(&Arc::new(plan.clone()))

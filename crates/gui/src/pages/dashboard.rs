@@ -30,7 +30,7 @@ use crate::util::{
 };
 use crate::widgets::ring::{COMPACT_MAX_DIAMETER, Ring, RingMode};
 use crate::window::Ctx;
-use crate::{a11y, backup, dialogs, editor, prefs};
+use crate::{a11y, backup, coach, dialogs, editor, prefs};
 
 use focus::Landmarks;
 use quick_start::{QuickStart, build_start_session_button};
@@ -405,6 +405,7 @@ struct Dashboard {
     ctx: Rc<Ctx>,
     page: Landmarks,
     hero: Hero,
+    coach_card: coach::CoachCard,
     readiness: ReadinessCard,
     running_group: adw::PreferencesGroup,
     others_group: adw::PreferencesGroup,
@@ -492,6 +493,8 @@ impl Dashboard {
         }
         self.readiness
             .update(&status, &self.ctx.store.capabilities());
+        self.coach_card
+            .update(status.coach.as_ref(), &self.ctx.store.capabilities(), now);
         for (subtitle, id) in self.live_rows.borrow().iter() {
             if let Some(b) = status.blocks.iter().find(|b| b.id == *id) {
                 subtitle.set_label(&live_line(b, now));
@@ -582,12 +585,13 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         new,
     };
     let hero = Hero::new(ctx, &create_actions, &page);
+    let coach_card = coach::CoachCard::new(ctx);
     let readiness = ReadinessCard::new(ctx, &page);
     let starters = StarterSection::new(ctx, &page.all());
     let content = vbox(28).build();
     append!(
-        content; hero.root, readiness.root, starters.widget(), search.bar, running_group,
-        others_group, search.empty
+        content; hero.root, coach_card.root, readiness.root, starters.widget(), search.bar,
+        running_group, others_group, search.empty
     );
     let quick_start = QuickStart::default();
     quick_start.connect(ctx, &page);
@@ -596,6 +600,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         ctx: ctx.clone(),
         page: page.clone(),
         hero,
+        coach_card,
         readiness,
         running_group,
         others_group,

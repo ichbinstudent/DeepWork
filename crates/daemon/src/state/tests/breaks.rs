@@ -16,6 +16,7 @@ fn start_with(breaks: PomodoroOverride, minutes: u32) -> Request {
         id: ID.into(),
         minutes,
         pomodoro: Some(breaks),
+        coach: None,
     }
 }
 

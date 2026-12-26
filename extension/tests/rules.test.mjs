@@ -26,6 +26,8 @@ import {
   formatPopupStatusAnnouncement,
 } from "../src/countdown.js";
 
+import { describeProblem } from "../src/problem.js";
+
 const BLOCK_PAGE_BASE = "chrome-extension://abcdefghijklmnop/block.html";
 
 test("normalizeHost and sanitizeHostDisplay clean hostnames", () => {
@@ -472,7 +474,7 @@ test("the background script replaces blocked pages, but not preloaded ones", asy
 // More would mean a longer store review and a frightening message for users.
 test("the Chromium extension asks for no access to websites", () => {
   const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
-  assert.deepEqual(manifest.permissions, ["webNavigation", "nativeMessaging", "alarms"]);
+  assert.deepEqual(manifest.permissions, ["webNavigation", "nativeMessaging", "alarms", "tabs"]);
   assert.equal(manifest.host_permissions, undefined);
   assert.equal(manifest.content_scripts, undefined);
 });
@@ -599,6 +601,8 @@ test("extension HTML surfaces and Firefox manifest include WCAG landmarks, live 
   assert.match(popupHtml, /<dt class="label">Service<\/dt>/);
   assert.match(popupHtml, /<dd id="status-badge"/);
   assert.match(popupHtml, /role="status"[^>]*aria-live="polite"/);
+  // The browser sizes the popup by its content: a percentage would leave a narrow strip.
+  assert.match(read("../popup.css"), /^body \{[^}]*\n {2}width: [\d.]+rem;/);
 
   const blockHtml = read("../block.html");
   assert.match(blockHtml, /<link rel="stylesheet" href="tokens\.css">/);
@@ -985,5 +989,18 @@ test("background script notices that the service is gone, and forgets its blocks
     globalThis.setInterval = setInterval;
     globalThis.chrome = prevChrome;
     globalThis.browser = prevBrowser;
+  }
+});
+
+test("describeProblem says what to do for each kind of error", () => {
+  for (const [error, hint] of [
+    ["Specified native messaging host not found.", /Install or update/],
+    ["No such native application io.github.ichbinstudent.deepwork", /Install or update/],
+    ["Access to the specified native messaging host is forbidden.", /Set Up/],
+    ["Native host has exited.", /service isn't answering/],
+    ["DeepWork service unavailable: the service isn't running.", /service isn't answering/],
+    [null, /service isn't answering/],
+  ]) {
+    assert.match(describeProblem(error), hint, String(error));
   }
 });

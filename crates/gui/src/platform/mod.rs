@@ -77,5 +77,7 @@ pub enum Action {
     ToggleTimer,
     ToggleMiniTimer,
     ToggleAudioMute,
+    StartCoach,
+    StopCoach,
     Quit,
 }

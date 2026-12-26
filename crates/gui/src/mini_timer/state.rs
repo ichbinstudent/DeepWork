@@ -1,10 +1,12 @@
 //! What the mini timer shows, without GTK.
 
+use deepwork_core::coach::{CoachStatus, CoachVisualState};
 use deepwork_core::model::PomodoroPhase;
 use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::{format_clock, format_duration};
 
 use crate::block_actions::{BreakAction, StopAction, UnlockActionState, break_action, stop_action};
+use crate::coach::visual_state_badge;
 use crate::platform::Action;
 use crate::platform::tray_menu::needs_confirmation;
 
@@ -16,6 +18,8 @@ pub enum State {
     Idle,
     Frozen,
     Active,
+    /// A Focus Coach session, and no block.
+    Coach,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +29,33 @@ pub struct Button {
     /// What screen readers call it: always with the block's name.
     pub name: String,
     pub action: Action,
+}
+
+/// How a Focus Coach session is going.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Coach {
+    pub goal: String,
+    /// "Focused", "Drift detected", …
+    pub phase: &'static str,
+    pub class: &'static str,
+    /// What a screen reader says. A short look elsewhere isn't worth a word.
+    news: String,
+}
+
+impl Coach {
+    fn new(coach: &CoachStatus) -> Self {
+        let (phase, class) = visual_state_badge(coach.visual_state);
+        let news = match coach.visual_state {
+            CoachVisualState::Grace => visual_state_badge(CoachVisualState::Focused).0,
+            _ => phase,
+        };
+        Self {
+            goal: coach.intent.clone(),
+            phase,
+            class,
+            news: format!("{news}: {}.", coach.intent),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -38,6 +69,7 @@ pub struct View {
     pub color: Option<String>,
     /// The other active blocks, as "Name — Focus".
     pub others: Vec<String>,
+    pub coach: Option<Coach>,
     pub break_button: Option<Button>,
     pub add_button: Option<Button>,
     pub stop_button: Option<Button>,
@@ -194,6 +226,7 @@ impl View {
             countdown,
             color: None,
             others: vec![],
+            coach: None,
             break_button: None,
             add_button: None,
             stop_button: None,
@@ -210,11 +243,29 @@ impl View {
                 ..view
             };
         }
+        let coach = status.coach.as_ref();
         // The block that ends last counts.
         let end = |b: &BlockStatus| b.window_end.unwrap_or(0.0);
         let active = || status.blocks.iter().filter(|b| b.active);
         let Some(block) = active().max_by(|a, b| end(a).total_cmp(&end(b))) else {
-            return plain(State::Idle, "Idle", "DeepWork", "Ready".into());
+            let Some(status) = coach else {
+                return plain(State::Idle, "Idle", "DeepWork", "Ready".into());
+            };
+            let coach = Coach::new(status);
+            let left = format_clock((status.planned_end_at - now).max(0.0));
+            let view = plain(State::Coach, coach.phase, &coach.goal, left);
+            return Self {
+                class: coach.class,
+                color: Some("blue".into()),
+                stop_button: Some(Button {
+                    icon: "media-playback-stop-symbolic",
+                    tooltip: "End and review".into(),
+                    name: format!("End Focus Coach session {}", coach.goal),
+                    action: Action::StopCoach,
+                }),
+                coach: Some(coach),
+                ..view
+            };
         };
         let others = active().filter(|b| !std::ptr::eq(*b, block));
         let others: Vec<_> = others
@@ -226,6 +277,7 @@ impl View {
             class,
             color: Some(block.config.color.clone()),
             others,
+            coach: coach.map(Coach::new),
             break_button,
             add_button,
             stop_button,
@@ -239,16 +291,21 @@ impl View {
     }
 
     pub fn is_active(&self) -> bool {
-        matches!(self.state, State::Frozen | State::Active)
+        matches!(self.state, State::Frozen | State::Active | State::Coach)
     }
 
     /// What a screen reader says when this changes, and whether that is urgent.
     pub fn announcement(&self) -> (String, bool) {
+        let coach = self.coach.as_ref().map_or("", |coach| &coach.news);
         match self.state {
             State::Offline => ("DeepWork service offline.".into(), true),
             State::Frozen => ("Screen frozen.".into(), true),
             State::Idle => ("No active focus session.".into(), false),
-            State::Active => (format!("{}: {}.", self.phase, self.title), false),
+            State::Active => {
+                let block = format!("{}: {}. {coach}", self.phase, self.title);
+                (block.trim_end().into(), false)
+            }
+            State::Coach => (coach.into(), false),
         }
     }
 }

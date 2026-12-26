@@ -996,3 +996,153 @@ exit 1
 "#,
     );
 }
+
+#[test]
+fn coach_cli_commands_work_end_to_end() {
+    use deepwork_core::coach::{
+        CoachStatus, CoachVisualState, DriftTriggerSummary, ParkingItemStatus, ParkingLotItem,
+        ParkingTargetKind, PostSessionReview, TargetKind,
+    };
+
+    stop_clock(NOW);
+    let coach_status = CoachStatus {
+        session_id: "c1".into(),
+        intent: "Thesis Expose".into(),
+        workflow_tag: Some("writing".into()),
+        started_at: NOW,
+        planned_end_at: NOW + 1800.0,
+        visual_state: CoachVisualState::Focused,
+        focus_secs: 600,
+        drift_secs: 60,
+        switches_per_min: 1.5,
+        parked_count: 1,
+        desktop_tracking_available: true,
+        ..Default::default()
+    };
+    let parked_item = ParkingLotItem {
+        id: 7,
+        session_id: Some("c1".into()),
+        workflow_tag: Some("writing".into()),
+        target_kind: ParkingTargetKind::Tab,
+        title: "Cool Video".into(),
+        domain: Some("youtube.com".into()),
+        url: Some("https://youtube.com/watch?v=1".into()),
+        app_id: None,
+        note: "later".into(),
+        parked_at: NOW + 300.0,
+        revealed_at: Some(NOW + 1800.0),
+        status: ParkingItemStatus::Pending,
+    };
+    let review = PostSessionReview {
+        session_id: "c1".into(),
+        intent: "Thesis Expose".into(),
+        workflow_tag: Some("writing".into()),
+        started_at: NOW,
+        ended_at: NOW + 1800.0,
+        focus_secs: 1500,
+        drift_secs: 180,
+        idle_secs: 120,
+        focus_ratio: 1500.0 / 1680.0,
+        switch_count: 12,
+        peak_switches_per_min: 4.0,
+        peak_switch_at: Some(NOW + 900.0),
+        top_drift_triggers: vec![DriftTriggerSummary {
+            target_kind: TargetKind::Domain,
+            target_key: "youtube.com".into(),
+            drift_secs: 180,
+            intervention_count: 1,
+        }],
+        parked_items: vec![parked_item.clone()],
+    };
+
+    let coach_status_resp = coach_status.clone();
+    let review_resp = review.clone();
+    let parked_resp = vec![parked_item];
+    let attached_coach = Arc::new(Mutex::new(None));
+    let attached_coach_bg = attached_coach.clone();
+    let service = Service::new(
+        make!(Status, blocks: [block("b1", "Social")]),
+        move |status, req| match req {
+            Request::StartCoachSession { .. } => {
+                status.coach = Some(coach_status_resp.clone());
+                Response::ok(&coach_status_resp)
+            }
+            Request::StopCoachSession => {
+                status.coach = None;
+                Response::ok(Some(&review_resp))
+            }
+            Request::CoachReview { .. } => Response::ok(Some(&review_resp)),
+            Request::CoachParkingLot { .. } => Response::ok(&parked_resp),
+            Request::CoachResetData { .. } => Response::ok(true),
+            Request::StartBlock { coach, .. } => {
+                *attached_coach_bg.lock().unwrap() = coach;
+                Response::ok(())
+            }
+            _ => Response::ok(()),
+        },
+    );
+
+    let (code, out) = run_typing(
+        service.daemon.client(),
+        None,
+        &["coach", "start", "Thesis Expose", "30", "--tag", "writing"],
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Focus Coach active: “Thesis Expose”"), "{out}");
+    assert!(out.contains("Tag: writing"), "{out}");
+
+    let (code, out) = service.run(None, "coach status");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Focus Coach active: “Thesis Expose”"), "{out}");
+
+    let (code, out) = service.run(None, "coach stop");
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("Post-Session Review — “Thesis Expose”"),
+        "{out}"
+    );
+    assert!(out.contains("youtube.com"), "{out}");
+
+    let (code, out) = service.run(None, "coach review");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Post-Session Review"), "{out}");
+
+    let dir = temp_dir();
+    let export_path = dir.join("later.md");
+    let export_arg = export_path.to_string_lossy().into_owned();
+    let (code, out) = run_typing(
+        service.daemon.client(),
+        None,
+        &["coach", "parking", "--export", &export_arg],
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Exported 1 parked items"), "{out}");
+    let md = std::fs::read_to_string(&export_path).unwrap();
+    assert!(md.contains("https://youtube.com/watch?v=1"), "{md}");
+
+    let (code, out) = service.run(None, "coach reset --scope events --yes");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Focus Coach data reset."), "{out}");
+
+    let (code, out) = run_typing(
+        service.daemon.client(),
+        None,
+        &[
+            "start",
+            "Social",
+            "30",
+            "--intent",
+            "Write intro",
+            "--tag",
+            "writing",
+        ],
+    );
+    assert_eq!(code, 0, "{out}");
+    let reqs = service.requests.lock().unwrap();
+    assert!(reqs.contains("\"cmd\":\"start_block\""), "{reqs}");
+    assert!(reqs.contains("\"coach\":"), "{reqs}");
+    let setup = attached_coach.lock().unwrap().clone().expect("coach setup");
+    assert_eq!(setup.intent, "Write intro");
+    assert_eq!(setup.workflow_tag.as_deref(), Some("writing"));
+    assert_eq!(setup.duration_minutes, 30);
+}

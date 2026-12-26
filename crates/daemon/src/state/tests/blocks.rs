@@ -877,6 +877,7 @@ fn start_blocks_starts_all_or_none() {
     let start = |ids: &[&String], minutes| Request::StartBlocks {
         ids: ids.iter().map(|id| id.to_string()).collect(),
         minutes,
+        coach: None,
     };
 
     d.refuse(start(&[], 30), T, InvalidInput);

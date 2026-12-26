@@ -12,13 +12,16 @@ Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`:
 3. Builds the Windows app natively for x64 and ARM64 (MSYS2), the service and `deepworkctl`
    (MSVC), stamps version information and manifests into them, and builds one installer per
    architecture, plus the debug symbols.
-4. Tests and lints the exact files to be published: the `.deb` on Debian 13, the `.rpm` on
+4. Tests and packages the browser extensions (`deepwork-extension-<version>.zip` for Chrome/Edge
+   and `deepwork-extension-firefox-<version>.zip` for Firefox Add-ons) via
+   `.github/scripts/package-extension.ps1` (also built as the `browser-extension` artifact in CI).
+5. Tests and lints the exact files to be published: the `.deb` on Debian 13, the `.rpm` on
    Fedora 42 (including `rpmlint`), and each installer on a Windows runner of its architecture
    (install, block, update with a locked block, refused uninstall, uninstall).
-5. Writes `SHA256SUMS`, signed build provenance (once the repository is public), and a **draft**
-   release with this version's section of `CHANGELOG.md`. The debug symbols (for reading crash
-   reports) aren't published: they stay with the workflow run as the `debug-symbols-vX.Y.Z`
-   artifact for 90 days; download and keep them if needed longer.
+6. Writes `SHA256SUMS`, signed build provenance (once the repository is public), and a **draft**
+   release with this version's section of `CHANGELOG.md` (including the browser extension ZIPs).
+   The debug symbols (for reading crash reports) aren't published: they stay with the workflow run
+   as the `debug-symbols-vX.Y.Z` artifact for 90 days; download and keep them if needed longer.
 
 Running the workflow by hand (*Actions → Release → Run workflow*) builds and tests everything
 without publishing. Tags with a hyphen (`v0.6.0-rc.1`) become pre-releases; set the same version

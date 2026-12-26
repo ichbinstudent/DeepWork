@@ -6,6 +6,10 @@ use std::sync::Mutex;
 
 use serde::de::DeserializeOwned;
 
+use crate::coach::{
+    CoachActionKind, CoachResetScope, CoachSessionSetup, CoachStatus, ParkingItemStatus,
+    ParkingLotItem, PostSessionReview,
+};
 use crate::model::{BlockConfig, CustomList, PomodoroOverride};
 use crate::protocol::{
     ErrorCode, Event, ExportBundle, ImportMode, ImportReport, MAX_IPC_FRAME, Request, Response,
@@ -421,17 +425,63 @@ impl Client {
         minutes: u32,
         pomodoro: Option<PomodoroOverride>,
     ) -> Result<()> {
+        self.start_block_with_coach(id, minutes, pomodoro, None)
+    }
+    pub fn start_block_with_coach(
+        &self,
+        id: &str,
+        minutes: u32,
+        pomodoro: Option<PomodoroOverride>,
+        coach: Option<CoachSessionSetup>,
+    ) -> Result<()> {
         self.call_unit(&Request::StartBlock {
             id: id.into(),
             minutes,
             pomodoro,
+            coach,
         })
     }
     pub fn start_blocks(&self, ids: &[String], minutes: u32) -> Result<()> {
+        self.start_blocks_with_coach(ids, minutes, None)
+    }
+    pub fn start_blocks_with_coach(
+        &self,
+        ids: &[String],
+        minutes: u32,
+        coach: Option<CoachSessionSetup>,
+    ) -> Result<()> {
         self.call_unit(&Request::StartBlocks {
             ids: ids.to_vec(),
             minutes,
+            coach,
         })
+    }
+    pub fn start_coach_session(&self, setup: CoachSessionSetup) -> Result<CoachStatus> {
+        self.call(&Request::StartCoachSession { setup })
+    }
+    pub fn stop_coach_session(&self) -> Result<Option<PostSessionReview>> {
+        self.call(&Request::StopCoachSession)
+    }
+    pub fn coach_action(&self, intervention_id: &str, action: CoachActionKind) -> Result<bool> {
+        self.call(&Request::CoachAction {
+            intervention_id: intervention_id.into(),
+            action,
+        })
+    }
+    pub fn coach_review(&self, session_id: Option<String>) -> Result<Option<PostSessionReview>> {
+        self.call(&Request::CoachReview { session_id })
+    }
+    pub fn coach_parking_lot(&self, include_archived: bool) -> Result<Vec<ParkingLotItem>> {
+        self.call(&Request::CoachParkingLot { include_archived })
+    }
+    pub fn coach_update_parking_item(&self, id: i64, status: ParkingItemStatus) -> Result<bool> {
+        self.call(&Request::CoachUpdateParkingItem { id, status })
+    }
+    pub fn coach_delete_parking_item(&self, id: i64) -> Result<bool> {
+        self.call(&Request::CoachDeleteParkingItem { id })
+    }
+    pub fn coach_reset_data(&self, scope: CoachResetScope) -> Result<bool> {
+        self.call(&Request::CoachResetData { scope })
     }
     pub fn schedule_session(&self, id: &str, start_ts: f64, end_ts: f64) -> Result<()> {
         self.call_unit(&Request::schedule(id, start_ts, end_ts))

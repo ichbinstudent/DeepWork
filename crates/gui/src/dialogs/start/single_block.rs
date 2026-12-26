@@ -77,6 +77,7 @@ struct StartDialog {
     start: Rc<UntilPicker>,
     asks_for_end: Cell<bool>,
     pomodoro: Rc<Pomodoro>,
+    coach: Rc<crate::coach::OptionalCoachFields>,
     error: FormError,
 }
 
@@ -108,6 +109,9 @@ impl StartDialog {
         let is_later = self.is_later();
         self.start.widget.set_visible(is_later);
         self.pomodoro.group.set_visible(!is_later);
+        self.coach
+            .group
+            .set_visible(!is_later && !self.block.active);
         self.pomodoro.show_rounds(&self.timer);
         let end = match self.timer.mode.get() {
             MODE_LATER => self.asks_for_end.get(),
@@ -184,8 +188,13 @@ impl StartDialog {
         if !confirm_start(ctx, &[block], minutes, extending).await {
             return None;
         }
+        let coach_setup = if extending {
+            None
+        } else {
+            self.coach.build_setup(minutes, vec![id.clone()])
+        };
         let start = with!([id], move |c: &deepwork_core::client::Client| {
-            c.start_block(&id, minutes, pomodoro)
+            c.start_block_with_coach(&id, minutes, pomodoro, coach_setup)
         });
         if let Err(e) = ctx.store.run(start).await {
             let error = log_and_format_client_error(&e);
@@ -253,10 +262,12 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, minutes: Option<u32>) {
     let go = big_button("Start blocking", "suggested-action");
     let timer = Timer::new(ctx, MODES, minutes.unwrap_or(usual), block, &go);
     let pomodoro = Rc::new(Pomodoro::new(block));
+    let coach = Rc::new(crate::coach::OptionalCoachFields::new());
+    coach.group.set_visible(!block.active);
     let content = dialog_box(18);
     content.append(&heading);
     timer.append_to(&content, Some(&start.widget));
-    append!(content; pomodoro.group, lock_group(block));
+    append!(content; pomodoro.group, coach.group, lock_group(block));
     bind_spin_activate(&start.hour, &go);
     bind_spin_activate(&start.minute, &go);
 
@@ -270,6 +281,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, minutes: Option<u32>) {
         start,
         asks_for_end: Cell::default(),
         pomodoro: pomodoro.clone(),
+        coach,
         error,
     });
     timer.connect(
