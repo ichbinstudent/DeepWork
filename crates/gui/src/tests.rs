@@ -105,6 +105,24 @@ fn versions_before_1_are_beta() {
 }
 
 #[test]
+fn hook_failure_notification_uses_human_title_and_open_settings_action() {
+    let failure = crate::hooks::HookFailure {
+        event: "block_started".into(),
+        title: "On block start".into(),
+        summary: "Exited with status 2 — stderr: missing script".into(),
+    };
+    let (id, title, body, action) = hook_failure_notification(&failure);
+    assert_eq!(id, "deepwork-hook-failure-block_started");
+    assert_eq!(title, "Hook failed: On block start");
+    assert!(!title.contains("block_started"));
+    assert_eq!(body, "Exited with status 2 — stderr: missing script");
+    assert_eq!(action, "app.open-settings");
+    assert_eq!(target_page(action), Some("settings"));
+
+    let _notification = build_notification(&title, &body, NotificationUrgency::Error, action);
+}
+
+#[test]
 fn command_line_options() {
     let parse = |args: &[&str]| parse_args(args.iter().map(ToString::to_string));
     assert_eq!(parse(&[]), Launch::Run { background: false });

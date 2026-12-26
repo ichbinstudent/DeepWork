@@ -1,5 +1,6 @@
 //! Shared automation hook entry rows with asynchronous test-run feedback.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -35,80 +36,96 @@ pub fn populate_hook_rows(
             row.set_text(cmd);
         }
 
+        let dirty = Rc::new(Cell::new(false));
+
         let test_btn = text_button_labeled("Test", &["flat"], &format!("Test {title}"));
         test_btn.set_tooltip_text(Some(&format!(
-            "Run a test execution of the {kind} hook and report exit status and stderr"
+            "Run a test execution of the “{title}” hook and report exit status, stdout, and stderr"
         )));
         test_btn.set_sensitive(!row.text().trim().is_empty());
         row.add_suffix(&test_btn);
 
-        row.connect_changed(with!([test_btn, on_change], move |r| {
+        row.connect_changed(with!([test_btn, on_change, dirty], move |r| {
             let text = r.text().to_string();
             test_btn.set_sensitive(!text.trim().is_empty());
-            if !apply_on_button {
+            if apply_on_button {
+                dirty.set(true);
+            } else {
                 on_change(kind, text);
             }
         }));
 
         if apply_on_button {
-            row.connect_apply(with!([on_change], move |r| {
+            row.connect_apply(with!([on_change, dirty], move |r| {
+                dirty.set(false);
                 on_change(kind, r.text().to_string());
             }));
         }
 
         {
             let row_weak = row.downgrade();
-            test_btn.connect_clicked(with!([status, error, test_context], move |btn| {
-                let Some(row) = row_weak.upgrade() else {
-                    return;
-                };
-                let command = row.text().trim().to_string();
-                if command.is_empty() {
-                    return;
-                }
-                let (block_id, block_name, timeout_secs) = test_context();
-                let env = HookEnv::for_test(kind, block_id.as_deref(), block_name.as_deref());
-
-                btn.set_sensitive(false);
-                error.clear();
-                status.set(&format!("Running {kind} test hook…"));
-
-                let (tx, rx) = async_channel::bounded(1);
-                std::thread::spawn(move || {
-                    let res = hooks::run_hook_command(
-                        &command,
-                        &env,
-                        Duration::from_secs(timeout_secs as u64),
-                    );
-                    let _ = tx.send_blocking(res);
-                });
-
-                let btn_weak = btn.downgrade();
-                let row_done = row.downgrade();
-                let status_done = status.clone();
-                let error_done = error.clone();
-                glib::spawn_future_local(async move {
-                    let Ok(res) = rx.recv().await else { return };
-                    if let Some(btn) = btn_weak.upgrade() {
-                        let has_text = row_done
-                            .upgrade()
-                            .is_some_and(|r| !r.text().trim().is_empty());
-                        btn.set_sensitive(has_text);
+            test_btn.connect_clicked(with!(
+                [status, error, on_change, dirty, test_context],
+                move |btn| {
+                    let Some(row) = row_weak.upgrade() else {
+                        return;
+                    };
+                    let raw_text = row.text().to_string();
+                    let command = raw_text.trim().to_string();
+                    if command.is_empty() {
+                        return;
                     }
-                    let summary = format!("{kind}: {}", res.format_summary(timeout_secs));
-                    if res.is_success() {
-                        error_done.clear();
-                        status_done.set(&summary);
-                    } else {
-                        status_done.clear();
-                        if let Some(row) = row_done.upgrade() {
-                            error_done.set_for(&row, &summary);
-                        } else {
-                            status_done.set(&summary);
+                    if apply_on_button && dirty.replace(false) {
+                        on_change(kind, raw_text);
+                        // Clear adw::EntryRow's internal dirty Apply button state without
+                        // losing the row's current text.
+                        row.set_show_apply_button(false);
+                        row.set_show_apply_button(true);
+                    }
+                    let (block_id, block_name, timeout_secs) = test_context();
+                    let env = HookEnv::for_test(kind, block_id.as_deref(), block_name.as_deref());
+
+                    btn.set_sensitive(false);
+                    error.clear();
+                    status.set(&format!("Running “{title}” test hook…"));
+
+                    let (tx, rx) = async_channel::bounded(1);
+                    std::thread::spawn(move || {
+                        let res = hooks::run_hook_command(
+                            &command,
+                            &env,
+                            Duration::from_secs(timeout_secs as u64),
+                        );
+                        let _ = tx.send_blocking(res);
+                    });
+
+                    let btn_weak = btn.downgrade();
+                    let row_done = row.downgrade();
+                    let status_done = status.clone();
+                    let error_done = error.clone();
+                    glib::spawn_future_local(async move {
+                        let Ok(res) = rx.recv().await else { return };
+                        if let Some(btn) = btn_weak.upgrade() {
+                            let has_text = row_done
+                                .upgrade()
+                                .is_some_and(|r| !r.text().trim().is_empty());
+                            btn.set_sensitive(has_text);
                         }
-                    }
-                });
-            }));
+                        let summary = format!("{title}: {}", res.format_summary(timeout_secs));
+                        if res.is_success() {
+                            error_done.clear();
+                            status_done.set(&summary);
+                        } else {
+                            status_done.clear();
+                            if let Some(row) = row_done.upgrade() {
+                                error_done.set_for(&row, &summary);
+                            } else {
+                                status_done.set(&summary);
+                            }
+                        }
+                    });
+                }
+            ));
         }
 
         group.add(&row);

@@ -183,6 +183,26 @@ fn notification_priority(urgency: NotificationUrgency) -> gio::NotificationPrior
     }
 }
 
+fn toast_message(title: &str, body: &str) -> String {
+    if title.is_empty() || title == "DeepWork" {
+        body.to_string()
+    } else if body.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title} — {body}")
+    }
+}
+
+fn hook_failure_notification(
+    failure: &hooks::HookFailure,
+) -> (String, String, String, &'static str) {
+    (
+        format!("deepwork-hook-failure-{}", failure.event),
+        format!("Hook failed: {}", failure.title),
+        failure.summary.clone(),
+        "app.open-settings",
+    )
+}
 /// Whether a notification sent at `last` may still be on the screen. KDE Plasma
 /// takes a new one with the same id as a correction of the old one, and doesn't
 /// show it once the old one is gone. The old one has to be withdrawn first then.
@@ -242,6 +262,10 @@ struct App {
     keep_running: Rc<Cell<bool>>,
     /// Unprivileged background runner for user-configured lifecycle hooks.
     hook_runner: hooks::HookRunner,
+    /// Bounded receiver for live hook failures, timeouts, and queue drops.
+    hook_failure_rx: RefCell<Option<async_channel::Receiver<hooks::HookFailure>>>,
+    /// Per-event rate limiter for live hook failure alerts.
+    hook_failure_throttle: RefCell<hooks::HookFailureThrottle>,
     /// Tracks active Stage 2 Focus Coach friction dialogs so polls never duplicate them.
     friction: coach::FrictionPresenter,
     /// When each notification that may still be on the screen was sent.
@@ -256,6 +280,7 @@ impl App {
         audio: Rc<AudioController>,
         keep_running: bool,
     ) -> Rc<Self> {
+        let (hook_runner, hook_failure_rx) = hooks::HookRunner::new();
         Rc::new(Self {
             app,
             semantic: coach::SemanticCoach::new(&store),
@@ -266,7 +291,11 @@ impl App {
             ui: RefCell::new(None),
             mini_timer: RefCell::new(None),
             keep_running: Rc::new(Cell::new(keep_running)),
-            hook_runner: hooks::HookRunner::new(),
+            hook_runner,
+            hook_failure_rx: RefCell::new(Some(hook_failure_rx)),
+            hook_failure_throttle: RefCell::new(hooks::HookFailureThrottle::new(
+                hooks::HOOK_FAILURE_THROTTLE_INTERVAL,
+            )),
             friction: coach::FrictionPresenter::default(),
             #[cfg(not(windows))]
             sent: RefCell::default(),
@@ -339,16 +368,15 @@ impl App {
         body: &str,
         urgency: NotificationUrgency,
         default_action: &'static str,
-    ) {
+    ) -> bool {
         // GLib's own notifications don't work here, and trying holds up the
         // app for five seconds.
         #[cfg(windows)]
         {
             let _ = id;
             let page = target_page(default_action);
-            if !crate::platform::tray::notify(title, body, urgency, page) {
-                self.toast_instead(title, body, urgency, page);
-            }
+            !crate::platform::tray::notify(title, body, urgency, page)
+                && self.toast_instead(title, body, urgency, page)
         }
         #[cfg(not(windows))]
         {
@@ -360,6 +388,28 @@ impl App {
             }
             let n = build_notification(title, body, urgency, default_action);
             self.app.send_notification(Some(id), &n);
+            false
+        }
+    }
+
+    fn handle_hook_failure(self: &Rc<Self>, failure: hooks::HookFailure) {
+        if !self
+            .hook_failure_throttle
+            .borrow_mut()
+            .allow(&failure.event)
+        {
+            return;
+        }
+        let (id, title, body, action) = hook_failure_notification(&failure);
+        let visible_ctx = self
+            .ui
+            .borrow()
+            .as_ref()
+            .filter(|ctx| ctx.window.is_visible())
+            .cloned();
+        let toasted = self.send(&id, &title, &body, NotificationUrgency::Error, action);
+        if !toasted && let Some(ctx) = visible_ctx {
+            ctx.toast(&toast_message(&title, &body));
         }
     }
 
@@ -372,7 +422,7 @@ impl App {
         body: &str,
         urgency: NotificationUrgency,
         page: Option<&str>,
-    ) {
+    ) -> bool {
         let ui = self.ui.borrow().clone();
         let ctx = if urgency.is_urgent() {
             Some(self.show(page))
@@ -380,11 +430,10 @@ impl App {
             ui.filter(|ctx| ctx.window.is_visible())
         };
         if let Some(ctx) = ctx {
-            let title = Some(title).filter(|title| !["", "DeepWork"].contains(title));
-            let parts = title
-                .into_iter()
-                .chain(Some(body).filter(|body| !body.is_empty()));
-            ctx.toast(&parts.collect::<Vec<_>>().join(" — "));
+            ctx.toast(&toast_message(title, body));
+            true
+        } else {
+            false
         }
     }
 
@@ -662,6 +711,7 @@ fn register_app_actions(gapp: &adw::Application, app: &Rc<App>) {
         ("open-focus", |app| drop(app.show(Some("focus")))),
         ("open-coach", |app| drop(app.show(Some("coach")))),
         ("open-freeze", |app| drop(app.show(Some("freeze")))),
+        ("open-settings", |app| drop(app.show(Some("settings")))),
         ("toggle-mini-timer", App::toggle_mini_timer),
         ("blocking-limits", |app| {
             dialogs::blocking_limits(app.app.active_window().as_ref())
@@ -708,6 +758,19 @@ fn start_background_services(gapp: &adw::Application, app: &Rc<App>) {
     // Started after the tray, whose window gets them on Windows.
     app.hotkeys
         .start(gapp, weak!([app], || app.handle_global_hotkey()));
+
+    if let Some(hook_failure_rx) = app.hook_failure_rx.borrow_mut().take() {
+        let weak_app = Rc::downgrade(app);
+        glib::spawn_future_local(async move {
+            while let Ok(failure) = hook_failure_rx.recv().await {
+                if let Some(app) = weak_app.upgrade() {
+                    app.handle_hook_failure(failure);
+                } else {
+                    break;
+                }
+            }
+        });
+    }
 
     // Native OS Do Not Disturb controller synced to active focus blocks.
     app.dnd.start(gapp, &store);
