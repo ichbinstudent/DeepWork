@@ -9,8 +9,8 @@ use std::path::Path;
 
 use deepwork_core::coach::{
     ANY_TAG, CoachActionKind, CoachConfig, CoachEffect, CoachEngine, CoachExtensionState,
-    CoachInsights, CoachResetScope, CoachSessionSetup, CoachStatus, CoachTabEvent, CoachTarget,
-    ContextSample, ContextSource, ContextWeight, MAX_INSIGHT_DAYS, ParkingItemStatus,
+    CoachInsights, CoachResetScope, CoachSessionSetup, CoachStatus, CoachStrictness, CoachTabEvent,
+    CoachTarget, ContextSample, ContextSource, ContextWeight, MAX_INSIGHT_DAYS, ParkingItemStatus,
     ParkingLotItem, PostSessionReview, RulePin, TargetKind, can_have_rule, is_browser_app,
     normalize_app_id, normalize_domain, normalize_workflow_tag, summarize, validate_coach_setup,
 };
@@ -95,6 +95,13 @@ impl CoachRuntime {
 
     pub fn planned_end_at(&self) -> Option<f64> {
         self.engine.as_ref().map(CoachEngine::planned_end_at)
+    }
+
+    /// Changes how soon the running session reacts.
+    pub fn set_strictness(&mut self, strictness: CoachStrictness) {
+        if let Some(engine) = &mut self.engine {
+            engine.set_strictness(strictness);
+        }
     }
 
     pub fn hard_blocked_domains(&self) -> Option<&BTreeSet<String>> {

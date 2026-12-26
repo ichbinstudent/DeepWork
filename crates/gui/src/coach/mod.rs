@@ -12,9 +12,10 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::coach::{
     CoachActionKind, CoachConfig, CoachIntervention, CoachResetScope, CoachSessionSetup,
-    CoachStatus, CoachVisualState, DEFAULT_COACH_DURATION_MINUTES, MAX_INTENT_CHARS,
-    MAX_PARKING_NOTE_CHARS, MAX_WORKFLOW_TAG_CHARS, ParkingItemStatus, ParkingLotItem,
-    PostSessionReview, TargetKind, WORKFLOW_TAG_PRESETS, format_parking_lot_markdown,
+    CoachStatus, CoachStrictness, CoachVisualState, DEFAULT_COACH_DURATION_MINUTES,
+    MAX_INTENT_CHARS, MAX_PARKING_NOTE_CHARS, MAX_WORKFLOW_TAG_CHARS, ParkingItemStatus,
+    ParkingLotItem, PostSessionReview, TargetKind, WORKFLOW_TAG_PRESETS,
+    format_parking_lot_markdown,
 };
 use deepwork_core::model::MAX_SESSION_MINUTES;
 use deepwork_core::protocol::Capabilities;
@@ -317,13 +318,12 @@ pub fn open_start_dialog(ctx: &Rc<Ctx>) {
         content.append(&group);
     }
 
-    let config = CoachConfig::default();
+    let [hint_after, question_after] =
+        reaction_times(status.map_or_else(Default::default, |s| s.settings.coach_strictness));
     let how = wrap_label(format!(
-        "Stay on a distracting site or app for {} minutes and you get a hint, after {} minutes \
-         a question. It's only blocked if you carry on after that. Websites need the browser \
-         extension.",
-        config.stage1_drift_seconds / 60.0,
-        config.stage2_drift_seconds / 60.0,
+        "Stay on a distracting site or app for {hint_after} and you get a hint, after \
+         {question_after} a question. It's only blocked if you carry on after that. Websites \
+         need the browser extension.",
     ))
     .css_classes(["muted-text", "caption"])
     .build();
@@ -836,8 +836,17 @@ fn export_parking_markdown(ctx: &Rc<Ctx>, items: &[ParkingLotItem], intent: Opti
     });
 }
 
-/// Settings group for local Focus Coach privacy & database reset controls.
-pub fn settings_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
+/// How long until the hint and the question, such as "2 min" and "3 min 30 s".
+pub fn reaction_times(strictness: CoachStrictness) -> [String; 2] {
+    let times = CoachConfig::default().reaction_secs(strictness);
+    times.map(|secs| match secs as u64 {
+        secs if secs % 60 == 0 => format!("{} min", secs / 60),
+        secs => format!("{} min {} s", secs / 60, secs % 60),
+    })
+}
+
+/// Settings group with how strict Focus Coach is, and what it keeps.
+pub fn settings_group(ctx: &Rc<Ctx>, strictness: &[&gtk::Widget]) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder()
         .title("Adaptive Focus Coach")
         .description(
@@ -845,6 +854,9 @@ pub fn settings_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
              strictly locally on your device. No window titles or URLs ever leave your device.",
         )
         .build();
+    for row in strictness {
+        group.add(*row);
+    }
 
     let (parking_row, parking_btn) = action_button_row(
         "Parking Lot",

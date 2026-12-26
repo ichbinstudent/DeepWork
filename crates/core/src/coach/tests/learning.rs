@@ -56,6 +56,23 @@ impl Session {
         }
     }
 
+    /// The seconds on a distraction until the hint and the question.
+    fn reaction(&mut self, sample: &ContextSample) -> [u32; 2] {
+        let mut hint = None;
+        for second in 1..1000 {
+            self.stay(sample, 1);
+            let status = self.engine.status(self.now, true);
+            assert!(status.hard_blocked_domains.is_empty());
+            if status.visual_state == CoachVisualState::AmbientDrift {
+                hint.get_or_insert(second);
+            }
+            if status.pending_intervention.is_some() {
+                return [hint.expect("a hint before the question"), second];
+            }
+        }
+        panic!("no question");
+    }
+
     fn away(&mut self, secs: u32) {
         for _ in 0..secs {
             self.engine.tick(self.now, 1.0, false, None);
@@ -199,26 +216,43 @@ fn answers_change_the_patience_and_teach_unknown_sites_but_silence_nothing() {
 fn what_was_learned_moves_the_hint_and_the_question_but_never_blocks() {
     use Feedback::{BelongsToTask, Parked};
     let deny = pinned(TargetKind::Domain, "reddit.com", RulePin::Deny);
-    for (rows, hint_after, question_after) in [
-        (vec![], 120, 210),
-        (vec![answered("reddit.com", BelongsToTask, 3)], 264, 462),
+    for (rows, reaction) in [
+        (vec![], [120, 210]),
+        (vec![answered("reddit.com", BelongsToTask, 3)], [264, 462]),
         // 84 and 147, but answers fade.
-        (vec![answered("reddit.com", Parked, 3)], 85, 148),
-        (vec![deny], 60, 105),
+        (vec![answered("reddit.com", Parked, 3)], [85, 148]),
+        (vec![deny], [60, 105]),
     ] {
-        let mut session = Session::new(rows);
-        let (mut hint, mut question) = (None, None);
-        for second in 1..=question_after {
-            session.stay(&reddit(), 1);
-            let status = session.engine.status(session.now, true);
-            if status.visual_state == CoachVisualState::AmbientDrift {
-                hint.get_or_insert(second);
-            }
-            question = status.pending_intervention.map(|_| second);
-        }
-        assert_eq!((hint, question), (Some(hint_after), Some(question_after)));
-        assert!(session.engine.hard_blocked_domains().is_empty());
+        assert_eq!(Session::new(rows).reaction(&reddit()), reaction);
     }
+}
+
+#[test]
+fn the_strictness_moves_the_hint_and_the_question_too() {
+    use CoachStrictness::{Lenient, Normal, Strict};
+    let deny = || vec![pinned(TargetKind::Domain, "reddit.com", RulePin::Deny)];
+    for (strictness, usual, always_checked) in [
+        (Lenient, [240, 420], [120, 210]),
+        (Normal, [120, 210], [60, 105]),
+        // A glance of 45 seconds stays one.
+        (Strict, [60, 105], [45, 53]),
+    ] {
+        let expected = usual.map(f64::from);
+        assert_eq!(CoachConfig::default().reaction_secs(strictness), expected);
+        for (rows, reaction) in [(vec![], usual), (deny(), always_checked)] {
+            let mut session = Session::new(rows);
+            session.engine.set_strictness(strictness);
+            assert_eq!(session.reaction(&reddit()), reaction, "{strictness:?}");
+        }
+    }
+
+    // It counts at once, also for a distraction that has begun.
+    let mut session = Session::new(vec![]);
+    session.stay(&reddit(), 110);
+    session.engine.set_strictness(Strict);
+    session.stay(&reddit(), 1);
+    let status = session.engine.status(session.now, true);
+    assert!(status.pending_intervention.is_some());
 }
 
 #[test]

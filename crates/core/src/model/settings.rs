@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::schedule::{
     WEEK_MINUTES, Window, four_weeks, normalize_schedule, schedule_minutes, schedule_window,
 };
+use crate::coach::CoachStrictness;
 use crate::is_default;
 
 use super::validation::{
@@ -85,6 +86,9 @@ pub struct Settings {
     /// the focus streak on the Statistics page.
     #[serde(skip_serializing_if = "is_default_streak_goal")]
     pub streak_goal_minutes: u32,
+    /// How soon Focus Coach reacts, also in a session that runs already.
+    #[serde(skip_serializing_if = "is_default")]
+    pub coach_strictness: CoachStrictness,
 }
 
 impl Settings {
@@ -121,6 +125,7 @@ impl Default for Settings {
             idle_timeout_minutes: DEFAULT_IDLE_TIMEOUT_MINUTES,
             foreground_app_metering: true,
             streak_goal_minutes: DEFAULT_STREAK_GOAL_MINUTES,
+            coach_strictness: CoachStrictness::default(),
         }
     }
 }

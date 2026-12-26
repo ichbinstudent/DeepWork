@@ -10,16 +10,17 @@
 //!    the target is still actively used, or after repeated active ignoring of Stage 2
 //!    while the target remains in the foreground.
 //!
-//! What was learned from earlier answers only changes how soon stages 1 and 2 come.
+//! What was learned from earlier answers and the chosen strictness only change how
+//! soon stages 1 and 2 come.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::model::{
     CoachActionKind, CoachConfig, CoachExtensionState, CoachIntervention, CoachSessionSetup,
-    CoachStatus, CoachTabCloseCommand, CoachTarget, CoachVisualState, ContextClassification,
-    ContextSample, ContextSource, InterventionStage, InterventionTrigger, MAX_PARKING_NOTE_CHARS,
-    MAX_SNOOZE_MINUTES, MAX_TITLE_CHARS, ParkingTargetKind, ScorerKind, TargetKind,
-    sanitize_parking_url, sanitize_text,
+    CoachStatus, CoachStrictness, CoachTabCloseCommand, CoachTarget, CoachVisualState,
+    ContextClassification, ContextSample, ContextSource, InterventionStage, InterventionTrigger,
+    MAX_PARKING_NOTE_CHARS, MAX_SNOOZE_MINUTES, MAX_TITLE_CHARS, ParkingTargetKind, ScorerKind,
+    TargetKind, sanitize_parking_url, sanitize_text,
 };
 use super::rhythm::RhythmTracker;
 use super::scorer::{DriftScore, RuleDriftScorer, can_have_rule, is_system_app};
@@ -173,6 +174,7 @@ pub struct CoachEngine {
     session_id: String,
     setup: CoachSessionSetup,
     config: CoachConfig,
+    strictness: CoachStrictness,
     scorer: RuleDriftScorer,
     started_at: f64,
     planned_end_at: f64,
@@ -212,6 +214,7 @@ impl CoachEngine {
             session_id,
             setup,
             config,
+            strictness: CoachStrictness::default(),
             scorer,
             started_at,
             planned_end_at,
@@ -249,6 +252,10 @@ impl CoachEngine {
     /// Use what was learned in earlier sessions, or since changed by the user.
     pub fn set_learned(&mut self, rows: Vec<ContextWeight>) {
         self.scorer.learned = LearnedRules::new(self.setup.workflow_tag.as_deref(), rows);
+    }
+
+    pub fn set_strictness(&mut self, strictness: CoachStrictness) {
+        self.strictness = strictness;
     }
 
     /// Take back that a target belongs to the task in this session.
@@ -405,7 +412,8 @@ impl CoachEngine {
             return effects;
         };
 
-        let scored = self.scorer.score(sample, &self.allowed_targets, now);
+        let mut scored = self.scorer.score(sample, &self.allowed_targets, now);
+        scored.patience *= self.strictness.patience();
         let key_id = (scored.target_kind, scored.target_key.clone());
         self.active_target =
             (!scored.display_label.is_empty()).then(|| scored.display_label.clone());
@@ -485,9 +493,9 @@ impl CoachEngine {
             }
         }
 
-        // Refresh overall visual state.
+        // Refresh overall visual state. A glance is never a distraction.
         self.refresh_visual_state(
-            self.config.stage1_drift_seconds * scored.patience,
+            (self.config.stage1_drift_seconds * scored.patience).max(self.config.grace_seconds),
             &key_id,
             effective_class,
             rhythm.high_switching,

@@ -106,6 +106,40 @@ impl Default for CoachConfig {
     }
 }
 
+impl CoachConfig {
+    /// Seconds on a distraction until the hint and until the question, unless
+    /// something was learned about it.
+    pub const fn reaction_secs(&self, strictness: CoachStrictness) -> [f64; 2] {
+        [
+            self.stage1_drift_seconds * strictness.patience(),
+            self.stage2_drift_seconds * strictness.patience(),
+        ]
+    }
+}
+
+/// How soon Focus Coach hints and asks. It doesn't change what is blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoachStrictness {
+    Lenient,
+    #[default]
+    Normal,
+    Strict,
+}
+
+impl CoachStrictness {
+    pub const ALL: [Self; 3] = [Self::Lenient, Self::Normal, Self::Strict];
+
+    /// The factor for the time until the hint and the question.
+    pub const fn patience(self) -> f64 {
+        match self {
+            Self::Lenient => 2.0,
+            Self::Normal => 1.0,
+            Self::Strict => 0.5,
+        }
+    }
+}
+
 /// Parameters provided by the user when starting a Focus Coach session.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

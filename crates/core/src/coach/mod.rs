@@ -20,8 +20,8 @@ pub use insights::{
 };
 pub use model::{
     CoachActionKind, CoachConfig, CoachExtensionState, CoachIntervention, CoachResetScope,
-    CoachSessionSetup, CoachStatus, CoachTabCloseCommand, CoachTabEvent, CoachTarget,
-    CoachVisualState, ContextClassification, ContextSample, ContextSource,
+    CoachSessionSetup, CoachStatus, CoachStrictness, CoachTabCloseCommand, CoachTabEvent,
+    CoachTarget, CoachVisualState, ContextClassification, ContextSample, ContextSource,
     DEFAULT_COACH_DURATION_MINUTES, DEFAULT_SNOOZE_MINUTES, DriftTriggerSummary, InterventionStage,
     InterventionTrigger, MAX_INTENT_CHARS, MAX_PARKING_NOTE_CHARS, MAX_PARKING_URL_CHARS,
     MAX_SNOOZE_MINUTES, MAX_TITLE_CHARS, MAX_WORKFLOW_TAG_CHARS, ParkingItemStatus, ParkingLotItem,

@@ -15,6 +15,8 @@ and versions follow [Semantic Versioning](https://semver.org) (see
   work, and sooner about those you park, separately for each workflow tag. *Distracts me* teaches it a
   website or an app it doesn't know. *Settings → Learned rules* shows what it learned, and lets you
   overrule or forget it.
+- **Focus Coach strictness**: A slider in *Settings* sets how soon it hints and asks: *Strict* after half
+  the time, *Lenient* after twice the time.
 - **Focus Coach insights**: After five sessions, *Statistics* shows how long your focus usually lasts,
   what distraction starts with, and at which time of day you are most focused. If your focus usually
   ends earlier, a new session offers a shorter duration. In the terminal: `deepworkctl coach insights`

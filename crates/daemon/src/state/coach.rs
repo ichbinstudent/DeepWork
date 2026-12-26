@@ -297,6 +297,7 @@ impl Daemon {
             let Some(rt) = guard.as_mut().filter(|rt| rt.is_active()) else {
                 return std::mem::take(&mut self.pending_minimize_pids);
             };
+            rt.set_strictness(self.p.settings.coach_strictness);
             rt.tick(now, mono_dt, user_active, desktop_fg)
         };
         let mut minimize = std::mem::take(&mut self.pending_minimize_pids);

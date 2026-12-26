@@ -18,17 +18,23 @@ fn older_files_have_defaults() {
         idle_timeout_minutes: 3,
         foreground_app_metering: true,
         streak_goal_minutes: 10,
+        coach_strictness: crate::coach::CoachStrictness::Normal,
     };
     assert_eq!(
         settings(r#""block_doh": false, "https_filter": true"#),
         expected
     );
     assert_eq!(settings(r#""warning_minutes": []"#).warning_minutes, [0; 0]);
-    // The usual goal isn't written, so that the status stays small.
+    // What is usual isn't written, so that the status stays small.
     let write = |s: &Settings| serde_json::to_string(s).unwrap();
-    assert!(!write(&expected).contains("streak_goal"));
-    let ambitious = settings(r#""streak_goal_minutes": 30"#);
-    assert!(write(&ambitious).contains(r#""streak_goal_minutes":30"#));
+    for (field, other) in [
+        ("streak_goal_minutes", "30"),
+        ("coach_strictness", r#""strict""#),
+    ] {
+        assert!(!write(&expected).contains(field), "{field}");
+        let changed = format!(r#""{field}":{other}"#);
+        assert!(write(&settings(&changed)).contains(&changed), "{field}");
+    }
 }
 
 #[test]
@@ -107,6 +113,7 @@ fn weaker_settings() {
         "block_quotes": ["a"]            | "block_quotes": []                | change the block quotes
         "redirect_url": ""               | "redirect_url": "https://a.org"   | change the redirect URL
         "warning_minutes": [5]           | "warning_minutes": []             |
+        "coach_strictness": "strict"     | "coach_strictness": "lenient"     |
     "#;
     for [old, new, weaker] in rows(table) {
         assert_eq!(
