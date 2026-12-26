@@ -11,6 +11,14 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 - **Adaptive Focus Coach**: Start a session with a goal, and DeepWork notices when you drift away from it
   or switch around a lot. It hints first, then asks, and only blocks if you carry on. What distracted
   you can wait in the *Parking Lot* until the session is over. Everything stays on your computer.
+- **Focus Coach learns from your answers**: It asks later about websites and apps that belong to your
+  work, and sooner about those you park, separately for each workflow tag. *Distracts me* teaches it a
+  website or an app it doesn't know. *Settings → Learned rules* shows what it learned, and lets you
+  overrule or forget it.
+- **Focus Coach insights**: After five sessions, *Statistics* shows how long your focus usually lasts,
+  what distraction starts with, and at which time of day you are most focused. If your focus usually
+  ends earlier, a new session offers a shorter duration. In the terminal: `deepworkctl coach insights`
+  and `deepworkctl coach rules`.
 - **News list**: Google News is on it now.
 - **Mini-timer**: It shows Focus Coach sessions too, with your goal, the time left, and whether you're
   on track. *Settings → General → Show when a session starts* opens it by itself.
