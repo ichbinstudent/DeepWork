@@ -122,6 +122,65 @@ fn scorer_distinguishes_tag_context_and_intent_keywords() {
 }
 
 #[test]
+fn a_known_distraction_needs_a_goal_word_about_the_topic() {
+    use ContextClassification::{Drift, OnTask};
+    let classify = |goal: &str, domain: &str, title: &str| {
+        RuleDriftScorer::new(goal, Some("research"))
+            .score(&browser_sample(domain, title, None, 1), &HashSet::new())
+            .classification
+    };
+    for (goal, domain, title, expected) in [
+        (
+            "Investigate Thesis Results",
+            "reddit.com",
+            "Election results megathread",
+            Drift,
+        ),
+        (
+            "Investigate Thesis Results",
+            "reddit.com",
+            "How to present thesis results",
+            OnTask,
+        ),
+        (
+            "Investigate Thesis Results",
+            "example.org",
+            "Results of run 12",
+            OnTask,
+        ),
+        (
+            "Ergebnisse auswerten",
+            "youtube.com",
+            "Bundesliga: alle Ergebnisse",
+            Drift,
+        ),
+        (
+            "Rust daemon",
+            "reddit.com",
+            "Can I trust my neighbour?",
+            Drift,
+        ),
+        (
+            "Rust daemon",
+            "reddit.com",
+            "Rust's borrow checker explained",
+            OnTask,
+        ),
+        ("New API", "reddit.com", "My new apiary", Drift),
+        ("New API", "reddit.com", "REST API design", OnTask),
+        (
+            "K-means Clustering",
+            "youtube.com",
+            "k-means in 5 minutes",
+            OnTask,
+        ),
+        ("Reddit Beitrag schreiben", "reddit.com", "r/all", OnTask),
+    ] {
+        assert_eq!(classify(goal, domain, title), expected, "{goal}: {title}");
+    }
+}
+
+#[test]
 fn rhythm_ignores_short_bounces_and_detects_high_switching_and_tab_spirals() {
     let cfg = CoachConfig {
         switching_bounce_seconds: 2.0,

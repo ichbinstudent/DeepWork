@@ -49,6 +49,29 @@ const SHORT_TECH_TOKENS: &[&str] = &[
     "k8", "py", "rs", "cv",
 ];
 
+/// Words of a goal that say nothing about its topic. They are in too many titles
+/// to excuse a known distraction, such as "Election results" on Reddit.
+#[rustfmt::skip]
+const GENERIC_GOAL_WORDS: &[&str] = &[
+    // English
+    "analyse", "analysis", "analyze", "answer", "answers", "best", "build", "chapter", "check",
+    "compare", "create", "data", "day", "draft", "example", "experiment", "experiments", "final",
+    "find", "first", "fix", "free", "guide", "help", "idea", "ideas", "improve", "investigate",
+    "investigation", "last", "learn", "learning", "life", "list", "new", "news", "notes", "online",
+    "page", "part", "plan", "planning", "post", "posts", "prepare", "question", "questions", "read",
+    "reading", "report", "research", "result", "results", "review", "search", "section", "study",
+    "test", "testing", "tests", "time", "tutorial", "update", "video", "videos", "website", "week",
+    "write", "writing", "year",
+    // German
+    "analysieren", "antwort", "antworten", "auswerten", "auswertung", "beitrag", "bericht", "beste",
+    "besten", "daten", "entwurf", "ergebnis", "ergebnisse", "erstellen", "experimente", "frage",
+    "fragen", "hilfe", "idee", "ideen", "jahr", "kapitel", "leben", "lernen", "lesen", "liste",
+    "neu", "neue", "neuen", "neues", "notizen", "planen", "planung", "prüfen", "recherche",
+    "recherchieren", "schreiben", "seite", "studie", "suche", "suchen", "tag", "teil", "testen",
+    "untersuchen", "untersuchung", "vergleich", "vergleichen", "vorbereiten", "vorbereitung",
+    "woche", "zeit", "überarbeiten",
+];
+
 /// Built-in DeepWork filter lists whose entries count as prior distraction
 /// signals during a Focus Coach session.
 const DISTRACTION_LIST_IDS: &[&str] = &[
@@ -650,11 +673,27 @@ impl RuleDriftScorer {
             };
         }
 
-        // 3. Explicit overlap with the user's Session-Intent tokens.
         let haystack = format!("{} {}", sample.title, target_key).to_lowercase();
-        let intent_hits = count_keyword_hits(&self.intent_keywords, &haystack);
 
-        // 4. Workflow-tag profile signals.
+        // 3. Built-in distraction list prior.
+        let is_known_distraction = match target_kind {
+            TargetKind::Domain => domain_matches_set(&target_key, &self.distraction_domains),
+            TargetKind::App => self.distraction_apps.contains(&target_key),
+            TargetKind::Session => false,
+        };
+
+        // 4. Explicit overlap with the user's Session-Intent tokens. A known
+        //    distraction needs a word about the topic.
+        let intent_hits = if is_known_distraction {
+            let topic = |kw: &&String| {
+                !GENERIC_GOAL_WORDS.contains(&kw.as_str()) && starts_a_word(&haystack, kw)
+            };
+            self.intent_keywords.iter().filter(topic).count()
+        } else {
+            count_keyword_hits(&self.intent_keywords, &haystack)
+        };
+
+        // 5. Workflow-tag profile signals.
         let profile = self.workflow_tag.as_deref().and_then(find_profile);
         let tag_target_match = profile.is_some_and(|p| match target_kind {
             TargetKind::Domain => domain_in_slice(&target_key, p.domains),
@@ -663,12 +702,6 @@ impl RuleDriftScorer {
         });
         let tag_keyword_hits = profile.map_or(0, |p| count_str_hits(p.keywords, &haystack));
 
-        // 5. Built-in distraction list prior.
-        let is_known_distraction = match target_kind {
-            TargetKind::Domain => domain_matches_set(&target_key, &self.distraction_domains),
-            TargetKind::App => self.distraction_apps.contains(&target_key),
-            TargetKind::Session => false,
-        };
         let title_distraction_hint = DISTRACTION_TITLE_HINTS
             .iter()
             .any(|hint| haystack.contains(hint));
@@ -739,6 +772,16 @@ fn has_word(haystack: &str, word: &str) -> bool {
     haystack
         .split(|c: char| !c.is_alphanumeric())
         .any(|part| part == word)
+}
+
+/// Whether a word in `haystack` starts with `keyword`, or is a short one like
+/// "api": "rust" is in "Rust's borrow checker", but not in "trust".
+fn starts_a_word(haystack: &str, keyword: &str) -> bool {
+    haystack.match_indices(keyword).any(|(start, found)| {
+        let (before, after) = (&haystack[..start], &haystack[start + found.len()..]);
+        !before.ends_with(char::is_alphanumeric)
+            && (keyword.len() > 3 || !after.starts_with(char::is_alphanumeric))
+    })
 }
 
 fn resolve_target(sample: &ContextSample) -> (TargetKind, String, String) {

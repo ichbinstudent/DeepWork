@@ -39,7 +39,7 @@ fn window(app_id: &str, title: &str) -> DesktopForeground {
 #[test]
 fn staying_on_one_distracting_page_leads_to_the_hint_and_then_the_question() {
     for (domain, title) in [
-        ("www.reddit.com", "Reddit - The heart of the internet"),
+        ("www.reddit.com", "Election results megathread : r/news"),
         ("news.google.com", "Google News"),
     ] {
         let mut rt = CoachRuntime::in_memory();
