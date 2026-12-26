@@ -231,6 +231,7 @@ struct App {
     hotkeys: Rc<HotkeyController>,
     dnd: Rc<DndController>,
     audio: Rc<AudioController>,
+    semantic: Rc<coach::SemanticCoach>,
     ui: RefCell<Option<Rc<Ctx>>>,
     mini_timer: RefCell<Option<Rc<MiniTimer>>>,
     /// Hide instead of quitting when the window closes (tray or background mode).
@@ -253,6 +254,7 @@ impl App {
     ) -> Rc<Self> {
         Rc::new(Self {
             app,
+            semantic: coach::SemanticCoach::new(&store),
             store,
             hotkeys: HotkeyController::new(),
             dnd: DndController::new(),
@@ -280,6 +282,7 @@ impl App {
                     self.hotkeys.clone(),
                     self.dnd.clone(),
                     self.audio.clone(),
+                    self.semantic.clone(),
                     self.keep_running.clone(),
                 );
                 // Tests and development aids shouldn't change how the user's window opens.
@@ -709,6 +712,9 @@ fn start_background_services(gapp: &adw::Application, app: &Rc<App>) {
             app.friction.sync(&ctx, status.coach.as_ref());
         }
     }));
+
+    // Rates window titles while a session runs, also without a window.
+    store.subscribe(weak!([semantic = app.semantic], || semantic.follow_session()));
 
     let mini = app.ensure_mini_timer();
     if prefs::load_mini_timer_enabled() {

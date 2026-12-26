@@ -330,6 +330,7 @@ pub struct GuiPrefs {
     pub setup_checklist_dismissed: bool,
     pub mini_timer_enabled: bool,
     pub mini_timer_auto_show: bool,
+    pub semantic_coach: bool,
     pub window: Option<WindowPrefs>,
 }
 
@@ -347,6 +348,7 @@ impl Default for GuiPrefs {
             setup_checklist_dismissed: false,
             mini_timer_enabled: false,
             mini_timer_auto_show: false,
+            semantic_coach: false,
             window: None,
         }
     }
@@ -439,6 +441,14 @@ pub fn load_mini_timer_auto_show() -> bool {
 
 pub fn save_mini_timer_auto_show(on: bool) {
     update(|p| p.mini_timer_auto_show = on);
+}
+
+pub fn load_semantic_coach() -> bool {
+    load().semantic_coach
+}
+
+pub fn save_semantic_coach(on: bool) {
+    update(|p| p.semantic_coach = on);
 }
 
 pub fn last_duration_minutes() -> u32 {

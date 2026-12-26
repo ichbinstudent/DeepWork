@@ -91,6 +91,17 @@ fn the_question_names_the_goal_and_offers_three_answers() {
         for answer in ["Park for later & close", "Allow 5 min", "Belongs to task"] {
             dialog.button(answer);
         }
+        let only_the_title = "Noticed by its title. Your answer only counts for this title, \
+                              and nothing gets blocked.";
+        assert!(!dialog.says(only_the_title));
+        dialog.force_close();
+
+        let by_meaning = CoachIntervention {
+            by_meaning: true,
+            ..question
+        };
+        show_friction_modal(&ctx, &by_meaning);
+        assert!(ctx.dialog().says(only_the_title));
     });
 }
 

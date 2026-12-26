@@ -4,6 +4,7 @@
 //! - Stage 2 Desktop Friction modal (5 Min / Park & Close / Belongs to Task)
 //! - Post-Session Review dialog with Parking Lot & `later.md` export
 //! - Insights across sessions and the list of learned rules
+//! - The language model that rates window titles
 //! - Privacy & database reset settings group
 
 use std::cell::{Cell, RefCell};
@@ -34,8 +35,10 @@ use crate::window::Ctx;
 
 mod insights;
 mod rules;
+pub mod semantic;
 
 pub use insights::InsightsSection;
+pub use semantic::{MODEL_SIZE, ModelState, SemanticCoach};
 
 /// Format a human-readable badge label and CSS class for [`CoachVisualState`].
 pub(crate) fn visual_state_badge(state: CoachVisualState) -> (&'static str, &'static str) {
@@ -462,6 +465,15 @@ pub fn show_friction_modal(ctx: &Rc<Ctx>, intervention: &CoachIntervention) {
     };
     let detail = wrap_label(&detail_text).css_classes(["muted-text"]).build();
     content.append(&detail);
+    if intervention.by_meaning {
+        let why = wrap_label(
+            "Noticed by its title. Your answer only counts for this title, and nothing gets \
+             blocked.",
+        )
+        .css_classes(["muted-text", "caption"])
+        .build();
+        content.append(&why);
+    }
 
     let note_group = adw::PreferencesGroup::new();
     let note_row = adw::EntryRow::builder()
@@ -664,9 +676,14 @@ fn show_review_dialog(ctx: &Rc<Ctx>, review: &PostSessionReview) {
             let row = adw::ActionRow::builder()
                 .title(glib_escape(&t.target_key))
                 .subtitle(glib_escape(&format!(
-                    "{} · {}",
+                    "{} · {}{}",
                     format_duration(t.drift_secs as f64),
-                    plural(t.intervention_count as usize, "check-in", "check-ins")
+                    plural(t.intervention_count as usize, "check-in", "check-ins"),
+                    if t.by_meaning {
+                        " · noticed by its title"
+                    } else {
+                        ""
+                    }
                 )))
                 .build();
             drift_group.add(&row);
@@ -845,8 +862,8 @@ pub fn reaction_times(strictness: CoachStrictness) -> [String; 2] {
     })
 }
 
-/// Settings group with how strict Focus Coach is, and what it keeps.
-pub fn settings_group(ctx: &Rc<Ctx>, strictness: &[&gtk::Widget]) -> adw::PreferencesGroup {
+/// Settings group with how Focus Coach notices distractions, and what it keeps.
+pub fn settings_group(ctx: &Rc<Ctx>, detection: &[&gtk::Widget]) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder()
         .title("Adaptive Focus Coach")
         .description(
@@ -854,7 +871,7 @@ pub fn settings_group(ctx: &Rc<Ctx>, strictness: &[&gtk::Widget]) -> adw::Prefer
              strictly locally on your device. No window titles or URLs ever leave your device.",
         )
         .build();
-    for row in strictness {
+    for row in detection {
         group.add(*row);
     }
 

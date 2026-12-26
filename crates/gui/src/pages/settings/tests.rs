@@ -799,3 +799,65 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
         pump_events();
     });
 }
+
+#[test]
+fn the_language_model_is_downloaded_first_and_then_titles_can_be_rated() {
+    use super::coach::SemanticRows;
+    use crate::coach::semantic::tests::{coach_without_model, install_model};
+    use crate::util::tests::wait_for;
+    use deepwork_core::testing::temp_dir;
+
+    run_on_gtk_thread(|| {
+        let (ctx, folder) = (crate::window::tests::test_ctx([]), temp_dir());
+        let rows = |semantic| {
+            let rows = SemanticRows::new(&ctx, &semantic);
+            let list = gtk::ListBox::new();
+            for row in [
+                rows.switch.upcast_ref::<gtk::Widget>(),
+                rows.model.upcast_ref(),
+            ] {
+                list.append(row);
+            }
+            ctx.window.set_content(Some(&list));
+            rows
+        };
+        let shows = |rows: &SemanticRows, summary: &str, action: &str| {
+            let summary_shown = rows.model.subtitle().unwrap_or_default();
+            assert_eq!(
+                (summary_shown.as_str(), rows.button.label().as_deref()),
+                (summary, Some(action))
+            );
+        };
+
+        // Its source doesn't answer.
+        let first = rows(coach_without_model(&folder));
+        shows(
+            &first,
+            "Needed for this: 33 MB from huggingface.co",
+            "Download",
+        );
+        assert_accessible_label(&first.button, "Download the language model");
+        assert!(!first.switch.is_sensitive() && !first.switch.is_active());
+        first.button.emit_clicked();
+        shows(&first, "Downloading… 0 of 33 MB", "Cancel");
+        assert_accessible_label(&first.button, "Cancel the download");
+        wait_for(|| first.button.label().as_deref() == Some("Download"));
+        assert!(first.error.widget().get_visible());
+
+        install_model(&folder);
+        let semantic = coach_without_model(&folder);
+        let second = rows(semantic.clone());
+        shows(&second, "Downloaded, 33 MB", "Delete");
+        assert!(second.switch.is_sensitive() && !second.switch.is_active());
+        second.switch.set_active(true);
+        assert!(semantic.is_on());
+        second.button.emit_clicked();
+        shows(
+            &second,
+            "Needed for this: 33 MB from huggingface.co",
+            "Download",
+        );
+        assert!(!second.switch.is_sensitive() && !second.switch.is_active());
+        assert!(!semantic.is_on() && !folder.exists());
+    });
+}
