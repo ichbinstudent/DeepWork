@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 use windows_sys::core::GUID;
 
 use super::acl::Sd;
-use super::session::wide;
+use super::win32::wide;
 
 /// Everyone signed in at the computer or remotely. Services (such as the
 /// one that looks up names for Windows) aren't. The last two rules are for

@@ -10,7 +10,8 @@ use std::io;
 
 use windows_sys::Win32::System::Registry::{HKEY, REG_MULTI_SZ, RegSetValueExW};
 
-use super::chromium::{Key, check, wide};
+use super::chromium::{Key, check};
+use super::win32::wide;
 use crate::hosts::MAX_MAIN_NAMES;
 
 /// Where the table is (in `HKEY_LOCAL_MACHINE`), one key per rule.
@@ -42,7 +43,7 @@ pub fn hide(root: HKEY, table: &str, names: &[String]) -> io::Result<()> {
         let path = rule_key(rule);
         match rules.next() {
             Some(names) => {
-                let key = Key::create(table.0, &path)?;
+                let key = Key::create(table.handle(), &path)?;
                 key.set_dword("Version", 1)?;
                 set_multi_sz(&key, "Name", names)?;
                 key.set_sz("GenericDNSServers", NO_SERVER)?;
@@ -63,7 +64,7 @@ fn set_multi_sz(key: &Key, name: &str, texts: &[String]) -> io::Result<()> {
     // SAFETY: `data` holds NUL-terminated UTF-16 strings and a final NUL.
     check(unsafe {
         RegSetValueExW(
-            key.0,
+            key.handle(),
             wide(name).as_ptr(),
             0,
             REG_MULTI_SZ,

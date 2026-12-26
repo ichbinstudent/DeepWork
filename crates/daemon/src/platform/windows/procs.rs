@@ -13,7 +13,6 @@ use std::io::BufReader;
 use std::mem::{size_of, zeroed};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
-use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -59,6 +58,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use deepwork_core::model::{is_protected_process, window_title_matches};
 use deepwork_core::windows::{owned_by_system, sid_string};
 
+use super::win32::{
+    SpawnSessionHelperError, format_helper_command_line, session_helper_security_descriptor,
+    spawn_session_helper, wide,
+};
 use crate::platform::session_guard::{
     HelperControl, SessionActivityReport, SessionGuardBackend, SessionGuardManager, SpawnedHelper,
     run_session_guard_loop_with_minimize,
@@ -78,14 +81,6 @@ pub const CLOSE_WINDOW_TITLES: &str = "--close-window-titles";
 /// answers session-activity queries and window-title close requests over
 /// newline-delimited JSON on stdin/stdout.
 pub const SESSION_GUARD: &str = "--session-guard";
-
-/// Protected process and primary thread security descriptor for user-session
-/// helpers (`--session-guard` and one-shot close helpers): owned by `SYSTEM`
-/// (`O:SY`), protected DACL (`D:P`), granting full access (`GA`) only to
-/// `SYSTEM` (`SY`) and Builtin Administrators (`BA`). Standard users are
-/// omitted, denying `PROCESS_TERMINATE`, `PROCESS_SUSPEND_RESUME`,
-/// `PROCESS_VM_WRITE`, `WRITE_DAC`, and `WRITE_OWNER`.
-const SESSION_HELPER_SDDL: &str = "O:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)";
 
 /// Maximum hex-encoded rule payload length per one-shot `--close-window-titles`
 /// invocation, keeping the Win32 command line well under the 32,767-char limit.
@@ -445,102 +440,6 @@ fn elevated_token(process: &OwnedHandle) -> Option<OwnedHandle> {
     }
 }
 
-/// Encode a string as NUL-terminated UTF-16 for Win32 `*W` APIs.
-fn encode_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
-
-/// Build the Win32 command line for launching the current executable as a
-/// user-session helper.
-fn format_helper_command_line(exe: &Path, args: &[&str]) -> String {
-    let mut line = format!("\"{}\"", exe.display());
-    for arg in args {
-        line.push(' ');
-        line.push_str(arg);
-    }
-    line
-}
-
-/// Failure modes for [`spawn_session_helper`].
-enum SpawnSessionHelperError {
-    /// Resolving `std::env::current_exe()` failed.
-    CurrentExe,
-    /// `WTSQueryUserToken` failed for the target session.
-    UserToken(std::io::Error),
-    /// `CreateProcessAsUserW` failed.
-    Spawn(std::io::Error),
-}
-
-/// Build the protected security descriptor applied to user-session helper
-/// process and primary thread objects.
-fn session_helper_security_descriptor() -> std::io::Result<super::acl::Sd> {
-    super::acl::Sd::new(SESSION_HELPER_SDDL)
-}
-
-/// Spawn the current executable inside `session` on `winsta0\default` with
-/// `CREATE_NO_WINDOW`.
-///
-/// Uses `token` when provided (e.g. an elevated process token), otherwise
-/// queries the session's primary user token via `WTSQueryUserToken`.
-fn spawn_session_helper(
-    session: u32,
-    args: &[&str],
-    token: Option<OwnedHandle>,
-) -> Result<OwnedHandle, SpawnSessionHelperError> {
-    let me = std::env::current_exe().map_err(|_| SpawnSessionHelperError::CurrentExe)?;
-    let exe = encode_wide(&me.to_string_lossy());
-    let mut line = encode_wide(&format_helper_command_line(&me, args));
-    let mut desktop = encode_wide(r"winsta0\default");
-    let helper_sd = session_helper_security_descriptor().map_err(SpawnSessionHelperError::Spawn)?;
-    let helper_sa = helper_sd.security_attributes(false);
-
-    // SAFETY: valid Win32 handles, NUL-terminated UTF-16 strings, security
-    // attributes (`helper_sd` outlives `helper_sa`), and out pointers, all
-    // alive during the calls; every handle is wrapped in OwnedHandle and closed.
-    unsafe {
-        let token = match token {
-            Some(token) => token,
-            None => {
-                let mut token: HANDLE = null_mut();
-                // Needs SYSTEM. Without it, programs are closed without asking.
-                if WTSQueryUserToken(session, &mut token) == 0 {
-                    return Err(SpawnSessionHelperError::UserToken(
-                        std::io::Error::last_os_error(),
-                    ));
-                }
-                OwnedHandle::from_raw_handle(token as RawHandle)
-            }
-        };
-
-        let mut startup: STARTUPINFOW = zeroed();
-        startup.cb = size_of::<STARTUPINFOW>() as u32;
-        startup.lpDesktop = desktop.as_mut_ptr();
-
-        let mut info: PROCESS_INFORMATION = zeroed();
-        let ok = CreateProcessAsUserW(
-            token.as_raw_handle() as HANDLE,
-            exe.as_ptr(),
-            line.as_mut_ptr(),
-            &helper_sa,
-            &helper_sa,
-            0,
-            CREATE_NO_WINDOW,
-            null(),
-            null(),
-            &startup,
-            &mut info,
-        );
-        if ok == 0 {
-            return Err(SpawnSessionHelperError::Spawn(
-                std::io::Error::last_os_error(),
-            ));
-        }
-
-        drop(OwnedHandle::from_raw_handle(info.hThread as RawHandle));
-        Ok(OwnedHandle::from_raw_handle(info.hProcess as RawHandle))
-    }
-}
-
 /// Ask processes of a session to close, in that session: with the rights of
 /// `token` (elevated programs' windows only take messages from elevated
 /// programs), otherwise those of the person signed in there.
@@ -559,7 +458,7 @@ fn close_windows_in(session: u32, pids: &[u32], token: Option<OwnedHandle>) {
         Ok(helper) => {
             std::thread::spawn(move || watch(&helper));
         }
-        Err(SpawnSessionHelperError::CurrentExe) => {}
+        Err(SpawnSessionHelperError::CurrentExe(_)) => {}
         Err(SpawnSessionHelperError::UserToken(err)) => {
             eprintln!("deepwork: cannot ask programs in session {session} to close: {err}");
         }
@@ -671,7 +570,7 @@ fn close_window_titles_in(session: u32, rules: &[(String, String)]) {
             Ok(helper) => {
                 std::thread::spawn(move || watch(&helper));
             }
-            Err(SpawnSessionHelperError::CurrentExe) => break,
+            Err(SpawnSessionHelperError::CurrentExe(_)) => break,
             Err(SpawnSessionHelperError::UserToken(err)) => {
                 eprintln!(
                     "deepwork: cannot run one-shot window-title check in session {session}: {err}"
@@ -826,6 +725,53 @@ fn create_kill_on_close_job() -> Option<OwnedHandle> {
     }
 }
 
+/// Create an anonymous pipe where one end is inheritable by a child process
+/// and the other end has `HANDLE_FLAG_INHERIT` cleared.
+///
+/// Returns `(read_end, write_end)`.
+fn create_inheritable_pipe(
+    pipe_label: &str,
+    non_inheritable_label: &str,
+    inherit_read_end: bool,
+) -> Result<(OwnedHandle, OwnedHandle), String> {
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    };
+    let mut raw_read: HANDLE = null_mut();
+    let mut raw_write: HANDLE = null_mut();
+    // SAFETY: valid out pointers and security attributes; handles are wrapped
+    // in `OwnedHandle` immediately on success.
+    unsafe {
+        if CreatePipe(&mut raw_read, &mut raw_write, &sa, 0) == 0 {
+            return Err(format!(
+                "CreatePipe({pipe_label}) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let read_end = OwnedHandle::from_raw_handle(raw_read as RawHandle);
+        let write_end = OwnedHandle::from_raw_handle(raw_write as RawHandle);
+        let non_inheritable = if inherit_read_end {
+            &write_end
+        } else {
+            &read_end
+        };
+        if SetHandleInformation(
+            non_inheritable.as_raw_handle() as HANDLE,
+            HANDLE_FLAG_INHERIT,
+            0,
+        ) == 0
+        {
+            return Err(format!(
+                "SetHandleInformation({non_inheritable_label}) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok((read_end, write_end))
+    }
+}
+
 /// Query a token's UAC elevation type (`TokenElevationType`).
 fn token_elevation_type(token: &OwnedHandle) -> Option<TOKEN_ELEVATION_TYPE> {
     let mut elevation_type: TOKEN_ELEVATION_TYPE = 0;
@@ -915,9 +861,9 @@ fn preferred_session_token(session: u32) -> Result<OwnedHandle, String> {
 /// private anonymous pipes (stdin and stdout) on `winsta0\default`.
 fn spawn_persistent_session_helper(session: u32) -> Result<SpawnedHelper, String> {
     let me = std::env::current_exe().map_err(|e| format!("cannot locate current_exe: {e}"))?;
-    let exe = encode_wide(&me.to_string_lossy());
-    let mut line = encode_wide(&format_helper_command_line(&me, &[SESSION_GUARD]));
-    let mut desktop = encode_wide(r"winsta0\default");
+    let exe = wide(&me.to_string_lossy());
+    let mut line = wide(&format_helper_command_line(&me, &[SESSION_GUARD]));
+    let mut desktop = wide(r"winsta0\default");
     let helper_sd = session_helper_security_descriptor()
         .map_err(|e| format!("cannot build session guard security descriptor: {e}"))?;
     let helper_sa = helper_sd.security_attributes(false);
@@ -927,55 +873,8 @@ fn spawn_persistent_session_helper(session: u32) -> Result<SpawnedHelper, String
     // attributes (`helper_sd` outlives `helper_sa`), and out pointers, all
     // alive during the calls; every handle is wrapped in OwnedHandle and closed.
     unsafe {
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: null_mut(),
-            bInheritHandle: 1,
-        };
-
-        let mut raw_stdin_read: HANDLE = null_mut();
-        let mut raw_stdin_write: HANDLE = null_mut();
-        if CreatePipe(&mut raw_stdin_read, &mut raw_stdin_write, &sa, 0) == 0 {
-            return Err(format!(
-                "CreatePipe(stdin) failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let stdin_read = OwnedHandle::from_raw_handle(raw_stdin_read as RawHandle);
-        let stdin_write = OwnedHandle::from_raw_handle(raw_stdin_write as RawHandle);
-        if SetHandleInformation(
-            stdin_write.as_raw_handle() as HANDLE,
-            HANDLE_FLAG_INHERIT,
-            0,
-        ) == 0
-        {
-            return Err(format!(
-                "SetHandleInformation(stdin_write) failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-
-        let mut raw_stdout_read: HANDLE = null_mut();
-        let mut raw_stdout_write: HANDLE = null_mut();
-        if CreatePipe(&mut raw_stdout_read, &mut raw_stdout_write, &sa, 0) == 0 {
-            return Err(format!(
-                "CreatePipe(stdout) failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let stdout_read = OwnedHandle::from_raw_handle(raw_stdout_read as RawHandle);
-        let stdout_write = OwnedHandle::from_raw_handle(raw_stdout_write as RawHandle);
-        if SetHandleInformation(
-            stdout_read.as_raw_handle() as HANDLE,
-            HANDLE_FLAG_INHERIT,
-            0,
-        ) == 0
-        {
-            return Err(format!(
-                "SetHandleInformation(stdout_read) failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
+        let (stdin_read, stdin_write) = create_inheritable_pipe("stdin", "stdin_write", true)?;
+        let (stdout_read, stdout_write) = create_inheritable_pipe("stdout", "stdout_read", false)?;
 
         let mut startup: STARTUPINFOW = zeroed();
         startup.cb = size_of::<STARTUPINFOW>() as u32;

@@ -158,7 +158,7 @@ fn changes_by_others_are_undone() {
         |key| key.set("URLAllowlist", &list("*")).unwrap(),
         // Just one entry, as long as before.
         |key| {
-            Key::open(key.0, "URLBlocklist", true)
+            Key::open(key.handle(), "URLBlocklist", true)
                 .unwrap()
                 .set_sz("1", "x0000.example")
                 .unwrap()

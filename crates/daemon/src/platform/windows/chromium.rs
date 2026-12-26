@@ -25,11 +25,12 @@ use windows_sys::Win32::System::GroupPolicy::{RP_FORCE, RefreshPolicyEx};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, KEY_WRITE, REG_DWORD,
-    REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteTreeW,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteTreeW,
     RegDeleteValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::core::{GUID, s, w};
 
+use super::win32::{RegKey, wide};
 use crate::browser::{CHROMIUM_MAX_ENTRIES, PolicyStore, Rules, chromium_policy};
 
 /// A Chromium-based browser that reads policies from the registry.
@@ -449,11 +450,6 @@ fn settled(stamps: &[KeyStamp]) -> bool {
     let last = stamps.iter().flatten().map(|stamp| stamp.0).max();
     last.is_some_and(|last| now > last + Duration::from_millis(50))
 }
-
-pub(super) fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
-
 pub(super) fn check(code: u32) -> io::Result<()> {
     if code == ERROR_SUCCESS {
         Ok(())
@@ -462,23 +458,20 @@ pub(super) fn check(code: u32) -> io::Result<()> {
     }
 }
 
-/// An open registry key, closed on drop.
-pub(super) struct Key(pub(super) HKEY);
-
-impl Drop for Key {
-    fn drop(&mut self) {
-        // SAFETY: we own the handle.
-        unsafe { RegCloseKey(self.0) };
-    }
-}
+/// An open registry key, closed on drop via [`RegKey`].
+pub(super) struct Key(RegKey);
 
 impl Key {
+    pub(super) fn handle(&self) -> HKEY {
+        self.0.0
+    }
+
     pub(super) fn open(parent: HKEY, path: &str, write: bool) -> Option<Key> {
         let sam = KEY_READ | KEY_WOW64_64KEY | if write { KEY_WRITE } else { 0 };
         let mut h: HKEY = null_mut();
         // SAFETY: valid path and out pointer.
         let code = unsafe { RegOpenKeyExW(parent, wide(path).as_ptr(), 0, sam, &mut h) };
-        (code == ERROR_SUCCESS).then_some(Key(h))
+        (code == ERROR_SUCCESS).then_some(Key(RegKey(h)))
     }
 
     pub(super) fn create(parent: HKEY, path: &str) -> io::Result<Key> {
@@ -497,7 +490,7 @@ impl Key {
                 null_mut(),
             )
         })?;
-        Ok(Key(h))
+        Ok(Key(RegKey(h)))
     }
 
     fn stamp(&self) -> KeyStamp {
@@ -510,7 +503,7 @@ impl Key {
         // SAFETY: valid key and out pointers; everything else is optional.
         let code = unsafe {
             RegQueryInfoKeyW(
-                self.0,
+                self.handle(),
                 null_mut(),
                 none,
                 null(),
@@ -536,7 +529,14 @@ impl Key {
         let (mut ty, mut len) = (0u32, 0u32);
         // SAFETY: size query with valid out pointers.
         let code = unsafe {
-            RegQueryValueExW(self.0, name.as_ptr(), null(), &mut ty, null_mut(), &mut len)
+            RegQueryValueExW(
+                self.handle(),
+                name.as_ptr(),
+                null(),
+                &mut ty,
+                null_mut(),
+                &mut len,
+            )
         };
         if code != ERROR_SUCCESS {
             return None;
@@ -545,7 +545,7 @@ impl Key {
         // SAFETY: `buf` holds `len` bytes.
         let code = unsafe {
             RegQueryValueExW(
-                self.0,
+                self.handle(),
                 name.as_ptr(),
                 null(),
                 &mut ty,
@@ -580,7 +580,7 @@ impl Key {
         // SAFETY: `data` is a NUL-terminated UTF-16 string of the given size.
         check(unsafe {
             RegSetValueExW(
-                self.0,
+                self.handle(),
                 wide(name).as_ptr(),
                 0,
                 REG_SZ,
@@ -594,7 +594,7 @@ impl Key {
         // SAFETY: four bytes of data.
         check(unsafe {
             RegSetValueExW(
-                self.0,
+                self.handle(),
                 wide(name).as_ptr(),
                 0,
                 REG_DWORD,
@@ -606,17 +606,17 @@ impl Key {
 
     fn delete_value(&self, name: &str) {
         // SAFETY: valid name; a missing value is fine.
-        unsafe { RegDeleteValueW(self.0, wide(name).as_ptr()) };
+        unsafe { RegDeleteValueW(self.handle(), wide(name).as_ptr()) };
     }
 
     pub(super) fn delete_tree(&self, name: &str) {
         // SAFETY: valid name; a missing subkey is fine.
-        unsafe { RegDeleteTreeW(self.0, wide(name).as_ptr()) };
+        unsafe { RegDeleteTreeW(self.handle(), wide(name).as_ptr()) };
     }
 
     /// Chromium list policies are subkeys with values named 1, 2, 3…
     fn read_list(&self, name: &str) -> Option<Vec<String>> {
-        let list = Key::open(self.0, name, false)?;
+        let list = Key::open(self.handle(), name, false)?;
         let values = (1..).map_while(|i: u32| match list.get(&i.to_string()) {
             Some(Saved::Sz(value)) => Some(value),
             _ => None,
@@ -627,7 +627,9 @@ impl Key {
     /// Whether the policy `name` is `value`.
     fn holds(&self, name: &str, value: &Saved) -> bool {
         match value {
-            Saved::Missing => self.get(name).is_none() && Key::open(self.0, name, false).is_none(),
+            Saved::Missing => {
+                self.get(name).is_none() && Key::open(self.handle(), name, false).is_none()
+            }
             Saved::List(list) => self.read_list(name).as_ref() == Some(list),
             _ => self.get(name).as_ref() == Some(value),
         }
@@ -643,7 +645,7 @@ impl Key {
             Saved::Dword(value) => self.set_dword(name, *value)?,
             Saved::List(list) => {
                 self.delete_tree(name);
-                let key = Key::create(self.0, name)?;
+                let key = Key::create(self.handle(), name)?;
                 for (i, value) in list.iter().enumerate() {
                     key.set_sz(&(i + 1).to_string(), value)?;
                 }
