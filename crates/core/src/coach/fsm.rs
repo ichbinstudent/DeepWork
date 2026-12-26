@@ -12,6 +12,10 @@
 //!
 //! What was learned from earlier answers and the chosen strictness only change how
 //! soon stages 1 and 2 come.
+//!
+//! What only the meaning of its title gives away ([`super::semantic`]) is less certain:
+//! it never gets to stage 3, is asked about once until the user has worked again, and
+//! teaches nothing about the website or app.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -24,6 +28,7 @@ use super::model::{
 };
 use super::rhythm::RhythmTracker;
 use super::scorer::{DriftScore, RuleDriftScorer, can_have_rule, is_system_app};
+use super::semantic::{RatedTitle, RatedTitles, title_topic};
 use super::weights::{ContextWeight, Feedback, FeedbackLog, LearnedRules};
 
 /// New `context_events` interval opened by the engine.
@@ -119,6 +124,15 @@ pub enum CoachEffect {
     PlanDirty,
 }
 
+/// What the time of a distraction is counted for: a website or an app, apart from
+/// its pages that only the meaning of their titles gives away.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DriftKey {
+    kind: TargetKind,
+    key: String,
+    by_meaning: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 struct TargetState {
     accumulated_drift_secs: f64,
@@ -144,7 +158,7 @@ struct TargetState {
 /// Distraction from its first second until the user has worked again for a while.
 #[derive(Debug, Clone)]
 struct DriftEpisode {
-    target: (TargetKind, String),
+    target: DriftKey,
     started_at: f64,
     after_active_secs: f64,
     drift_secs: f64,
@@ -176,14 +190,19 @@ pub struct CoachEngine {
     config: CoachConfig,
     strictness: CoachStrictness,
     scorer: RuleDriftScorer,
+    titles: RatedTitles,
+    /// What the current title is about, if that could matter and isn't rated.
+    unrated_title: Option<String>,
     started_at: f64,
     planned_end_at: f64,
     next_id_seq: u64,
     rhythm: RhythmTracker,
     allowed_targets: HashSet<(TargetKind, String)>,
+    /// What titles that belong to the task are about.
+    allowed_titles: HashSet<String>,
     hard_blocked_domains: BTreeSet<String>,
     hard_blocked_apps: BTreeSet<String>,
-    targets: HashMap<(TargetKind, String), TargetState>,
+    targets: HashMap<DriftKey, TargetState>,
     pending_intervention: Option<CoachIntervention>,
     /// Consecutive on-task seconds while `pending_intervention` is open.
     nudge_off_target_focus_secs: f64,
@@ -216,11 +235,14 @@ impl CoachEngine {
             config,
             strictness: CoachStrictness::default(),
             scorer,
+            titles: RatedTitles::default(),
+            unrated_title: None,
             started_at,
             planned_end_at,
             next_id_seq: 1,
             rhythm: RhythmTracker::new(started_at, config),
             allowed_targets: HashSet::new(),
+            allowed_titles: HashSet::new(),
             hard_blocked_domains: BTreeSet::new(),
             hard_blocked_apps: BTreeSet::new(),
             targets: HashMap::new(),
@@ -256,6 +278,16 @@ impl CoachEngine {
 
     pub fn set_strictness(&mut self, strictness: CoachStrictness) {
         self.strictness = strictness;
+    }
+
+    /// Take a rating from the program with the model. The answer is what to rate next.
+    pub fn rate_title(&mut self, rated: Option<RatedTitle>) -> Option<String> {
+        if let Some(rated) = rated {
+            self.unrated_title
+                .take_if(|unrated| *unrated == rated.title);
+            self.titles.insert(rated);
+        }
+        self.unrated_title.clone()
     }
 
     /// Take back that a target belongs to the task in this session.
@@ -385,6 +417,7 @@ impl CoachEngine {
         let dt = dt.clamp(0.0, 5.0);
         let mut effects = Vec::new();
 
+        self.unrated_title = None;
         if !user_active {
             self.idle_secs += dt;
             self.active_classification = ContextClassification::Idle;
@@ -413,17 +446,23 @@ impl CoachEngine {
         };
 
         let mut scored = self.scorer.score(sample, &self.allowed_targets, now);
+        self.consider_meaning(&mut scored, &sample.title);
         scored.patience *= self.strictness.patience();
-        let key_id = (scored.target_kind, scored.target_key.clone());
+        let key_id = DriftKey {
+            kind: scored.target_kind,
+            key: scored.target_key.clone(),
+            by_meaning: scored.is_drift_by_meaning(),
+        };
         self.active_target =
             (!scored.display_label.is_empty()).then(|| scored.display_label.clone());
         // Marking it takes a click in DeepWork, which is then in front itself.
-        if !is_system_app(key_id.0, &key_id.1) {
-            let markable = scored.classification != ContextClassification::Drift
-                && can_have_rule(key_id.0, &key_id.1);
+        if !is_system_app(key_id.kind, &key_id.key) {
+            let markable = (scored.classification != ContextClassification::Drift
+                || key_id.by_meaning)
+                && can_have_rule(key_id.kind, &key_id.key);
             self.markable_target = markable.then(|| CoachTarget {
-                kind: key_id.0,
-                key: key_id.1.clone(),
+                kind: key_id.kind,
+                key: key_id.key.clone(),
             });
         }
 
@@ -518,7 +557,11 @@ impl CoachEngine {
             return Err("This Focus Coach prompt is no longer active".into());
         }
 
-        let key = (active.target_kind, active.target_key.clone());
+        let key = DriftKey {
+            kind: active.target_kind,
+            key: active.target_key.clone(),
+            by_meaning: active.by_meaning,
+        };
         let mut effects = Vec::new();
         let mut snooze_until = None;
 
@@ -528,6 +571,10 @@ impl CoachEngine {
                 let until = now + f64::from(mins) * 60.0;
                 snooze_until = Some(until);
                 let st = self.targets.entry(key).or_default();
+                if active.by_meaning {
+                    // Afterwards it starts anew.
+                    *st = TargetState::default();
+                }
                 st.snooze_until = Some(until);
                 st.post_snooze_foreground_secs = 0.0;
                 st.active_nudge_foreground_secs = 0.0;
@@ -599,8 +646,13 @@ impl CoachEngine {
                 }
             }
             CoachActionKind::BelongsToTask => {
-                self.allowed_targets.insert(key.clone());
                 self.targets.remove(&key);
+                if active.by_meaning {
+                    let topic = title_topic(&active.title, key.kind, &key.key);
+                    self.allowed_titles.extend(topic);
+                } else {
+                    self.allowed_targets.insert((key.kind, key.key));
+                }
             }
             CoachActionKind::Dismiss => {
                 // Do not immediately penalize a dismissal; only count it as an
@@ -608,7 +660,7 @@ impl CoachEngine {
                 // in the foreground past `dismiss_grace_seconds`.
                 let st = self.targets.entry(key).or_default();
                 st.active_nudge_foreground_secs = 0.0;
-                st.awaiting_post_dismiss_check = true;
+                st.awaiting_post_dismiss_check = !active.by_meaning;
                 st.post_dismiss_foreground_secs = 0.0;
             }
         }
@@ -627,7 +679,9 @@ impl CoachEngine {
             CoachActionKind::Snooze { .. } => Some(Feedback::Snoozed),
             CoachActionKind::Dismiss => None,
         };
-        if let Some(feedback) = feedback {
+        if let Some(feedback) = feedback
+            && !active.by_meaning
+        {
             self.learn(
                 active.target_kind,
                 &active.target_key,
@@ -659,6 +713,24 @@ impl CoachEngine {
         effects
     }
 
+    /// Let the meaning of the title decide what the rules leave open.
+    fn consider_meaning(&mut self, scored: &mut DriftScore, title: &str) {
+        if !scored.is_open_to_meaning() {
+            return;
+        }
+        let title = sanitize_text(title, MAX_TITLE_CHARS);
+        let Some(topic) = title_topic(&title, scored.target_kind, &scored.target_key) else {
+            return;
+        };
+        if self.allowed_titles.contains(&topic) {
+            scored.classification = ContextClassification::OnTask;
+            scored.scorer_kind = ScorerKind::SessionOverride;
+            scored.score = 0.0;
+        } else if !scored.consider_meaning(&topic, &mut self.titles, self.strictness) {
+            self.unrated_title = Some(topic);
+        }
+    }
+
     fn learn(
         &mut self,
         kind: TargetKind,
@@ -677,7 +749,7 @@ impl CoachEngine {
         &mut self,
         now: f64,
         dt: f64,
-        drifting_to: Option<&(TargetKind, String)>,
+        drifting_to: Option<&DriftKey>,
         effects: &mut Vec<CoachEffect>,
     ) {
         let Some(target) = drifting_to else {
@@ -703,8 +775,8 @@ impl CoachEngine {
         if was_a_glance && episode.drift_secs >= self.config.grace_seconds {
             effects.push(CoachEffect::LogDriftEntry(DriftEntryLog {
                 session_id: self.session_id.clone(),
-                target_kind: episode.target.0,
-                target_key: episode.target.1.clone(),
+                target_kind: episode.target.kind,
+                target_key: episode.target.key.clone(),
                 started_at: episode.started_at,
                 after_active_secs: episode.after_active_secs.round() as u64,
             }));
@@ -715,14 +787,18 @@ impl CoachEngine {
         &mut self,
         now: f64,
         dt: f64,
-        current_key: &(TargetKind, String),
+        current_key: &DriftKey,
         current_class: ContextClassification,
         effects: &mut Vec<CoachEffect>,
     ) {
         let Some(pending) = self.pending_intervention.clone() else {
             return;
         };
-        let nudge_key = (pending.target_kind, pending.target_key.clone());
+        let nudge_key = DriftKey {
+            kind: pending.target_kind,
+            key: pending.target_key.clone(),
+            by_meaning: pending.by_meaning,
+        };
         let is_on_task = current_class == ContextClassification::OnTask;
         if *current_key == nudge_key && !is_on_task {
             self.nudge_off_target_focus_secs = 0.0;
@@ -735,10 +811,12 @@ impl CoachEngine {
                 let should_hard_block = {
                     let st = self.targets.entry(nudge_key.clone()).or_default();
                     st.active_nudge_foreground_secs = 0.0;
-                    st.stage2_ignore_count = st.stage2_ignore_count.saturating_add(1);
-                    st.stage2_emitted = false;
-                    st.next_stage2_at_secs =
-                        Some(st.accumulated_drift_secs + self.config.stage2_rearm_seconds);
+                    if !pending.by_meaning {
+                        st.stage2_ignore_count = st.stage2_ignore_count.saturating_add(1);
+                        st.stage2_emitted = false;
+                        st.next_stage2_at_secs =
+                            Some(st.accumulated_drift_secs + self.config.stage2_rearm_seconds);
+                    }
                     st.stage2_ignore_count >= self.config.stage2_max_ignores
                 };
                 effects.push(CoachEffect::LogInterventionResponse(
@@ -798,7 +876,11 @@ impl CoachEngine {
         scored: &DriftScore,
         effects: &mut Vec<CoachEffect>,
     ) {
-        let key = (scored.target_kind, scored.target_key.clone());
+        let key = DriftKey {
+            kind: scored.target_kind,
+            key: scored.target_key.clone(),
+            by_meaning: scored.is_drift_by_meaning(),
+        };
         if self.is_hard_blocked(&scored.target_kind, &scored.target_key) {
             self.drift_secs += dt;
             return;
@@ -810,6 +892,7 @@ impl CoachEngine {
             st.off_target_focus_secs = 0.0;
             if let Some(until) = st.snooze_until
                 && now >= until
+                && !key.by_meaning
             {
                 st.post_snooze_foreground_secs += dt;
                 st.post_snooze_foreground_secs >= self.config.snooze_expiry_grace_seconds
@@ -933,6 +1016,7 @@ impl CoachEngine {
                 target_key: scored.target_key.clone(),
                 display_label: scored.display_label.clone(),
                 title: title.clone(),
+                by_meaning: key.by_meaning,
                 url: sample.url.clone(),
                 tab_id: sample.tab_id,
                 browser: sample.browser.clone(),
@@ -1052,7 +1136,7 @@ impl CoachEngine {
         });
     }
 
-    fn decay_other_targets(&mut self, current_key: &(TargetKind, String), dt: f64) {
+    fn decay_other_targets(&mut self, current_key: &DriftKey, dt: f64) {
         for (key, st) in &mut self.targets {
             if key == current_key {
                 continue;
@@ -1091,7 +1175,7 @@ impl CoachEngine {
     fn refresh_visual_state(
         &mut self,
         ambient_after_secs: f64,
-        key: &(TargetKind, String),
+        key: &DriftKey,
         effective_class: ContextClassification,
         high_switching: bool,
         tab_spiral: bool,
@@ -1105,7 +1189,7 @@ impl CoachEngine {
                 .targets
                 .get(key)
                 .map_or(0.0, |st| st.accumulated_drift_secs);
-            if self.is_hard_blocked(&key.0, &key.1) {
+            if self.is_hard_blocked(&key.kind, &key.key) {
                 self.visual_state = CoachVisualState::HardBlocked;
             } else if acc >= ambient_after_secs {
                 self.visual_state = CoachVisualState::AmbientDrift;

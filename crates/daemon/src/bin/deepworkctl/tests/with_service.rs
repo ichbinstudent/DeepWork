@@ -1052,6 +1052,7 @@ fn coach_cli_commands_work_end_to_end() {
             target_key: "youtube.com".into(),
             drift_secs: 180,
             intervention_count: 1,
+            by_meaning: true,
         }],
         parked_items: vec![parked_item.clone()],
     };
@@ -1127,7 +1128,10 @@ fn coach_cli_commands_work_end_to_end() {
         out.contains("Post-Session Review — “Thesis Expose”"),
         "{out}"
     );
-    assert!(out.contains("youtube.com"), "{out}");
+    assert!(
+        out.contains("youtube.com (3 min, 1 interventions, noticed by its title)"),
+        "{out}"
+    );
 
     let (code, out) = service.run(None, "coach review");
     assert_eq!(code, 0, "{out}");

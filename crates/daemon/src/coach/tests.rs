@@ -1,7 +1,7 @@
 use deepwork_core::coach::{
     ANY_TAG, CoachActionKind, CoachConfig, CoachResetScope, CoachSessionSetup, CoachStatus,
     CoachTabEvent, CoachTarget, CoachVisualState, ContextClassification, ParkingItemStatus,
-    RulePin, TabEventKind, TargetKind,
+    RatedTitle, RulePin, TabEventKind, TargetKind, TitleMeaning,
 };
 
 use super::{CoachRuntime, DesktopForeground};
@@ -409,4 +409,59 @@ fn insights_come_from_the_sessions_of_the_last_days() {
     assert_eq!(entries, [("reddit.com", 3)]);
     assert_eq!(rt.insights(90, now).unwrap().sessions, 6);
     assert_eq!(rt.insights(9999, now).unwrap().days, 90);
+}
+
+/// The program with the model asks for titles, and the session goes on without it.
+#[test]
+fn the_meaning_of_a_title_leads_to_a_question_and_is_in_the_review() {
+    let mut rt = CoachRuntime::in_memory();
+    let setup = setup("Rust daemon", Some("coding"));
+    let (status, _) = rt.start_session(setup, 1000.0, true).unwrap();
+    let chrome = window("chrome", "");
+    let mut now = 1000.0;
+    let mut read = |rt: &mut CoachRuntime, title: &str, secs: u32| {
+        for _ in 0..secs {
+            rt.record_tab_event(tab("stories.example", title), now);
+            rt.tick(now, 1.0, true, Some(&chrome));
+            now += 1.0;
+        }
+        rt.status(now, true).unwrap()
+    };
+    let session = status.session_id;
+    let rate = |rt: &mut CoachRuntime, rated: Option<(&str, f32)>| {
+        let rated = rated.map(|(title, goal)| RatedTitle {
+            title: title.into(),
+            meaning: TitleMeaning {
+                goal,
+                distraction: 0.5,
+                nothing: 0.3,
+            },
+        });
+        rt.rate_title(&session, rated)
+    };
+
+    let unrated = read(&mut rt, "Ten recipes - Stories", 300);
+    assert_eq!(
+        unrated.active_classification,
+        ContextClassification::Neutral
+    );
+    assert_eq!(rate(&mut rt, None), Ok(Some("Ten recipes".into())));
+    assert_eq!(rate(&mut rt, Some(("Ten recipes", 0.0))), Ok(None));
+    let question = read(&mut rt, "Ten recipes - Stories", 215).pending_intervention;
+    assert!(question.unwrap().by_meaning);
+
+    // Nobody asked for a title this long.
+    let long = "x".repeat(257);
+    read(&mut rt, "Another title", 1);
+    let next = rate(&mut rt, Some((&long, 0.9)));
+    assert_eq!(next, Ok(Some("Another title".into())));
+
+    let (review, _) = rt.stop_session(now, "stopped").unwrap();
+    let noticed = review.unwrap().top_drift_triggers;
+    let noticed: Vec<_> = noticed
+        .iter()
+        .map(|target| (target.target_key.as_str(), target.by_meaning))
+        .collect();
+    assert_eq!(noticed, [("stories.example", true)]);
+    assert!(rate(&mut rt, None).is_err());
 }

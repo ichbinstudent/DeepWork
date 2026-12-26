@@ -5,6 +5,26 @@ use super::*;
 
 const DAY: i64 = DAY_MS;
 
+/// What the second version of the database looked like, with one session.
+fn write_v2(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(SCHEMA_V1).unwrap();
+    conn.execute_batch(SCHEMA_V2).unwrap();
+    conn.execute_batch(
+        "PRAGMA user_version = 2;
+         INSERT INTO coach_sessions (id, intent, planned_duration_secs, started_at, ended_at)
+         VALUES ('s', 'Thesis', 2700, 1000, 9000);
+         INSERT INTO context_events
+             (id, session_id, started_at, ended_at, dwell_secs, source, app_id, domain, title,
+              is_search_query, classification, drift_score, is_drift_entry, scorer_kind)
+         VALUES (4, 's', 1000, 3000, 2, 'browser', 'chrome', 'reddit.com', 'Front page',
+                 1, 'drift', 0.85, 1, 'learned'),
+                (7, 's', 3000, NULL, 0, 'desktop', 'code', NULL, NULL,
+                 0, 'on_task', 0.15, 0, 'rules');",
+    )
+    .unwrap();
+}
+
 /// What version 0.6 left behind: one row per answer.
 fn write_v1(path: &Path) {
     let conn = Connection::open(path).unwrap();
@@ -144,7 +164,7 @@ fn the_answers_from_version_1_are_learned_once_and_its_sessions_kept() {
         // When these were distracted first is unknown.
         assert_eq!(db.insight_records(0).unwrap(), (vec![], vec![]));
     }
-    assert_eq!(version(&path), 2);
+    assert_eq!(version(&path), 3);
 
     let mut db = CoachDb::open(&path).unwrap();
     start(&mut db, "next", 47 * DAY);
@@ -164,7 +184,7 @@ fn a_failed_update_changes_nothing() {
         .unwrap();
     drop(conn);
     let error = CoachDb::open(&path).err().unwrap();
-    assert!(error.contains("from v1 to v2"), "{error}");
+    assert!(error.contains("from v1 to v3"), "{error}");
     assert_eq!(version(&path), 1);
     let conn = Connection::open(&path).unwrap();
     let new_column = "SELECT first_drift_offset_secs FROM coach_sessions";
@@ -180,11 +200,49 @@ fn a_newer_database_is_left_alone() {
     let dir = temp_dir();
     let path = dir.join("coach.db");
     let conn = Connection::open(&path).unwrap();
-    conn.execute_batch("PRAGMA user_version = 3").unwrap();
+    conn.execute_batch("PRAGMA user_version = 4").unwrap();
     drop(conn);
     let error = CoachDb::open(&path).err().unwrap();
     assert!(error.contains("newer version"), "{error}");
+    assert_eq!(version(&path), 4);
+}
+
+#[test]
+fn version_2_keeps_its_events_and_can_store_what_titles_mean() {
+    let dir = temp_dir();
+    let path = dir.join("coach.db");
+    write_v2(&path);
+    let events = "SELECT concat_ws('|', id, session_id, started_at, ended_at, dwell_secs, source,
+                         app_id, domain, title, is_search_query, classification, drift_score,
+                         is_drift_entry, scorer_kind)
+                  FROM context_events ORDER BY id";
+    let kept = [
+        "4|s|1000|3000|2|browser|chrome|reddit.com|Front page|1|drift|0.85|1|learned",
+        "7|s|3000|0|desktop|code|0|on_task|0.15|0|rules",
+    ];
+    for _ in 0..2 {
+        let db = CoachDb::open(&path).unwrap();
+        assert_eq!(query(&db, events), kept);
+    }
     assert_eq!(version(&path), 3);
+
+    let mut db = CoachDb::open(&path).unwrap();
+    db.open_interval(&IntervalOpen {
+        scorer_kind: ScorerKind::Embedding,
+        ..interval("s", "blog.example", 5.0)
+    })
+    .unwrap();
+    let new = "SELECT id || ' ' || scorer_kind FROM context_events WHERE id > 7";
+    assert_eq!(query(&db, new), ["8 embedding"]);
+    let indexes = "SELECT name FROM sqlite_master WHERE type = 'index'
+                   AND tbl_name = 'context_events' ORDER BY name";
+    let same_as_new = CoachDb::open_in_memory().unwrap();
+    assert_eq!(query(&db, indexes), query(&same_as_new, indexes));
+    assert_eq!(query(&db, indexes).len(), 2);
+
+    // They still belong to their session.
+    db.conn.execute("DELETE FROM coach_sessions", []).unwrap();
+    assert_eq!(query(&db, events), Vec::<String>::new());
 }
 
 #[test]

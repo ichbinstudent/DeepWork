@@ -138,6 +138,16 @@ impl CoachStrictness {
             Self::Strict => 0.5,
         }
     }
+
+    /// A title less similar to the goal than the first value may be a distraction.
+    /// More similar than the second one, it belongs to the task.
+    pub const fn similarity_limits(self) -> (f32, f32) {
+        match self {
+            Self::Lenient => (0.12, 0.18),
+            Self::Normal => (0.18, 0.22),
+            Self::Strict => (0.22, 0.26),
+        }
+    }
 }
 
 /// Parameters provided by the user when starting a Focus Coach session.
@@ -228,6 +238,8 @@ pub enum ScorerKind {
     Learned,
     /// "Belongs to task" in this session.
     SessionOverride,
+    /// What the title means.
+    Embedding,
 }
 
 impl ScorerKind {
@@ -236,6 +248,7 @@ impl ScorerKind {
             Self::Rules => "rules",
             Self::Learned => "learned",
             Self::SessionOverride => "session_override",
+            Self::Embedding => "embedding",
         }
     }
 }
@@ -351,6 +364,10 @@ pub struct CoachIntervention {
     pub target_key: String,
     pub display_label: String,
     pub title: String,
+    /// Whether it was only noticed by what the title means. Then answers are only
+    /// about this title, and nothing gets blocked.
+    #[serde(skip_serializing_if = "is_default")]
+    pub by_meaning: bool,
     /// Full URL kept in memory only so `ParkAndClose` can save it to the
     /// parking lot; never persisted to `context_events`.
     #[serde(skip_serializing_if = "is_default")]
@@ -559,6 +576,9 @@ pub struct DriftTriggerSummary {
     pub target_key: String,
     pub drift_secs: u64,
     pub intervention_count: u32,
+    /// Whether only what its titles mean gave it away.
+    #[serde(skip_serializing_if = "is_default")]
+    pub by_meaning: bool,
 }
 
 /// Compact post-session summary (designed to be scanned in <= 30 seconds).

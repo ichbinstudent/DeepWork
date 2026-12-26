@@ -77,6 +77,9 @@ impl Daemon {
                 workflow_tag,
                 target,
             } => encode(self.coach_forget_rule(workflow_tag, target.clone())),
+            Request::CoachRateTitle { session_id, rated } => {
+                encode(self.coach_rate_title(session_id, rated.clone()))
+            }
             _ => return None,
         })
     }
@@ -227,6 +230,7 @@ impl Daemon {
             | Request::CoachRules
             | Request::CoachPinRule { .. }
             | Request::CoachForgetRule { .. }
+            | Request::CoachRateTitle { .. }
             | Request::Unlock { .. } => unreachable!("answered before"),
         }
     }

@@ -86,8 +86,13 @@ pub(crate) fn format_review(r: &PostSessionReview) -> String {
     if !r.top_drift_triggers.is_empty() {
         lines.push("  Top drift triggers:".into());
         for t in &r.top_drift_triggers {
+            let noticed = if t.by_meaning {
+                ", noticed by its title"
+            } else {
+                ""
+            };
             lines.push(format!(
-                "    - {} ({}, {} interventions)",
+                "    - {} ({}, {} interventions{noticed})",
                 t.target_key,
                 format_duration(t.drift_secs as f64),
                 t.intervention_count

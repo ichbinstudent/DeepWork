@@ -5,7 +5,7 @@ use ContextClassification::{Drift, Neutral, OnTask};
 
 const START: f64 = 1_790_000_000.0;
 
-fn answered(key: &str, feedback: Feedback, times: usize) -> ContextWeight {
+pub(super) fn answered(key: &str, feedback: Feedback, times: usize) -> ContextWeight {
     let mut row = ContextWeight::new("writing", TargetKind::Domain, key);
     for _ in 0..times {
         row.record(feedback, START);
@@ -13,7 +13,7 @@ fn answered(key: &str, feedback: Feedback, times: usize) -> ContextWeight {
     row
 }
 
-fn pinned(kind: TargetKind, key: &str, pin: RulePin) -> ContextWeight {
+pub(super) fn pinned(kind: TargetKind, key: &str, pin: RulePin) -> ContextWeight {
     ContextWeight {
         pin: Some(pin),
         ..ContextWeight::new("writing", kind, key)
@@ -33,14 +33,14 @@ fn engine(rows: Vec<ContextWeight>) -> CoachEngine {
 }
 
 /// Runs a session second by second.
-struct Session {
-    engine: CoachEngine,
-    now: f64,
-    effects: Vec<CoachEffect>,
+pub(super) struct Session {
+    pub(super) engine: CoachEngine,
+    pub(super) now: f64,
+    pub(super) effects: Vec<CoachEffect>,
 }
 
 impl Session {
-    fn new(rows: Vec<ContextWeight>) -> Self {
+    pub(super) fn new(rows: Vec<ContextWeight>) -> Self {
         Self {
             engine: engine(rows),
             now: START,
@@ -48,7 +48,7 @@ impl Session {
         }
     }
 
-    fn stay(&mut self, sample: &ContextSample, secs: u32) {
+    pub(super) fn stay(&mut self, sample: &ContextSample, secs: u32) {
         for _ in 0..secs {
             let effects = self.engine.tick(self.now, 1.0, true, Some(sample));
             self.effects.extend(effects);
@@ -80,7 +80,7 @@ impl Session {
         }
     }
 
-    fn answer(&mut self, action: CoachActionKind) {
+    pub(super) fn answer(&mut self, action: CoachActionKind) {
         let status = self.engine.status(self.now, true);
         let id = status.pending_intervention.expect("a question").id;
         let effects = self.engine.handle_action(self.now, &id, action).unwrap();
@@ -99,7 +99,7 @@ impl Session {
         entries.collect()
     }
 
-    fn feedback(&self) -> Vec<(&str, Feedback)> {
+    pub(super) fn feedback(&self) -> Vec<(&str, Feedback)> {
         let logs = self.effects.iter().filter_map(|effect| match effect {
             CoachEffect::RecordFeedback(log) => {
                 assert_eq!(log.workflow_tag, "writing");
@@ -110,7 +110,7 @@ impl Session {
         logs.collect()
     }
 
-    fn markable(&mut self) -> Option<String> {
+    pub(super) fn markable(&mut self) -> Option<String> {
         let status = self.engine.status(self.now, true);
         status.markable_target.map(|target| target.key)
     }
@@ -124,7 +124,7 @@ fn youtube() -> ContextSample {
     browser_sample("youtube.com", "Funny cats", None, 2)
 }
 
-fn editor() -> ContextSample {
+pub(super) fn editor() -> ContextSample {
     desktop_sample("obsidian.exe", "Chapter 2", 3)
 }
 
@@ -196,9 +196,10 @@ fn answers_change_the_patience_and_teach_unknown_sites_but_silence_nothing() {
         (OnTask, rules, 1.0)
     );
 
+    // Only matters if the meaning of its title makes it a distraction.
     assert_eq!(
         score(parked("cooking.example", 1), &cooking),
-        (Neutral, rules, 1.0)
+        (Neutral, rules, 0.83)
     );
     assert_eq!(
         score(parked("cooking.example", 2), &cooking),

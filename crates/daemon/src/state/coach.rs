@@ -7,7 +7,7 @@ use deepwork_core::Held;
 use deepwork_core::coach::{
     CoachActionKind, CoachExtensionState, CoachInsights, CoachResetScope, CoachSessionSetup,
     CoachStatus, CoachTabEvent, CoachTarget, ContextWeight, ParkingItemStatus, ParkingLotItem,
-    PostSessionReview, RulePin,
+    PostSessionReview, RatedTitle, RulePin,
 };
 
 use crate::coach::{CoachRuntime, CoachTickOutcome, DesktopForeground};
@@ -230,6 +230,16 @@ impl Daemon {
         let mut guard = self.coach_guard();
         let runtime = guard.as_mut().expect("initialized");
         Ok(runtime.forget_rule(workflow_tag, target)?)
+    }
+
+    pub(super) fn coach_rate_title(
+        &self,
+        session_id: &str,
+        rated: Option<RatedTitle>,
+    ) -> R<Option<String>> {
+        let mut guard = self.coach_guard();
+        let runtime = guard.as_mut().expect("initialized");
+        Ok(runtime.rate_title(session_id, rated)?)
     }
 
     pub(super) fn extension_coach_tab_event(

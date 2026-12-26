@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::coach::{
     CoachActionKind, CoachExtensionState, CoachResetScope, CoachSessionSetup, CoachStatus,
-    CoachTabEvent, CoachTarget, DEFAULT_INSIGHT_DAYS, ParkingItemStatus, RulePin,
+    CoachTabEvent, CoachTarget, DEFAULT_INSIGHT_DAYS, ParkingItemStatus, RatedTitle, RulePin,
 };
 use crate::is_default;
 use crate::model::{
@@ -230,6 +230,13 @@ pub enum Request {
     CoachForgetRule {
         workflow_tag: String,
         target: CoachTarget,
+    },
+    /// What a title means for the goal of a session, from the program with the
+    /// language model. The answer is what to rate next, if anything.
+    CoachRateTitle {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "is_default")]
+        rated: Option<RatedTitle>,
     },
     ScheduleSession {
         id: String,
