@@ -601,6 +601,8 @@ test("extension HTML surfaces and Firefox manifest include WCAG landmarks, live 
   assert.match(popupHtml, /<dt class="label">Service<\/dt>/);
   assert.match(popupHtml, /<dd id="status-badge"/);
   assert.match(popupHtml, /role="status"[^>]*aria-live="polite"/);
+  // The browser sizes the popup by its content: a percentage would leave a narrow strip.
+  assert.match(read("../popup.css"), /^body \{[^}]*\n {2}width: [\d.]+rem;/);
 
   const blockHtml = read("../block.html");
   assert.match(blockHtml, /<link rel="stylesheet" href="tokens\.css">/);

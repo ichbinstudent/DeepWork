@@ -15,6 +15,10 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 - **Mini-timer**: It shows Focus Coach sessions too, with your goal, the time left, and whether you're
   on track. *Settings → General → Show when a session starts* opens it by itself.
 
+### Fixed
+
+- **Browser extension**: Its popup was only a narrow strip.
+
 ## [0.6.0] - 2026-12-25
 
 ### Added

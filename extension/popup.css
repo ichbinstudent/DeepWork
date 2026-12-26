@@ -1,7 +1,7 @@
 body {
   font: 0.875rem/1.45 system-ui, -apple-system, sans-serif;
-  min-width: min(17.5rem, 100%);
-  max-width: 100%;
+  /* The browser makes the popup as wide as this needs, so it can't be a percentage. */
+  width: 17.5rem;
   margin: 0;
   padding: 0.875rem;
   box-sizing: border-box;
