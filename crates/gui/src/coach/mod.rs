@@ -10,10 +10,10 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::coach::{
-    CoachActionKind, CoachIntervention, CoachResetScope, CoachSessionSetup, CoachStatus,
-    CoachVisualState, DEFAULT_COACH_DURATION_MINUTES, MAX_INTENT_CHARS, MAX_PARKING_NOTE_CHARS,
-    MAX_WORKFLOW_TAG_CHARS, ParkingItemStatus, ParkingLotItem, PostSessionReview, TargetKind,
-    WORKFLOW_TAG_PRESETS, format_parking_lot_markdown,
+    CoachActionKind, CoachConfig, CoachIntervention, CoachResetScope, CoachSessionSetup,
+    CoachStatus, CoachVisualState, DEFAULT_COACH_DURATION_MINUTES, MAX_INTENT_CHARS,
+    MAX_PARKING_NOTE_CHARS, MAX_WORKFLOW_TAG_CHARS, ParkingItemStatus, ParkingLotItem,
+    PostSessionReview, TargetKind, WORKFLOW_TAG_PRESETS, format_parking_lot_markdown,
 };
 use deepwork_core::model::MAX_SESSION_MINUTES;
 use deepwork_core::protocol::Capabilities;
@@ -34,8 +34,8 @@ pub(crate) fn visual_state_badge(state: CoachVisualState) -> (&'static str, &'st
     match state {
         CoachVisualState::Focused => ("Focused", "active"),
         CoachVisualState::Grace => ("Short detour", "break"),
-        CoachVisualState::AmbientDrift => ("Drift detected", "break"),
-        CoachVisualState::HighSwitching => ("High switching", "break"),
+        CoachVisualState::AmbientDrift => ("Drift detected", "locked"),
+        CoachVisualState::HighSwitching => ("High switching", "locked"),
         CoachVisualState::Friction => ("Check-in open", "locked"),
         CoachVisualState::HardBlocked => ("Hard block active", "locked"),
     }
@@ -60,6 +60,9 @@ pub(crate) fn format_live_summary(coach: &CoachStatus, now: f64) -> String {
     }
     if coach.parked_count > 0 {
         parts.push(format!("{} parked", coach.parked_count));
+    }
+    if let Some(target) = coach.active_target.as_deref() {
+        parts.push(format!("now: {target}"));
     }
     parts.join(" · ")
 }
@@ -157,7 +160,7 @@ impl CoachCard {
         stop_btn.connect_clicked(with!([ctx], move |_| {
             spawn(with!([ctx], async move {
                 if let Some(Some(review)) = ctx.act(|c| c.stop_coach_session()).await {
-                    show_review_dialog(&ctx, &review);
+                    show_new_review(&ctx, &review);
                 }
             }));
         }));
@@ -267,6 +270,18 @@ pub fn open_start_dialog(ctx: &Rc<Ctx>) {
         }
         content.append(&group);
     }
+
+    let config = CoachConfig::default();
+    let how = wrap_label(format!(
+        "Stay on a distracting site or app for {} minutes and you get a hint, after {} minutes \
+         a question. It's only blocked if you carry on after that. Websites need the browser \
+         extension.",
+        config.stage1_drift_seconds / 60.0,
+        config.stage2_drift_seconds / 60.0,
+    ))
+    .css_classes(["muted-text", "caption"])
+    .build();
+    content.append(&how);
 
     if !ctx.store.capabilities().foreground_context {
         let note = wrap_label(
@@ -521,14 +536,32 @@ pub fn show_friction_modal(ctx: &Rc<Ctx>, intervention: &CoachIntervention) {
 
 /// Fetch and show the latest completed session's Post-Session Review.
 pub fn open_latest_review(ctx: &Rc<Ctx>) {
-    open_review_by_id(ctx, None);
+    open_review(ctx, None, show_review_dialog);
 }
 
-/// Fetch and show a specific (or latest) session's Post-Session Review.
-pub fn open_review_by_id(ctx: &Rc<Ctx>, session_id: Option<String>) {
+/// Fetch and show the review of a session that has just ended.
+pub fn open_new_review(ctx: &Rc<Ctx>, session_id: Option<String>) {
+    open_review(ctx, session_id, show_new_review);
+}
+
+thread_local! {
+    /// The session whose review opened last by itself.
+    static REVIEWED: RefCell<String> = RefCell::default();
+}
+
+/// Shows the review of a session that has just ended, once: after "End & Review",
+/// both the answer and the service's event ask for it.
+pub fn show_new_review(ctx: &Rc<Ctx>, review: &PostSessionReview) {
+    let id = &review.session_id;
+    if REVIEWED.with(|last| last.replace(id.clone())) != *id {
+        show_review_dialog(ctx, review);
+    }
+}
+
+fn open_review(ctx: &Rc<Ctx>, session_id: Option<String>, show: fn(&Rc<Ctx>, &PostSessionReview)) {
     spawn(with!([ctx], async move {
         match ctx.store.call(move |c| c.coach_review(session_id)).await {
-            Ok(Some(review)) => show_review_dialog(&ctx, &review),
+            Ok(Some(review)) => show(&ctx, &review),
             Ok(None) => ctx.toast("No completed Focus Coach sessions yet."),
             Err(e) => ctx.toast_failure("Couldn't load review.", &e),
         }
@@ -536,7 +569,7 @@ pub fn open_review_by_id(ctx: &Rc<Ctx>, session_id: Option<String>) {
 }
 
 /// Display the compact Post-Session Review (scannable in <= 30 seconds) with Parking Lot.
-pub fn show_review_dialog(ctx: &Rc<Ctx>, review: &PostSessionReview) {
+fn show_review_dialog(ctx: &Rc<Ctx>, review: &PostSessionReview) {
     let content = dialog_box(16);
     let ratio = (review.focus_ratio * 100.0).round() as u32;
     let headline = format!("{ratio}% Fokus · „{}“", review.intent);

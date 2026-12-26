@@ -397,7 +397,7 @@ impl App {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
                 if let Some(ctx) = self.ui.borrow().clone().filter(|c| c.window.is_visible()) {
-                    coach::open_review_by_id(&ctx, session_id);
+                    coach::open_new_review(&ctx, session_id);
                     continue;
                 }
             }
@@ -538,7 +538,7 @@ impl App {
                 spawn(async move {
                     if let Some(Some(review)) = app.request(|c| c.stop_coach_session()).await {
                         let ctx = app.show(Some("focus"));
-                        coach::show_review_dialog(&ctx, &review);
+                        coach::show_new_review(&ctx, &review);
                     }
                 });
             }
@@ -795,6 +795,7 @@ fn main() -> glib::ExitCode {
     // One copy per user: a second one shows the first one's window instead.
     #[cfg(windows)]
     if std::env::var_os("DEEPWORK_DEBUG_SHOT").is_none()
+        && std::env::var_os("DEEPWORK_DEBUG_MINI_SHOT").is_none()
         && !sandboxed
         && std::env::var_os("DEEPWORK_DEBUG_FPS").is_none()
         && platform::windows::hand_over_to_running_copy(background)

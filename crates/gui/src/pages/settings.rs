@@ -73,7 +73,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let general_box = vbox(24).build();
     append!(
         general_box; notifications.widget(), audio.widget(), activity.widget(), shortcuts.widget(),
-        crate::coach::settings_group(ctx)
+        sections::mini_timer_group(), crate::coach::settings_group(ctx)
     );
 
     let protection_box = vbox(24).build();

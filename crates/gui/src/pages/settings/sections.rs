@@ -8,13 +8,32 @@ use deepwork_core::diagnostics::{
 };
 use gtk::{gio, glib};
 
-use crate::backup;
 use crate::util::{
     AsyncFocusGuard, action_button_row, decorative_icon, has_focus_within, on_click,
 };
 use crate::window::Ctx;
+use crate::{backup, prefs};
 
 use super::display::LIMITS;
+
+/// Build the "Mini-timer" preferences group.
+pub(super) fn mini_timer_group() -> adw::PreferencesGroup {
+    let group = adw::PreferencesGroup::builder()
+        .title("Mini-timer")
+        .description(
+            "A small window with the time left. In a Focus Coach session it also shows your goal \
+             and whether you're on track.",
+        )
+        .build();
+    let auto_show = adw::SwitchRow::builder()
+        .title("Show when a session starts")
+        .subtitle("You can also open and close it on the Focus page or in the tray menu")
+        .active(prefs::load_mini_timer_auto_show())
+        .build();
+    auto_show.connect_active_notify(|row| prefs::save_mini_timer_auto_show(row.is_active()));
+    group.add(&auto_show);
+    group
+}
 
 /// Build the "Backup and transfer" preferences group.
 pub(super) fn backup_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
