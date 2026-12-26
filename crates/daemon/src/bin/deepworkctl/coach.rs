@@ -3,7 +3,7 @@
 use deepwork_core::coach::{
     ANY_TAG, CoachInsights, CoachResetScope, CoachSessionSetup, CoachStatus, ContextWeight,
     DEFAULT_COACH_DURATION_MINUTES, DEFAULT_INSIGHT_DAYS, MAX_INSIGHT_DAYS, MIN_INSIGHT_SESSIONS,
-    PostSessionReview, format_parking_lot_markdown,
+    PostSessionReview, format_parking_lot_markdown, live_words, review_words,
 };
 use deepwork_core::model::MAX_SESSION_MINUTES;
 use deepwork_core::{format_duration, format_time, now};
@@ -20,8 +20,12 @@ fn format_coach_status(c: &CoachStatus, now: f64) -> String {
     } else {
         100
     };
+    let words = live_words(c, now);
     let mut lines = vec![
         format!("Focus Coach active: “{}”", c.intent),
+        format!("  {} {}", words.line, words.tip.unwrap_or_default())
+            .trim_end()
+            .into(),
         format!(
             "  State: {:?} · {} left (until {})",
             c.visual_state,
@@ -66,8 +70,10 @@ fn format_coach_status(c: &CoachStatus, now: f64) -> String {
 
 pub(crate) fn format_review(r: &PostSessionReview) -> String {
     let ratio = (r.focus_ratio * 100.0).round() as u32;
+    let words = review_words(r);
     let mut lines = vec![
         format!("Post-Session Review — “{}”", r.intent),
+        format!("  {} {}", words.line, words.tip.unwrap_or_default()),
         format!(
             "  Focus: {} ({ratio}%) · Drift: {} · Idle: {}",
             format_duration(r.focus_secs as f64),

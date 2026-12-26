@@ -13,6 +13,9 @@
 //! What was learned from earlier answers and the chosen strictness only change how
 //! soon stages 1 and 2 come.
 //!
+//! Apart from that the coach looks after the user: it suggests breaks, welcomes them
+//! back, and says when the time is almost up. It never interrupts just to praise.
+//!
 //! What only the meaning of its title gives away ([`super::semantic`]) is less certain:
 //! it never gets to stage 3, is asked about once until the user has worked again, and
 //! teaches nothing about the website or app.
@@ -29,7 +32,16 @@ use super::model::{
 use super::rhythm::RhythmTracker;
 use super::scorer::{DriftScore, RuleDriftScorer, can_have_rule, is_system_app};
 use super::semantic::{RatedTitle, RatedTitles, title_topic};
+use super::voice::{
+    BREAK_AFTER_SECS, BREAK_AGAIN_SECS, CoachMoment, CoachMood, CoachWords, Distraction, LAST_SECS,
+    MIN_BREAK_SECS, MIN_SECS_WITH_LAST, STREAK_NOTE_SECS, break_words, distraction_tip,
+    last_minutes_words, restless_words, welcome_back_words,
+};
 use super::weights::{ContextWeight, Feedback, FeedbackLog, LearnedRules};
+use crate::format_duration;
+
+/// A session tells about at most this many moments.
+const MAX_MOMENTS: usize = 30;
 
 /// New `context_events` interval opened by the engine.
 #[derive(Debug, Clone, PartialEq)]
@@ -136,6 +148,8 @@ struct DriftKey {
 #[derive(Debug, Clone, Default)]
 struct TargetState {
     accumulated_drift_secs: f64,
+    /// How often it was more than a glance.
+    distraction_count: u32,
     off_target_focus_secs: f64,
     stage1_emitted: bool,
     stage2_emitted: bool,
@@ -159,6 +173,7 @@ struct TargetState {
 #[derive(Debug, Clone)]
 struct DriftEpisode {
     target: DriftKey,
+    label: String,
     started_at: f64,
     after_active_secs: f64,
     drift_secs: f64,
@@ -218,6 +233,17 @@ pub struct CoachEngine {
     idle_secs: f64,
     parked_count: usize,
     open_interval: Option<OpenInterval>,
+    /// What's in front, as far as its time is counted.
+    active_key: Option<DriftKey>,
+    /// Seconds at the computer since the last distraction.
+    streak_secs: f64,
+    /// Seconds at the computer since the last break.
+    since_break_secs: f64,
+    /// With so many of them, the next break is suggested.
+    next_break_hint_secs: f64,
+    last_active_at: f64,
+    has_announced_end: bool,
+    moments: Vec<CoachMoment>,
 }
 
 impl CoachEngine {
@@ -260,6 +286,17 @@ impl CoachEngine {
             idle_secs: 0.0,
             parked_count: 0,
             open_interval: None,
+            active_key: None,
+            streak_secs: 0.0,
+            since_break_secs: 0.0,
+            next_break_hint_secs: BREAK_AFTER_SECS,
+            last_active_at: started_at,
+            has_announced_end: false,
+            moments: vec![CoachMoment {
+                at: started_at,
+                mood: CoachMood::Happy,
+                text: "We got started".into(),
+            }],
         }
     }
 
@@ -312,6 +349,7 @@ impl CoachEngine {
     pub fn extend_end(&mut self, new_end: f64) {
         if new_end > self.planned_end_at {
             self.planned_end_at = new_end;
+            self.has_announced_end = false;
         }
     }
 
@@ -350,6 +388,16 @@ impl CoachEngine {
 
     pub fn status(&mut self, now: f64, desktop_tracking_available: bool) -> CoachStatus {
         let rhythm = self.rhythm.snapshot(now);
+        let question = self.pending_intervention.as_ref().map(|question| DriftKey {
+            kind: question.target_kind,
+            key: question.target_key.clone(),
+            by_meaning: question.by_meaning,
+        });
+        let is_drifting = self.active_classification == ContextClassification::Drift;
+        let distraction = question.or_else(|| self.active_key.clone().filter(|_| is_drifting));
+        let distraction = distraction.and_then(|key| self.targets.get(&key));
+        let active = self.active_key.as_ref();
+        let snoozed_until = active.and_then(|key| self.targets.get(key)?.snooze_until);
         CoachStatus {
             session_id: self.session_id.clone(),
             intent: self.setup.intent.clone(),
@@ -361,6 +409,11 @@ impl CoachEngine {
             focus_secs: self.focus_secs(),
             drift_secs: self.drift_secs(),
             idle_secs: self.idle_secs(),
+            focus_streak_secs: self.streak_secs.round() as u64,
+            since_break_secs: self.since_break_secs.round() as u64,
+            distraction_secs: distraction.map_or(0, |st| st.accumulated_drift_secs.round() as u64),
+            distraction_count: distraction.map_or(0, |st| st.distraction_count),
+            snoozed_until: snoozed_until.filter(|until| *until > now),
             switches_per_min: (rhythm.switches_per_min * 10.0).round() / 10.0,
             tab_spiral: rhythm.tab_spiral,
             active_target: self.active_target.clone(),
@@ -371,6 +424,7 @@ impl CoachEngine {
             hard_blocked_apps: self.hard_blocked_apps.iter().cloned().collect(),
             parked_count: self.parked_count,
             desktop_tracking_available,
+            moments: self.moments.clone(),
         }
     }
 
@@ -433,6 +487,12 @@ impl CoachEngine {
             // Idle/screen-lock pauses all drift and active-nudge timers.
             return effects;
         }
+        // The computer may have been asleep meanwhile.
+        if now - self.last_active_at >= MIN_BREAK_SECS {
+            self.welcome_back(now, &mut effects);
+        }
+        self.last_active_at = now;
+        self.since_break_secs += dt;
 
         let Some(sample) = sample else {
             // No desktop or browser telemetry available yet (e.g. Wayland with no
@@ -440,6 +500,8 @@ impl CoachEngine {
             // as focused rather than firing false alarms.
             self.track_drift_episode(now, dt, None, &mut effects);
             self.focus_secs += dt;
+            self.active_key = None;
+            self.go_on(now, dt, &mut effects);
             self.active_classification = ContextClassification::OnTask;
             self.visual_state = self.baseline_visual_state();
             return effects;
@@ -453,6 +515,7 @@ impl CoachEngine {
             key: scored.target_key.clone(),
             by_meaning: scored.is_drift_by_meaning(),
         };
+        self.active_key = Some(key_id.clone());
         self.active_target =
             (!scored.display_label.is_empty()).then(|| scored.display_label.clone());
         // Marking it takes a click in DeepWork, which is then in front itself.
@@ -510,7 +573,8 @@ impl CoachEngine {
         // Handle an already-open Stage 2 intervention FIRST using active foreground tracking.
         self.advance_pending_intervention(now, dt, &key_id, effective_class, &mut effects);
 
-        let drifting_to = (effective_class == ContextClassification::Drift).then_some(&key_id);
+        let drifting_to = (effective_class == ContextClassification::Drift)
+            .then_some((&key_id, scored.display_label.as_str()));
         self.track_drift_episode(now, dt, drifting_to, &mut effects);
 
         // Account time and evaluate escalation for the active target.
@@ -520,6 +584,9 @@ impl CoachEngine {
             }
             ContextClassification::OnTask | ContextClassification::Neutral => {
                 self.focus_secs += dt;
+                if !snoozed_now {
+                    self.go_on(now, dt, &mut effects);
+                }
                 self.check_rhythm_ambient(
                     now,
                     rhythm.high_switching,
@@ -573,7 +640,10 @@ impl CoachEngine {
                 let st = self.targets.entry(key).or_default();
                 if active.by_meaning {
                     // Afterwards it starts anew.
-                    *st = TargetState::default();
+                    *st = TargetState {
+                        distraction_count: st.distraction_count,
+                        ..TargetState::default()
+                    };
                 }
                 st.snooze_until = Some(until);
                 st.post_snooze_foreground_secs = 0.0;
@@ -690,6 +760,21 @@ impl CoachEngine {
                 &mut effects,
             );
         }
+        let label = &active.display_label;
+        match snooze_until {
+            Some(until) => {
+                let time = format_duration(until - now);
+                self.note(now, CoachMood::Watching, format!("{time} more for {label}"));
+            }
+            None if feedback == Some(Feedback::Parked) => {
+                self.note(now, CoachMood::Happy, format!("You parked {label}"));
+            }
+            None if feedback == Some(Feedback::BelongsToTask) => {
+                let told = format!("You told me that {label} belongs to it");
+                self.note(now, CoachMood::Happy, told);
+            }
+            None => {}
+        }
         self.pending_intervention = None;
         self.nudge_off_target_focus_secs = 0.0;
         self.visual_state = self.baseline_visual_state();
@@ -731,6 +816,78 @@ impl CoachEngine {
         }
     }
 
+    fn note(&mut self, at: f64, mood: CoachMood, text: impl Into<String>) {
+        let text = text.into();
+        if self.moments.last().is_some_and(|last| last.text == text) {
+            return;
+        }
+        if self.moments.len() >= MAX_MOMENTS {
+            self.moments.remove(0);
+        }
+        self.moments.push(CoachMoment { at, mood, text });
+    }
+
+    /// Say something in a notification.
+    fn say(
+        &self,
+        kind: &'static str,
+        title: impl Into<String>,
+        advice: &str,
+        effects: &mut Vec<CoachEffect>,
+    ) {
+        effects.push(CoachEffect::EmitEvent {
+            kind,
+            title: title.into(),
+            body: format!("{advice} Your goal: {}", self.setup.intent),
+        });
+    }
+
+    fn say_words(&self, kind: &'static str, words: CoachWords, effects: &mut Vec<CoachEffect>) {
+        self.say(kind, words.line, &words.tip.unwrap_or_default(), effects);
+    }
+
+    fn welcome_back(&mut self, now: f64, effects: &mut Vec<CoachEffect>) {
+        self.since_break_secs = 0.0;
+        self.next_break_hint_secs = BREAK_AFTER_SECS;
+        self.note(now, CoachMood::Happy, "You came back from a break");
+        if self.pending_intervention.is_none() && self.planned_end_at - now > LAST_SECS {
+            self.say_words("coach_welcome_back", welcome_back_words(), effects);
+        }
+    }
+
+    /// The user is at the computer, and nothing distracts them.
+    fn go_on(&mut self, now: f64, dt: f64, effects: &mut Vec<CoachEffect>) {
+        let notes = |secs: f64| (secs / STREAK_NOTE_SECS) as u32;
+        let had = notes(self.streak_secs);
+        self.streak_secs += dt;
+        if notes(self.streak_secs) > had {
+            let time = format_duration(self.streak_secs);
+            let text = format!("{time} without a distraction");
+            self.note(now, CoachMood::Happy, text);
+        }
+
+        let left = self.planned_end_at - now;
+        let is_ending = self.planned_end_at - self.started_at >= MIN_SECS_WITH_LAST
+            && (0.0..=LAST_SECS).contains(&left);
+        if is_ending && !self.has_announced_end {
+            self.has_announced_end = true;
+            self.say_words("coach_last_minutes", last_minutes_words(left), effects);
+        } else if self.since_break_secs >= self.next_break_hint_secs && left > 2.0 * LAST_SECS {
+            self.next_break_hint_secs = self.since_break_secs + BREAK_AGAIN_SECS;
+            let words = break_words(self.since_break_secs as u64);
+            self.say_words("coach_break", words, effects);
+        }
+    }
+
+    fn tip_against(&self, key: &DriftKey, now: f64) -> String {
+        distraction_tip(Distraction {
+            times: self.targets.get(key).map_or(0, |st| st.distraction_count),
+            active_secs: self.focus_secs() + self.drift_secs(),
+            since_break_secs: self.since_break_secs as u64,
+            left_secs: (self.planned_end_at - now).max(0.0) as u64,
+        })
+    }
+
     fn learn(
         &mut self,
         kind: TargetKind,
@@ -749,21 +906,27 @@ impl CoachEngine {
         &mut self,
         now: f64,
         dt: f64,
-        drifting_to: Option<&DriftKey>,
+        drifting_to: Option<(&DriftKey, &str)>,
         effects: &mut Vec<CoachEffect>,
     ) {
-        let Some(target) = drifting_to else {
+        let Some((target, label)) = drifting_to else {
             if let Some(episode) = &mut self.drift_episode {
                 episode.off_secs += dt;
             }
             let reset_after = self.config.focus_reset_seconds;
-            self.drift_episode
+            let over = self
+                .drift_episode
                 .take_if(|episode| episode.off_secs >= reset_after);
+            if let Some(over) = over.filter(|it| it.drift_secs >= self.config.grace_seconds) {
+                let time = format_duration(over.drift_secs);
+                self.note(now, CoachMood::Happy, format!("Back to work after {time}"));
+            }
             return;
         };
         let active_secs = self.focus_secs + self.drift_secs;
         let episode = self.drift_episode.get_or_insert_with(|| DriftEpisode {
             target: target.clone(),
+            label: label.into(),
             started_at: now,
             after_active_secs: active_secs,
             drift_secs: 0.0,
@@ -780,6 +943,9 @@ impl CoachEngine {
                 started_at: episode.started_at,
                 after_active_secs: episode.after_active_secs.round() as u64,
             }));
+            let (at, text) = (episode.started_at, format!("You went to {}", episode.label));
+            self.streak_secs = 0.0;
+            self.note(at, CoachMood::Concerned, text);
         }
     }
 
@@ -828,6 +994,7 @@ impl CoachEngine {
                     },
                 ));
                 self.pending_intervention = None;
+                self.note(now, CoachMood::Concerned, "You didn't answer me");
                 if should_hard_block {
                     self.escalate_to_hard_block(
                         now,
@@ -955,7 +1122,11 @@ impl CoachEngine {
         // Accumulate drift time (grace period counts as focus until crossed).
         let (acc, stage1_due, stage2_due) = {
             let st = self.targets.entry(key.clone()).or_default();
+            let was_a_glance = st.accumulated_drift_secs < self.config.grace_seconds;
             st.accumulated_drift_secs += dt;
+            if was_a_glance && st.accumulated_drift_secs >= self.config.grace_seconds {
+                st.distraction_count += 1;
+            }
             let stage1_due = !st.stage1_emitted
                 && st.accumulated_drift_secs >= self.config.stage1_drift_seconds * scored.patience;
             let stage2_threshold = st
@@ -991,11 +1162,9 @@ impl CoachEngine {
                     title: sanitize_text(&sample.title, MAX_TITLE_CHARS),
                     triggered_at: now,
                 }));
-                effects.push(CoachEffect::EmitEvent {
-                    kind: "coach_ambient_drift",
-                    title: format!("Drifting to {}", scored.display_label),
-                    body: format!("Your goal: {}", self.setup.intent),
-                });
+                let title = format!("You've drifted to {}", scored.display_label);
+                let tip = self.tip_against(&key, now);
+                self.say("coach_ambient_drift", title, &tip, effects);
             }
         }
 
@@ -1016,6 +1185,7 @@ impl CoachEngine {
                 target_key: scored.target_key.clone(),
                 display_label: scored.display_label.clone(),
                 title: title.clone(),
+                tip: self.tip_against(&key, now),
                 by_meaning: key.by_meaning,
                 url: sample.url.clone(),
                 tab_id: sample.tab_id,
@@ -1027,6 +1197,8 @@ impl CoachEngine {
                 in_browser_overlay: sample.source == ContextSource::Browser
                     && sample.supports_browser_overlay,
             };
+            let asked = format!("I asked you about {}", scored.display_label);
+            self.note(now, CoachMood::Asking, asked);
             self.pending_intervention = Some(intervention);
             self.nudge_off_target_focus_secs = 0.0;
             effects.push(CoachEffect::LogIntervention(InterventionLog {
@@ -1080,15 +1252,14 @@ impl CoachEngine {
             triggered_at: now,
         }));
         let reason = match trigger {
-            InterventionTrigger::SnoozeExpired => "The extra time is over",
-            InterventionTrigger::RepeatedIgnore => "The question was ignored",
-            _ => "Kept drifting",
+            InterventionTrigger::SnoozeExpired => "The extra time is over.",
+            InterventionTrigger::RepeatedIgnore => "You didn't answer me.",
+            _ => "It kept you from working.",
         };
-        effects.push(CoachEffect::EmitEvent {
-            kind: "coach_hard_block",
-            title: format!("{display_label} is blocked for this session"),
-            body: format!("{reason} · Your goal: {}", self.setup.intent),
-        });
+        let title = format!("{display_label} is blocked for this session");
+        self.say("coach_hard_block", title, reason, effects);
+        let blocked = format!("I blocked {display_label} for this session");
+        self.note(now, CoachMood::Concerned, blocked);
         effects.push(CoachEffect::PlanDirty);
     }
 
@@ -1105,19 +1276,16 @@ impl CoachEngine {
             return;
         }
         self.last_ambient_at = now;
-        let (trigger, title, body) = if tab_spiral {
-            (
-                InterventionTrigger::TabSpiral,
-                "Lost in tabs?".to_string(),
-                format!("Many short page visits. Back to “{}”?", self.setup.intent),
-            )
+        let (trigger, seen) = if tab_spiral {
+            (InterventionTrigger::TabSpiral, "You opened a lot of pages")
         } else {
             (
                 InterventionTrigger::HighSwitching,
-                "Switching a lot. Time to refocus?".to_string(),
-                format!("Your goal: {}", self.setup.intent),
+                "You were jumping around a lot",
             )
         };
+        self.note(now, CoachMood::Concerned, seen);
+        let words = restless_words(tab_spiral);
         let id = self.next_token("rhy", now);
         effects.push(CoachEffect::LogIntervention(InterventionLog {
             id,
@@ -1126,14 +1294,10 @@ impl CoachEngine {
             trigger,
             target_kind: TargetKind::Session,
             target_key: "rhythm".into(),
-            title: title.clone(),
+            title: words.line.clone(),
             triggered_at: now,
         }));
-        effects.push(CoachEffect::EmitEvent {
-            kind: "coach_high_switching",
-            title,
-            body,
-        });
+        self.say_words("coach_high_switching", words, effects);
     }
 
     fn decay_other_targets(&mut self, current_key: &DriftKey, dt: f64) {

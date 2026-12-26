@@ -71,7 +71,7 @@ pub enum DayPart {
 }
 
 impl DayPart {
-    fn at(ts: f64) -> Self {
+    pub fn at(ts: f64) -> Self {
         match local_time(ts).map_or(0, |time| time.hour()) {
             5..11 => Self::Morning,
             11..14 => Self::Midday,
