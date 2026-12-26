@@ -3,6 +3,7 @@
 //! - Start Focus Coach dialog (Intent + Workflow Tag + optional blocks)
 //! - Stage 2 Desktop Friction modal (5 Min / Park & Close / Belongs to Task)
 //! - Post-Session Review dialog with Parking Lot & `later.md` export
+//! - Insights across sessions and the list of learned rules
 //! - Privacy & database reset settings group
 
 use std::cell::{Cell, RefCell};
@@ -24,10 +25,16 @@ use crate::a11y;
 use crate::dialogs::{big_button, dialog_box, dialog_shell_with_footer};
 use crate::util::{
     FormError, action_button_row, answer, boxed_list, file_dialog, file_name, glib_escape, hbox,
-    log_and_format_export_dialog_error, log_and_format_file_save_error, number_row, pill,
-    present_dialog_with_focus, spawn, text_button, vbox, wrap_box, wrap_label, write_file,
+    log_and_format_export_dialog_error, log_and_format_file_save_error, number_row, pill, plural,
+    present_dialog_with_focus, set_visible_with_fallback, spawn, text_button, vbox, wrap_box,
+    wrap_label, write_file,
 };
 use crate::window::Ctx;
+
+mod insights;
+mod rules;
+
+pub use insights::InsightsSection;
 
 /// Format a human-readable badge label and CSS class for [`CoachVisualState`].
 pub(crate) fn visual_state_badge(state: CoachVisualState) -> (&'static str, &'static str) {
@@ -126,8 +133,13 @@ impl OptionalCoachFields {
 pub struct CoachCard {
     pub root: adw::PreferencesGroup,
     idle_row: adw::ActionRow,
+    start_btn: gtk::Button,
+    stop_btn: gtk::Button,
     active_row: adw::ActionRow,
     state_pill: gtk::Label,
+    /// Offers to mark what was last used as a distraction.
+    mark_row: adw::ActionRow,
+    mark_btn: gtk::Button,
     fallback_row: adw::ActionRow,
 }
 
@@ -168,6 +180,22 @@ impl CoachCard {
         active_row.add_suffix(&stop_btn);
         active_row.set_visible(false);
 
+        let (mark_row, mark_btn) = action_button_row(
+            "",
+            "Used last, and not seen as a distraction",
+            "Distracts me",
+            &["flat"],
+            "",
+        );
+        mark_row.set_use_markup(false);
+        mark_row.set_visible(false);
+        mark_btn.connect_clicked(with!([ctx], move |_| {
+            let status = ctx.store.status();
+            if let Some(coach) = status.as_ref().and_then(|status| status.coach.as_ref()) {
+                rules::mark_as_distraction(&ctx, coach);
+            }
+        }));
+
         let fallback_row = adw::ActionRow::builder()
             .title("Browser-only tracking active")
             .subtitle(
@@ -179,18 +207,33 @@ impl CoachCard {
 
         root.add(&idle_row);
         root.add(&active_row);
+        root.add(&mark_row);
         root.add(&fallback_row);
 
         Self {
             root,
             idle_row,
+            start_btn,
+            stop_btn,
             active_row,
             state_pill,
+            mark_row,
+            mark_btn,
             fallback_row,
         }
     }
 
     pub fn update(&self, coach: Option<&CoachStatus>, caps: &Capabilities, now: f64) {
+        let markable = coach.and_then(|c| c.markable_target.as_ref());
+        if let Some(target) = markable {
+            self.mark_row.set_title(&target.key);
+            a11y::set_label(&self.mark_btn, &format!("{} distracts me", target.key));
+        }
+        set_visible_with_fallback(
+            &self.mark_row,
+            markable.is_some(),
+            &widgets![self.stop_btn, self.start_btn],
+        );
         match coach {
             Some(c) => {
                 self.idle_row.set_visible(false);
@@ -225,7 +268,7 @@ pub fn open_start_dialog(ctx: &Rc<Ctx>) {
 
     let form = adw::PreferencesGroup::new();
     let intent_row = adw::EntryRow::builder()
-        .title("Session goal (e.g. Thesis Exposé überarbeiten)")
+        .title("Session goal (e.g. Revise the thesis outline)")
         .build();
     let tag_row = adw::EntryRow::builder()
         .title("Workflow tag (optional)")
@@ -236,6 +279,9 @@ pub fn open_start_dialog(ctx: &Rc<Ctx>) {
     form.add(&intent_row);
     form.add(&tag_row);
     form.add(&duration_row);
+    let hint = insights::DurationHint::new(&tag_row, &duration_row);
+    form.add(&hint.row);
+    hint.load(ctx);
     content.append(&form);
 
     let chips = wrap_box(6, 6).build();
@@ -361,6 +407,8 @@ pub fn open_start_dialog(ctx: &Rc<Ctx>) {
         }
     ));
 
+    // `hint` stays as long as the dialog does.
+    dialog.connect_closed(move |_| hint.row.set_visible(false));
     present_dialog_with_focus(&dialog, &ctx.window, Some(&intent_row));
 }
 
@@ -402,7 +450,7 @@ impl FrictionPresenter {
 /// Show the compact Stage 2 Desktop Friction modal for a desktop app or Chromium tab.
 pub fn show_friction_modal(ctx: &Rc<Ctx>, intervention: &CoachIntervention) {
     let content = dialog_box(14);
-    let question = format!("Passt das gerade zu „{}“?", intervention.session_intent);
+    let question = format!("Does this belong to “{}”?", intervention.session_intent);
     let heading = a11y::heading_label(&question, 2, "title-4");
     heading.set_wrap(true);
     content.append(&heading);
@@ -417,20 +465,20 @@ pub fn show_friction_modal(ctx: &Rc<Ctx>, intervention: &CoachIntervention) {
 
     let note_group = adw::PreferencesGroup::new();
     let note_row = adw::EntryRow::builder()
-        .title("Kurze Notiz fürs Parken (optional)")
+        .title("Short note for the Parking Lot (optional)")
         .build();
     note_group.add(&note_row);
     content.append(&note_group);
 
-    let snooze_label = format!("{} Min erlauben", intervention.snooze_minutes.max(1));
+    let snooze_label = format!("Allow {} min", intervention.snooze_minutes.max(1));
     let park_label = match intervention.target_kind {
-        TargetKind::Domain => "Für später parken & schließen",
-        _ => "Für später parken & minimieren",
+        TargetKind::Domain => "Park for later & close",
+        _ => "Park for later & minimize",
     };
 
     let snooze_btn = text_button(&snooze_label, &["pill"]);
     let park_btn = text_button(park_label, &["pill", "suggested-action"]);
-    let belongs_btn = text_button("Gehört zum Task", &["pill"]);
+    let belongs_btn = text_button("Belongs to task", &["pill"]);
 
     let buttons = vbox(8).build();
     append!(buttons; park_btn, snooze_btn, belongs_btn);
@@ -572,18 +620,16 @@ fn open_review(ctx: &Rc<Ctx>, session_id: Option<String>, show: fn(&Rc<Ctx>, &Po
 fn show_review_dialog(ctx: &Rc<Ctx>, review: &PostSessionReview) {
     let content = dialog_box(16);
     let ratio = (review.focus_ratio * 100.0).round() as u32;
-    let headline = format!("{ratio}% Fokus · „{}“", review.intent);
+    let headline = format!("{ratio}% focus · “{}”", review.intent);
     let heading = a11y::heading_label(&headline, 2, "title-3");
     heading.set_wrap(true);
     content.append(&heading);
 
-    let stats_group = adw::PreferencesGroup::builder()
-        .title("Session-Überblick")
-        .build();
+    let stats_group = adw::PreferencesGroup::builder().title("Overview").build();
     let time_row = adw::ActionRow::builder()
-        .title("Fokus / Drift / Inaktiv")
+        .title("Focus / Drift / Idle")
         .subtitle(glib_escape(&format!(
-            "{} Fokus · {} Drift · {} Inaktiv",
+            "{} focus · {} drift · {} idle",
             format_duration(review.focus_secs as f64),
             format_duration(review.drift_secs as f64),
             format_duration(review.idle_secs as f64),
@@ -593,16 +639,16 @@ fn show_review_dialog(ctx: &Rc<Ctx>, review: &PostSessionReview) {
         .peak_switch_at
         .map(|ts| {
             format!(
-                " (Peak {:.1}/min um {})",
+                " (peak {:.1}/min at {})",
                 review.peak_switches_per_min,
                 format_time(ts)
             )
         })
         .unwrap_or_default();
     let switch_row = adw::ActionRow::builder()
-        .title("Kontextwechsel")
+        .title("Context switches")
         .subtitle(glib_escape(&format!(
-            "{} Wechsel{peak_suffix}",
+            "{}{peak_suffix}",
             review.switch_count
         )))
         .build();
@@ -612,15 +658,15 @@ fn show_review_dialog(ctx: &Rc<Ctx>, review: &PostSessionReview) {
 
     if !review.top_drift_triggers.is_empty() {
         let drift_group = adw::PreferencesGroup::builder()
-            .title("Häufigste Drift-Auslöser")
+            .title("What distracted you most")
             .build();
         for t in &review.top_drift_triggers {
             let row = adw::ActionRow::builder()
                 .title(glib_escape(&t.target_key))
                 .subtitle(glib_escape(&format!(
-                    "{} · {} Interventionen",
+                    "{} · {}",
                     format_duration(t.drift_secs as f64),
-                    t.intervention_count
+                    plural(t.intervention_count as usize, "check-in", "check-ins")
                 )))
                 .build();
             drift_group.add(&row);
@@ -630,11 +676,11 @@ fn show_review_dialog(ctx: &Rc<Ctx>, review: &PostSessionReview) {
 
     let parking_group = adw::PreferencesGroup::builder()
         .title("Parking Lot")
-        .description("Während der Session geparkte Tabs und Apps.")
+        .description("Tabs and apps parked during the session.")
         .build();
     if review.parked_items.is_empty() {
         let empty = adw::ActionRow::builder()
-            .title("Keine geparkten Ablenkungen")
+            .title("No parked distractions")
             .build();
         parking_group.add(&empty);
     } else {
@@ -646,7 +692,7 @@ fn show_review_dialog(ctx: &Rc<Ctx>, review: &PostSessionReview) {
 
     let footer = hbox(8).halign(Align::End).build();
     if !review.parked_items.is_empty() {
-        let export_btn = text_button("Als later.md exportieren…", &["pill"]);
+        let export_btn = text_button("Export later.md…", &["pill"]);
         let items = review.parked_items.clone();
         let intent = review.intent.clone();
         export_btn.connect_clicked(with!([ctx], move |_| export_parking_markdown(
@@ -656,7 +702,7 @@ fn show_review_dialog(ctx: &Rc<Ctx>, review: &PostSessionReview) {
         )));
         footer.append(&export_btn);
     }
-    let done_btn = text_button("Fertig", &["pill", "suggested-action"]);
+    let done_btn = text_button("Done", &["pill", "suggested-action"]);
     footer.append(&done_btn);
 
     let dialog = dialog_shell_with_footer("Post-Session Review", 500, &content, &widgets![footer]);
@@ -687,7 +733,7 @@ fn parking_item_row(ctx: &Rc<Ctx>, item: &ParkingLotItem) -> adw::ActionRow {
 
     let id = item.id;
     if let Some(url) = item.url.clone().filter(|u| !u.is_empty()) {
-        let open_btn = text_button("Öffnen", &["flat"]);
+        let open_btn = text_button("Open", &["flat"]);
         open_btn.connect_clicked(with!([ctx, url], move |_| {
             gtk::UriLauncher::new(&url).launch(Some(&ctx.window), gio::Cancellable::NONE, |_| {});
             spawn(with!([ctx], async move {
@@ -700,7 +746,7 @@ fn parking_item_row(ctx: &Rc<Ctx>, item: &ParkingLotItem) -> adw::ActionRow {
         row.add_suffix(&open_btn);
     }
 
-    let archive_btn = text_button("Erledigt", &["flat"]);
+    let archive_btn = text_button("Archive", &["flat"]);
     let row_weak = row.downgrade();
     archive_btn.connect_clicked(with!([ctx], move |btn| {
         btn.set_sensitive(false);
@@ -795,8 +841,8 @@ pub fn settings_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder()
         .title("Adaptive Focus Coach")
         .description(
-            "All Focus Coach sessions, context logs, and parked items are stored strictly locally \
-             on your device. No window titles or URLs ever leave your device.",
+            "All Focus Coach sessions, context logs, learned rules, and parked items are stored \
+             strictly locally on your device. No window titles or URLs ever leave your device.",
         )
         .build();
 
@@ -810,9 +856,20 @@ pub fn settings_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
     parking_btn.connect_clicked(with!([ctx], move |_| open_parking_lot_dialog(&ctx)));
     group.add(&parking_row);
 
+    let (rules_row, rules_btn) = action_button_row(
+        "Learned rules",
+        "What Focus Coach learned from your answers, and your own rules for websites and apps",
+        "Open…",
+        &[],
+        "Open learned rules",
+    );
+    rules_btn.connect_clicked(with!([ctx], move |_| rules::open_rules_dialog(&ctx)));
+    group.add(&rules_row);
+
     let (reset_row, reset_btn) = action_button_row(
         "Reset Focus Coach data",
-        "Permanently delete local Focus Coach sessions, context logs, and parking lot items",
+        "Permanently delete local Focus Coach sessions, context logs, learned rules, and parking \
+         lot items",
         "Reset…",
         &["destructive-action"],
         "Reset Focus Coach data",
@@ -827,7 +884,8 @@ fn confirm_reset(ctx: &Rc<Ctx>) {
         Some("Reset Focus Coach data?"),
         Some(
             "This permanently deletes all locally recorded Focus Coach sessions, context logs, \
-             interventions, and parked items from your device.",
+             interventions, learned rules, and parked items from your device. “Logs only” keeps \
+             the sessions, rules, and parked items.",
         ),
     );
     dialog.add_response("cancel", "Cancel");
