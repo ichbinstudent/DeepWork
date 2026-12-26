@@ -611,6 +611,7 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
                 "Sound and ambience",
                 "Activity and focus tracking",
                 "Keyboard shortcuts",
+                "Mini-timer",
                 "Adaptive Focus Coach"
             ]
         );
