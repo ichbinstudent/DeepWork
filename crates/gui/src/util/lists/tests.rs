@@ -1,6 +1,6 @@
 use super::*;
-use crate::util::tests::{pump_events, run_on_gtk_thread};
-use crate::util::{icon_button, vbox};
+use crate::util::tests::{Find, pump_events, run_on_gtk_thread, wait_for};
+use crate::util::{has_focus_within, icon_button, vbox};
 use deepwork_core::testing::rows;
 
 /// A row with buttons to edit and to remove it. In "a.com-" they are off, and
@@ -86,6 +86,29 @@ fn a_rebuilt_list_keeps_the_focus_near_where_it_was() {
             assert_eq!(focus(), before);
             show(next_sites);
             assert_eq!(focus(), after, "{sites} -> {next_sites}");
+        }
+        window.destroy();
+    });
+}
+
+#[test]
+fn a_rebuilt_list_in_a_dialog_keeps_the_focus() {
+    run_on_gtk_thread(|| {
+        let list = gtk::ListBox::new();
+        let rebuild = || rebuild_listbox(&list, &[], |list| list.append(&row("a")));
+        rebuild();
+        let window = adw::Window::builder().content(&vbox(0).build()).build();
+        window.present();
+        adw::Dialog::builder()
+            .child(&list)
+            .build()
+            .present(Some(&window));
+        let button = || list.row("a").control::<gtk::Button>("remove");
+        wait_for(|| button().is_mapped());
+        assert!(button().grab_focus());
+        for _ in 0..2 {
+            rebuild();
+            assert!(has_focus_within(&button()));
         }
         window.destroy();
     });

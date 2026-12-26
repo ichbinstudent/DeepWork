@@ -26,6 +26,8 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 ### Fixed
 
 - **Browser extension**: Its popup was only a narrow strip.
+- **Screen readers**: They say what the menus in *Statistics* are for, not only what is chosen.
+- **Keyboard**: The focus stays where it was when a list in a dialog changes.
 
 ## [0.6.0] - 2026-12-25
 

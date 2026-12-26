@@ -189,7 +189,7 @@ impl DurationHint {
             .use_markup(false)
             .visible(false)
             .build();
-        let use_it = text_button("", &["suggested-action"]);
+        let use_it = text_button("", &[]);
         row.add_suffix(&use_it);
         let hint = Rc::new(Self {
             row,

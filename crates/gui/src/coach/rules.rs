@@ -99,9 +99,8 @@ fn show_rules(ctx: &Rc<Ctx>, rules: Vec<ContextWeight>) {
     )
     .css_classes(["muted-text"])
     .build();
-    let tags = gtk::DropDown::from_strings(&["All tags"]);
+    let tags = a11y::drop_down(&["All tags"], "Show the rules for a workflow tag");
     tags.set_halign(Align::Start);
-    a11y::set_label(&tags, "Show the rules for a workflow tag");
     let list = boxed_list("Learned rules");
     let empty = wrap_label(
         "Nothing learned yet. Rules appear here when you answer a question of Focus Coach, or \
@@ -195,11 +194,11 @@ impl RulesDialog {
         let kind = rule.target_kind.as_str();
         set_row_key(&row.row, &format!("{}/{kind}/{key}", rule.workflow_tag));
 
-        let pin = gtk::DropDown::from_strings(&PINS.map(|(_, label)| label));
+        let choices = PINS.map(|(_, label)| label);
+        let pin = a11y::drop_down(&choices, &format!("Rule for {key}, {tag}"));
         let position = PINS.iter().position(|(pin, _)| *pin == rule.pin);
         pin.set_selected(position.unwrap_or(0) as u32);
         pin.set_valign(Align::Center);
-        a11y::set_label(&pin, &format!("Rule for {key}, {tag}"));
         set_control_name(&pin, "pin");
         pin.connect_selected_notify(with!(
             [rule],

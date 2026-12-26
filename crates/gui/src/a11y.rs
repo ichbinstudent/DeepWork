@@ -36,6 +36,23 @@ pub fn set_label(widget: &impl IsA<gtk::Accessible>, label: &str) {
     widget.update_property(&[Property::Label(label)]);
 }
 
+/// A drop-down menu of `choices` that screen readers call `name`.
+///
+/// GTK links it to the chosen item, which would win over `name`. So the item
+/// becomes its value instead, which only newer versions of GTK see to.
+pub fn drop_down(choices: &[&str], name: &str) -> gtk::DropDown {
+    let menu = gtk::DropDown::from_strings(choices);
+    menu.reset_relation(gtk::AccessibleRelation::LabelledBy);
+    set_label(&menu, name);
+    let tell_value = |menu: &gtk::DropDown| {
+        let item = menu.selected_item().and_downcast::<gtk::StringObject>();
+        set_value_text(menu, &item.map(|item| item.string()).unwrap_or_default());
+    };
+    tell_value(&menu);
+    menu.connect_selected_item_notify(tell_value);
+    menu
+}
+
 /// Set `AccessibleProperty::Description` on an accessible widget.
 pub fn set_description(widget: &impl IsA<gtk::Accessible>, description: &str) {
     widget.update_property(&[Property::Description(description)]);

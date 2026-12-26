@@ -190,6 +190,13 @@ pub fn rebuild_listbox(
     build: impl FnOnce(&gtk::ListBox),
 ) {
     let saved = capture_list_focus(list);
+    if saved.is_some()
+        && let Some(root) = list.root()
+    {
+        // `adw::Dialog` would clear the new focus when the widget that had it is
+        // freed, unless that one lost it before.
+        root.set_focus(gtk::Widget::NONE);
+    }
     while let Some(child) = list.first_child() {
         list.remove(&child);
     }

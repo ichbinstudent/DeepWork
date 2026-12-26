@@ -2,7 +2,9 @@ use deepwork_core::coach::{Feedback, TargetKind};
 use deepwork_core::testing::stop_clock;
 
 use super::*;
-use crate::util::tests::{Find, assert_accessible_label, run_on_gtk_thread};
+use crate::util::tests::{
+    Find, assert_accessible_label, assert_accessible_value_text, run_on_gtk_thread,
+};
 use crate::window::tests::test_ctx;
 
 const NOW: f64 = 1_797_422_400.0;
@@ -44,10 +46,12 @@ fn rules_are_listed_with_their_reason_and_filtered_by_tag() {
         assert!(row(all[2]).says("Any tag · Always checked"));
         assert_eq!(all.map(|key| pin(key).selected()), [0, 1, 2]);
         assert_accessible_label(&pin(all[0]), "Rule for reddit.com, #writing");
+        assert_accessible_value_text(&pin(all[1]), "Always allow");
 
         // "All tags", then "*", "coding", and "writing".
         let tags: gtk::DropDown = dialog.get(|d: &gtk::DropDown| d.widget_name() == "GtkDropDown");
         tags.set_selected(3);
+        assert_accessible_value_text(&tags, "#writing");
         assert_eq!(dialog.keys(), all[..1]);
         tags.set_selected(0);
         assert_eq!(dialog.keys(), all);

@@ -2,7 +2,9 @@ use super::filters::block_choices;
 use super::sections::blocked_websites;
 use super::*;
 use crate::util::has_focus_within;
-use crate::util::tests::{Find, assert_accessible_label, run_on_gtk_thread, wait_for};
+use crate::util::tests::{
+    Find, assert_accessible_label, assert_accessible_value_text, run_on_gtk_thread, wait_for,
+};
 use crate::window::tests::{TestCtx, block, test_ctx};
 use deepwork_core::model::DEFAULT_STREAK_GOAL_MINUTES;
 use deepwork_core::protocol::{
@@ -329,7 +331,9 @@ fn custom_range_marks_the_wrong_date() {
             choices.is_some_and(|m| m.string(5).as_deref() == Some("Custom range"))
         });
         assert_eq!(range.selected(), 1);
+        assert_accessible_label(&range, "Date range");
         range.set_selected(5);
+        assert_accessible_value_text(&range, "Custom range");
         for text in ["Start date", "End date", "Format: YYYY-MM-DD"] {
             assert!(page.get(|l: &gtk::Label| l.label() == text).get_visible());
         }
