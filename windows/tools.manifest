@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<!-- deepwork-daemon.exe and deepworkctl.exe: Windows 10/11, long paths, run
+<!-- All programs but the app: Windows 10/11, long paths, run
      with the caller's rights (the service gets SYSTEM's from the service
      manager). Stamped in by .github/scripts/package-windows.ps1. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">

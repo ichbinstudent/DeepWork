@@ -20,6 +20,7 @@ package() {
     local upstream="$srcdir/deepwork-$pkgver-linux-x86_64"
 
     install -Dm755 -t "$pkgdir/usr/bin" "$upstream"/bin/{deepwork,deepwork-daemon,deepworkctl}
+    install -Dm755 -t "$pkgdir/usr/lib/deepwork" "$upstream/bin/deepwork-semantic"
     install -dm755 "$pkgdir/usr/lib/systemd/system"
     sed 's|@BINDIR@|/usr/bin|g' "$upstream/data/deepwork.service" >"$pkgdir/usr/lib/systemd/system/deepwork.service"
     install -Dm644 "$upstream/data/$app.desktop" "$pkgdir/usr/share/applications/$app.desktop"

@@ -1,5 +1,5 @@
 # Run the MSYS2 GTK app build/bundle/helper track and the MSVC deepwork-daemon
-# build track concurrently on the same Windows runner with isolated Cargo homes
+# and deepwork-semantic build track concurrently on the same Windows runner with isolated Cargo homes
 # and target directories.
 param(
     [Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$Arch,
@@ -103,9 +103,9 @@ Write-Host "[msvc] Installing pinned Rust toolchain..."
 rustup toolchain install
 if (`$LASTEXITCODE -ne 0) { throw "rustup toolchain install failed (`$LASTEXITCODE)" }
 
-Write-Host "[msvc] Building deepwork-daemon (CARGO_BUILD_JOBS=`$env:CARGO_BUILD_JOBS)..."
-cargo build --release --locked -p deepwork-daemon
-if (`$LASTEXITCODE -ne 0) { throw "cargo build --release --locked -p deepwork-daemon failed (`$LASTEXITCODE)" }
+Write-Host "[msvc] Building deepwork-daemon and deepwork-semantic (CARGO_BUILD_JOBS=`$env:CARGO_BUILD_JOBS)..."
+cargo build --release --locked -p deepwork-daemon -p deepwork-semantic
+if (`$LASTEXITCODE -ne 0) { throw "cargo build --release --locked -p deepwork-daemon -p deepwork-semantic failed (`$LASTEXITCODE)" }
 Write-Host "[msvc] Done."
 "@
 

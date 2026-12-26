@@ -173,7 +173,7 @@ jobs:
           pacman -Syu --noconfirm --needed gtk4 libadwaita alsa-lib
           tar -xzf dist/deepwork-*-linux-x86_64.tar.gz
           dirs=(deepwork-*)
-          for p in deepwork deepwork-daemon deepworkctl; do "${dirs[0]}/bin/$p" --version; done
+          for p in deepwork deepwork-daemon deepworkctl deepwork-semantic; do "${dirs[0]}/bin/$p" --version; done
 
   # Security advisories, licenses and sources of all dependencies.
   dependencies:
@@ -207,9 +207,9 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Clippy
-        run: cargo clippy -p deepwork-core -p deepwork-daemon --all-targets --locked -- -D warnings
+        run: cargo clippy -p deepwork-core -p deepwork-daemon -p deepwork-semantic --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test -p deepwork-core -p deepwork-daemon --locked
+        run: cargo test -p deepwork-core -p deepwork-daemon -p deepwork-semantic --locked
       - name: Check PowerShell scripts
         if: runner.os == 'Windows'
         shell: pwsh
@@ -249,7 +249,7 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           rustup target add aarch64-pc-windows-msvc
-          cargo clippy --target aarch64-pc-windows-msvc -p deepwork-core -p deepwork-daemon --all-targets --locked -- -D warnings
+          cargo clippy --target aarch64-pc-windows-msvc -p deepwork-core -p deepwork-daemon -p deepwork-semantic --all-targets --locked -- -D warnings
 
   # Windows GUI lint and unit tests run in parallel with windows-app so
   # contributors get fast feedback without blocking installer packaging or E2E.

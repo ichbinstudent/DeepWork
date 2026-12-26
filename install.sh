@@ -64,6 +64,8 @@ echo "==> Installing to $PREFIX (needs root)…"
 $SUDO install -Dm755 "$BUILT/deepwork" "$BINDIR/deepwork"
 $SUDO install -Dm755 "$BUILT/deepwork-daemon" "$BINDIR/deepwork-daemon"
 $SUDO install -Dm755 "$BUILT/deepworkctl" "$BINDIR/deepworkctl"
+# Started by the app only.
+$SUDO install -Dm755 "$BUILT/deepwork-semantic" "$PREFIX/lib/deepwork/deepwork-semantic"
 $SUDO install -Dm644 data/io.github.ichbinstudent.DeepWork.desktop "$DATADIR/applications/io.github.ichbinstudent.DeepWork.desktop"
 $SUDO install -Dm644 assets/icon.svg "$DATADIR/icons/hicolor/scalable/apps/io.github.ichbinstudent.DeepWork.svg"
 $SUDO install -Dm644 data/io.github.ichbinstudent.DeepWork-autostart.desktop /etc/xdg/autostart/io.github.ichbinstudent.DeepWork-autostart.desktop

@@ -3,7 +3,7 @@
 # here if missing, from a pinned download).
 param(
     [Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$Arch,
-    # Folder with deepwork-daemon.exe and deepworkctl.exe.
+    # Folder with deepwork-daemon.exe, deepworkctl.exe and deepwork-semantic.exe.
     [Parameter(Mandatory)][string]$Bin,
     # The app bundle (bundle-windows-app.sh).
     [Parameter(Mandatory)][string]$App,
@@ -77,7 +77,7 @@ $stage = Join-Path $workDir "deepwork-stage-$Arch"
 Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $stage | Out-Null
 Copy-Item "$App/*" $stage -Recurse
-Copy-Item "$Bin/deepwork-daemon.exe", "$Bin/deepworkctl.exe", README.md, LICENSE $stage
+Copy-Item "$Bin/deepwork-daemon.exe", "$Bin/deepworkctl.exe", "$Bin/deepwork-semantic.exe", README.md, LICENSE $stage
 # The browser extension, and the files that let browsers start its connection to
 # the service (registered in windows\deepwork.iss). Firefox needs a folder of its
 # own: browsers only take one with a manifest.json, and its manifest differs.
@@ -106,7 +106,8 @@ Download "https://github.com/electron/rcedit/releases/download/$RceditVersion/rc
 $programs = @(
     @{ File = 'deepwork.exe'; Description = 'DeepWork'; Manifest = 'windows\app.manifest' },
     @{ File = 'deepwork-daemon.exe'; Description = 'DeepWork service'; Manifest = 'windows\tools.manifest' },
-    @{ File = 'deepworkctl.exe'; Description = 'DeepWork command line'; Manifest = 'windows\tools.manifest' }
+    @{ File = 'deepworkctl.exe'; Description = 'DeepWork command line'; Manifest = 'windows\tools.manifest' },
+    @{ File = 'deepwork-semantic.exe'; Description = 'DeepWork title understanding'; Manifest = 'windows\tools.manifest' }
 )
 # GCC links a manifest of its own into the app (language "neutral"), which
 # Windows prefers to the one that rcedit adds (English).

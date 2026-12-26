@@ -9,9 +9,9 @@ Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`:
    `.deb`, `.rpm`, the `.tar.gz` with `install.sh`, and the debug information, and validates the
    desktop entries (`desktop-file-validate`), AppStream metadata (`appstreamcli validate --no-net`),
    and `.deb` package (`lintian`) before uploading artifacts.
-3. Builds the Windows app natively for x64 and ARM64 (MSYS2), the service and `deepworkctl`
-   (MSVC), stamps version information and manifests into them, and builds one installer per
-   architecture, plus the debug symbols.
+3. Builds the Windows app natively for x64 and ARM64 (MSYS2), the service, `deepworkctl`
+   and `deepwork-semantic` (MSVC), stamps version information and manifests into them, and builds
+   one installer per architecture, plus the debug symbols.
 4. Tests and packages the browser extensions (`deepwork-extension-<version>.zip` for Chrome/Edge
    and `deepwork-extension-firefox-<version>.zip` for Firefox Add-ons) via
    `.github/scripts/package-extension.ps1` (also built as the `browser-extension` artifact in CI).

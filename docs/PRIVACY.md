@@ -16,13 +16,19 @@ reporting and no ads, and it never sends anything about you anywhere.
 | Who may control DeepWork (user ids or SIDs) | Linux: `/etc/deepwork/config.json`; Windows: `C:\ProgramData\DeepWork\config.json` | readable by all users |
 | The service's log (starts, errors, closed connections; no browsing history) | Linux: the systemd journal; Windows: `C:\ProgramData\DeepWork\deepwork.log` | administrators (Linux: per journal settings) |
 | The app's own preferences (e.g. sounds, Do Not Disturb, automation hooks) | `~/.config/deepwork/` or `%LOCALAPPDATA%\deepwork\` | you |
+| The language model of Focus Coach, if you downloaded it | `~/.local/share/deepwork/title-model` or `%LOCALAPPDATA%\deepwork\title-model` | you |
 
 Outside of Focus Coach sessions, DeepWork doesn't record which websites you visit. The HTTPS filter
 (Linux, off by default) looks at the name of each site a connection goes to, to refuse blocked ones;
 it doesn't keep it, and it never decrypts anything.
 
 Focus Coach works out what it learns and its insights on your computer, with simple formulas and
-without any AI model or online service.
+without any online service.
+
+If you turn on *Understand titles (local AI)* (off by default), a language model on your computer
+compares the titles of windows and tabs with your goal while a session runs. A program with only your
+own rights does this. It opens no connections, writes nothing to the disk, and ends with the session.
+Whether a title led to a hint is kept with the context intervals above.
 
 ## Browser extension
 
@@ -50,8 +56,10 @@ including the Limited Use requirements.
 
 DeepWork makes DNS lookups for sites you block, so it can close connections that are already open to
 them. If you give a custom list a web address, DeepWork downloads the list from there when you fetch
-or refresh it, and that server sees your IP address as with any download. It does nothing else on the
-network, and it doesn't check for updates.
+or refresh it, and that server sees your IP address as with any download. The same goes for the
+language model of Focus Coach: it comes from `huggingface.co`, once, when you click *Download* in the
+settings. DeepWork does nothing else on the network, and it doesn't check for updates.
 
 Uninstalling with "delete my data" (Linux: `--purge`, Windows: the uninstaller's question or
-`/PURGE=1`) removes everything listed above.
+`/PURGE=1`) removes everything listed above, except what is in your own user folder: the app's
+preferences and the language model. You can delete the model in *Settings* before, or its folder later.

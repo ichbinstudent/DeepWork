@@ -7,9 +7,10 @@ Guidance for contributors and coding agents working in the DeepWork repository.
 - **Workspace members** (`Cargo.toml`):
   - `crates/core` (`deepwork-core`): data model, locking/weakening rules, schedules, and wire protocol.
   - `crates/daemon` (`deepwork-daemon`, `deepworkctl`): privileged service and CLI.
+  - `crates/semantic` (`deepwork-semantic`): unprivileged program that rates window titles for Focus Coach with a language model; started by the app while a session runs.
   - `crates/gui` (`deepwork`): GTK4 / libadwaita desktop app and tray indicator (requires GTK `>= 4.14` and libadwaita `>= 1.7`).
   - `crates/vulkan-layer` (`deepwork-vulkan-layer`): a DLL between GTK and the graphics driver on Windows on ARM; keeps windows from flickering while they are resized, and helper windows out of Alt+Tab.
-- **Rust edition / MSRV** (`Cargo.toml`): edition `2024`, `rust-version = "1.92"`.
+- **Rust edition / MSRV** (`Cargo.toml`): edition `2024`, `rust-version = "1.94"`.
 - **Pinned Rust toolchain** (`rust-toolchain.toml`):
   - `channel = "1.99.1"`
   - `components = ["rustfmt", "clippy"]`
@@ -27,7 +28,7 @@ git config core.hooksPath .githooks
 On every commit, `.githooks/pre-commit` runs:
 
 1. `cargo fmt --all --check`
-2. Strict Clippy (`-D warnings`): full workspace when `pkg-config --exists 'gtk4 >= 4.14' 'libadwaita-1 >= 1.7'` succeeds, or portable crates (`deepwork-core`, `deepwork-daemon`) with a warning when GTK4/libadwaita dev libraries are absent.
+2. Strict Clippy (`-D warnings`): full workspace when `pkg-config --exists 'gtk4 >= 4.14' 'libadwaita-1 >= 1.7'` succeeds, or portable crates (`deepwork-core`, `deepwork-daemon`, `deepwork-semantic`) with a warning when GTK4/libadwaita dev libraries are absent.
 3. ASCII-only check on staged `.github/scripts/*.ps1` files (plus PowerShell AST parsing, and `.github/scripts/test-windows-e2e-defender.ps1` when `.github/scripts/windows-e2e.ps1` or `.github/scripts/test-windows-e2e-defender.ps1` is staged, when `pwsh` is installed).
 4. Optional validators when relevant files are staged (`desktop-file-validate` for `data/*.desktop`, `appstreamcli` for `data/*.metainfo.xml`, `cargo-deny` for `Cargo.toml`/`Cargo.lock`/`deny.toml`, `shellcheck` for `.githooks/pre-commit`, `install.sh`, `uninstall.sh`, `.github/scripts/*.sh`, `packaging/arch/*.sh`, and `packaging/linux/*.sh`, `actionlint` for `.github/workflows/*.yml`, `python3 -m py_compile` for `.github/scripts/*.py`, `python3 .github/scripts/validate_branch_ruleset.py` requiring `python3` + `PyYAML`/`python-yaml` when `.github/rulesets/main.json`, `.github/workflows/ci.yml`, `.github/workflows/codeql.yml`, or `.github/scripts/validate_branch_ruleset.py` is staged, `python3 .github/scripts/check_workflow_containers.py` when `.github/workflows/*.yml` or `.github/scripts/check_workflow_containers.py` is staged, and `namcap` via `.github/scripts/lint-arch-package.sh` when `packaging/arch/PKGBUILD`, `packaging/arch/deepwork.install`, or `.github/scripts/lint-arch-package.sh` is staged), printing a clear warning if a tool or dependency is absent.
 
@@ -47,8 +48,8 @@ cargo test --workspace --locked
 
 ```sh
 cargo fmt --all --check
-cargo clippy -p deepwork-core -p deepwork-daemon --all-targets --locked -- -D warnings
-cargo test -p deepwork-core -p deepwork-daemon --locked
+cargo clippy -p deepwork-core -p deepwork-daemon -p deepwork-semantic --all-targets --locked -- -D warnings
+cargo test -p deepwork-core -p deepwork-daemon -p deepwork-semantic --locked
 ```
 
 ### Windows GUI (MSYS2 `UCRT64`)
