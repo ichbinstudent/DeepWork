@@ -245,7 +245,7 @@ fn rule_row(
         _ => {
             let icon = match kind {
                 Rules::UrlPatterns => "edit-find-symbolic",
-                Rules::UrlPatternExceptions => "emblem-ok-symbolic",
+                Rules::UrlPatternExceptions => "object-select-symbolic",
                 Rules::WindowTitles => "window-new-symbolic",
                 _ => "dw-globe-symbolic",
             };

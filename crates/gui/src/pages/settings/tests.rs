@@ -590,7 +590,7 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
         // Verify the four tabs and their section assignments.
         let general = stack.child_by_name("general").unwrap();
         let protection = stack.child_by_name("protection").unwrap();
-        let backup_help = stack.child_by_name("backup_help").unwrap();
+        let sync = stack.child_by_name("sync").unwrap();
         let advanced = stack.child_by_name("advanced").unwrap();
         assert_eq!(stack.visible_child_name().as_deref(), Some("general"));
         assert_eq!(stack.page(&general).title().as_deref(), Some("General"));
@@ -598,10 +598,7 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
             stack.page(&protection).title().as_deref(),
             Some("Protection")
         );
-        assert_eq!(
-            stack.page(&backup_help).title().as_deref(),
-            Some("Backup & Help")
-        );
+        assert_eq!(stack.page(&sync).title().as_deref(), Some("Sync & Backup"));
         assert_eq!(stack.page(&advanced).title().as_deref(), Some("Advanced"));
 
         assert_eq!(
@@ -611,7 +608,8 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
                 "Sound and ambience",
                 "Activity and focus tracking",
                 "Keyboard shortcuts",
-                "Mini-timer"
+                "Mini-timer",
+                "Help"
             ]
         );
         assert_eq!(
@@ -623,7 +621,9 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
                 "Block page"
             ]
         );
-        assert_eq!(group_titles(&backup_help), ["Backup and transfer", "Help"]);
+        let sync_titles = group_titles(&sync);
+        assert_eq!(sync_titles.first().unwrap(), "Several computers");
+        assert_eq!(sync_titles.last().unwrap(), "Backup and transfer");
         assert_eq!(group_titles(&advanced), ["Automation hooks"]);
 
         // Top-level Settings descriptions and row labels/subtitles must not expose developer jargon.
@@ -666,7 +666,7 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
         assert_eq!(stack.visible_child_name().as_deref(), Some("protection"));
 
         // Verify activating the Blocking limits row opens the Blocking limits dialog.
-        let limits_row: adw::ActionRow = backup_help.titled("Blocking limits");
+        let limits_row: adw::ActionRow = general.titled("Blocking limits");
         assert!(limits_row.is_activatable());
         adw::prelude::ActionRowExt::activate(&limits_row);
         pump_events();
@@ -676,7 +676,7 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
         pump_events();
 
         // Every category tab must fit within the 320px minimum window width.
-        for tab in ["general", "protection", "backup_help", "advanced"] {
+        for tab in ["general", "protection", "sync", "advanced"] {
             ctx.go_settings_tab(tab);
             pump_events();
             let (min_w, _, _, _) = ctx.window.measure(Orientation::Horizontal, -1);

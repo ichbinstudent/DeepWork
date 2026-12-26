@@ -16,6 +16,7 @@ use crate::coach::SemanticCoach;
 use crate::dnd::DndController;
 use crate::hotkeys::HotkeyController;
 use crate::store::Store;
+use crate::sync::SyncControl;
 
 pub(super) type GoTo = Box<dyn Fn(&str)>;
 /// Asks whether changes may be lost.
@@ -101,6 +102,28 @@ impl<T: ?Sized> Default for Hook<T> {
     }
 }
 
+/// What also works without the window.
+#[derive(Clone)]
+pub struct Controllers {
+    pub hotkeys: Rc<HotkeyController>,
+    pub dnd: Rc<DndController>,
+    pub audio: Rc<AudioController>,
+    pub semantic: Rc<SemanticCoach>,
+    pub sync: Rc<SyncControl>,
+}
+
+impl Controllers {
+    pub fn new(store: &Rc<Store>, audio: Rc<AudioController>) -> Self {
+        Self {
+            hotkeys: HotkeyController::new(),
+            dnd: DndController::new(),
+            audio,
+            semantic: SemanticCoach::new(store),
+            sync: SyncControl::new(store.client()),
+        }
+    }
+}
+
 /// Everything pages need to talk to each other.
 pub struct Ctx {
     pub store: Rc<Store>,
@@ -108,6 +131,7 @@ pub struct Ctx {
     pub dnd: Rc<DndController>,
     pub audio: Rc<AudioController>,
     pub semantic: Rc<SemanticCoach>,
+    pub sync: Rc<SyncControl>,
     pub window: adw::ApplicationWindow,
     pub toasts: adw::ToastOverlay,
     /// Navigation stack of the "Focus" page (the block editor is pushed here).
@@ -132,25 +156,29 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         store: Rc<Store>,
-        hotkeys: Rc<HotkeyController>,
-        dnd: Rc<DndController>,
-        audio: Rc<AudioController>,
-        semantic: Rc<SemanticCoach>,
+        controllers: Controllers,
         window: adw::ApplicationWindow,
         toasts: adw::ToastOverlay,
         breakpoints: (adw::Breakpoint, adw::Breakpoint),
         initial_page: &str,
     ) -> Rc<Self> {
         let (narrow, compact) = breakpoints;
+        let Controllers {
+            hotkeys,
+            dnd,
+            audio,
+            semantic,
+            sync,
+        } = controllers;
         let ctx = Rc::new(Self {
             store,
             hotkeys,
             dnd,
             audio,
             semantic,
+            sync,
             window,
             toasts,
             blocks_nav: adw::NavigationView::new(),

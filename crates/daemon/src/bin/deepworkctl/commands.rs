@@ -2,6 +2,7 @@
 
 use std::fmt::Display;
 use std::io::{BufRead, ErrorKind, Write};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use deepwork_core::client::{self, Client, ClientError};
@@ -45,6 +46,8 @@ pub(crate) struct Cli<'a> {
     pub(crate) input: &'a mut dyn BufRead,
     pub(crate) out: &'a mut dyn Write,
     pub(crate) err: &'a mut dyn Write,
+    /// Where sync keeps what it knows.
+    pub(crate) sync_memory: Option<PathBuf>,
 }
 
 /// Prints a line.
@@ -101,6 +104,7 @@ impl Cli<'_> {
             ["freeze", rest @ ..] => self.freeze(rest),
             ["export", rest @ ..] => self.export(rest),
             ["import", rest @ ..] => self.import(rest),
+            ["sync", rest @ ..] => self.sync(rest),
             ["--version"] | ["version"] => say!(self, "deepworkctl {}", deepwork_core::VERSION),
             ["locked"] => self.locked(),
             _ => self.usage(args),

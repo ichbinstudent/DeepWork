@@ -458,12 +458,7 @@ fn a_locked_block_only_gets_stricter() {
     room.agree();
     let id = room.block(1, "Social").id;
     // Only the second one has it on.
-    room.pcs[1]
-        .engine
-        .as_mut()
-        .unwrap()
-        .share_sessions(false)
-        .unwrap();
+    room.pcs[1].engine.as_mut().unwrap().share_sessions(false);
     room.ok(1, Request::start(&id, 60));
 
     room.edit(0, "Social", |c| c.websites.push("c.com".into()));
@@ -505,12 +500,7 @@ fn edits_of_a_locked_block_join_what_waits() {
     ]);
     room.edit(0, "Social", |c| c.lock = LockKind::Random);
     room.agree();
-    room.pcs[1]
-        .engine
-        .as_mut()
-        .unwrap()
-        .share_sessions(false)
-        .unwrap();
+    room.pcs[1].engine.as_mut().unwrap().share_sessions(false);
     room.ok(1, Request::start(room.block(1, "Social").id, 60));
     room.edit(0, "Social", |c| c.websites.retain(|site| site != "a.com"));
     room.settle();
@@ -664,21 +654,11 @@ fn a_paused_schedule_is_paused_everywhere() {
 fn sessions_can_stay_on_one_computer() {
     let mut room = Room::new([with([block("Social", &["a.com"])]), Daemon::fresh()]);
     let id = room.block(0, "Social").id;
-    room.pcs[1]
-        .engine
-        .as_mut()
-        .unwrap()
-        .share_sessions(false)
-        .unwrap();
+    room.pcs[1].engine.as_mut().unwrap().share_sessions(false);
     room.ok(0, Request::start(&id, 60));
     room.agree();
     assert!(!room.is_on(1, "Social"));
-    room.pcs[1]
-        .engine
-        .as_mut()
-        .unwrap()
-        .share_sessions(true)
-        .unwrap();
+    room.pcs[1].engine.as_mut().unwrap().share_sessions(true);
     room.agree();
     assert!(room.is_on(1, "Social"));
 }

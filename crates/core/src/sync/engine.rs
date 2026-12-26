@@ -179,12 +179,12 @@ impl Engine {
     }
 
     /// Whether sessions run on all computers.
-    pub fn share_sessions(&mut self, on: bool) -> Result<(), String> {
+    pub fn share_sessions(&mut self, on: bool) {
         self.memory.shares_sessions = on;
         // What happens in the meantime isn't a change of the user's.
         self.memory.here.retain(|key, _| !is_run(key));
         self.refused.retain(|key, _| !is_run(key));
-        self.memory.save(&self.path)
+        self.is_changed = true;
     }
 
     /// Turns sync off. The blocks stay, here and on the others.
