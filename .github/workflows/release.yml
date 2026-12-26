@@ -211,6 +211,24 @@ jobs:
             dist/*-setup.exe
             dist/*-symbols.zip
 
+  # Store-ready browser extension packages (Chrome/Edge and Firefox).
+  extension:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the browser extension
+        run: node --test extension/tests/*.test.mjs
+      - name: Package the browser extensions
+        shell: pwsh
+        run: ./.github/scripts/package-extension.ps1 -Output dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-extension
+          path: dist/deepwork-extension-*.zip
+
   # The exact files to be published, tested end to end on clean systems.
   test-linux:
     name: test-linux (${{ matrix.image }}, ${{ matrix.package }})
@@ -272,7 +290,7 @@ jobs:
           path: ${{ runner.temp }}/shots
 
   release:
-    needs: [linux, windows, test-linux, test-windows]
+    needs: [linux, windows, extension, test-linux, test-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -295,6 +313,10 @@ jobs:
           path: dist
           pattern: windows-*
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: browser-extension
+          path: dist
       # Debug symbols are for reading crash reports, not for users: they stay
       # with this workflow run instead of the release.
       - name: Set the debug symbols aside
@@ -313,6 +335,7 @@ jobs:
 
           **Downloads:** Windows: `*-windows-x64-setup.exe` or `*-windows-arm64-setup.exe` (ARM PCs).
           Linux: `.deb` (Debian, Ubuntu), `.rpm` (Fedora) or the `.tar.gz` with `install.sh`.
+          Browser extensions: `deepwork-extension-*.zip` (Chrome/Edge) and `deepwork-extension-firefox-*.zip` (Firefox).
           Check downloads against `SHA256SUMS`. Supported systems and known limitations:
           [docs/PLATFORMS.md](https://github.com/ichbinstudent/DeepWork/blob/main/docs/PLATFORMS.md).
           EOF

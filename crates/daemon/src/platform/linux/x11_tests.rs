@@ -293,8 +293,7 @@ fn matching_windows_are_closed_over_one_connection() {
     assert!(test.guard.available() && test.guard.supports_foreground_pids());
     // Everything about the server is asked once, and the processes only of
     // windows that matter. What a window says about its process doesn't count.
-    let atoms =
-        "_NET_ACTIVE_WINDOW _NET_CLIENT_LIST _NET_CLOSE_WINDOW _NET_WM_NAME UTF8_STRING WM_NAME";
+    let atoms = "_NET_ACTIVE_WINDOW _NET_CLIENT_LIST _NET_CLOSE_WINDOW WM_CHANGE_STATE _NET_WM_NAME UTF8_STRING WM_NAME";
     let mut expected = vec!["connected".to_string(), "extension XWAYLAND".into()];
     expected.extend(atoms.split(' ').map(|atom| format!("atom {atom}")));
     expected.push("extension X-Resource".into());

@@ -61,6 +61,9 @@ reply=$(printf '\x0e\0\0\0{"cmd":"ping"}' | /usr/lib/deepwork/deepwork-native-ho
 grep -q '"ok"' <<<"$reply" || fail "the browsers' connection starts: $reply"
 test -f /usr/share/deepwork/browser-extension/manifest.json || fail "browser extension"
 grep -q '"gecko"' /usr/share/deepwork/browser-extension-firefox/manifest.json || fail "browser extension for Firefox"
+overlay=src/coach_overlay.js
+test -f "/usr/share/deepwork/browser-extension-firefox/$overlay" || fail "Firefox's extension has $overlay"
+test ! -e "/usr/share/deepwork/browser-extension/$overlay" || fail "only Firefox's extension has $overlay"
 ok "browser extension and its connection installed"
 if grep -q 4242 /etc/deepwork/config.json 2>/dev/null; then
     ok "the installing user (SUDO_UID) may control DeepWork"

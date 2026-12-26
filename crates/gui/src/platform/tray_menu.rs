@@ -14,7 +14,15 @@ use crate::block_actions::{
 use crate::platform::Action;
 
 /// The tray icons, one per state (`resources/tray/deepwork-<name>-symbolic.svg`).
-pub const ICONS: &[&str] = &["idle", "active", "locked", "break", "frozen", "offline"];
+pub const ICONS: &[&str] = &[
+    "idle",
+    "active",
+    "locked",
+    "break",
+    "frozen",
+    "offline",
+    "coach-warn",
+];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
@@ -303,6 +311,16 @@ fn offline_tray(
     (look, items)
 }
 
+fn short_intent(intent: &str, max_chars: usize) -> String {
+    let count = intent.chars().count();
+    if count <= max_chars {
+        intent.to_string()
+    } else {
+        let prefix: String = intent.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{prefix}…")
+    }
+}
+
 fn global_status_look(
     s: &Status,
     active: &[&BlockStatus],
@@ -320,6 +338,22 @@ fn global_status_look(
             "frozen",
             format!("Frozen until {}", format_time(s.frozen_until)),
             short_clock(s.frozen_until - now),
+        )
+    } else if let Some(coach) = s
+        .coach
+        .as_ref()
+        .filter(|c| c.visual_state.is_ambient_warning())
+    {
+        let left = (coach.planned_end_at - now).max(0.0);
+        let label = if enforcing {
+            short_clock(end - now)
+        } else {
+            short_clock(left)
+        };
+        (
+            "coach-warn",
+            format!("Focus Coach check-in — {}", short_intent(&coach.intent, 48)),
+            label,
         )
     } else if !active.is_empty() && !enforcing {
         let back = active
@@ -347,6 +381,16 @@ fn global_status_look(
                 if locked { " · locked" } else { "" }
             ),
             short_clock(end - now),
+        )
+    } else if let Some(coach) = s.coach.as_ref() {
+        (
+            "active",
+            format!(
+                "Focus Coach until {} — {}",
+                format_time(coach.planned_end_at),
+                short_intent(&coach.intent, 48)
+            ),
+            short_clock((coach.planned_end_at - now).max(0.0)),
         )
     } else {
         ("idle", "Not blocking anything".to_string(), String::new())
@@ -497,6 +541,11 @@ pub fn compute_with_audio(
     }
 
     let mut actions = vec![];
+    if s.coach.is_some() {
+        actions.push(Item::new("End Focus Coach session", Action::StopCoach));
+    } else {
+        actions.push(Item::new("Start Focus Coach…", Action::StartCoach));
+    }
     if !idle.is_empty() {
         actions.push(idle_preset_menu(&idle, now));
     } else if s.blocks.is_empty() {

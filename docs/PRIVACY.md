@@ -10,6 +10,7 @@ reporting and no ads, and it never sends anything about you anywhere.
 | Blocks (names, websites, apps, schedules, locks) and settings | `config.json` in `/var/lib/deepwork` (Linux) or `C:\ProgramData\DeepWork\state` (Windows) | root / administrators only |
 | Statistics: focus time per day, how often each blocked app was closed and each website was blocked | `runtime.json` next to it | the same |
 | Session history: when each block ran, and the notes you add | `sessions.json` next to it | the same |
+| Focus Coach history: session goals, context intervals (domain + window/tab title only; full URLs only for items you explicitly park), interventions, and Parking Lot | `coach.db` (SQLite) next to it | the same (clearable at any time in Settings or `deepworkctl coach reset`) |
 | Lock passwords | with the blocks, as salted hashes (never the password itself) | the same |
 | Who may control DeepWork (user ids or SIDs) | Linux: `/etc/deepwork/config.json`; Windows: `C:\ProgramData\DeepWork\config.json` | readable by all users |
 | The service's log (starts, errors, closed connections; no browsing history) | Linux: the systemd journal; Windows: `C:\ProgramData\DeepWork\deepwork.log` | administrators (Linux: per journal settings) |
@@ -26,6 +27,12 @@ you started, to show DeepWork's page instead of a blocked one. It does this insi
 keeps no list of the pages. When it replaces a blocked page, it tells the DeepWork service on the same
 computer the name of that site, so that you don't get a notification about it as well. The service
 remembers the name for a few seconds.
+
+Only while you explicitly start an **Adaptive Focus Coach** session, the extension reports the active
+tab's domain and title to the local DeepWork service on the same computer to detect context drift and
+tab spirals, and can close a tab you explicitly choose to park. Outside an active Focus Coach session,
+no tab telemetry is sent. Full URLs are never written to the context log and are saved locally only
+for items you explicitly park for later.
 
 Firefox asks about this as "browsing activity" when you add the extension, because it counts what goes to
 an app on the same computer.

@@ -56,6 +56,16 @@ impl Daemon {
                 self.record_extension_block_rendered(host, browser, version, now);
                 encode_ok_wire(true)
             }
+            Request::CoachReview { session_id } => {
+                encode(self.coach_review(session_id.clone(), now))
+            }
+            Request::CoachParkingLot { include_archived } => {
+                encode(self.coach_parking_lot(*include_archived))
+            }
+            Request::CoachUpdateParkingItem { id, status } => {
+                encode(self.coach_update_parking_item(*id, *status))
+            }
+            Request::CoachDeleteParkingItem { id } => encode(self.coach_delete_parking_item(*id)),
             _ => return None,
         })
     }
@@ -118,8 +128,45 @@ impl Daemon {
                 id,
                 minutes,
                 pomodoro,
-            } => encode(self.start(&id, minutes, pomodoro, now)),
-            Request::StartBlocks { ids, minutes } => encode(self.start_blocks(&ids, minutes, now)),
+                coach,
+            } => encode(self.start(&id, minutes, pomodoro, coach, now)),
+            Request::StartBlocks {
+                ids,
+                minutes,
+                coach,
+            } => encode(self.start_blocks(&ids, minutes, coach, now)),
+            Request::StartCoachSession { setup } => encode(self.start_coach_session(setup, now)),
+            Request::StopCoachSession => encode(self.stop_coach_session(now)),
+            Request::CoachAction {
+                intervention_id,
+                action,
+            } => encode(self.coach_action(&intervention_id, action, now)),
+            Request::CoachResetData { scope } => encode(self.coach_reset_data(scope, now)),
+            Request::ExtensionCoachTabEvent { event } => {
+                encode_ok_wire(self.extension_coach_tab_event(event, now))
+            }
+            Request::ExtensionCoachAction {
+                intervention_id,
+                action,
+                browser,
+                version,
+            } => encode(self.extension_coach_action(
+                &intervention_id,
+                action,
+                browser.as_deref(),
+                version.as_deref(),
+                now,
+            )),
+            Request::ExtensionCoachAckClose {
+                command_id,
+                browser,
+                version,
+            } => encode_ok_wire(self.extension_coach_ack_close(
+                &command_id,
+                browser.as_deref(),
+                version.as_deref(),
+                now,
+            )),
             Request::ScheduleSession {
                 id,
                 start_ts,
@@ -161,6 +208,10 @@ impl Daemon {
             | Request::ExportConfig { .. }
             | Request::ExtensionState { .. }
             | Request::ExtensionBlockRendered { .. }
+            | Request::CoachReview { .. }
+            | Request::CoachParkingLot { .. }
+            | Request::CoachUpdateParkingItem { .. }
+            | Request::CoachDeleteParkingItem { .. }
             | Request::Unlock { .. } => unreachable!("answered before"),
         }
     }

@@ -5,6 +5,7 @@
 extern crate deepwork_core;
 
 mod args;
+mod coach;
 mod commands;
 mod custom_lists;
 mod format;
@@ -25,11 +26,21 @@ pub(crate) const USAGE: &str = "usage: deepworkctl <command>
   events [--json] [--since <seq>] [--follow]
                          print daemon lifecycle events (or stream NDJSON with --json --follow)
   dismiss-recovery       clear a startup state recovery warning
-  start <block> <min> [--yes]
-  start <block> --until <HH:MM|YYYY-MM-DDTHH:MM> [--yes]
+  start <block> <min> [--intent <goal>] [--tag <tag>] [--yes]
+  start <block> --until <HH:MM|YYYY-MM-DDTHH:MM> [--intent <goal>] [--tag <tag>] [--yes]
   start <block> --at <HH:MM|YYYY-MM-DDTHH:MM> (<min> | --until <HH:MM|YYYY-MM-DDTHH:MM>) [--yes]
                          start a block now or schedule a one-off future session
                          (--yes skips Strict/Hardcore prompt)
+  coach start <goal> [--tag <tag>] [--block <block>...] [<min>|--until <time>]
+                         start an Adaptive Focus Coach session (standalone or linked to blocks)
+  coach stop             stop the active Focus Coach session and print its review
+  coach status [--json]  show live Focus Coach state
+  coach review [--session <id>] [--json]
+                         show the post-session review of the latest or specified session
+  coach parking [--all] [--export <file>] [--json]
+                         list or export parked distractions (e.g. later.md)
+  coach reset [--scope all|events|parking] [--yes]
+                         delete local Focus Coach history/parking data
   cancel-scheduled <block> [--at <HH:MM|YYYY-MM-DDTHH:MM>] [--yes]
                          cancel an upcoming one-off scheduled session
   stop <block>           stop a block (unlocked active blocks require a cooldown;

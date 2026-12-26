@@ -2,6 +2,7 @@ use super::*;
 use crate::announce::capture_announcements;
 use crate::util::tests::{Find, assert_accessible_label, pump_events, run_on_gtk_thread};
 use crate::window::tests::{block, running, test_app};
+use deepwork_core::coach::{CoachStatus, CoachVisualState};
 use deepwork_core::model::{LockKind, PomodoroDetail, PomodoroPhase};
 use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::testing::{rows, stop_clock};
@@ -76,14 +77,32 @@ fn described(text: &str) -> BlockStatus {
     b
 }
 
+/// A Focus Coach session, described as "coach-drift", for example.
+fn coach(text: &str) -> CoachStatus {
+    let visual_state = match text {
+        "coach-focused" => CoachVisualState::Focused,
+        "coach-detour" => CoachVisualState::Grace,
+        "coach-drift" => CoachVisualState::AmbientDrift,
+        text => panic!("{text}"),
+    };
+    CoachStatus {
+        intent: "Thesis".into(),
+        planned_end_at: T + 2400.0,
+        visual_state,
+        ..CoachStatus::default()
+    }
+}
+
 fn status(blocks: &str) -> Status {
     let mut status = crate::window::tests::status(1, []);
     if blocks == "frozen" {
         status.frozen_until = T + 1800.0;
         return status;
     }
-    let blocks = blocks.split(", ").filter(|b| !b.is_empty());
-    status.blocks = blocks.map(described).collect();
+    let parts = blocks.split(", ").filter(|b| !b.is_empty());
+    let (sessions, blocks): (Vec<_>, Vec<_>) = parts.partition(|p| p.starts_with("coach-"));
+    status.blocks = blocks.into_iter().map(described).collect();
+    status.coach = sessions.first().map(|text| coach(text));
     status
 }
 
@@ -94,6 +113,9 @@ fn shows_the_block_that_ends_last() {
         "offline                 | DeepWork      | Offline        | --:--   | | -; -; -
          Work 25m inactive       | DeepWork      | Idle           | Ready   | | -; -; -
          frozen                  | Screen Frozen | Frozen locked  | 30:00   | | -; -; -
+         coach-focused           | Thesis | Focused active        | 40:00   | | -; -; End and review
+         coach-drift             | Thesis | Drift detected locked | 40:00   | | -; -; End and review
+         Work 25m, coach-drift   | Work   | Focus active          | 25:00   | | -; Add 15 minutes to Work; Stop block
          Work 25m                | Work   | Focus active          | 25:00   | | -; Add 15 minutes to Work; Stop block
          Work 25m allowance      | Work   | Focus active          | 25:00   | | Take a break (10 min left today); Add 15 minutes to Work; Stop block
          Work 25m allowance waiting | Work | Focus active         | 25:00   | | Break cooldown (3 min left); Add 15 minutes to Work; Stop block
@@ -128,6 +150,36 @@ fn shows_the_block_that_ends_last() {
         assert_eq!(view.is_active(), !["offline", "Work 25m inactive"].contains(&blocks));
         assert_eq!(view.color.is_some(), view.is_active());
     }
+}
+
+#[test]
+fn shows_the_coach_with_and_without_a_block() {
+    run_on_gtk_thread(|| {
+        stop_clock(T);
+        let store = Store::offline();
+        let (mini, log) = mini_timer(&store);
+        mini.show(false);
+        assert!(!mini.coach.get_visible());
+
+        store.set_status(Ok(status("coach-focused")), true);
+        assert_eq!(mini.title.label(), "Thesis");
+        assert!(!mini.coach.get_visible() && !mini.add_button.get_visible());
+        assert_accessible_label(&mini.stop_button, "End Focus Coach session Thesis");
+        assert!(mini.stop_button.has_css_class("error"));
+        mini.stop_button.emit_clicked();
+        assert_eq!(log.take(), ["StopCoach"]);
+
+        store.set_status(Ok(status("Work 25m, coach-drift")), true);
+        assert_eq!(mini.title.label(), "Work");
+        assert!(mini.coach.get_visible() && mini.add_button.get_visible());
+        assert_eq!(mini.coach_phase.label(), "Drift detected");
+        assert!(mini.coach_phase.has_css_class("locked"));
+        assert_eq!(mini.coach_goal.label(), "Thesis");
+
+        store.set_status(Ok(status("Work 25m")), true);
+        assert!(!mini.coach.get_visible());
+        mini.hide(false);
+    });
 }
 
 /// A mini timer that writes down what it asks the app for.
@@ -279,6 +331,10 @@ fn announces_new_phases_while_the_main_window_is_hidden() {
              hidden  | 9 | frozen                 |
              visible | 9 | Work 25m               |
              hidden  | 9 | Work 25m               |
+             hidden  | 9 | Work 25m, coach-focused | Focus: Work. Focused: Thesis.
+             hidden  | 9 | Work 25m, coach-detour |
+             hidden  | 9 | coach-drift            | Drift detected: Thesis.
+             hidden  | 9 | coach-detour           | Focused: Thesis.
              hidden  | 9 |                        | No active focus session.
              hidden  | 9 | offline                | !DeepWork service offline.",
         );

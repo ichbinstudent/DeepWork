@@ -5,13 +5,22 @@ import {
   evaluateNavigation,
   resolveBlockContext,
 } from "./rules.js";
+import {
+  IDLE_POLL_INTERVAL_MS,
+  coachBadgeForState,
+  computePollIntervalMs,
+  parseTabTelemetry,
+  shouldInjectBrowserOverlay,
+} from "./coach.js";
 
 const api = globalThis.browser ?? globalThis.chrome;
 const NATIVE_HOST = "io.github.ichbinstudent.deepwork";
 const HEARTBEAT_ALARM = "deepwork-heartbeat";
-// Daemon heartbeat TTL is 20s; poll every 10s (and via alarm every 1 min as a
-// service-worker wake safety net; Chrome 120+ allows periodInMinutes >= 0.5).
-const POLL_INTERVAL_MS = 10_000;
+// Daemon heartbeat TTL is 20s; poll every 10s when idle, faster during active
+// Focus Coach sessions (2s, or 500ms while a Stage 2 modal is open so tab
+// close commands execute almost immediately).
+const POLL_INTERVAL_MS = IDLE_POLL_INTERVAL_MS;
+const TAB_UPDATE_DEBOUNCE_MS = 400;
 // The service is back within seconds when it restarts. After this long without
 // it, forget the blocks: nothing would tell when they end.
 const STATE_TTL_MS = 60_000;
@@ -21,6 +30,11 @@ let connected = false;
 let lastError = null;
 let lastSyncAt = 0;
 let currentState = null;
+let currentCoachState = null;
+let activePollIntervalMs = POLL_INTERVAL_MS;
+let tabUpdateDebounce = null;
+let lastOverlayKey = null;
+const inFlightCloseCommands = new Set();
 // Pages opened before the app has said what is blocked, by tab.
 const early = new Map();
 // Latest blocked navigation (`{ host, url, timestamp }`), keyed by `tabId`.
@@ -225,8 +239,191 @@ function scheduleReconnect() {
   reconnectDelayMs = Math.min(reconnectDelayMs * 2, 30_000);
 }
 
+function syncPollInterval() {
+  const desired = computePollIntervalMs(currentCoachState);
+  if (desired === activePollIntervalMs && pollTimer !== null) {
+    return;
+  }
+  activePollIntervalMs = desired;
+  if (pollTimer !== null) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  pollTimer = setInterval(poll, activePollIntervalMs);
+}
+
+function updateCoachBadge(coachState) {
+  const badge = coachBadgeForState(coachState);
+  try {
+    api.action?.setBadgeText?.({ text: badge.text });
+    if (badge.color) {
+      api.action?.setBadgeBackgroundColor?.({ color: badge.color });
+    }
+  } catch {
+    // Ignore if action badge API is unavailable in tests or browser context.
+  }
+}
+
+function executePendingCloseTabs(coachState) {
+  const commands = Array.isArray(coachState?.pending_close_tabs)
+    ? coachState.pending_close_tabs
+    : [];
+  for (const cmd of commands) {
+    if (!cmd || !cmd.command_id || typeof cmd.tab_id !== "number") {
+      continue;
+    }
+    if (inFlightCloseCommands.has(cmd.command_id)) {
+      continue;
+    }
+    inFlightCloseCommands.add(cmd.command_id);
+    const ack = () => {
+      sendNative({
+        cmd: "coach_ack_close",
+        command_id: cmd.command_id,
+        browser: BROWSER,
+        version: EXTENSION_VERSION,
+      });
+      inFlightCloseCommands.delete(cmd.command_id);
+    };
+    if (typeof api.tabs?.remove === "function") {
+      try {
+        Promise.resolve(api.tabs.remove(cmd.tab_id)).then(ack, ack);
+      } catch {
+        ack();
+      }
+    } else {
+      ack();
+    }
+  }
+}
+
+function syncCoachOverlay(coachState) {
+  const intervention = coachState?.pending_intervention || null;
+  if (!shouldInjectBrowserOverlay(BROWSER, intervention)) {
+    if (lastOverlayKey !== null) {
+      const prevTabId = lastOverlayKey.tabId;
+      lastOverlayKey = null;
+      if (typeof prevTabId === "number" && typeof api.tabs?.sendMessage === "function") {
+        try {
+          Promise.resolve(
+            api.tabs.sendMessage(prevTabId, { type: "deepwork_coach_hide_overlay" }),
+          ).catch(() => {});
+        } catch {
+          // Ignore tabs that closed.
+        }
+      }
+    }
+    return;
+  }
+
+  if (
+    lastOverlayKey &&
+    lastOverlayKey.id === intervention.id &&
+    lastOverlayKey.tabId === intervention.tab_id
+  ) {
+    return;
+  }
+  lastOverlayKey = { id: intervention.id, tabId: intervention.tab_id };
+
+  const tabId = intervention.tab_id;
+  const show = () => {
+    if (typeof api.tabs?.sendMessage === "function") {
+      try {
+        Promise.resolve(
+          api.tabs.sendMessage(tabId, {
+            type: "deepwork_coach_show_overlay",
+            intervention,
+          }),
+        ).catch(() => {});
+      } catch {
+        // Ignore tabs where content script cannot run.
+      }
+    }
+  };
+
+  if (typeof api.scripting?.executeScript === "function") {
+    try {
+      Promise.resolve(
+        api.scripting.executeScript({
+          target: { tabId },
+          files: ["src/coach_overlay.js"],
+        }),
+      )
+        .then(show)
+        .catch(() => {});
+    } catch {
+      // Ignore privileged pages (`about:*`, etc.).
+    }
+  } else {
+    show();
+  }
+}
+
+function applyCoachState(coachState) {
+  currentCoachState = coachState && coachState.active ? coachState : null;
+  updateCoachBadge(currentCoachState);
+  syncPollInterval();
+  executePendingCloseTabs(currentCoachState);
+  syncCoachOverlay(currentCoachState);
+}
+
+function reportActiveTabTelemetry(tab, eventKind) {
+  if (!currentCoachState?.active) {
+    return;
+  }
+  const payload = parseTabTelemetry(tab, BROWSER, EXTENSION_VERSION, eventKind);
+  if (!payload) {
+    return;
+  }
+  sendNative(payload);
+}
+
+function queryAndReportActiveTab(eventKind) {
+  if (!currentCoachState?.active || typeof api.tabs?.query !== "function") {
+    return;
+  }
+  try {
+    Promise.resolve(api.tabs.query({ active: true, lastFocusedWindow: true }))
+      .then((tabs) => {
+        if (Array.isArray(tabs) && tabs[0]) {
+          reportActiveTabTelemetry(tabs[0], eventKind);
+        }
+      })
+      .catch(() => {});
+  } catch {
+    // Ignore if tabs API is unavailable.
+  }
+}
+
+// The service soon forgets a tab, because it can't tell whether the page is
+// still open. Someone who stays on one page causes no tab events, so repeat it.
+// Not while another app is in front: the page isn't what they look at then.
+async function reportFrontTab() {
+  if (!currentCoachState?.active || typeof api.windows?.getLastFocused !== "function") {
+    return;
+  }
+  try {
+    const front = await api.windows.getLastFocused();
+    if (front?.focused) {
+      queryAndReportActiveTab("activated");
+    }
+  } catch {
+    // Ignore: no window is open.
+  }
+}
+
+function poll() {
+  requestState();
+  reportFrontTab();
+}
+
 function forgetState() {
   currentState = null;
+  currentCoachState = null;
+  lastOverlayKey = null;
+  inFlightCloseCommands.clear();
+  updateCoachBadge(null);
+  syncPollInterval();
   early.clear();
   clearDynamicRules().catch(() => {});
 }
@@ -267,10 +464,15 @@ function connectNative() {
       if (msg.data && typeof msg.data === "object" && "plan_generation" in msg.data) {
         const prevGeneration = currentState?.plan_generation;
         const prevActive = currentState ? Boolean(currentState.active) : null;
+        const wasCoachActive = Boolean(currentCoachState?.active);
         currentState = msg.data;
         const stateChanged =
           prevGeneration !== currentState.plan_generation ||
           prevActive !== Boolean(currentState.active);
+        applyCoachState(currentState.coach || null);
+        if (!wasCoachActive && currentCoachState?.active) {
+          queryAndReportActiveTab("activated");
+        }
         early.forEach(replacePage);
         early.clear();
         syncDynamicRules(currentState).catch((err) => {
@@ -280,6 +482,14 @@ function connectNative() {
         if (stateChanged) {
           notifyBlockTabs();
         }
+      } else if (
+        msg.data &&
+        typeof msg.data === "object" &&
+        "session_id" in msg.data &&
+        "pending_close_tabs" in msg.data
+      ) {
+        // Immediate `CoachExtensionState` returned from `coach_tab_event` / `coach_action`.
+        applyCoachState(msg.data);
       }
     });
     port.onDisconnect.addListener(() => {
@@ -298,9 +508,7 @@ function connectNative() {
 
 function startPolling() {
   if (pollTimer === null) {
-    pollTimer = setInterval(() => {
-      requestState();
-    }, POLL_INTERVAL_MS);
+    pollTimer = setInterval(poll, activePollIntervalMs);
   }
   try {
     api.alarms?.create(HEARTBEAT_ALARM, { periodInMinutes: 0.5 });
@@ -316,7 +524,7 @@ function startPolling() {
 
 api.alarms?.onAlarm.addListener((alarm) => {
   if (alarm?.name === HEARTBEAT_ALARM) {
-    requestState();
+    poll();
   }
 });
 
@@ -350,6 +558,51 @@ api.webNavigation?.onCompleted?.addListener((details) => {
 api.tabs?.onRemoved?.addListener((tabId) => {
   blockedTabs.delete(tabId);
   early.delete(tabId);
+  if (lastOverlayKey?.tabId === tabId) {
+    lastOverlayKey = null;
+  }
+});
+
+// Privacy-strict tab tracking: only reports active tab domain/title while a
+// Focus Coach session is actively running.
+api.tabs?.onActivated?.addListener((activeInfo) => {
+  if (!currentCoachState?.active || typeof activeInfo?.tabId !== "number") {
+    return;
+  }
+  if (typeof api.tabs?.get === "function") {
+    try {
+      Promise.resolve(api.tabs.get(activeInfo.tabId))
+        .then((tab) => reportActiveTabTelemetry(tab, "activated"))
+        .catch(() => {});
+    } catch {
+      // Ignore closed tabs.
+    }
+  } else {
+    queryAndReportActiveTab("activated");
+  }
+});
+
+api.tabs?.onUpdated?.addListener((tabId, changeInfo, tab) => {
+  if (!currentCoachState?.active || !tab?.active) {
+    return;
+  }
+  if (!changeInfo || (!changeInfo.url && !changeInfo.title)) {
+    return;
+  }
+  if (tabUpdateDebounce !== null) {
+    clearTimeout(tabUpdateDebounce);
+  }
+  tabUpdateDebounce = setTimeout(() => {
+    tabUpdateDebounce = null;
+    reportActiveTabTelemetry({ ...tab, id: tabId }, "updated");
+  }, TAB_UPDATE_DEBOUNCE_MS);
+});
+
+api.windows?.onFocusChanged?.addListener((windowId) => {
+  if (!currentCoachState?.active || windowId === -1) {
+    return;
+  }
+  queryAndReportActiveTab("window_focus");
 });
 
 function replacePage(details) {
@@ -401,6 +654,30 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.type === "report_block_rendered") {
     reportBlockRendered(msg.host);
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (msg.type === "coach_overlay_action" && msg.intervention_id && msg.action) {
+    lastOverlayKey = null;
+    sendNative({
+      cmd: "coach_action",
+      intervention_id: msg.intervention_id,
+      action: msg.action,
+      browser: BROWSER,
+      version: EXTENSION_VERSION,
+    });
+    // Close the parked tab immediately when triggered directly from the Firefox overlay.
+    if (
+      msg.action?.action === "park_and_close" &&
+      typeof msg.tab_id === "number" &&
+      typeof api.tabs?.remove === "function"
+    ) {
+      try {
+        Promise.resolve(api.tabs.remove(msg.tab_id)).catch(() => {});
+      } catch {
+        // Ignore if already closed.
+      }
+    }
     sendResponse({ ok: true });
     return false;
   }

@@ -5,6 +5,7 @@
 mod blocks;
 mod breaks;
 mod clock;
+mod coach;
 mod config_io;
 mod custom_lists;
 mod extension;
@@ -282,6 +283,10 @@ pub struct Daemon {
     block_counts: HashMap<String, (usize, usize)>,
     /// Live heartbeat and recent block-render tracker for the companion browser extension.
     extension: Mutex<extension::ExtensionTracker>,
+    /// Local Adaptive Focus Coach runtime and SQLite store (`coach.db`).
+    coach: Mutex<Option<crate::coach::CoachRuntime>>,
+    /// Desktop PIDs queued to be minimized by the enforcement loop after Stage 2 "Park & minimize".
+    pending_minimize_pids: Vec<u32>,
 }
 
 /// Why a request is refused.

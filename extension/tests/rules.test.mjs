@@ -474,7 +474,7 @@ test("the background script replaces blocked pages, but not preloaded ones", asy
 // More would mean a longer store review and a frightening message for users.
 test("the Chromium extension asks for no access to websites", () => {
   const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
-  assert.deepEqual(manifest.permissions, ["webNavigation", "nativeMessaging", "alarms"]);
+  assert.deepEqual(manifest.permissions, ["webNavigation", "nativeMessaging", "alarms", "tabs"]);
   assert.equal(manifest.host_permissions, undefined);
   assert.equal(manifest.content_scripts, undefined);
 });
@@ -601,6 +601,8 @@ test("extension HTML surfaces and Firefox manifest include WCAG landmarks, live 
   assert.match(popupHtml, /<dt class="label">Service<\/dt>/);
   assert.match(popupHtml, /<dd id="status-badge"/);
   assert.match(popupHtml, /role="status"[^>]*aria-live="polite"/);
+  // The browser sizes the popup by its content: a percentage would leave a narrow strip.
+  assert.match(read("../popup.css"), /^body \{[^}]*\n {2}width: [\d.]+rem;/);
 
   const blockHtml = read("../block.html");
   assert.match(blockHtml, /<link rel="stylesheet" href="tokens\.css">/);

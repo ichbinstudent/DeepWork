@@ -178,6 +178,21 @@ function Stop-Block([string]$name) {
     $exit = Start-BlockExit $name
     Complete-BlockExit $exit
 }
+# The mini-timer during a Focus Coach session.
+function Save-MiniTimer([string]$name) {
+    Ctl coach start 'Write the report' --tag writing 5 | Out-Null
+    $shot = Join-Path $logs "$name.png"
+    Remove-Item $shot -Force -ErrorAction SilentlyContinue
+    $log = Join-Path $logs "$name.log"
+    $env:DEEPWORK_DEBUG_MINI_SHOT = $shot
+    $p = Start-Process (Join-Path $dir 'deepwork.exe') -PassThru -RedirectStandardError $log -RedirectStandardOutput "$log.out"
+    $ended = $p.WaitForExit(60000)
+    if (-not $ended) { $p.Kill() }
+    Remove-Item Env:DEEPWORK_DEBUG_MINI_SHOT
+    Get-Content $log -ErrorAction SilentlyContinue
+    Check ($ended -and (Test-Path $shot)) "screenshot of $name"
+    Check ((Ctl coach stop) -match 'Write the report') 'the Focus Coach session ends with its review'
+}
 function ServiceUp {
     for ($i = 0; $i -lt 40; $i++) {
         $s = Get-Service DeepWork -ErrorAction SilentlyContinue
@@ -387,6 +402,7 @@ $agedStart = Get-Date
 
 $out = Ctl status
 Check ($out -match 'No blocks yet') 'status answers'
+Save-MiniTimer 'mini-timer-coach'
 $online = (FindsRecord 'example.com') -and (CanConnect '1.1.1.1')
 Write-Host "DNS and 1.1.1.1 can be reached: $online"
 $out = Ctl add Test --lock none list:gambling example.com
@@ -496,6 +512,7 @@ if ($env:RUNNER_ARCH -eq 'ARM64') {
     Check $added 'tray icon'
 }
 Remove-Item Env:DEEPWORK_DEBUG_PAGES, Env:DEEPWORK_DEBUG_SHOT, Env:DEEPWORK_DEBUG_SIZE
+Save-MiniTimer 'mini-timer-block-and-coach'
 
 # The app picker.
 $env:DEEPWORK_DEBUG_OPEN = 'apps'

@@ -450,17 +450,28 @@ impl Daemon {
         id: &str,
         minutes: u32,
         pomodoro: Option<PomodoroOverride>,
+        coach: Option<deepwork_core::coach::CoachSessionSetup>,
         now: f64,
     ) -> R<()> {
         let pomodoro = pomodoro.map(PomodoroOverride::sanitized);
         if self.check_start(id, minutes, pomodoro, now)? {
             self.require_exit_cooldown(id, ExitCooldownAction::Update, "Weakening", now)?;
         }
-        self.apply_start(id, minutes, pomodoro, now)
+        self.apply_start(id, minutes, pomodoro, now)?;
+        if let Some(setup) = coach {
+            self.attach_coach_session(setup, vec![id.to_string()], minutes, now)?;
+        }
+        Ok(())
     }
 
     /// Starts all of these blocks, or none of them.
-    pub(super) fn start_blocks(&mut self, ids: &[String], minutes: u32, now: f64) -> R<()> {
+    pub(super) fn start_blocks(
+        &mut self,
+        ids: &[String],
+        minutes: u32,
+        coach: Option<deepwork_core::coach::CoachSessionSetup>,
+        now: f64,
+    ) -> R<()> {
         if ids.is_empty() {
             return Err("Pick at least one block to start".into());
         }
@@ -468,7 +479,11 @@ impl Daemon {
             self.check_start(id, minutes, None, now)?;
         }
         ids.iter()
-            .try_for_each(|id| self.apply_start(id, minutes, None, now))
+            .try_for_each(|id| self.apply_start(id, minutes, None, now))?;
+        if let Some(setup) = coach {
+            self.attach_coach_session(setup, ids.to_vec(), minutes, now)?;
+        }
+        Ok(())
     }
 
     pub(super) fn schedule_session(

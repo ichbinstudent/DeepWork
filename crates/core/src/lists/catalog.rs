@@ -463,6 +463,7 @@ pub const LISTS: &[FilterList] = &[
         icon: "x-office-document-symbolic",
         websites: &[
             "news.ycombinator.com",
+            "news.google.com",
             "cnn.com",
             "bbc.com",
             "bbc.co.uk",

@@ -82,6 +82,7 @@ impl Cli<'_> {
             ["events", rest @ ..] => self.events(rest),
             ["dismiss-recovery"] => self.dismiss_recovery(),
             ["start", rest @ ..] => self.start(rest),
+            ["coach", rest @ ..] => self.coach(rest),
             ["cancel-scheduled", rest @ ..] => self.cancel_scheduled(rest),
             ["stop", key] => self.stop(key),
             ["break", rest @ ..] => self.take_break(rest),
@@ -180,7 +181,7 @@ impl Cli<'_> {
     }
 
     /// Ends the command unless the user agrees to `action`.
-    fn confirm(&mut self, yes: bool, question: impl Display, action: &str) -> Done {
+    pub(super) fn confirm(&mut self, yes: bool, question: impl Display, action: &str) -> Done {
         if yes {
             return Ok(());
         }
@@ -290,11 +291,23 @@ impl Cli<'_> {
     }
 
     fn start(&mut self, rest: &[&str]) -> Done {
-        let args = Args::new("start", rest, &[YES, AT, UNTIL])?;
+        let args = Args::new(
+            "start",
+            rest,
+            &[
+                YES,
+                AT,
+                UNTIL,
+                ("--intent", "a Focus Coach session goal"),
+                ("--tag", "a Focus Coach workflow tag"),
+            ],
+        )?;
         let Some((key, minutes)) = args.rest.split_first() else {
             return Err(wrong_arguments("start").into());
         };
         let (length, yes) = (args.length(minutes)?, args.has("--yes"));
+        let coach_intent = args.value("--intent");
+        let coach_tag = args.value("--tag");
         let b = self.block(key)?;
         let now = now();
         let (name, lock) = (&b.config.name, b.config.lock.label());
@@ -324,7 +337,14 @@ impl Cli<'_> {
             format!("{undo}\nConfirm start?")
         };
         self.confirm_strict(&b, yes, what, &question)?;
-        self.client.start_block(&b.id, minutes, None)?;
+        let coach = coach_intent.map(|intent| deepwork_core::coach::CoachSessionSetup {
+            intent: intent.to_string(),
+            workflow_tag: coach_tag.map(str::to_string),
+            duration_minutes: minutes,
+            block_ids: vec![b.id.clone()],
+        });
+        self.client
+            .start_block_with_coach(&b.id, minutes, None, coach)?;
         let (status, after) = self.after(&b)?;
         self.say(started_text(&b, &after, minutes, time(&status)))?;
         for warning in runtime_warnings(&status) {

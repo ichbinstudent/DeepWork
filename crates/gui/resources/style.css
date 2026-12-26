@@ -250,6 +250,9 @@ floating-sheet scrolledwindow:focus:focus-visible {
   font-size: 0.88em;
   font-weight: 700;
 }
+.mini-timer-goal {
+  font-size: 0.82em;
+}
 .mini-timer-pill {
   padding: 2px 8px;
   font-size: 0.72em;

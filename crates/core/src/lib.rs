@@ -6,6 +6,7 @@ use std::sync::{LockResult, PoisonError};
 pub mod make;
 
 pub mod client;
+pub mod coach;
 pub mod diagnostics;
 pub mod doh;
 pub mod import;

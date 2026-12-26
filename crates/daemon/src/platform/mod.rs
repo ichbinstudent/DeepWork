@@ -232,6 +232,13 @@ pub struct WindowClose {
     pub block: String,
 }
 
+/// Active foreground desktop window (owning PID and window title).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForegroundWindow {
+    pub pid: u32,
+    pub title: String,
+}
+
 /// Enumerating visible top-level windows and politely asking matching ones
 /// to close (never terminating the host process), plus foreground-window and
 /// session-activity queries when supported by the desktop session.
@@ -265,6 +272,21 @@ pub trait WindowGuard: Send {
     /// `None` if not provided by the window guard.
     fn user_activity(&mut self) -> Option<UserActivity> {
         None
+    }
+    /// Whether [`WindowGuard::foreground_window`] can inspect the active
+    /// foreground window title and PID on this desktop session.
+    fn supports_foreground_context(&self) -> bool {
+        false
+    }
+    /// Return the currently focused foreground window's owning PID and title,
+    /// or `None` when unavailable (e.g. Linux Wayland, locked screen, headless).
+    fn foreground_window(&mut self) -> Option<ForegroundWindow> {
+        None
+    }
+    /// Best-effort minimize visible top-level windows belonging to `pid`
+    /// (used by Focus Coach Stage 2 "Park & minimize").
+    fn minimize_pid(&mut self, _pid: u32) -> bool {
+        false
     }
 }
 
@@ -318,6 +340,7 @@ impl Platform {
         caps.idle_detection = self.system.supports_idle_detection()
             || windows.is_some_and(|w| w.supports_idle_detection());
         caps.foreground_metering = windows.is_some_and(|w| w.supports_foreground_pids());
+        caps.foreground_context = windows.is_some_and(|w| w.supports_foreground_context());
     }
 }
 

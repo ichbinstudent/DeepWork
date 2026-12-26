@@ -60,6 +60,7 @@ fn protocol_round_trip_activity_and_close_titles() {
             helper_out_tx,
             || SessionActivityReport {
                 foreground_pid: Some(4242),
+                foreground_title: Some("Editor".into()),
                 idle_ms: Some(1500),
                 locked: false,
             },
@@ -89,6 +90,7 @@ fn protocol_round_trip_activity_and_close_titles() {
         GuardResponse::Activity {
             report: SessionActivityReport {
                 foreground_pid: Some(4242),
+                foreground_title: Some("Editor".into()),
                 idle_ms: Some(1500),
                 locked: false,
             }
@@ -351,6 +353,7 @@ impl SessionGuardBackend for MockBackend {
                             })
                             .collect(),
                     },
+                    GuardRequest::MinimizePid { .. } => GuardResponse::Minimized { ok: true },
                 };
                 let encoded = serde_json::to_string(&resp).unwrap();
                 if write_bounded_line(&mut writer, &encoded, MAX_RESPONSE_LINE_BYTES).is_err() {
@@ -393,6 +396,7 @@ fn single_helper_spawn_per_active_session_across_many_ticks() {
             foreground_pid: Some(101),
             idle_ms: Some(500),
             locked: false,
+            foreground_title: None,
         },
     );
     backend.set_report(
@@ -401,6 +405,7 @@ fn single_helper_spawn_per_active_session_across_many_ticks() {
             foreground_pid: Some(202),
             idle_ms: Some(1200),
             locked: false,
+            foreground_title: None,
         },
     );
     let spawn_count = backend.spawn_count.clone();
@@ -458,6 +463,7 @@ fn crash_detection_and_backoff_respawn() {
             foreground_pid: Some(555),
             idle_ms: Some(100),
             locked: false,
+            foreground_title: None,
         },
     );
     let spawn_count = backend.spawn_count.clone();
@@ -513,6 +519,7 @@ fn stalled_helper_times_out_without_blocking_and_restarts() {
             foreground_pid: Some(777),
             idle_ms: Some(250),
             locked: false,
+            foreground_title: None,
         },
     );
     let spawn_count = backend.spawn_count.clone();
@@ -551,6 +558,7 @@ fn prunes_workers_and_cached_reports_when_session_ends() {
             foreground_pid: Some(11),
             idle_ms: Some(100),
             locked: false,
+            foreground_title: None,
         },
     );
     backend.set_report(
@@ -559,6 +567,7 @@ fn prunes_workers_and_cached_reports_when_session_ends() {
             foreground_pid: Some(22),
             idle_ms: Some(200),
             locked: false,
+            foreground_title: None,
         },
     );
     let active_sessions = backend.active_sessions.clone();
@@ -601,6 +610,7 @@ fn activity_cache_ttl_and_locked_aggregation() {
             foreground_pid: Some(10),
             idle_ms: Some(900),
             locked: true,
+            foreground_title: None,
         },
     );
     backend.set_report(
@@ -609,6 +619,7 @@ fn activity_cache_ttl_and_locked_aggregation() {
             foreground_pid: Some(20),
             idle_ms: Some(400),
             locked: false,
+            foreground_title: None,
         },
     );
     let reports = backend.reports.clone();
@@ -638,6 +649,7 @@ fn activity_cache_ttl_and_locked_aggregation() {
             foreground_pid: Some(20),
             idle_ms: Some(400),
             locked: true,
+            foreground_title: None,
         },
     );
     let t1 = t0 + ACTIVITY_POLL_INTERVAL;
@@ -659,6 +671,7 @@ fn activity_cache_ttl_and_locked_aggregation() {
             t1,
             SessionActivityReport {
                 foreground_pid: Some(10),
+                foreground_title: None,
                 idle_ms: Some(100),
                 locked: false,
             },
@@ -680,6 +693,7 @@ fn in_session_direct_execution_spawns_zero_helpers() {
             foreground_pid: Some(909),
             idle_ms: Some(300),
             locked: false,
+            foreground_title: None,
         },
     );
     let spawn_count = backend.spawn_count.clone();
@@ -713,6 +727,7 @@ fn unexpected_exits_cap_backoff_and_run_rate_limited_fallback() {
             foreground_pid: Some(808),
             idle_ms: Some(100),
             locked: false,
+            foreground_title: None,
         },
     );
     let spawn_count = backend.spawn_count.clone();
@@ -841,4 +856,85 @@ fn idle_max_backoff_is_clamped_when_window_enforcement_starts() {
             .iter()
             .any(|c| c.title == "s1-Reddit")
     }));
+}
+
+#[test]
+fn foreground_window_and_minimize_pid_work_for_local_and_remote_sessions() {
+    // 1. Direct helper loop handles MinimizePid and returns ok.
+    let (helper_in_rx, mut parent_in_tx) = std::io::pipe().unwrap();
+    let (parent_out_rx, helper_out_tx) = std::io::pipe().unwrap();
+    let minimized_pids = Arc::new(Mutex::new(Vec::new()));
+    let minimized_clone = minimized_pids.clone();
+
+    let helper = std::thread::spawn(move || {
+        run_session_guard_loop_with_minimize(
+            BufReader::new(helper_in_rx),
+            helper_out_tx,
+            SessionActivityReport::default,
+            |_| Vec::new(),
+            move |pid| {
+                minimized_clone.lock().held().push(pid);
+                pid == 999
+            },
+        )
+    });
+
+    let mut parent_out = BufReader::new(parent_out_rx);
+    let req = serde_json::to_string(&GuardRequest::MinimizePid { pid: 999 }).unwrap();
+    write_bounded_line(&mut parent_in_tx, &req, MAX_REQUEST_LINE_BYTES).unwrap();
+    let line = read_bounded_line(&mut parent_out, MAX_RESPONSE_LINE_BYTES)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<GuardResponse>(&line).unwrap(),
+        GuardResponse::Minimized { ok: true }
+    );
+    drop(parent_in_tx);
+    helper.join().unwrap().unwrap();
+    assert_eq!(*minimized_pids.lock().held(), vec![999]);
+
+    // 2. Local in-session manager returns foreground window title and calls minimize_pid_local.
+    let mut local_backend = MockBackend::new(vec![1]);
+    local_backend.current_session = Some(1);
+    local_backend.set_report(
+        1,
+        SessionActivityReport {
+            foreground_pid: Some(777),
+            foreground_title: Some("Thesis.md — VS Code".into()),
+            idle_ms: Some(120),
+            locked: false,
+        },
+    );
+    let mut local_mgr = SessionGuardManager::new(local_backend);
+    assert_eq!(
+        local_mgr.foreground_window(),
+        Some(ForegroundWindow {
+            pid: 777,
+            title: "Thesis.md — VS Code".into(),
+        })
+    );
+    // Default SessionGuardBackend::minimize_pid_local returns false.
+    assert!(!local_mgr.minimize_pid(777));
+
+    // 3. Remote Session 0 manager dispatches MinimizePid and caches foreground_window.
+    let remote_backend = MockBackend::new(vec![1]);
+    remote_backend.set_report(
+        1,
+        SessionActivityReport {
+            foreground_pid: Some(555),
+            foreground_title: Some("Reddit - Dive into anything".into()),
+            idle_ms: Some(250),
+            locked: false,
+        },
+    );
+    let mut remote_mgr = SessionGuardManager::new(remote_backend);
+    let _ = remote_mgr.foreground_window();
+    assert!(wait_until(Duration::from_secs(2), || {
+        remote_mgr.foreground_window()
+            == Some(ForegroundWindow {
+                pid: 555,
+                title: "Reddit - Dive into anything".into(),
+            })
+    }));
+    assert!(remote_mgr.minimize_pid(555));
 }

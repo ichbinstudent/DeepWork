@@ -18,6 +18,7 @@
     <file>tray/deepwork-break-symbolic.svg</file>
     <file>tray/deepwork-frozen-symbolic.svg</file>
     <file>tray/deepwork-offline-symbolic.svg</file>
+    <file>tray/deepwork-coach-warn-symbolic.svg</file>
     <file alias="icons/scalable/apps/io.github.ichbinstudent.DeepWork.svg">../../../assets/icon.svg</file>
   </gresource>
 </gresources>

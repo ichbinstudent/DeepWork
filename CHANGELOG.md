@@ -6,6 +6,19 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ## [Unreleased]
 
+### Added
+
+- **Adaptive Focus Coach**: Start a session with a goal, and DeepWork notices when you drift away from it
+  or switch around a lot. It hints first, then asks, and only blocks if you carry on. What distracted
+  you can wait in the *Parking Lot* until the session is over. Everything stays on your computer.
+- **News list**: Google News is on it now.
+- **Mini-timer**: It shows Focus Coach sessions too, with your goal, the time left, and whether you're
+  on track. *Settings → General → Show when a session starts* opens it by itself.
+
+### Fixed
+
+- **Browser extension**: Its popup was only a narrow strip.
+
 ## [0.6.0] - 2026-12-25
 
 ### Added

@@ -1,8 +1,10 @@
 # Store listing
 
 What the Chrome Web Store, Microsoft Edge Add-ons and [Firefox Add-ons](#firefox-add-ons) ask for.
-`./.github/scripts/package-extension.ps1` builds the packages to upload: `dist/deepwork-extension-<version>.zip`
-for Chrome and Edge, and `dist/deepwork-extension-firefox-<version>.zip` for Firefox.
+`./.github/scripts/package-extension.ps1` builds and validates the packages to upload:
+`dist/deepwork-extension-<version>.zip` for Chrome and Edge, and
+`dist/deepwork-extension-firefox-<version>.zip` for Firefox. CI (`browser-extension` artifact) and
+the Release workflow (`.github/workflows/release.yml`) also build these ZIPs automatically.
 
 The Chrome Web Store gave the extension the ID `affbhkbblidmmbokjacjjbeglikdnmmf`. `key` in
 `manifest.json` is its public key (*Package → View public key*), so that a copy loaded by hand gets
@@ -45,6 +47,7 @@ tests check that the IDs match.
 | `webNavigation` | Notices when a tab opens a website that the user blocks in the DeepWork app, to show the block page there instead. |
 | `nativeMessaging` | Gets the list of blocked websites from the DeepWork app on the same computer, and tells it which blocked site was replaced. The extension uses no server. |
 | `alarms` | Asks the app for the current blocks every 30 seconds, so that blocks start and end on time while the extension is idle. |
+| `tabs` | Reads the active tab's domain and title **only** during an active Focus Coach session to detect context drift locally, and closes a tab when the user chooses *Park & close*. |
 
 The extension asks for no access to websites (`host_permissions`): the browser's policy blocks them,
 and showing another page in a tab needs no access. Asking for it would mean a longer review, and
@@ -92,13 +95,16 @@ Notes to reviewer:
 >
 > Native messaging: the extension gets the list of blocked sites from the DeepWork service on the same
 > computer. It sends the service the name of a blocked site that it replaced, so that the user doesn't get
-> a notification about it as well. That is why it declares browsingActivity. The service keeps the name in
-> memory for a few seconds. Each request also carries the browser's name and the extension's version, which the app
-> needs to show the connection and to know which browser the extension covers. Nothing leaves the
-> computer.
+> a notification about it as well. Only while the user explicitly runs an Adaptive Focus Coach session, it
+> also sends the active tab's domain and title to the local service to detect drift and can close a tab the
+> user explicitly parks. That is why it declares browsingActivity. Each request also carries the browser's
+> name and the extension's version, which the app needs to show the connection and to know which browser
+> the extension covers. Nothing leaves the computer.
 >
-> Host permissions: blocks can be for any website, and redirecting a blocked page to DeepWork's page with
-> declarativeNetRequest needs access to that site. The extension doesn't read or change page content.
+> Host permissions & scripting: blocks can be for any website, and redirecting a blocked page to DeepWork's
+> page with declarativeNetRequest needs access to that site. During an active Focus Coach session only,
+> `scripting` injects an in-page Shadow-DOM check-in prompt (`src/coach_overlay.js`) without reloading the
+> tab. Outside that prompt, the extension doesn't read or change page content.
 >
 > The code isn't minified or generated: https://github.com/ichbinstudent/DeepWork/tree/main/extension
 
