@@ -20,7 +20,8 @@ python3 .github/scripts/third_party_notices.py "$work/THIRD-PARTY-NOTICES.txt"
 # (linked by .gnu_debuglink).
 name="deepwork-$version-linux-x86_64"
 mkdir -p "$work/stripped" "$work/$name-debug"
-for f in deepwork deepwork-daemon deepworkctl; do
+programs=(deepwork deepwork-daemon deepworkctl deepwork-semantic)
+for f in "${programs[@]}"; do
     objcopy --only-keep-debug "$bin/$f" "$work/$name-debug/$f.debug"
     strip --strip-debug --strip-unneeded -o "$work/stripped/$f" "$bin/$f"
     (cd "$work/$name-debug" && objcopy --add-gnu-debuglink="$f.debug" "$work/stripped/$f")
@@ -30,7 +31,7 @@ bin="$work/stripped"
 
 # Tarball with the install script.
 mkdir -p "$work/$name/bin" "$work/$name/assets"
-cp "$bin/deepwork" "$bin/deepwork-daemon" "$bin/deepworkctl" "$work/$name/bin/"
+cp "${programs[@]/#/$bin/}" "$work/$name/bin/"
 cp -R data "$work/$name/"
 cp assets/icon.svg "$work/$name/assets/"
 cp -R packaging/linux/man packaging/linux/install-extension.sh extension "$work/$name/"
@@ -39,14 +40,14 @@ cp install.sh uninstall.sh README.md LICENSE "$work/THIRD-PARTY-NOTICES.txt" "$w
 tar -C "$work" -czf "$out/$name.tar.gz" "$name"
 
 # The newest glibc symbol version the binaries need.
-glibc=$(objdump -T "$bin"/deepwork "$bin"/deepwork-daemon "$bin"/deepworkctl |
+glibc=$(objdump -T "${programs[@]/#/$bin/}" |
     grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
 
 # Set PACKAGE_MAINTAINER (a repository variable in CI) to a real address.
 maintainer="${PACKAGE_MAINTAINER:-DeepWork contributors <maintainer@deepwork.invalid>}"
 stage="$work/stage"
 mkdir -p "$stage/bin"
-cp "$bin/deepwork" "$bin/deepwork-daemon" "$bin/deepworkctl" "$stage/bin/"
+cp "${programs[@]/#/$bin/}" "$stage/bin/"
 sed "s|@BINDIR@|/usr/bin|" data/deepwork.service >"$stage/deepwork.service"
 cp "$work/THIRD-PARTY-NOTICES.txt" "$stage/"
 packaging/linux/install-extension.sh /usr "$stage/extension"

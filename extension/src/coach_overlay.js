@@ -177,6 +177,12 @@
       ? `${intervention.display_label} — ${intervention.title}`
       : intervention.display_label || "";
 
+    // Older services give no advice.
+    const tip = document.createElement("p");
+    tip.className = "sub";
+    tip.textContent = intervention.tip || "";
+    tip.hidden = !intervention.tip;
+
     const noteInput = document.createElement("input");
     noteInput.type = "text";
     noteInput.maxLength = 300;
@@ -220,7 +226,7 @@
     });
 
     actions.append(parkBtn, snoozeBtn, belongsBtn);
-    card.append(top, title, sub, noteInput, actions);
+    card.append(top, title, tip, sub, noteInput, actions);
     shadow.append(style, card);
 
     activeKeyDown = (e) => {

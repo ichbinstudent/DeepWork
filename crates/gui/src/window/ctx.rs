@@ -12,6 +12,7 @@ use deepwork_core::protocol::BlockStatus;
 
 use crate::announce::Announcer;
 use crate::audio::AudioController;
+use crate::coach::SemanticCoach;
 use crate::dnd::DndController;
 use crate::hotkeys::HotkeyController;
 use crate::store::Store;
@@ -106,6 +107,7 @@ pub struct Ctx {
     pub hotkeys: Rc<HotkeyController>,
     pub dnd: Rc<DndController>,
     pub audio: Rc<AudioController>,
+    pub semantic: Rc<SemanticCoach>,
     pub window: adw::ApplicationWindow,
     pub toasts: adw::ToastOverlay,
     /// Navigation stack of the "Focus" page (the block editor is pushed here).
@@ -125,6 +127,8 @@ pub struct Ctx {
     pub resume_freeze_schedule: Hook<()>,
     /// Shows a tab of the "Settings" page.
     pub settings_tab: Hook<str>,
+    /// Asks for a goal on the "Coach" page.
+    pub plan_session: Hook<()>,
 }
 
 impl Ctx {
@@ -134,6 +138,7 @@ impl Ctx {
         hotkeys: Rc<HotkeyController>,
         dnd: Rc<DndController>,
         audio: Rc<AudioController>,
+        semantic: Rc<SemanticCoach>,
         window: adw::ApplicationWindow,
         toasts: adw::ToastOverlay,
         breakpoints: (adw::Breakpoint, adw::Breakpoint),
@@ -145,6 +150,7 @@ impl Ctx {
             hotkeys,
             dnd,
             audio,
+            semantic,
             window,
             toasts,
             blocks_nav: adw::NavigationView::new(),
@@ -157,6 +163,7 @@ impl Ctx {
             skip_next_freeze: Hook::default(),
             resume_freeze_schedule: Hook::default(),
             settings_tab: Hook::default(),
+            plan_session: Hook::default(),
         });
         let popped = weak!([ctx], |nav: &_, page: &_| ctx
             .on_blocks_nav_popped(nav, page));

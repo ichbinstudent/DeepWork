@@ -9,7 +9,6 @@ use deepwork_core::model::{enumerate_date_range, format_date_key, last_days, tod
 use deepwork_core::protocol::{DayStats, SessionHistoryPage, Stats};
 
 use crate::apps::{self, AppEntry};
-use crate::coach::InsightsSection;
 use crate::util::{AsyncFocusGuard, focus_total, icon_button_labeled, plural, vbox};
 use crate::widgets::chart::Bar;
 use crate::window::Ctx;
@@ -199,7 +198,6 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let (chart, update_chart) = sections::focus_chart(&refresh);
     let (websites, update_websites) = sections::top_blocked(false, &refresh);
     let (blocked_apps, update_apps) = sections::top_blocked(true, &refresh);
-    let insights = InsightsSection::new(ctx);
     // The sessions know the names of deleted blocks.
     let history = History::new(
         ctx,
@@ -207,18 +205,15 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     );
     let content = vbox(24).build();
     append!(
-        content; filters.widget, tiles, chart, websites, blocked_apps, insights.widget,
-        history.widget
+        content; filters.widget, tiles, chart, websites, blocked_apps, history.widget
     );
 
     let installed: Rc<RefCell<Vec<AppEntry>>> = Rc::default();
     let shown = RefCell::new(None);
-    let update = with!([ctx, filters, history, installed, insights], move || {
+    let update = with!([ctx, filters, history, installed], move || {
         let now = deepwork_core::now();
         let stats = ctx.store.stats();
         let status = ctx.store.status().unwrap_or_default();
-        let session = status.coach.as_ref().map(|coach| &coach.session_id[..]);
-        insights.sync(session);
         let settings = &status.settings;
         let streak_goal = settings.streak_goal_minutes;
         let countable = ctx.store.capabilities().https_filter;
@@ -274,7 +269,6 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     refresh.connect_clicked(with!([ctx], move |button| {
         let focus = AsyncFocusGuard::capture(button);
         button.set_sensitive(false);
-        insights.refresh();
         gtk::glib::spawn_future_local(with!([button, ctx, history], async move {
             let result = ctx.store.refresh_stats().await;
             button.set_sensitive(true);

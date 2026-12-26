@@ -241,6 +241,26 @@ floating-sheet scrolledwindow:focus:focus-visible {
   box-shadow: 0 0 0 2px var(--error-color);
 }
 
+/* ---------- the coach ---------- */
+.coach-bubble {
+  padding: 14px 18px;
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--accent-bg-color) 12%, var(--card-bg-color));
+}
+/* Drawn in the color of the bubble. */
+.coach-tail {
+  color: color-mix(in srgb, var(--accent-bg-color) 12%, var(--card-bg-color));
+}
+.mini-timer-bubble.coach-bubble {
+  padding: 6px 10px;
+  border-radius: 10px;
+}
+.coach-chip,
+.coach-chips > button {
+  min-height: 24px;
+  padding: 5px 16px;
+}
+
 /* ---------- floating mini-timer window ---------- */
 .mini-timer-header {
   min-height: 32px;

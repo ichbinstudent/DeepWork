@@ -309,7 +309,8 @@ Check ((sc.exe qfailure DeepWork | Out-String) -match 'RESTART') 'service restar
 Check ((Get-ItemProperty $uninstallKey).DisplayVersion -eq $version) "Settings > Apps lists DeepWork $version"
 Check ([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' -contains $dir) 'deepworkctl is on the PATH'
 Check ((& $ctl --version) -match [regex]::Escape($version)) 'deepworkctl --version'
-foreach ($exe in 'deepwork.exe', 'deepwork-daemon.exe', 'deepworkctl.exe') {
+Check ((& (Join-Path $dir 'deepwork-semantic.exe') --version) -match [regex]::Escape($version)) 'deepwork-semantic --version'
+foreach ($exe in 'deepwork.exe', 'deepwork-daemon.exe', 'deepworkctl.exe', 'deepwork-semantic.exe') {
     $info = (Get-Item (Join-Path $dir $exe)).VersionInfo
     Check ($info.ProductVersion -eq $version -and $info.ProductName -eq 'DeepWork') "$exe has version information"
     # Two would mean that Windows may go by the compiler's.
@@ -340,7 +341,7 @@ if ($storeExtension) {
 }
 # Signed packages: every program we build, the installer and the uninstaller.
 if ((Get-AuthenticodeSignature $Setup).SignerCertificate) {
-    foreach ($exe in 'deepwork.exe', 'deepwork-daemon.exe', 'deepworkctl.exe', 'unins000.exe') {
+    foreach ($exe in 'deepwork.exe', 'deepwork-daemon.exe', 'deepworkctl.exe', 'deepwork-semantic.exe', 'unins000.exe') {
         Check ([bool](Get-AuthenticodeSignature (Join-Path $dir $exe)).SignerCertificate) "$exe is signed"
     }
 } else {
@@ -482,7 +483,7 @@ $testExit = Start-BlockExit 'Test'
 # bundle must be complete). Render every page in one launch.
 $shots = Join-Path $env:RUNNER_TEMP 'shots'
 New-Item -ItemType Directory -Force $shots | Out-Null
-$pages = @('focus', 'freeze', 'stats', 'settings')
+$pages = @('focus', 'coach', 'freeze', 'stats', 'settings')
 foreach ($page in $pages) {
     Remove-Item (Join-Path $shots "$page.png") -Force -ErrorAction SilentlyContinue
 }

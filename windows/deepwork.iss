@@ -193,6 +193,7 @@ begin
   end;
   Sys('taskkill.exe', '/F /IM deepwork-daemon.exe');
   Sys('taskkill.exe', '/F /IM deepwork.exe');
+  Sys('taskkill.exe', '/F /IM deepwork-semantic.exe');
   Sleep(500);
 end;
 

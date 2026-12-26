@@ -17,6 +17,7 @@ gtk = { version = "0.11.5", package = "gtk4", features = ["v4_14"] }
 pangocairo = "0.22.9"
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.11.1"
 
 [dev-dependencies]
 deepwork-core = { workspace = true, features = ["testing"] }

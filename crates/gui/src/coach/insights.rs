@@ -1,22 +1,19 @@
-//! What Focus Coach found out across sessions: a section of the Statistics page,
-//! and a suggestion for the length of a new session.
+//! What the coach found out across sessions, and a suggestion for the length of a new
+//! one.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::coach::{
-    CoachInsights, DEFAULT_COACH_DURATION_MINUTES, DEFAULT_INSIGHT_DAYS, MIN_INSIGHT_SESSIONS,
-    suggest_duration,
+    CoachInsights, DEFAULT_COACH_DURATION_MINUTES, MIN_INSIGHT_SESSIONS, suggest_duration,
 };
 use gtk::Align;
 
 use crate::a11y;
 use crate::util::{
-    boxed_list, focus_total, plural, rebuild_listbox, set_visible_with_fallback, spawn,
-    text_button, vbox,
+    boxed_list, focus_total, plural, rebuild_listbox, set_visible_with_fallback, text_button, vbox,
 };
-use crate::window::Ctx;
 
 /// "40m", or that there is usually no distraction.
 fn focus_span(secs: Option<u64>) -> String {
@@ -59,23 +56,19 @@ impl Part {
     }
 }
 
-/// The section of the Statistics page. It is hidden before the first session.
+/// The section of the Coach page. It has nothing to say before the first session.
 pub struct InsightsSection {
-    ctx: Rc<Ctx>,
     pub widget: gtk::Box,
     spans: Part,
     entries: Part,
     day_parts: Part,
-    /// The session that was running when this was loaded.
-    session: RefCell<Option<Option<String>>>,
-    /// Counts requests: an answer only matters if there's no newer one.
-    request: Cell<u64>,
+    sessions: Cell<u32>,
 }
 
 impl InsightsSection {
-    pub fn new(ctx: &Rc<Ctx>) -> Rc<Self> {
+    pub fn new() -> Self {
         let [spans, entries, day_parts] = [
-            "Focus Coach insights",
+            "What I found out about you",
             "What distraction starts with",
             "Focus by time of day",
         ]
@@ -85,51 +78,28 @@ impl InsightsSection {
         ));
         let widget = vbox(24).visible(false).build();
         append!(widget; spans.group, entries.group, day_parts.group);
-        Rc::new(Self {
-            ctx: ctx.clone(),
+        Self {
             widget,
             spans,
             entries,
             day_parts,
-            session: RefCell::default(),
-            request: Cell::default(),
-        })
-    }
-
-    /// Load the insights at first, and when a session started or ended.
-    pub fn sync(self: &Rc<Self>, session_id: Option<&str>) {
-        let session = Some(session_id.map(str::to_string));
-        if self.session.replace(session.clone()) != session {
-            self.refresh();
+            sessions: Cell::default(),
         }
     }
 
-    pub fn refresh(self: &Rc<Self>) {
-        let request = self.request.get() + 1;
-        self.request.set(request);
-        spawn(with!([this = self], async move {
-            let insights = this
-                .ctx
-                .store
-                .call(|c| c.coach_insights(DEFAULT_INSIGHT_DAYS));
-            // Without an answer, the rest of the page says what's wrong.
-            if let Ok(insights) = insights.await
-                && this.request.get() == request
-            {
-                this.show(&insights);
-            }
-        }));
+    pub fn has_content(&self) -> bool {
+        self.sessions.get() > 0
     }
 
-    pub(super) fn show(&self, insights: &CoachInsights) {
+    pub fn show(&self, insights: &CoachInsights) {
         let sessions = |count: u32| plural(count as usize, "session", "sessions");
         let (days, counted) = (insights.days, insights.sessions);
-        self.widget.set_visible(counted > 0);
+        self.sessions.set(counted);
         let description = if insights.has_enough_sessions() {
             format!("{} in the last {days} days", sessions(counted))
         } else {
             format!(
-                "After {MIN_INSIGHT_SESSIONS} sessions of at least 5 minutes you see here how long \
+                "After {MIN_INSIGHT_SESSIONS} sessions of at least 5 minutes I can tell you how long \
                  your focus lasts and what breaks it. {counted} so far in the last {days} days.",
             )
         };
@@ -174,7 +144,7 @@ impl InsightsSection {
 }
 
 /// Suggests a shorter session if the focus usually ends before `duration`.
-pub(super) struct DurationHint {
+pub struct DurationHint {
     pub row: adw::ActionRow,
     tag: adw::EntryRow,
     duration: adw::SpinRow,
@@ -205,17 +175,6 @@ impl DurationHint {
             hint.duration.set_value(f64::from(hint.minutes.get()));
         }));
         hint
-    }
-
-    /// Ask the service what it knows.
-    pub fn load(self: &Rc<Self>, ctx: &Ctx) {
-        let insights = ctx.store.call(|c| c.coach_insights(DEFAULT_INSIGHT_DAYS));
-        spawn(with!([this = self], async move {
-            // It's only a suggestion.
-            if let Ok(insights) = insights.await {
-                this.show(insights);
-            }
-        }));
     }
 
     pub fn show(&self, insights: CoachInsights) {

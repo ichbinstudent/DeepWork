@@ -79,5 +79,7 @@ pub enum Action {
     ToggleAudioMute,
     StartCoach,
     StopCoach,
+    /// Shows how the latest Focus Coach session went.
+    ReviewCoach,
     Quit,
 }

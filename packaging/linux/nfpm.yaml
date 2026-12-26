@@ -45,7 +45,8 @@ overrides:
       - nftables
       # Draws the app's own icons (from Fedora 43 on, gtk4 brings a loader).
       - rsvg-pixbuf-loader
-      # Refreshes custom lists from their web address.
+      # Refreshes custom lists from their web address, and downloads the
+      # language model of Focus Coach.
       - curl
 
 contents:
@@ -57,6 +58,10 @@ contents:
     file_info: { mode: 0755 }
   - src: ${STAGE}/bin/deepworkctl
     dst: /usr/bin/deepworkctl
+    file_info: { mode: 0755 }
+  # Started by the app only.
+  - src: ${STAGE}/bin/deepwork-semantic
+    dst: /usr/lib/deepwork/deepwork-semantic
     file_info: { mode: 0755 }
   # The browser extension, and what lets browsers start its connection to the
   # service (staged by install-extension.sh).

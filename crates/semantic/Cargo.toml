@@ -1,0 +1,20 @@
+[package]
+name = "deepwork-semantic"
+description = "Rates what window titles mean for the goal of a Focus Coach session, with a language model on this computer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+deepwork-core.workspace = true
+rten = { version = "0.28.0", default-features = false, features = ["contrib", "onnx_format"] }
+rten-tensor = "0.28.0"
+serde.workspace = true
+serde_json.workspace = true
+unicode-normalization = "0.1.25"
+
+[dev-dependencies]
+deepwork-core = { workspace = true, features = ["testing"] }

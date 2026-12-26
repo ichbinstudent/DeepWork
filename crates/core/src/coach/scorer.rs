@@ -8,6 +8,8 @@
 //! 5. DeepWork's built-in distraction filter lists (`crate::lists::LISTS`),
 //! 6. Distraction title/path hints (shorts, reels, feeds, shopping checkout…).
 //!
+//! What the title means ([`super::semantic`]) may then change verdicts that aren't final.
+//!
 //! What was learned from earlier answers ([`super::weights`]) decides how long it
 //! takes until a distraction is noticed, and about targets the rules don't know.
 
@@ -40,6 +42,9 @@ pub struct DriftScore {
     /// Multiplies the time until the hint and the question.
     pub patience: f64,
     pub scorer_kind: ScorerKind,
+    /// Whether it was decided by the user or by what the target is, so that the title
+    /// doesn't matter.
+    pub is_final: bool,
 }
 
 /// English and German stopwords excluded from intent keyword extraction.
@@ -99,6 +104,9 @@ const DISTRACTION_LIST_IDS: &[&str] = &[
     "adult",
     "chat",
 ];
+
+/// How titles of calls and meetings start a word. Apps for chatting show them, too.
+const MEETING_WORDS: &[&str] = &["meeting", "besprechung", "call", "anruf", "huddle"];
 
 /// Browser process names whose desktop window is superseded by browser-extension
 /// tab telemetry whenever a fresh tab event is available.
@@ -650,6 +658,11 @@ impl RuleDriftScorer {
             is_search_query: is_search,
             patience: 1.0,
             scorer_kind: ScorerKind::Rules,
+            is_final: false,
+        };
+        let final_verdict = |classification, score| DriftScore {
+            is_final: true,
+            ..verdict(classification, score)
         };
         let learned_verdict = |classification, score, patience| DriftScore {
             patience,
@@ -658,35 +671,36 @@ impl RuleDriftScorer {
         };
 
         if target_key.is_empty() {
-            return verdict(ContextClassification::Neutral, 0.4);
+            return final_verdict(ContextClassification::Neutral, 0.4);
         }
 
         // 1. The session-level "Belongs to task" override always wins.
         if session_allowed.contains(&(target_kind, target_key.clone())) {
             return DriftScore {
                 scorer_kind: ScorerKind::SessionOverride,
-                ..verdict(ContextClassification::OnTask, 0.0)
+                ..final_verdict(ContextClassification::OnTask, 0.0)
             };
         }
 
         // 2. Protected system processes, DeepWork itself, or localhost.
         if is_system_app(target_kind, &target_key) {
-            return verdict(ContextClassification::Neutral, 0.2);
+            return final_verdict(ContextClassification::Neutral, 0.2);
         }
         if is_local_site(target_kind, &target_key) {
-            return verdict(ContextClassification::OnTask, 0.1);
+            return final_verdict(ContextClassification::OnTask, 0.1);
         }
 
         // 3. The user's own rule.
         let learned = self.learned.lookup(target_kind, &target_key, now);
-        match learned.pin {
-            Some(RulePin::Allow) => {
-                return learned_verdict(ContextClassification::OnTask, 0.05, 1.0);
-            }
-            Some(RulePin::Deny) => {
-                return learned_verdict(ContextClassification::Drift, 0.9, PINNED_PATIENCE);
-            }
-            None => {}
+        if let Some(pin) = learned.pin {
+            let (classification, score, patience) = match pin {
+                RulePin::Allow => (ContextClassification::OnTask, 0.05, 1.0),
+                RulePin::Deny => (ContextClassification::Drift, 0.9, PINNED_PATIENCE),
+            };
+            return DriftScore {
+                is_final: true,
+                ..learned_verdict(classification, score, patience)
+            };
         }
 
         let haystack = format!("{} {}", sample.title, target_key).to_lowercase();
@@ -697,6 +711,13 @@ impl RuleDriftScorer {
             TargetKind::App => self.distraction_apps.contains(&target_key),
             TargetKind::Session => false,
         };
+
+        // A meeting is neither the task nor a distraction from it.
+        let is_meeting = is_known_distraction
+            && MEETING_WORDS
+                .iter()
+                .any(|word| starts_a_word(&haystack, word))
+            && is_chat(target_kind, &target_key);
 
         // 5. Explicit overlap with the user's Session-Intent tokens. A known
         //    distraction needs a word about the topic.
@@ -734,6 +755,8 @@ impl RuleDriftScorer {
             (ContextClassification::OnTask, score)
         } else if tag_target_match && !is_known_distraction {
             (ContextClassification::OnTask, 0.15)
+        } else if is_meeting {
+            return final_verdict(ContextClassification::Neutral, 0.4);
         } else if is_known_distraction {
             (ContextClassification::Drift, 0.85)
         } else if title_distraction_hint && intent_hits == 0 && !tag_target_match {
@@ -753,6 +776,11 @@ impl RuleDriftScorer {
             ContextClassification::Neutral if learned.weight <= LEARNED_DRIFT_WEIGHT => {
                 learned_verdict(ContextClassification::Drift, 0.7, patience(learned.weight))
             }
+            // In case that its title is about a distraction.
+            ContextClassification::Neutral => DriftScore {
+                patience: patience(learned.weight),
+                ..verdict(classification, score)
+            },
             _ => verdict(classification, score),
         }
     }
@@ -765,6 +793,18 @@ pub(super) fn is_system_app(kind: TargetKind, key: &str) -> bool {
 
 fn is_local_site(kind: TargetKind, key: &str) -> bool {
     kind == TargetKind::Domain && LOCAL_WORK_DOMAINS.contains(&key)
+}
+
+fn is_chat(kind: TargetKind, key: &str) -> bool {
+    let mut chats = lists::LISTS.iter().filter(|list| list.id == "chat");
+    chats.any(|list| match kind {
+        TargetKind::Domain => domain_in_slice(key, list.websites),
+        TargetKind::App => {
+            let mut apps = list.apps.iter();
+            apps.any(|app| normalize_app_id(app.rule).as_deref() == Some(key))
+        }
+        TargetKind::Session => false,
+    })
 }
 
 /// Whether the user can make a rule for a target. For a browser only the page in

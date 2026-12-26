@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+#[cfg(not(test))]
 use gtk::glib;
 use serde::{Deserialize, Serialize};
 
@@ -330,6 +331,11 @@ pub struct GuiPrefs {
     pub setup_checklist_dismissed: bool,
     pub mini_timer_enabled: bool,
     pub mini_timer_auto_show: bool,
+    pub semantic_coach: bool,
+    /// Whether the coach has introduced itself.
+    pub coach_introduced: bool,
+    /// Whether the mini timer comes up with what the coach says.
+    pub coach_pops_up: bool,
     pub window: Option<WindowPrefs>,
 }
 
@@ -347,6 +353,10 @@ impl Default for GuiPrefs {
             setup_checklist_dismissed: false,
             mini_timer_enabled: false,
             mini_timer_auto_show: false,
+            semantic_coach: false,
+            coach_introduced: false,
+            // Elsewhere a new window takes the keyboard, or opens behind others.
+            coach_pops_up: cfg!(windows),
             window: None,
         }
     }
@@ -367,10 +377,21 @@ pub fn clamp_duration(minutes: Option<u32>) -> u32 {
         .unwrap_or(DEFAULT_DURATION_MINUTES)
 }
 
-pub fn settings_path() -> PathBuf {
+#[cfg(not(test))]
+fn settings_path() -> PathBuf {
     glib::user_config_dir()
         .join("deepwork")
         .join("settings.json")
+}
+
+/// Tests leave the user's settings alone.
+#[cfg(test)]
+fn settings_path() -> PathBuf {
+    use deepwork_core::testing::{TempDir, temp_dir};
+    thread_local! {
+        static FOLDER: TempDir = temp_dir();
+    }
+    FOLDER.with(|folder| folder.join("settings.json"))
 }
 
 fn load_from(path: &Path) -> GuiPrefs {
@@ -439,6 +460,30 @@ pub fn load_mini_timer_auto_show() -> bool {
 
 pub fn save_mini_timer_auto_show(on: bool) {
     update(|p| p.mini_timer_auto_show = on);
+}
+
+pub fn load_semantic_coach() -> bool {
+    load().semantic_coach
+}
+
+pub fn save_semantic_coach(on: bool) {
+    update(|p| p.semantic_coach = on);
+}
+
+pub fn load_coach_pops_up() -> bool {
+    load().coach_pops_up
+}
+
+pub fn save_coach_pops_up(on: bool) {
+    update(|p| p.coach_pops_up = on);
+}
+
+pub fn load_coach_introduced() -> bool {
+    load().coach_introduced
+}
+
+pub fn save_coach_introduced(introduced: bool) {
+    update(|p| p.coach_introduced = introduced);
 }
 
 pub fn last_duration_minutes() -> u32 {

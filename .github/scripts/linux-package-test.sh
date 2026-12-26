@@ -40,6 +40,8 @@ for p in deepwork deepwork-daemon deepworkctl; do
     version_out=$("$p" --version) || fail "$p --version"
     grep -q "^$p [0-9]" <<<"$version_out" || fail "$p --version"
 done
+version_out=$(/usr/lib/deepwork/deepwork-semantic --version) || fail "deepwork-semantic --version"
+grep -q "^deepwork-semantic [0-9]" <<<"$version_out" || fail "deepwork-semantic --version"
 ok "installed, programs run (libraries found)"
 grep -q 'ExecStart=/usr/bin/deepwork-daemon' /usr/lib/systemd/system/deepwork.service || fail "service unit"
 test -f /usr/share/metainfo/io.github.ichbinstudent.DeepWork.metainfo.xml || fail "AppStream metadata"

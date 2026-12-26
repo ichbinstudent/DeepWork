@@ -3,7 +3,6 @@ use deepwork_core::coach::{DayPart, DayPartFocus, DriftEntryCount, TagFocusSpan,
 use super::*;
 use crate::util::number_row;
 use crate::util::tests::{Find, assert_accessible_label, run_on_gtk_thread};
-use crate::window::tests::test_ctx;
 
 fn insights() -> CoachInsights {
     let tag = |tag: &str, focus_span_secs| TagFocusSpan {
@@ -43,11 +42,10 @@ fn rows(part: &Part) -> Vec<[String; 3]> {
 #[test]
 fn the_section_shows_only_what_is_known() {
     run_on_gtk_thread(|| {
-        let ctx = test_ctx([]);
-        let section = InsightsSection::new(&ctx);
-        assert!(!section.widget.get_visible());
+        let section = InsightsSection::new();
+        assert!(!section.has_content());
         section.show(&CoachInsights::default());
-        assert!(!section.widget.get_visible());
+        assert!(!section.has_content());
 
         let few = CoachInsights {
             days: 30,
@@ -55,7 +53,7 @@ fn the_section_shows_only_what_is_known() {
             ..CoachInsights::default()
         };
         section.show(&few);
-        assert!(section.widget.get_visible());
+        assert!(section.has_content());
         let description = section.spans.group.description().unwrap();
         assert!(
             description.ends_with("2 so far in the last 30 days."),
@@ -89,7 +87,7 @@ fn the_section_shows_only_what_is_known() {
 }
 
 #[test]
-fn the_start_dialog_suggests_as_long_as_the_focus_lasts() {
+fn the_suggested_duration_is_as_long_as_the_focus_lasts() {
     run_on_gtk_thread(|| {
         let tag = adw::EntryRow::new();
         let duration = number_row(1.0, 600.0, 5.0);

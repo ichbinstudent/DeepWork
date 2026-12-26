@@ -4,6 +4,8 @@ use super::*;
 
 mod insights;
 mod learning;
+mod semantic;
+mod voice;
 mod weights;
 
 fn browser_sample(domain: &str, title: &str, url: Option<&str>, tab_id: i64) -> ContextSample {

@@ -183,7 +183,7 @@ fn controls_are_exposed_to_assistive_technologies() {
         );
         let ctx = test_ctx([idle.clone(), running.clone()]);
         let check = || assert_controls_exposed(ctx.window.upcast_ref());
-        for page in ["focus", "freeze", "stats", "settings"] {
+        for page in ["focus", "coach", "freeze", "stats", "settings"] {
             ctx.go(page);
             check();
         }
@@ -395,6 +395,7 @@ fn pages_and_settings_are_there_when_they_have_something_to_offer() {
         let resolved = |page| resolve_page(page, &caps, Some(status)).name;
         for (page, visible) in [
             ("focus", true),
+            ("coach", true),
             ("blocks", false),
             ("stats", true),
             ("settings", true),

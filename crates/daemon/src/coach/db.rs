@@ -19,7 +19,7 @@ use deepwork_core::coach::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 const DEFAULT_RETENTION_DAYS: i64 = 90;
 const DAY_MS: i64 = 86_400 * 1000;
 /// Answers this old hardly count anymore.
@@ -147,6 +147,39 @@ CREATE TABLE context_weights (
 INSERT INTO coach_meta (key, value)
     SELECT 'insights_since', MAX(started_at) + 1 FROM coach_sessions
     HAVING MAX(started_at) IS NOT NULL;
+"#;
+
+/// Allows `embedding` as a `scorer_kind`. A constraint can't be changed in SQLite, so
+/// the table is written anew. No other table refers to it.
+const SCHEMA_V3: &str = r#"
+CREATE TABLE context_events_v3 (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id      TEXT    NOT NULL REFERENCES coach_sessions(id) ON DELETE CASCADE,
+    started_at      INTEGER NOT NULL,
+    ended_at        INTEGER,
+    dwell_secs      INTEGER NOT NULL DEFAULT 0,
+    source          TEXT    NOT NULL CHECK (source IN ('desktop', 'browser')),
+    app_id          TEXT,
+    domain          TEXT,
+    title           TEXT,
+    is_search_query INTEGER NOT NULL DEFAULT 0,
+    classification  TEXT    NOT NULL CHECK (classification IN ('on_task', 'neutral', 'drift', 'idle')),
+    drift_score     REAL    NOT NULL DEFAULT 0.0,
+    is_drift_entry  INTEGER NOT NULL DEFAULT 0,
+    scorer_kind     TEXT    NOT NULL DEFAULT 'rules'
+                            CHECK (scorer_kind IN ('rules', 'learned', 'session_override', 'embedding'))
+);
+INSERT INTO context_events_v3 (
+    id, session_id, started_at, ended_at, dwell_secs, source, app_id, domain, title,
+    is_search_query, classification, drift_score, is_drift_entry, scorer_kind
+)
+    SELECT id, session_id, started_at, ended_at, dwell_secs, source, app_id, domain, title,
+           is_search_query, classification, drift_score, is_drift_entry, scorer_kind
+    FROM context_events;
+DROP TABLE context_events;
+ALTER TABLE context_events_v3 RENAME TO context_events;
+CREATE INDEX idx_context_events_session_time ON context_events (session_id, started_at);
+CREATE INDEX idx_context_events_started_at ON context_events (started_at);
 "#;
 
 pub(crate) fn secs_to_ms(ts: f64) -> i64 {
@@ -629,14 +662,15 @@ impl CoachDb {
         };
 
         // Aggregate drift triggers from context_events and interventions.
-        let mut triggers: BTreeMap<(TargetKind, String), (u64, u32)> = BTreeMap::new();
+        let mut triggers: BTreeMap<(TargetKind, String), (u64, u32, bool)> = BTreeMap::new();
         {
             let mut stmt = self
                 .conn
                 .prepare(
                     "SELECT COALESCE(domain, app_id, '') AS target,
                             CASE WHEN domain IS NOT NULL THEN 'domain' ELSE 'app' END AS kind,
-                            SUM(dwell_secs) AS total_secs
+                            SUM(dwell_secs) AS total_secs,
+                            MIN(scorer_kind = 'embedding') AS by_meaning
                      FROM context_events
                      WHERE session_id = ?1 AND classification = 'drift'
                      GROUP BY kind, target",
@@ -647,7 +681,7 @@ impl CoachDb {
                     let target: String = row.get(0)?;
                     let kind: String = row.get(1)?;
                     let secs: i64 = row.get(2)?;
-                    Ok((kind, target, secs.max(0) as u64))
+                    Ok((kind, target, secs.max(0) as u64, row.get(3)?))
                 })
                 .map_err(|e| format!("cannot read drift triggers: {e}"))?;
             for row in rows.flatten() {
@@ -659,7 +693,7 @@ impl CoachDb {
                 } else {
                     TargetKind::App
                 };
-                triggers.entry((kind, row.1)).or_default().0 += row.2;
+                triggers.insert((kind, row.1), (row.2, 0, row.3));
             }
         }
         {
@@ -693,12 +727,13 @@ impl CoachDb {
         let mut top: Vec<DriftTriggerSummary> = triggers
             .into_iter()
             .map(
-                |((target_kind, target_key), (drift_secs, intervention_count))| {
+                |((target_kind, target_key), (drift_secs, intervention_count, by_meaning))| {
                     DriftTriggerSummary {
                         target_kind,
                         target_key,
                         drift_secs,
                         intervention_count,
+                        by_meaning,
                     }
                 },
             )
@@ -842,6 +877,9 @@ fn migrate(tx: &Transaction<'_>, version: i32) -> rusqlite::Result<()> {
     if version < 2 {
         tx.execute_batch(SCHEMA_V2)?;
         learn_from_earlier_answers(tx)?;
+    }
+    if version < 3 {
+        tx.execute_batch(SCHEMA_V3)?;
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
 }

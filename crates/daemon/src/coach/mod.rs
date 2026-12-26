@@ -10,9 +10,10 @@ use std::path::Path;
 use deepwork_core::coach::{
     ANY_TAG, CoachActionKind, CoachConfig, CoachEffect, CoachEngine, CoachExtensionState,
     CoachInsights, CoachResetScope, CoachSessionSetup, CoachStatus, CoachStrictness, CoachTabEvent,
-    CoachTarget, ContextSample, ContextSource, ContextWeight, MAX_INSIGHT_DAYS, ParkingItemStatus,
-    ParkingLotItem, PostSessionReview, RulePin, TargetKind, can_have_rule, is_browser_app,
-    normalize_app_id, normalize_domain, normalize_workflow_tag, summarize, validate_coach_setup,
+    CoachTarget, ContextSample, ContextSource, ContextWeight, MAX_INSIGHT_DAYS, MAX_TITLE_CHARS,
+    ParkingItemStatus, ParkingLotItem, PostSessionReview, RatedTitle, RulePin, TargetKind,
+    can_have_rule, is_browser_app, normalize_app_id, normalize_domain, normalize_workflow_tag,
+    summarize, validate_coach_setup,
 };
 
 use self::db::CoachStore;
@@ -361,6 +362,21 @@ impl CoachRuntime {
         let forgotten = self.store.forget_weight(tag, target)?;
         self.reload_rules()?;
         Ok(forgotten)
+    }
+
+    /// Take the rating of a title for the running session. The answer is what to rate next.
+    pub fn rate_title(
+        &mut self,
+        session_id: &str,
+        rated: Option<RatedTitle>,
+    ) -> Result<Option<String>, String> {
+        let running = self.engine.as_mut();
+        let Some(engine) = running.filter(|engine| engine.session_id() == session_id) else {
+            return Err("This Focus Coach session is over".into());
+        };
+        // Only shorter titles are requested.
+        let rated = rated.filter(|rated| rated.title.chars().count() <= MAX_TITLE_CHARS);
+        Ok(engine.rate_title(rated))
     }
 
     /// Changed rules apply to the running session, too.

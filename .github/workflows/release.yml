@@ -79,7 +79,7 @@ jobs:
           path: dist
 
   # Per architecture, natively on a runner of that kind: the GTK app (MSYS2),
-  # the service and deepworkctl, and the installer.
+  # the service, deepworkctl and deepwork-semantic, and the installer.
   windows:
     timeout-minutes: 30
     strategy:
@@ -189,8 +189,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.arch }}
-      - name: Build the service
-        run: cargo build --release --locked -p deepwork-daemon
+      - name: Build the service and the title rating
+        run: cargo build --release --locked -p deepwork-daemon -p deepwork-semantic
       - name: Cache Windows packaging tools
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

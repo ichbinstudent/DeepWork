@@ -8,13 +8,10 @@ use super::display::{
 use super::notifications::build_dnd_status_view;
 use crate::platform::dnd_model::{DndBackendKind, DndStatus, UNSUPPORTED_DND_DETAIL};
 use crate::prefs::DndPrefs;
-use crate::util::tests::{
-    Find, assert_accessible_label, assert_accessible_value_text, pump_events, run_on_gtk_thread,
-};
+use crate::util::tests::{Find, pump_events, run_on_gtk_thread};
 use crate::util::vbox;
 use adw::prelude::*;
 use deepwork_core::client::ClientError;
-use deepwork_core::coach::CoachStrictness;
 use deepwork_core::diagnostics::format_diagnostics;
 use deepwork_core::model::{BlockConfig, MAX_BLOCK_QUOTES, Settings};
 use deepwork_core::protocol::{
@@ -569,114 +566,6 @@ fn diagnostic_report_export_restores_focus_without_stealing() {
     });
 }
 
-/// The slider for how strict Focus Coach is, and the text next to it.
-struct Strictness {
-    page: gtk::Widget,
-    scale: gtk::Scale,
-}
-
-impl Strictness {
-    fn new(ctx: &Rc<crate::window::Ctx>) -> Self {
-        let page = super::build(ctx);
-        ctx.window.set_content(Some(&page));
-        let scale = page.group("Adaptive Focus Coach").only();
-        Self { page, scale }
-    }
-
-    #[track_caller]
-    fn shows(&self, position: f64, name: &str, times: &str) {
-        assert_eq!(self.scale.value(), position);
-        assert_accessible_value_text(&self.scale, name);
-        assert!(self.page.says(times), "{times}");
-    }
-}
-
-const LENIENT: &str = "A hint after 4 min on a distraction, a question after 7 min";
-const NORMAL: &str = "A hint after 2 min on a distraction, a question after 3 min 30 s";
-const STRICT: &str = "A hint after 1 min on a distraction, a question after 1 min 45 s";
-
-fn status_with_strictness(coach_strictness: CoachStrictness) -> Status {
-    let settings = make!(Settings, coach_strictness: coach_strictness);
-    status_with(settings, false, false, false)
-}
-
-#[test]
-fn the_strictness_follows_the_service_and_says_what_it_does() {
-    run_on_gtk_thread(|| {
-        let ctx = crate::window::tests::test_ctx([]);
-        let slider = Strictness::new(&ctx);
-        assert_accessible_label(&slider.scale, "Strictness");
-        for (level, position, name, times) in [
-            (CoachStrictness::Normal, 1.0, "Normal", NORMAL),
-            (CoachStrictness::Strict, 2.0, "Strict", STRICT),
-            (CoachStrictness::Lenient, 0.0, "Lenient", LENIENT),
-        ] {
-            let status = status_with_strictness(level);
-            ctx.store.set_status(Ok(status), false);
-            slider.shows(position, name, times);
-        }
-
-        crate::coach::open_start_dialog(&ctx);
-        assert!(ctx.dialog().says(
-            "Stay on a distracting site or app for 4 min and you get a hint, after 7 min a \
-             question. It's only blocked if you carry on after that. Websites need the browser \
-             extension."
-        ));
-    });
-}
-
-#[cfg(unix)]
-#[test]
-fn the_strictness_is_saved_where_the_slider_comes_to_rest() {
-    use crate::store::Store;
-    use crate::util::tests::wait_for;
-    use deepwork_core::protocol::{Request, Response};
-    use deepwork_core::testing::MockDaemon;
-    use std::sync::{Arc, Mutex};
-
-    run_on_gtk_thread(|| {
-        let saved = Arc::new(Mutex::new(Vec::new()));
-        let daemon = MockDaemon::start(with!([saved], move |request| {
-            let mut saved = saved.lock().unwrap();
-            match request {
-                Request::Status { .. } => {
-                    let level = saved.last().copied().unwrap_or_default();
-                    Response::ok(status_with_strictness(level))
-                }
-                Request::SetSettings { settings } if saved.len() < 2 => {
-                    saved.push(settings.coach_strictness);
-                    Response::ok(())
-                }
-                _ => Response::err("Disk full"),
-            }
-        }));
-        let store = Rc::new(Store::with_client(daemon.client()));
-        let first = status_with_strictness(CoachStrictness::Lenient);
-        let ctx = crate::window::tests::ctx_with(store, first);
-        let slider = Strictness::new(&ctx);
-        let saved = || saved.lock().unwrap().clone();
-
-        // Older news don't move it back until it's saved.
-        slider.scale.set_value(1.0);
-        slider.scale.set_value(2.0);
-        slider.shows(2.0, "Strict", STRICT);
-        let older = status_with_strictness(CoachStrictness::Lenient);
-        ctx.store.set_status(Ok(older), false);
-        slider.shows(2.0, "Strict", STRICT);
-        wait_for(|| {
-            ctx.store.status().unwrap().settings.coach_strictness == CoachStrictness::Strict
-        });
-        assert_eq!(saved(), [CoachStrictness::Strict]);
-
-        slider.scale.set_value(0.0);
-        wait_for(|| saved().len() == 2);
-        assert_eq!(saved()[1], CoachStrictness::Lenient);
-        slider.scale.set_value(1.0);
-        wait_for(|| slider.page.says("Disk full"));
-        slider.shows(0.0, "Lenient", LENIENT);
-    });
-}
-
 #[test]
 fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_reference() {
     run_on_gtk_thread(|| {
@@ -722,8 +611,7 @@ fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_referenc
                 "Sound and ambience",
                 "Activity and focus tracking",
                 "Keyboard shortcuts",
-                "Mini-timer",
-                "Adaptive Focus Coach"
+                "Mini-timer"
             ]
         );
         assert_eq!(

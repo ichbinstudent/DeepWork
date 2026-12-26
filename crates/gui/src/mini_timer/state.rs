@@ -1,6 +1,6 @@
 //! What the mini timer shows, without GTK.
 
-use deepwork_core::coach::{CoachStatus, CoachVisualState};
+use deepwork_core::coach::{CoachMood, CoachStatus, CoachVisualState, live_words};
 use deepwork_core::model::PomodoroPhase;
 use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::{format_clock, format_duration};
@@ -11,6 +11,19 @@ use crate::platform::Action;
 use crate::platform::tray_menu::needs_confirmation;
 
 const QUICK_ADD_MINUTES: u32 = 15;
+
+/// Where a window goes to be on the screen as a whole, or with a margin, into the
+/// lower right corner. Both are given as left, top, right, and bottom.
+#[cfg(any(windows, test))]
+pub fn place(window: [i32; 4], screen: [i32; 4], margin: Option<i32>) -> (i32, i32) {
+    let [left, top, right, bottom] = window;
+    let (last_x, last_y) = (screen[2] - (right - left), screen[3] - (bottom - top));
+    let (x, y) = match margin {
+        Some(margin) => (last_x - margin, last_y - margin),
+        None => (left.min(last_x), top.min(last_y)),
+    };
+    (x.max(screen[0]), y.max(screen[1]))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum State {
@@ -35,24 +48,35 @@ pub struct Button {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Coach {
     pub goal: String,
-    /// "Focused", "Drift detected", …
+    /// "Focused", "Drift detected", "Away", …
     pub phase: &'static str,
     pub class: &'static str,
-    /// What a screen reader says. A short look elsewhere isn't worth a word.
+    pub mood: CoachMood,
+    /// What the coach says.
+    pub line: String,
+    /// What a screen reader says. A short look elsewhere isn't worth a word, and nobody
+    /// hears it while they're away.
     news: String,
 }
 
 impl Coach {
-    fn new(coach: &CoachStatus) -> Self {
-        let (phase, class) = visual_state_badge(coach.visual_state);
-        let news = match coach.visual_state {
-            CoachVisualState::Grace => visual_state_badge(CoachVisualState::Focused).0,
-            _ => phase,
+    fn new(coach: &CoachStatus, now: f64) -> Self {
+        let (phase, class) = if coach.is_away() {
+            ("Away", "break")
+        } else {
+            visual_state_badge(coach.visual_state)
         };
+        let (news, _) = visual_state_badge(match coach.visual_state {
+            CoachVisualState::Grace => CoachVisualState::Focused,
+            state => state,
+        });
+        let words = live_words(coach, now);
         Self {
             goal: coach.intent.clone(),
             phase,
             class,
+            mood: words.mood,
+            line: words.line,
             news: format!("{news}: {}.", coach.intent),
         }
     }
@@ -251,7 +275,7 @@ impl View {
             let Some(status) = coach else {
                 return plain(State::Idle, "Idle", "DeepWork", "Ready".into());
             };
-            let coach = Coach::new(status);
+            let coach = Coach::new(status, now);
             let left = format_clock((status.planned_end_at - now).max(0.0));
             let view = plain(State::Coach, coach.phase, &coach.goal, left);
             return Self {
@@ -277,7 +301,7 @@ impl View {
             class,
             color: Some(block.config.color.clone()),
             others,
-            coach: coach.map(Coach::new),
+            coach: coach.map(|coach| Coach::new(coach, now)),
             break_button,
             add_button,
             stop_button,

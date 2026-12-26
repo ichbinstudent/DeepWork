@@ -8,14 +8,18 @@ pub mod hotkeys;
 mod start_apps;
 pub mod tray;
 
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
 use windows::Win32::Media::timeBeginPeriod;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumWindows, FindWindowW, GetWindowTextW, GetWindowThreadProcessId,
-    HWND_NOTOPMOST, HWND_TOPMOST, PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SetWindowPos,
+    AllowSetForegroundWindow, EnumWindows, FindWindowW, GetForegroundWindow, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, PostMessageW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -77,9 +81,8 @@ pub fn hand_over_to_running_copy(background: bool) -> bool {
     true
 }
 
-/// Pin or unpin a top-level window belonging to the current process whose title
-/// matches `title` above normal windows via Win32 `SetWindowPos` and `HWND_TOPMOST`.
-pub fn set_window_topmost_by_title(title: &str, topmost: bool) -> bool {
+/// Finds a top-level window of this process by its title.
+fn own_window(title: &str) -> Option<HWND> {
     struct Search {
         pid: u32,
         target: Vec<u16>,
@@ -116,7 +119,13 @@ pub fn set_window_topmost_by_title(title: &str, topmost: bool) -> bool {
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&raw mut search as isize));
     }
-    let Some(hwnd) = search.found else {
+    search.found
+}
+
+/// Pin or unpin a top-level window belonging to the current process whose title
+/// matches `title` above normal windows via Win32 `SetWindowPos` and `HWND_TOPMOST`.
+pub fn set_window_topmost_by_title(title: &str, topmost: bool) -> bool {
+    let Some(hwnd) = own_window(title) else {
         return false;
     };
     let insert_after = if topmost {
@@ -136,5 +145,52 @@ pub fn set_window_topmost_by_title(title: &str, topmost: bool) -> bool {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         )
         .is_ok()
+    }
+}
+
+/// Runs `show`, which opens a window, and leaves the keyboard to the window that
+/// has it: someone may be typing there.
+pub fn without_taking_focus(show: impl FnOnce()) {
+    // SAFETY: no preconditions.
+    let before = unsafe { GetForegroundWindow() };
+    show();
+    // SAFETY: a window that's gone by now is an error, and nothing else.
+    unsafe {
+        if !before.is_invalid() && GetForegroundWindow() != before {
+            let _ = SetForegroundWindow(before);
+        }
+    }
+}
+
+/// Moves a window of this process so that all of it is on the screen, or into the
+/// lower right corner.
+pub fn place_window(title: &str, in_corner: bool) {
+    let Some(hwnd) = own_window(title) else {
+        return;
+    };
+    let mut window = RECT::default();
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a valid window of this process, and valid out pointers.
+    let (is_known, dpi) = unsafe {
+        let on = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let is_known =
+            GetWindowRect(hwnd, &mut window).is_ok() && GetMonitorInfoW(on, &mut monitor).as_bool();
+        (is_known, GetDpiForWindow(hwnd))
+    };
+    if !is_known {
+        return;
+    }
+    let sides = |r: RECT| [r.left, r.top, r.right, r.bottom];
+    let margin = in_corner.then_some(16 * dpi as i32 / 96);
+    let (x, y) = crate::mini_timer::place(sides(window), sides(monitor.rcWork), margin);
+    if (x, y) != (window.left, window.top) {
+        // SAFETY: as above.
+        unsafe {
+            let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+            let _ = SetWindowPos(hwnd, None, x, y, 0, 0, flags);
+        }
     }
 }

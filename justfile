@@ -18,7 +18,7 @@ clippy:
 
 # Run strict Clippy on portable crates without GTK4/libadwaita (ci.yml: portable -> Clippy)
 clippy-portable:
-    cargo clippy -p deepwork-core -p deepwork-daemon --all-targets --locked -- -D warnings
+    cargo clippy -p deepwork-core -p deepwork-daemon -p deepwork-semantic --all-targets --locked -- -D warnings
 
 # Run all workspace tests including GUI (ci.yml: check -> Test)
 test:
@@ -26,7 +26,7 @@ test:
 
 # Run portable crate tests without GTK4/libadwaita (ci.yml: portable -> Test)
 test-portable:
-    cargo test -p deepwork-core -p deepwork-daemon --locked
+    cargo test -p deepwork-core -p deepwork-daemon -p deepwork-semantic --locked
 
 # Check dependency advisories, licenses, sources, and bans (ci.yml: dependencies)
 deny:

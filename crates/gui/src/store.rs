@@ -88,6 +88,11 @@ impl Store {
         }
     }
 
+    /// A connection of its own to the same service, for a thread.
+    pub fn client(&self) -> Client {
+        self.client.clone()
+    }
+
     pub fn status(&self) -> Option<Rc<Status>> {
         self.status.borrow().clone()
     }

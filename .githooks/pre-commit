@@ -25,9 +25,9 @@ if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists 'gtk4 >= 4.14' '
     fi
 else
     echo "pre-commit: warning: GTK4 (>= 4.14) / libadwaita-1 (>= 1.7) dev libraries not found via pkg-config; skipping GUI crate 'deepwork' and running portable clippy." >&2
-    if ! cargo clippy -p deepwork-core -p deepwork-daemon --all-targets --locked -- -D warnings; then
+    if ! cargo clippy -p deepwork-core -p deepwork-daemon -p deepwork-semantic --all-targets --locked -- -D warnings; then
         echo "pre-commit: portable clippy failed." >&2
-        echo "pre-commit: fix the warnings and rerun 'cargo clippy -p deepwork-core -p deepwork-daemon --all-targets --locked -- -D warnings'." >&2
+        echo "pre-commit: fix the warnings and rerun 'cargo clippy -p deepwork-core -p deepwork-daemon -p deepwork-semantic --all-targets --locked -- -D warnings'." >&2
         exit 1
     fi
 fi

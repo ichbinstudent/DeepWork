@@ -71,6 +71,11 @@ DeepWork 0.x is in **beta**. [Install](#install) ·
 
   A block includes a list by reference, so lists get new entries when DeepWork is updated.
   While a block is locked, lists can be added but not removed.
+- **Focus Coach**: tell the owl on the *Coach* page your goal, and it looks over your shoulder while you
+  work on it. It gives you tips when you drift away, asks whether something belongs to your goal, reminds
+  you of breaks, and tells you afterwards how it went. It learns from your answers. With an optional
+  language model on your computer it also understands the titles of videos and pages. Nothing it sees
+  leaves your computer.
 - **Custom lists**: your own website lists, shared between blocks and refreshed from a web address
   whenever you ask.
 - **Import** your own website lists from a file: plain domains, hosts files (`0.0.0.0 example.com`),
@@ -173,11 +178,12 @@ cd deepwork-*-linux-x86_64
 
 The binaries need systemd, GTK ≥ 4.14 and libadwaita ≥ 1.7 (Debian 13, Ubuntu 25.04, Fedora 42,
 Arch or newer); `nftables` for the encrypted-DNS blocking, the HTTPS filter and keeping browsers
-from looking up blocked sites around the hosts file; and `curl` to refresh custom lists.
+from looking up blocked sites around the hosts file; and `curl` to refresh custom lists and to
+download the language model of Focus Coach.
 
 ### Linux, from source
 
-Building needs Rust ≥ 1.92 (via [rustup](https://rustup.rs)) and the development packages:
+Building needs Rust ≥ 1.94 (via [rustup](https://rustup.rs)) and the development packages:
 
 | Distribution | Build dependencies |
 | --- | --- |
@@ -206,7 +212,7 @@ This installs:
 | desktop entry, icon, app store metadata and man pages | `/usr/local/share` |
 | browser extension | `/usr/local/share/deepwork` |
 | links that let browsers connect to the service | `native-messaging-hosts` in `/etc/opt/chrome`, `/etc/chromium`, `/etc/opt/edge` and `/usr/lib/mozilla` |
-| `uninstall.sh`, the script that browsers start | `/usr/local/lib/deepwork` |
+| `uninstall.sh`, the script that browsers start, `deepwork-semantic` | `/usr/local/lib/deepwork` |
 | top-bar indicator autostart (`deepwork --background`) | `/etc/xdg/autostart` |
 | who may control the service | `/etc/deepwork/config.json` (`allowed_users`) |
 | blocks and statistics | `/var/lib/deepwork` |
@@ -277,6 +283,9 @@ DeepWork has had little testing on real Windows PCs so far. Please report what d
   Pure and unit-tested.
 - `crates/daemon`: the privileged service. It runs the rules once a second, owns all state, and
   checks who is calling by the kernel's peer credentials.
+- `crates/semantic`: a small program without privileges that compares window titles with the goal of a
+  Focus Coach session, with a language model. The app starts it while a session runs, if you turned
+  that on.
 - `crates/gui`: the libadwaita app and the top-bar indicator. It polls the daemon and never touches
   the system itself. While the indicator is up, closing the window keeps DeepWork running in the top
   bar; *Quit* in the menu exits it. Blocking carries on either way.

@@ -2,6 +2,7 @@
 
 pub mod chart;
 pub mod hooks;
+pub mod owl;
 pub mod ring;
 pub mod schedule;
 

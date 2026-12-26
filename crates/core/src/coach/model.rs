@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use super::voice::CoachMoment;
 use crate::is_default;
 use crate::model::{MAX_SESSION_MINUTES, ValidationError};
 
@@ -138,6 +139,16 @@ impl CoachStrictness {
             Self::Strict => 0.5,
         }
     }
+
+    /// A title less similar to the goal than the first value may be a distraction.
+    /// More similar than the second one, it belongs to the task.
+    pub const fn similarity_limits(self) -> (f32, f32) {
+        match self {
+            Self::Lenient => (0.12, 0.18),
+            Self::Normal => (0.18, 0.22),
+            Self::Strict => (0.22, 0.26),
+        }
+    }
 }
 
 /// Parameters provided by the user when starting a Focus Coach session.
@@ -228,6 +239,8 @@ pub enum ScorerKind {
     Learned,
     /// "Belongs to task" in this session.
     SessionOverride,
+    /// What the title means.
+    Embedding,
 }
 
 impl ScorerKind {
@@ -236,6 +249,7 @@ impl ScorerKind {
             Self::Rules => "rules",
             Self::Learned => "learned",
             Self::SessionOverride => "session_override",
+            Self::Embedding => "embedding",
         }
     }
 }
@@ -351,6 +365,13 @@ pub struct CoachIntervention {
     pub target_key: String,
     pub display_label: String,
     pub title: String,
+    /// What helps right now.
+    #[serde(skip_serializing_if = "is_default")]
+    pub tip: String,
+    /// Whether it was only noticed by what the title means. Then answers are only
+    /// about this title, and nothing gets blocked.
+    #[serde(skip_serializing_if = "is_default")]
+    pub by_meaning: bool,
     /// Full URL kept in memory only so `ParkAndClose` can save it to the
     /// parking lot; never persisted to `context_events`.
     #[serde(skip_serializing_if = "is_default")]
@@ -407,6 +428,21 @@ pub struct CoachStatus {
     pub focus_secs: u64,
     pub drift_secs: u64,
     pub idle_secs: u64,
+    /// Seconds at the computer since the last distraction.
+    #[serde(skip_serializing_if = "is_default")]
+    pub focus_streak_secs: u64,
+    /// Seconds at the computer since the last break.
+    #[serde(skip_serializing_if = "is_default")]
+    pub since_break_secs: u64,
+    /// Seconds on what distracts the user now, or what the open question is about.
+    #[serde(skip_serializing_if = "is_default")]
+    pub distraction_secs: u64,
+    /// How often that was a distraction in this session.
+    #[serde(skip_serializing_if = "is_default")]
+    pub distraction_count: u32,
+    /// Until when the active target is allowed.
+    #[serde(skip_serializing_if = "is_default")]
+    pub snoozed_until: Option<f64>,
     pub switches_per_min: f64,
     #[serde(skip_serializing_if = "is_default")]
     pub tab_spiral: bool,
@@ -425,6 +461,17 @@ pub struct CoachStatus {
     pub hard_blocked_apps: Vec<String>,
     pub parked_count: usize,
     pub desktop_tracking_available: bool,
+    /// What happened so far. Only the latest ones are kept.
+    #[serde(skip_serializing_if = "is_default")]
+    pub moments: Vec<CoachMoment>,
+}
+
+impl CoachStatus {
+    /// Whether nobody is at the computer. A question waits for an answer until then.
+    pub fn is_away(&self) -> bool {
+        self.pending_intervention.is_none()
+            && self.active_classification == ContextClassification::Idle
+    }
 }
 
 /// Compact Coach state exposed to the browser companion extension inside
@@ -559,6 +606,9 @@ pub struct DriftTriggerSummary {
     pub target_key: String,
     pub drift_secs: u64,
     pub intervention_count: u32,
+    /// Whether only what its titles mean gave it away.
+    #[serde(skip_serializing_if = "is_default")]
+    pub by_meaning: bool,
 }
 
 /// Compact post-session summary (designed to be scanned in <= 30 seconds).

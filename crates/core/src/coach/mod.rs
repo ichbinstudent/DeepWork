@@ -1,12 +1,14 @@
-//! Adaptive Focus Coach: pure domain model, drift scoring, learning from
-//! answers, rhythm heuristics, three-stage escalation state machine, and
-//! insights across sessions.
+//! Adaptive Focus Coach: pure domain model, drift scoring by rules and by what
+//! titles mean, learning from answers, rhythm heuristics, three-stage escalation
+//! state machine, insights across sessions, and what the coach says about it all.
 
 pub mod fsm;
 pub mod insights;
 pub mod model;
 pub mod rhythm;
 pub mod scorer;
+pub mod semantic;
+pub mod voice;
 pub mod weights;
 
 pub use fsm::{
@@ -33,6 +35,8 @@ pub use rhythm::{RhythmSnapshot, RhythmTracker};
 pub use scorer::{
     DriftScore, RuleDriftScorer, can_have_rule, extract_keywords, is_browser_app, is_search_url,
 };
+pub use semantic::{RatedTitle, RatedTitles, SemanticScorer, TitleMeaning, title_topic};
+pub use voice::{CoachMoment, CoachMood, CoachWords, greeting, live_words, review_words};
 pub use weights::{
     ANY_TAG, ContextWeight, Feedback, FeedbackLog, Learned, LearnedRules, RulePin, patience,
 };

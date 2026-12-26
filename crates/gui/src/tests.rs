@@ -27,6 +27,10 @@ fn shows_events_as_notifications() {
          hardcore_break      | Warning | hardcore_break-7   | show
          cooldown_ready      | Warning | cooldown_ready-7   | open-focus
          cooldown_expired    | Info    | cooldown_expired-7 | open-focus
+         coach_ambient_drift | Info    | coach        | open-coach
+         coach_break         | Info    | coach        | open-coach
+         coach_hard_block    | Warning | coach-block  | open-coach
+         coach_session_ended | Info    | coach-ended  | open-coach
          clock               | Info    | clock-7      | show",
     ) {
         let event = |block: Option<&str>| make!(Event, seq: 7, kind: kind, title: "Title", block_id: block.map(String::from));
@@ -121,6 +125,33 @@ fn app() -> Rc<App> {
     store.set_status(Ok(status), false);
     let audio = AudioController::new_for_test(AudioPrefs::default());
     App::new(crate::window::tests::test_app(), store, audio, true)
+}
+
+#[test]
+fn what_the_coach_says_brings_up_the_mini_timer() {
+    run_on_gtk_thread(|| {
+        let app = app();
+        let event = |kind: &str| {
+            let (kind, title) = (kind.to_string(), "One hour without a break.".to_string());
+            vec![make!(Event, kind: kind, title: title, body: "Stand up.")]
+        };
+        let shows = |app: &Rc<App>| app.store.mini_timer_visible();
+
+        prefs::save_coach_pops_up(false);
+        app.notify(event("coach_break"));
+        assert!(!shows(&app));
+        prefs::save_coach_pops_up(true);
+        app.notify(event("block_started"));
+        assert!(!shows(&app));
+        app.notify(event("coach_break"));
+        assert!(shows(&app));
+        // Who opens the app knows by then.
+        app.show(Some("coach"));
+        assert!(!shows(&app));
+
+        app.ui.borrow().iter().for_each(|ctx| ctx.window.destroy());
+        pump_events();
+    });
 }
 
 #[test]

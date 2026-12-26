@@ -21,6 +21,7 @@ use deepwork_core::protocol::{StateRecoveryOutcome, StateRecoveryStatus};
 use gtk::gio;
 
 use crate::audio::AudioController;
+use crate::coach::SemanticCoach;
 use crate::dnd::DndController;
 use crate::hotkeys::HotkeyController;
 use crate::pages;
@@ -45,23 +46,26 @@ use offline::{PERMISSION_CMD, START_SERVICE, offline_presentation};
 /// hides it (the app lives on in the tray).
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn build(app: &adw::Application, store: Rc<Store>, keep_running: Rc<Cell<bool>>) -> Rc<Ctx> {
+    let semantic = SemanticCoach::new(&store);
     build_with_controllers(
         app,
         store,
         HotkeyController::new(),
         DndController::new(),
         AudioController::new(),
+        semantic,
         keep_running,
     )
 }
 
-/// Build the main window wired to shared [`HotkeyController`], [`DndController`], and [`AudioController`].
+/// Build the main window wired to the controllers that also work without it.
 pub fn build_with_controllers(
     app: &adw::Application,
     store: Rc<Store>,
     hotkeys: Rc<HotkeyController>,
     dnd: Rc<DndController>,
     audio: Rc<AudioController>,
+    semantic: Rc<SemanticCoach>,
     keep_running: Rc<Cell<bool>>,
 ) -> Rc<Ctx> {
     let (width, height) = size::first();
@@ -81,6 +85,7 @@ pub fn build_with_controllers(
         hotkeys,
         dnd,
         audio,
+        semantic,
         window.clone(),
         toasts.clone(),
         breakpoints,
@@ -151,6 +156,7 @@ fn build_content_stack(ctx: &Rc<Ctx>) -> (gtk::Stack, adw::NavigationPage) {
         .vhomogeneous(false)
         .build();
     stack.add_named(&pages::dashboard::build(ctx), Some("focus"));
+    stack.add_named(&pages::coach::build(ctx), Some("coach"));
     stack.add_named(&pages::freeze::build(ctx), Some("freeze"));
     stack.add_named(&pages::stats::build(ctx), Some("stats"));
     stack.add_named(&pages::settings::build(ctx), Some("settings"));

@@ -40,7 +40,7 @@ fn target(rule: &ContextWeight) -> CoachTarget {
 }
 
 /// Mark what was last used as a distraction in sessions like this one.
-pub(super) fn mark_as_distraction(ctx: &Rc<Ctx>, coach: &CoachStatus) {
+pub fn mark_as_distraction(ctx: &Rc<Ctx>, coach: &CoachStatus) {
     let Some(target) = coach.markable_target.clone() else {
         return;
     };

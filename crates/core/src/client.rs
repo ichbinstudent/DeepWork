@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 
 use crate::coach::{
     CoachActionKind, CoachInsights, CoachResetScope, CoachSessionSetup, CoachStatus, CoachTarget,
-    ContextWeight, ParkingItemStatus, ParkingLotItem, PostSessionReview, RulePin,
+    ContextWeight, ParkingItemStatus, ParkingLotItem, PostSessionReview, RatedTitle, RulePin,
 };
 use crate::model::{BlockConfig, CustomList, PomodoroOverride};
 use crate::protocol::{
@@ -505,6 +505,16 @@ impl Client {
         self.call(&Request::CoachForgetRule {
             workflow_tag: workflow_tag.into(),
             target,
+        })
+    }
+    pub fn coach_rate_title(
+        &self,
+        session_id: &str,
+        rated: Option<RatedTitle>,
+    ) -> Result<Option<String>> {
+        self.call(&Request::CoachRateTitle {
+            session_id: session_id.into(),
+            rated,
         })
     }
     pub fn schedule_session(&self, id: &str, start_ts: f64, end_ts: f64) -> Result<()> {

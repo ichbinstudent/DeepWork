@@ -167,9 +167,10 @@ pub fn present_shortcuts_window(
         "Navigation",
         &[
             ("Focus", "<Control>1"),
-            ("Freeze", "<Control>2"),
-            ("Statistics", "<Control>3"),
-            ("Settings", "<Control>4"),
+            ("Coach", "<Control>2"),
+            ("Freeze", "<Control>3"),
+            ("Statistics", "<Control>4"),
+            ("Settings", "<Control>5"),
             ("Search blocks", "<Control>f"),
             ("New block", "<Control>n"),
         ],
