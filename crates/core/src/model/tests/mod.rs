@@ -3,6 +3,7 @@ use crate::testing::{changed, rows};
 
 mod block;
 mod custom_lists;
+mod day_times;
 mod lock;
 mod schedule;
 mod settings;

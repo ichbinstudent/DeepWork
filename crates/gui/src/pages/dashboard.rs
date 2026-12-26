@@ -13,6 +13,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::model::{LockKind, today_key};
 use deepwork_core::protocol::{BlockStatus, Status};
+use deepwork_core::sync::combine_day;
 use deepwork_core::{format_duration, format_time};
 use gtk::AccessibleAnnouncementPriority::Medium;
 use gtk::pango::WrapMode;
@@ -503,7 +504,14 @@ impl Dashboard {
             .sync(&self.page, &status, now, &self.last_start.borrow());
         let active: Vec<_> = status.blocks.iter().filter(|b| b.active).collect();
         let stats = self.ctx.store.stats();
-        let today = stats.get(&today_key(now)).map_or(0.0, |d| d.focus_seconds);
+        let others = self.ctx.sync.everyone().others;
+        let others = others.iter().map(|other| &other.history.days);
+        let today = today_key(now);
+        let today = [&*stats]
+            .into_iter()
+            .chain(others)
+            .filter_map(|days| days.get(&today));
+        let today = combine_day(&today.collect::<Vec<_>>()).focus_seconds;
         let hero = self.memory.borrow_mut().hero(&status, &active, now, today);
         self.hero.apply(&self.ctx, &hero);
     }

@@ -3,12 +3,12 @@ use std::sync::Arc;
 
 use deepwork_core::model::{
     Block, DAY, EXIT_COOLDOWN_SECONDS, ExitCooldown, ExitCooldownAction, HARDCORE_BREAK, LockKind,
-    MAX_HARDCORE_SECONDS, MAX_ONE_OFF_SESSIONS, PomodoroOverride, STRICT_UNDO_GRACE,
+    MAX_HARDCORE_SECONDS, MAX_ONE_OFF_SESSIONS, PomodoroOverride, STRICT_UNDO_GRACE, add_times,
     normalize_one_off_sessions, pomodoro_weakened, today_key,
 };
 use deepwork_core::protocol::{
     BlockDayStats, DayStats, ErrorCode, FREEZE_SESSION_BLOCK_ID, MAX_SESSION_NOTE_CHARS,
-    SessionHistoryPage, SessionRecord, SessionTrigger, Stats,
+    SessionHistoryPage, SessionRecord, SessionTrigger, Stats, is_in_range,
 };
 
 use super::warnings::WarningKind;
@@ -220,7 +220,7 @@ impl Daemon {
         for (date, day) in &self.p.stats {
             let too_old = days > 0 && *date <= cutoff;
             let before = start.is_some_and(|start| !start.is_empty()) && *date < earliest;
-            if too_old || before || !in_range(date, range) {
+            if too_old || before || !is_in_range(date, range) {
                 continue;
             }
             let day = match block {
@@ -250,7 +250,7 @@ impl Daemon {
         let has = |text: &str| text.to_lowercase().contains(&needle);
         let matches = |rec: &&SessionRecord| {
             block.is_none_or(|id| rec.block_id == id)
-                && in_range(&today_key(rec.start_ts), range)
+                && is_in_range(&today_key(rec.start_ts), range)
                 && (has(&rec.block_name) || has(&rec.note))
         };
         let mut matched: Vec<_> = self.sessions.iter().filter(matches).collect();
@@ -654,12 +654,6 @@ fn is_on(session: &[f64; 2], now: f64) -> bool {
     session[0] <= now && session[1] > now
 }
 
-/// Whether a date is in a range, whose ends can be empty as well as missing.
-fn in_range(date: &str, [start, end]: [Option<&str>; 2]) -> bool {
-    let end = end.filter(|end| !end.is_empty());
-    start.is_none_or(|start| date >= start) && end.is_none_or(|end| date <= end)
-}
-
 fn by_start(a: &SessionRecord, b: &SessionRecord) -> std::cmp::Ordering {
     a.start_ts
         .total_cmp(&b.start_ts)
@@ -683,6 +677,7 @@ macro_rules! merge_counts {
     ($cur:expr, $new:expr, $max:expr) => {{
         let (cur, new, max) = ($cur, $new, $max);
         cur.focus_seconds = cur.focus_seconds.max(new.focus_seconds);
+        add_times(&mut cur.times, &new.times);
         cur.blocked_apps = cur.blocked_apps.max(new.blocked_apps);
         cur.blocked_websites = cur.blocked_websites.max(new.blocked_websites);
         merge_names(&mut cur.apps, &new.apps, usize::MAX);

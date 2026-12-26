@@ -13,6 +13,9 @@ use deepwork_core::protocol::{
 use deepwork_core::testing::{rows, stop_clock};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(unix)]
+mod everyone;
+
 /// 2026-12-16T12:00:00Z, a Wednesday.
 const NOW: f64 = 1_797_422_400.0;
 
@@ -405,7 +408,7 @@ fn history_wraps_and_keeps_notes_while_they_are_edited() {
         let page = &history.widget;
         let show = |note: &str| {
             let records = vec![record("s1", "Deep Work", note), record("s2", "Writing", "")];
-            history.set_sessions(records, 2, false);
+            history.set_sessions(records.into_iter().map(Into::into).collect(), 2, false);
             (
                 page.row("s1").control::<gtk::Button>("edit-note"),
                 page.row("s1").only::<gtk::Entry>(),
@@ -458,7 +461,7 @@ fn csv_is_quoted_and_free_of_formulas() {
         trigger: SessionTrigger::Freeze, focus_seconds: 60.0, note: "line1\nline2",
     );
     assert_eq!(
-        export::sessions_csv(&[evil, freeze]),
+        export::sessions_csv(&[evil.into(), freeze.into()]),
         "id,block_id,block_name,trigger,start_time,end_time,focus_seconds,blocked_count,note\r\n\
          1,b1,\"'=EVIL(\"\"x\"\")\",manual,2026-12-16 12:00:00,2026-12-16 12:30:00,1800.0,3,\
          \"'+note, with \"\"quotes\"\"\"\r\n\
@@ -508,7 +511,7 @@ mod with_service {
     use crate::util::tests::search;
     use crate::window::tests::with_service;
     use deepwork_core::client::ClientError;
-    use deepwork_core::protocol::{Request, Response};
+    use deepwork_core::protocol::{Request, Response, SessionHistoryPage};
     use deepwork_core::testing::MockDaemon;
     use std::sync::{Arc, Mutex};
 
@@ -543,14 +546,14 @@ mod with_service {
         }
     }
 
-    type Log = Arc<Mutex<Vec<String>>>;
+    pub(super) type Log = Arc<Mutex<Vec<String>>>;
 
     /// The requests since the last look, without those for the status.
-    fn asked(log: &Log) -> Vec<String> {
+    pub(super) fn asked(log: &Log) -> Vec<String> {
         std::mem::take(&mut log.lock().unwrap())
     }
 
-    fn service() -> (MockDaemon, TestCtx, Log) {
+    pub(super) fn service() -> (MockDaemon, TestCtx, Log) {
         let log = Log::default();
         let record = log.clone();
         let (daemon, ctx) = with_service(&block("work", "Work"), move |_, request| {
@@ -561,6 +564,18 @@ mod with_service {
             answer(request)
         });
         (daemon, ctx, log)
+    }
+
+    /// A service without an app.
+    pub(super) fn recording(log: &Log) -> MockDaemon {
+        let record = log.clone();
+        MockDaemon::start(move |request| {
+            record
+                .lock()
+                .unwrap()
+                .push(serde_json::to_string(&request).unwrap());
+            answer(request)
+        })
     }
 
     #[test]
@@ -605,7 +620,7 @@ mod with_service {
             shown("Showing 25 of 230 sessions");
             request(r#","offset":0,"limit":25"#);
 
-            let blocks = page.get(|d: &gtk::DropDown| d.selected() == 0);
+            let blocks = page.get(|d: &gtk::DropDown| d.get_visible() && d.selected() == 0);
             blocks.set_selected(1);
             wait_for(|| !log.lock().unwrap().is_empty());
             request(r#","block_id":"work","offset":0,"limit":25"#);
@@ -668,14 +683,7 @@ mod with_service {
     #[test]
     fn exports_what_is_selected_or_everything() {
         let log = Log::default();
-        let record = log.clone();
-        let daemon = MockDaemon::start(move |request| {
-            record
-                .lock()
-                .unwrap()
-                .push(serde_json::to_string(&request).unwrap());
-            answer(request)
-        });
+        let daemon = recording(&log);
         let filter = make!(
             Filter, block_id: Some("work".into()), start_date: Some("2026-12-15".into()),
             end_date: Some("2026-12-16".into()),
@@ -686,6 +694,7 @@ mod with_service {
             json,
             filter: filter.clone(),
             dates: dates.clone(),
+            ..Default::default()
         };
         let text = |export: export::Export| export.text(&daemon.client()).unwrap().unwrap();
 

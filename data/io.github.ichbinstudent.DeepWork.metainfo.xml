@@ -21,6 +21,7 @@
       <li>Locks: random text, password, cooldown, strict, until restart, and hardcore mode</li>
       <li>Breaks and Pomodoro cycles</li>
       <li>Statistics, a top-bar indicator, sounds and notifications</li>
+      <li>The same blocks on several computers, without an account</li>
     </ul>
   </description>
   <launchable type="desktop-id">io.github.ichbinstudent.DeepWork.desktop</launchable>

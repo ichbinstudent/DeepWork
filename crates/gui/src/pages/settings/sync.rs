@@ -161,7 +161,7 @@ fn build_off(ctx: &Rc<Ctx>, control: &Rc<SyncControl>) -> adw::PreferencesGroup 
 
     let about = adw::ExpanderRow::builder()
         .title("What is synced")
-        .subtitle("Blocks, schedules, your own lists, settings, and running sessions")
+        .subtitle("Blocks, your own lists, settings, running sessions, and statistics")
         .build();
     for (icon, title, detail) in [
         (
@@ -174,6 +174,12 @@ fn build_off(ctx: &Rc<Ctx>, control: &Rc<SyncControl>) -> adw::PreferencesGroup 
             "Running sessions",
             "Start one on your laptop, and your desktop computer blocks, too. You can turn this \
              off",
+        ),
+        (
+            "dw-chart-symbolic",
+            "Statistics",
+            "Your streak goes on whichever computer you use. Time at two of them at once counts \
+             once",
         ),
         (
             "changes-prevent-symbolic",
@@ -453,7 +459,8 @@ impl SyncSection {
 
     async fn remove(&self, computer: Computer) {
         let heading = format!("Remove “{}”?", computer.name);
-        let text = "Do this for a computer that you don't use any more. One that still syncs \
+        let text = "Do this for a computer that you don't use any more. Its focus time then \
+                    doesn't count in the statistics of the others. A computer that still syncs \
                     comes back by itself.";
         let answers = ["Cancel", "Remove"];
         if ask(&self.ctx.window, &heading, text, answers, &[]).await

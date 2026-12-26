@@ -1,7 +1,8 @@
 # Privacy
 
 DeepWork runs entirely on your computer. It has no account, no telemetry, no analytics, no crash
-reporting and no ads, and it never sends anything about you anywhere.
+reporting and no ads, and it never sends anything about you anywhere, unless you connect your own
+computers with each other ([Sync](#sync), off by default).
 
 ## What it stores
 
@@ -15,6 +16,7 @@ reporting and no ads, and it never sends anything about you anywhere.
 | Lock passwords | with the blocks, as salted hashes (never the password itself) | the same |
 | Who may control DeepWork (user ids or SIDs) | Linux: `/etc/deepwork/config.json`; Windows: `C:\ProgramData\DeepWork\config.json` | readable by all users |
 | The service's log (starts, errors, closed connections; no browsing history) | Linux: the systemd journal; Windows: `C:\ProgramData\DeepWork\deepwork.log` | administrators (Linux: per journal settings) |
+| If you use the sync: its code, where your computers meet (with the password of your own server if you use one), what they last had in common, and the statistics of the others | `sync.json` and `sync.history.json` in `~/.local/share/deepwork/` or `%LOCALAPPDATA%\deepwork\` | you |
 | The app's own preferences (e.g. sounds, Do Not Disturb, automation hooks) | `~/.config/deepwork/` or `%LOCALAPPDATA%\deepwork\` | you |
 | The language model of Focus Coach, if you downloaded it | `~/.local/share/deepwork/title-model` or `%LOCALAPPDATA%\deepwork\title-model` | you |
 
@@ -30,6 +32,20 @@ If you turn on *Understand titles (local AI)* (off by default), a language model
 compares the titles of windows and tabs with your goal while a session runs. A program with only your
 own rights does this. It opens no connections, writes nothing to the disk, and ends with the session.
 Whether a title led to a hint is kept with the context intervals above.
+
+## Sync
+
+If you turn on *Settings → Sync & Backup*, DeepWork puts two files for each of your computers into the
+folder that you choose, or on your own server. They have your blocks, lists, settings, and running
+sessions, the statistics and the session history with your notes, and the name of the computer. Lock
+passwords are in there as salted hashes, so that they're the same everywhere. What Focus Coach saw or
+learned is not.
+
+The files are encrypted on your computer with a code that only your computers have. The provider of a
+cloud drive or a server sees that they are there, how big they are, and when they change, but not what
+is in them. DeepWork's authors get nothing, and there is no server of DeepWork.
+
+[Turning it off](SYNC.md#turn-it-off) deletes the files of this computer there.
 
 ## Browser extension
 
@@ -59,8 +75,11 @@ DeepWork makes DNS lookups for sites you block, so it can close connections that
 them. If you give a custom list a web address, DeepWork downloads the list from there when you fetch
 or refresh it, and that server sees your IP address as with any download. The same goes for the
 language model of Focus Coach: it comes from `huggingface.co`, once, when you click *Download* on
-the *Coach* page. DeepWork does nothing else on the network, and it doesn't check for updates.
+the *Coach* page. If you sync over your own server, DeepWork connects to it, twice a minute. With
+a folder, it's the program for that folder that uses the network. DeepWork does nothing else on the
+network, and it doesn't check for updates.
 
 Uninstalling with "delete my data" (Linux: `--purge`, Windows: the uninstaller's question or
 `/PURGE=1`) removes everything listed above, except what is in your own user folder: the app's
-preferences and the language model. You can delete the model on the *Coach* page before, or its folder later.
+preferences, the language model, and the files of the sync. You can delete the model on the *Coach* page
+and turn off the sync before, or delete the folder later.

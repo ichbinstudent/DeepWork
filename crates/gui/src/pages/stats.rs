@@ -6,10 +6,12 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::client::{self, Client};
 use deepwork_core::model::{enumerate_date_range, format_date_key, last_days, today_key};
-use deepwork_core::protocol::{DayStats, SessionHistoryPage, Stats};
+use deepwork_core::protocol::{DayStats, SessionRecord, Stats, is_in_range};
+use deepwork_core::sync::{JointSession, OtherHistory, combine, join_sessions};
 
 use crate::apps::{self, AppEntry};
-use crate::util::{AsyncFocusGuard, focus_total, icon_button_labeled, plural, vbox};
+use crate::sync::Everyone;
+use crate::util::{AsyncFocusGuard, focus_total, icon_button_labeled, plural, spawn, vbox};
 use crate::widgets::chart::Bar;
 use crate::window::Ctx;
 
@@ -21,30 +23,134 @@ mod sections;
 use filters::FilterBar;
 use history::History;
 
+/// The computers whose statistics are on the page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Whose {
+    #[default]
+    This,
+    All,
+    /// By ID.
+    Other(String),
+}
+
+impl Whose {
+    /// Those of them that aren't this one.
+    fn others<'a>(&self, everyone: &'a Everyone) -> impl Iterator<Item = &'a OtherHistory> {
+        everyone.others.iter().filter(move |other| match self {
+            Self::This => false,
+            Self::All => true,
+            Self::Other(id) => *id == other.computer.id,
+        })
+    }
+
+    /// What they counted, given the statistics of this one.
+    fn stats(&self, here: &Stats, everyone: &Everyone) -> Stats {
+        let here = (!matches!(self, Self::Other(_))).then_some(here);
+        let others = self.others(everyone).map(|other| &other.history.days);
+        combine(&here.into_iter().chain(others).collect::<Vec<_>>())
+    }
+}
+
 /// What the statistics and sessions on the page are limited to.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Filter {
+    whose: Whose,
     block_id: Option<String>,
     start_date: Option<String>,
     end_date: Option<String>,
     query: Option<String>,
 }
 
+/// Some of the sessions that fit.
+#[derive(Debug, Default)]
+struct Page {
+    sessions: Vec<JointSession>,
+    /// How many fit in all.
+    total: usize,
+    has_more: bool,
+}
+
 impl Filter {
     fn sessions(
         self,
         client: &Client,
+        everyone: &Everyone,
         offset: usize,
         limit: usize,
-    ) -> client::Result<SessionHistoryPage> {
-        client.session_history(
+    ) -> client::Result<Page> {
+        if self.whose != Whose::This {
+            let all = self.all_sessions(client, everyone)?;
+            let total = all.len();
+            return Ok(Page {
+                sessions: all.into_iter().skip(offset).take(limit).collect(),
+                total,
+                has_more: offset + limit < total,
+            });
+        }
+        let page = client.session_history(
             self.start_date,
             self.end_date,
             self.block_id,
             self.query,
             offset,
             limit,
-        )
+        )?;
+        Ok(Page {
+            sessions: page.sessions.into_iter().map(Into::into).collect(),
+            total: page.total,
+            has_more: page.has_more,
+        })
+    }
+
+    /// The statistics that fit.
+    fn stats(self, client: &Client, everyone: &Everyone) -> client::Result<Stats> {
+        if self.whose == Whose::This {
+            return client.stats_filtered(400, self.start_date, self.end_date, self.block_id);
+        }
+        let mut stats = self.whose.stats(&client.stats(400)?, everyone);
+        let range = [&self.start_date, &self.end_date].map(|date| date.as_deref());
+        stats.retain(|date, _| is_in_range(date, range));
+        if let Some(id) = &self.block_id {
+            stats.retain(|_, day| day.blocks.contains_key(id));
+            let days = stats.values_mut();
+            days.for_each(|day| *day = day.project_block(id, true));
+        }
+        Ok(stats)
+    }
+
+    /// Every session that fits, the newest first.
+    fn all_sessions(
+        self,
+        client: &Client,
+        everyone: &Everyone,
+    ) -> client::Result<Vec<JointSession>> {
+        let here = |query| {
+            let (start, end) = (self.start_date.clone(), self.end_date.clone());
+            client.sessions(start, end, self.block_id.clone(), query)
+        };
+        let here = match self.whose {
+            Whose::This => {
+                let here = here(self.query.clone())?.into_iter();
+                return Ok(here.map(Into::into).collect());
+            }
+            // What the user is looking for may be in the note on another computer.
+            Whose::All => here(None)?,
+            Whose::Other(_) => vec![],
+        };
+        let others = self.whose.others(everyone);
+        let mut all = join_sessions(&everyone.this, here, others);
+        all.retain(|joint| self.fits(&joint.session));
+        Ok(all)
+    }
+
+    fn fits(&self, session: &SessionRecord) -> bool {
+        let query = self.query.as_deref().unwrap_or_default().to_lowercase();
+        let has = |text: &str| text.to_lowercase().contains(&query);
+        let range = [&self.start_date, &self.end_date].map(|date| date.as_deref());
+        let block = self.block_id.as_ref();
+        block.is_none_or(|id| session.block_id == *id)
+            && is_in_range(&today_key(session.start_ts), range)
+            && (has(&session.block_name) || has(&session.note))
     }
 }
 
@@ -210,9 +316,24 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
 
     let installed: Rc<RefCell<Vec<AppEntry>>> = Rc::default();
     let shown = RefCell::new(None);
+    let counted_by = RefCell::new((None, Rc::default()));
     let update = with!([ctx, filters, history, installed], move || {
         let now = deepwork_core::now();
-        let stats = ctx.store.stats();
+        let everyone = ctx.sync.everyone();
+        filters.set_computers(&everyone);
+        let whose = filters.whose();
+        let source = (ctx.store.stats_version(), everyone, whose);
+        let stats: Rc<Stats> = {
+            let (known, stats) = &mut *counted_by.borrow_mut();
+            if known.as_ref() != Some(&source) {
+                *stats = match &source {
+                    (_, _, Whose::This) => ctx.store.stats(),
+                    (_, everyone, whose) => Rc::new(whose.stats(&ctx.store.stats(), everyone)),
+                };
+                *known = Some(source.clone());
+            }
+            stats.clone()
+        };
         let status = ctx.store.status().unwrap_or_default();
         let settings = &status.settings;
         let streak_goal = settings.streak_goal_minutes;
@@ -224,7 +345,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         let (filter, range) = filters.selected(now);
         let today = today_key(now);
         let key = (
-            (ctx.store.stats_version(), today.clone(), filter.clone()),
+            (source.clone(), today.clone(), filter.clone()),
             (streak_goal, countable, counted, installed.len()),
         );
         if shown.replace(Some(key.clone())) == Some(key) {
@@ -245,12 +366,18 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         update_chart(&view);
         update_websites(&view);
         update_apps(&view);
-        history.show(filter);
+        history.show(filter, source.1);
     });
     let update: Rc<dyn Fn()> = Rc::new(update);
     filters.connect_changed(update.clone());
     update();
     ctx.store.subscribe_ui(with!([update], move || update()));
+    let page = content.downgrade();
+    ctx.sync.connect_changed(with!([update], move || {
+        if page.upgrade().is_some() {
+            update();
+        }
+    }));
 
     // The names and icons of the apps in "Most blocked apps".
     gtk::glib::spawn_future_local(with!([page = content.downgrade()], async move {
@@ -269,6 +396,8 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     refresh.connect_clicked(with!([ctx], move |button| {
         let focus = AsyncFocusGuard::capture(button);
         button.set_sensitive(false);
+        // What the other computers have comes when it's there.
+        spawn(with!([ctx], async move { drop(ctx.sync.hurry().await) }));
         gtk::glib::spawn_future_local(with!([button, ctx, history], async move {
             let result = ctx.store.refresh_stats().await;
             button.set_sensitive(true);

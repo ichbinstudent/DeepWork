@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::file::{Item, Items, Seen};
+use super::history::HistoryFile;
 use super::{Computer, Folder, Place, SyncCode, WebDav};
 
 /// Where the computers leave their files.
@@ -56,6 +57,9 @@ pub struct Memory {
     pub is_joining: bool,
     #[serde(default)]
     pub(super) count: u64,
+    /// When the others got the last file.
+    #[serde(default)]
+    pub(super) written_at: f64,
     /// Of the service that `here` is about.
     #[serde(default)]
     pub(super) store_id: String,
@@ -100,6 +104,7 @@ impl Memory {
             computer: Computer::this(),
             shares_sessions: true,
             count: 0,
+            written_at: 0.0,
             store_id: String::new(),
             items: Items::new(),
             here: BTreeMap::new(),
@@ -149,6 +154,35 @@ impl Memory {
         self.ids.clear();
         self.before.clear();
     }
+}
+
+/// The statistics of another computer, as they were read last.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct KeptHistory {
+    /// Of the file they are from.
+    pub tag: String,
+    /// `None` if it isn't for this computer.
+    pub file: Option<HistoryFile>,
+}
+
+/// Where they are kept, for when the place can't be reached, given where the
+/// [`Memory`] is.
+pub(super) fn history_path(memory: &Path) -> PathBuf {
+    memory.with_extension("history.json")
+}
+
+pub(super) fn load_histories(memory: &Path) -> BTreeMap<String, KeptHistory> {
+    let kept = fs::read(history_path(memory)).ok();
+    let kept = kept.and_then(|text| serde_json::from_slice(&text).ok());
+    kept.unwrap_or_default()
+}
+
+pub(super) fn save_histories(
+    memory: &Path,
+    kept: &BTreeMap<String, KeptHistory>,
+) -> io::Result<()> {
+    let text = serde_json::to_vec(kept).expect("plain data");
+    write_private(&history_path(memory), &text)
 }
 
 /// Replaces a file in one go. Nobody else may read it.

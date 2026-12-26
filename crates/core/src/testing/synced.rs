@@ -6,9 +6,10 @@ use super::{MockDaemon, TempDir, temp_dir};
 use crate::client::Client;
 use crate::model::{BlockConfig, LockKind};
 use crate::now;
-use crate::protocol::{Request, Response};
+use crate::protocol::{Request, Response, SessionHistoryPage};
 use crate::sync::{
-    Engine, Report, SharedBlock, SyncChange, SyncCode, SyncConfigs, SyncState, Where, set_up,
+    Engine, History, Report, SharedBlock, SyncChange, SyncCode, SyncConfigs, SyncState, Where,
+    set_up,
 };
 
 /// A computer with a service that has blocks and takes over those of others, and with
@@ -16,6 +17,7 @@ use crate::sync::{
 pub struct Machine {
     daemon: MockDaemon,
     state: Arc<Mutex<SyncState>>,
+    history: Arc<Mutex<History>>,
     home: TempDir,
 }
 
@@ -34,11 +36,20 @@ impl Machine {
             SyncState, store_id: home.display().to_string(), config_tag: "1",
             configs: Some(make!(SyncConfigs, blocks: blocks)),
         )));
-        let served = state.clone();
+        let history = Arc::new(Mutex::new(History::default()));
+        let served = (state.clone(), history.clone());
         let daemon = MockDaemon::start(move |request| {
-            let mut state = served.lock().unwrap();
+            let (mut state, history) = (served.0.lock().unwrap(), served.1.lock().unwrap());
             let put = match request {
                 Request::SyncState { .. } => return Response::ok(&*state),
+                Request::Stats { .. } => return Response::ok(&history.days),
+                Request::SessionHistory { .. } => {
+                    let sessions = history.sessions.clone();
+                    let total = sessions.len();
+                    return Response::ok(
+                        make!(SessionHistoryPage, sessions: sessions, total: total),
+                    );
+                }
                 Request::SyncApply { change } => change,
                 other => panic!("{other:?}"),
             };
@@ -51,8 +62,14 @@ impl Machine {
         Self {
             daemon,
             state,
+            history,
             home,
         }
+    }
+
+    /// Changes its statistics and sessions.
+    pub fn count(&self, change: impl FnOnce(&mut History)) {
+        change(&mut self.history.lock().unwrap());
     }
 
     pub fn client(&self) -> Client {

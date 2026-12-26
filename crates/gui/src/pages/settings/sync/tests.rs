@@ -34,6 +34,7 @@ fn link_with(report: Option<Report>) -> Link {
         computer: computer("Desk", "windows"),
         shares_sessions: true,
         report,
+        histories: Default::default(),
     }
 }
 

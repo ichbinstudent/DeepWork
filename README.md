@@ -24,7 +24,7 @@ blocks from a system service with administrator rights, so closing the app doesn
 
 DeepWork 0.x is in **beta**. [Install](#install) ·
 [Supported systems and known limitations](docs/PLATFORMS.md) ·
-[Troubleshooting](docs/TROUBLESHOOTING.md) · [Privacy](docs/PRIVACY.md) · [Security](SECURITY.md) ·
+[Troubleshooting](docs/TROUBLESHOOTING.md) · [Sync](docs/SYNC.md) · [Privacy](docs/PRIVACY.md) · [Security](SECURITY.md) ·
 [Changelog](CHANGELOG.md)
 
 ## Features
@@ -100,6 +100,10 @@ DeepWork 0.x is in **beta**. [Install](#install) ·
   Pomodoro cycles (e.g. 25 minutes on, 5 minutes off).
 - **Freeze**: lock the whole computer for a while. The screen keeps re-locking until the timer ends.
 - **Statistics**: focus time per day, streaks, and the apps that were blocked most.
+- **[Sync](docs/SYNC.md)** (optional): the same blocks, running sessions, and statistics on all of your
+  computers, without an account and without a server of ours. They meet in a folder that Syncthing or
+  your cloud drive has on each of them, or on your own Nextcloud or NAS. The files there are encrypted.
+  Sync is no way around a lock: what is locked on one computer can't be weakened from another one.
 - **Do Not Disturb**: turn off other apps' notifications while a block runs (GNOME, KDE Plasma, Xfce
   and Windows).
 - **Sounds**: chimes when a block or a break starts or ends, and background sounds to focus with.
@@ -287,7 +291,8 @@ DeepWork has had little testing on real Windows PCs so far. Please report what d
   Focus Coach session, with a language model. The app starts it while a session runs, if you turned
   that on.
 - `crates/gui`: the libadwaita app and the top-bar indicator. It polls the daemon and never touches
-  the system itself. While the indicator is up, closing the window keeps DeepWork running in the top
+  the system itself. The sync runs in it, too, with the code in `crates/core/src/sync`: the daemon only
+  tells what it has, and checks what others changed like any other request. While the indicator is up, closing the window keeps DeepWork running in the top
   bar; *Quit* in the menu exits it. Blocking carries on either way.
 - `crates/vulkan-layer`: on Windows on ARM, sits between GTK and the graphics driver and keeps windows
   from flickering while they are resized.

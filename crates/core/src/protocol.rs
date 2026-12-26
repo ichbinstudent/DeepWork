@@ -982,6 +982,9 @@ pub struct Event {
 #[serde(default)]
 pub struct BlockDayStats {
     pub focus_seconds: f64,
+    /// When that was, see [`crate::model::add_times`].
+    #[serde(skip_serializing_if = "is_default")]
+    pub times: Vec<[u32; 2]>,
     pub blocked_apps: u32,
     #[serde(skip_serializing_if = "is_default")]
     pub apps: BTreeMap<String, u32>,
@@ -994,6 +997,9 @@ pub struct BlockDayStats {
 #[serde(default)]
 pub struct DayStats {
     pub focus_seconds: f64,
+    /// When that was, see [`crate::model::add_times`]. Older versions didn't note it.
+    #[serde(skip_serializing_if = "is_default")]
+    pub times: Vec<[u32; 2]>,
     pub blocked_apps: u32,
     pub apps: BTreeMap<String, u32>,
     pub blocked_websites: u32,
@@ -1015,6 +1021,7 @@ impl DayStats {
             .collect();
         let BlockDayStats {
             focus_seconds,
+            times,
             blocked_apps,
             apps,
             blocked_websites,
@@ -1022,6 +1029,7 @@ impl DayStats {
         } = b;
         Self {
             focus_seconds,
+            times,
             blocked_apps,
             apps,
             blocked_websites,
@@ -1033,6 +1041,12 @@ impl DayStats {
 
 /// date (YYYY-MM-DD) -> stats
 pub type Stats = BTreeMap<String, DayStats>;
+
+/// Whether a date is in a range, whose ends can be empty as well as missing.
+pub fn is_in_range(date: &str, [start, end]: [Option<&str>; 2]) -> bool {
+    let end = end.filter(|end| !end.is_empty());
+    start.is_none_or(|start| date >= start) && end.is_none_or(|end| date <= end)
+}
 
 /// What triggered a focus session in [`SessionRecord`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

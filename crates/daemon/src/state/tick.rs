@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use deepwork_core::model::{
     Block, COOLDOWN_CLAIM_WINDOW, DAY, DEFAULT_USAGE_LIMIT_PERIOD_MINUTES, EXIT_COOLDOWN_GRACE,
-    LockKind, system_zone, today_key,
+    LockKind, add_minute, minute_of_week, system_zone, today_key,
 };
 use deepwork_core::protocol::FREEZE_SESSION_BLOCK_ID;
 use deepwork_core::{format_duration, format_time};
@@ -128,9 +128,14 @@ impl Daemon {
         let mut on: Vec<String> = self.was_enforcing.iter().cloned().collect();
         on.extend(frozen.then(|| FREEZE_SESSION_BLOCK_ID.into()));
         if user_active && dt > 0.0 && !on.is_empty() {
-            self.day(now).focus_seconds += dt;
+            let minute = minute_of_week(now) as u32 % 1440;
+            let day = self.day(now);
+            day.focus_seconds += dt;
+            add_minute(&mut day.times, minute);
             for id in on {
-                self.block_day(&id, now).focus_seconds += dt;
+                let block = self.block_day(&id, now);
+                block.focus_seconds += dt;
+                add_minute(&mut block.times, minute);
                 if let Some(session) = self.running_session(&id) {
                     session.focus_seconds += dt;
                 }

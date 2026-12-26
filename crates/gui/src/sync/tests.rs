@@ -1,3 +1,4 @@
+use deepwork_core::sync::OtherHistory;
 use deepwork_core::testing::{Machine, temp_dir};
 
 use super::*;
@@ -12,6 +13,29 @@ pub(crate) fn link(control: &SyncControl) -> Rc<Link> {
         SyncState::On(link) => link,
         other => panic!("{other:?}"),
     }
+}
+
+/// Has it say that it's connected with computers that counted this.
+pub(crate) fn sync_with(control: &SyncControl, others: Vec<OtherHistory>) {
+    show(control, None, others);
+}
+
+/// Has it say that this is how it went.
+pub(crate) fn sync_reports(control: &SyncControl, report: Report) {
+    show(control, Some(report), vec![]);
+}
+
+fn show(control: &SyncControl, report: Option<Report>, others: Vec<OtherHistory>) {
+    control.set(SyncState::On(Rc::new(Link {
+        place: PlaceConfig::Folder {
+            path: "/sync".into(),
+        },
+        code: SyncCode::random(),
+        computer: Computer::this(),
+        shares_sessions: true,
+        report,
+        histories: others.into(),
+    })));
 }
 
 /// Runs a task to its end.

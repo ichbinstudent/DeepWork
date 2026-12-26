@@ -18,6 +18,10 @@ impl Service for Empty {
     fn apply(&self, change: SyncChange) -> Result<()> {
         panic!("nothing to change: {change:?}");
     }
+
+    fn history(&self) -> Result<History> {
+        Ok(History::default())
+    }
 }
 
 fn error(result: std::result::Result<Engine, String>) -> String {
@@ -72,7 +76,7 @@ fn sync_can_be_turned_off_in_any_state() {
     engine.cycle(&Empty, NOW);
     assert!(turn_off(&memory).unwrap_err().contains("already"));
     let files = || fs::read_dir(home.join("Sync").join("DeepWork Sync")).unwrap();
-    assert_eq!(files().count(), 2);
+    assert_eq!(files().count(), 3);
     drop(engine);
     assert_eq!(turn_off(&memory), Ok(()));
     assert!(!memory.exists());

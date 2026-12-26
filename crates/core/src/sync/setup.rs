@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::{env, fs, path};
 
 use super::engine::{lock, look_into};
+use super::memory::history_path;
 use super::{Engine, Folder, Found, Memory, PlaceConfig, SyncCode, WebDav, shared_folder};
 
 /// Where the computers should leave their files, as the user says it.
@@ -58,6 +59,7 @@ pub fn turn_off(memory: &Path) -> Result<(), String> {
     }
     let is_used = lock(memory)?;
     if Memory::load(memory).is_err() {
+        let _ = fs::remove_file(history_path(memory));
         return fs::remove_file(memory)
             .map_err(|e| format!("Couldn't delete {}: {e}", memory.display()));
     }

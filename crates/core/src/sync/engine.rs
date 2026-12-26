@@ -6,11 +6,15 @@ use std::{fs, mem};
 use serde_json::Value;
 
 use super::crypt::Unreadable;
-use super::file::{ComputerFile, FORMAT, Items, Seen, order, owner};
-use super::memory::Here;
+use super::file::{
+    ComputerFile, FORMAT, Items, Seen, history_file_name, history_owner, order, owner,
+};
+use super::history::HistoryFile;
+use super::memory::{Here, KeptHistory, history_path, load_histories, save_histories};
 use super::merge::{self, Kind, fit_together, join, merge, read, running, same, write};
 use super::{
-    Computer, Memory, Place, Service, SharedBlock, SyncChange, SyncCode, SyncConfigs, SyncState,
+    Computer, Entry, Histories, History, Memory, OtherHistory, Place, Service, SharedBlock,
+    SyncChange, SyncCode, SyncConfigs, SyncState,
 };
 use crate::client::ClientError;
 use crate::model::{CustomList, EXIT_COOLDOWN_SECONDS, Settings, random_text};
@@ -23,6 +27,8 @@ const RETRY_AFTER_WAIT: f64 = EXIT_COOLDOWN_SECONDS + 1.0;
 /// How often a file is written if nothing changed, so that the others see that this
 /// computer is still there.
 const SIGN_OF_LIFE: f64 = 3600.0;
+/// How often the others get new statistics.
+const HISTORY_EVERY: f64 = 900.0;
 /// How long, in milliseconds, others can take to hear that something was deleted.
 const KEEP_DELETED: u64 = 400 * 86_400_000;
 
@@ -77,6 +83,9 @@ impl std::fmt::Display for Problem {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Report {
     pub problem: Option<Problem>,
+    /// When this computer last left something for the others (0: never). It does so at
+    /// least once an hour.
+    pub worked_at: f64,
     pub others: Vec<OtherComputer>,
     pub waiting: Vec<Waiting>,
     /// Whether it's still to join the others, whose files aren't there yet.
@@ -105,7 +114,7 @@ pub struct Engine {
     /// When somebody looked there last, and what's wrong with it.
     looked_at: f64,
     place_problem: Option<String>,
-    _lock: fs::File,
+    _lock: Lock,
     /// Of this run of the program.
     run: String,
     /// By the name of the file.
@@ -121,6 +130,14 @@ pub struct Engine {
     config_tag: String,
     configs: SyncConfigs,
     refused: BTreeMap<String, Refused>,
+    /// The statistics of this computer, as the others have them, and since when.
+    history: Option<History>,
+    history_at: f64,
+    /// Those of the others, by the name of the file.
+    kept: BTreeMap<String, KeptHistory>,
+    /// Whether `histories` has to be put together again.
+    is_history_new: bool,
+    histories: Histories,
 }
 
 impl Engine {
@@ -147,7 +164,7 @@ impl Engine {
         Ok(Self::with(memory, path, lock))
     }
 
-    fn with(memory: Memory, path: &Path, lock: fs::File) -> Self {
+    fn with(memory: Memory, path: &Path, lock: Lock) -> Self {
         Self {
             place: memory.place.open(),
             memory,
@@ -165,6 +182,11 @@ impl Engine {
             config_tag: String::new(),
             configs: SyncConfigs::default(),
             refused: BTreeMap::new(),
+            history: None,
+            history_at: 0.0,
+            kept: load_histories(path),
+            is_history_new: true,
+            histories: Histories::default(),
         }
     }
 
@@ -172,9 +194,15 @@ impl Engine {
         &self.memory
     }
 
+    /// The statistics of the other computers.
+    pub fn histories(&self) -> &Histories {
+        &self.histories
+    }
+
     /// Leaves out the waits before looking or trying again.
     pub fn hurry(&mut self) {
         self.looked_at = 0.0;
+        self.history_at = 0.0;
         self.refused.clear();
     }
 
@@ -189,17 +217,22 @@ impl Engine {
 
     /// Turns sync off. The blocks stay, here and on the others.
     pub fn stop(self) -> Result<(), String> {
-        // The others can do without it, and the folder may be gone.
-        let _ = self.place.remove(&self.memory.computer.file_name());
+        // The others can do without them, and the folder may be gone.
+        for name in own_files(&self.memory.computer) {
+            let _ = self.place.remove(&name);
+        }
+        let _ = fs::remove_file(history_path(&self.path));
         fs::remove_file(&self.path)
             .map_err(|e| format!("Couldn't delete {}: {e}", self.path.display()))
     }
 
-    /// Removes the file of a computer that isn't used any more. One that is comes back.
+    /// Removes the files of a computer that isn't used any more. One that is comes back.
     pub fn forget(&mut self, computer: &Computer) -> Result<(), String> {
-        let name = computer.file_name();
-        self.place.remove(&name)?;
-        self.others.remove(&name);
+        for name in own_files(computer) {
+            self.place.remove(&name)?;
+            self.others.remove(&name);
+            self.is_history_new |= self.kept.remove(&name).is_some();
+        }
         Ok(())
     }
 
@@ -232,7 +265,12 @@ impl Engine {
             self.is_changed = saved.is_err();
         }
         if self.place_problem.is_none() && saved.is_ok() {
-            self.place_problem = self.write_own(now).err();
+            let written = self.write_own(now);
+            let written = written.and_then(|()| self.write_history(service, now));
+            self.place_problem = written.err();
+        }
+        if mem::take(&mut self.is_history_new) {
+            self.gather_histories();
         }
         let place = self.place_problem.clone().or(saved.err());
         Report {
@@ -240,6 +278,7 @@ impl Engine {
                 .map(Problem::Place)
                 .or(problem)
                 .or_else(|| self.file_problem()),
+            worked_at: self.memory.written_at,
             others: self.other_computers(),
             waiting: self
                 .refused
@@ -290,12 +329,23 @@ impl Engine {
         let entries = self.place.list()?;
         let names: BTreeSet<&String> = entries.iter().map(|entry| &entry.name).collect();
         self.others.retain(|name, _| names.contains(name));
+        let known = self.kept.len();
+        self.kept.retain(|name, _| names.contains(name));
+        self.is_history_new |= self.kept.len() < known;
+        if !names.contains(&history_file_name(&self.memory.computer.id)) {
+            self.history = None;
+            self.history_at = 0.0;
+        }
         if !names.contains(&self.memory.computer.file_name()) {
             self.own_tag.clear();
             self.has_news = true;
         }
         let code = self.memory.code();
         for entry in &entries {
+            if history_owner(&entry.name).is_some() {
+                self.read_history(&code, entry);
+                continue;
+            }
             let is_own = entry.name == self.memory.computer.file_name();
             let known = if is_own {
                 Some(&self.own_tag)
@@ -339,6 +389,8 @@ impl Engine {
         if is_from_another {
             self.memory.computer.id = Computer::this().id;
             self.own_tag.clear();
+            self.history = None;
+            self.history_at = 0.0;
             self.is_changed = true;
         }
         self.has_news |= is_from_another;
@@ -372,12 +424,83 @@ impl Engine {
         let name = file.computer.file_name();
         self.place.write(&name, &file.seal(&self.memory.code()))?;
         self.written_at = now;
+        self.memory.written_at = now;
+        self.is_changed = true;
         self.has_news = false;
         if let Ok(entries) = self.place.list() {
             let own = entries.into_iter().find(|entry| entry.name == name);
             self.own_tag = own.map(|entry| entry.tag).unwrap_or_default();
         }
         Ok(())
+    }
+
+    fn read_history(&mut self, code: &SyncCode, entry: &Entry) {
+        let Entry { name, tag } = entry;
+        let is_known = self.kept.get(name).is_some_and(|kept| kept.tag == *tag);
+        if is_known || *name == history_file_name(&self.memory.computer.id) {
+            return;
+        }
+        // It may be on its way still: the next time then.
+        let Ok(bytes) = self.place.read(name) else {
+            return;
+        };
+        let file = match HistoryFile::open(code, name, &bytes) {
+            Ok(file) => Some(file).filter(|file| file.format <= FORMAT),
+            Err(Unreadable::OtherCode) => None,
+            Err(Unreadable::Broken) => return,
+        };
+        let tag = tag.clone();
+        self.kept.insert(name.clone(), KeptHistory { tag, file });
+        self.is_history_new = true;
+    }
+
+    /// Writes the statistics of this computer every now and then if there is more.
+    fn write_history(&mut self, service: &dyn Service, now: f64) -> Result<(), String> {
+        let is_due = !(0.0..HISTORY_EVERY).contains(&(now - self.history_at));
+        if self.memory.is_joining || !is_due {
+            return Ok(());
+        }
+        // The report says already if the service doesn't answer.
+        let Ok(mut history) = service.history() else {
+            return Ok(());
+        };
+        let ids = self.memory.ids.iter();
+        let ids: BTreeMap<&str, &String> = ids.map(|(shared, id)| (&id[..], shared)).collect();
+        history.rename(|id| {
+            ids.get(id)
+                .map_or_else(|| id.into(), |shared| (*shared).clone())
+        });
+        if self.history.as_ref() != Some(&history) {
+            let file = HistoryFile {
+                format: FORMAT,
+                computer: self.memory.computer.clone(),
+                written_at: now,
+                history,
+            };
+            let name = history_file_name(&file.computer.id);
+            self.place.write(&name, &file.seal(&self.memory.code()))?;
+            self.history = Some(file.history);
+        }
+        self.history_at = now;
+        Ok(())
+    }
+
+    fn gather_histories(&mut self) {
+        // Without them it takes a moment longer after the next start.
+        let _ = save_histories(&self.path, &self.kept);
+        let ids = &self.memory.ids;
+        let files = self.kept.values().filter_map(|kept| kept.file.as_ref());
+        let others = files.map(|file| {
+            let mut history = file.history.clone();
+            history.rename(|id| ids.get(id).map_or(id, String::as_str).into());
+            OtherHistory {
+                computer: file.computer.clone(),
+                history,
+            }
+        });
+        let mut others: Vec<_> = others.collect();
+        others.sort_by_key(|other| other.computer.name.to_lowercase());
+        self.histories = others.into();
     }
 
     /// Notes what is newer on the others.
@@ -455,6 +578,7 @@ impl Engine {
             self.memory.forget_here();
             self.memory.store_id.clone_from(&state.store_id);
             self.refused.clear();
+            self.is_history_new = true;
             self.is_changed = true;
         }
         self.recognize();
@@ -526,6 +650,10 @@ impl Engine {
             }
         }
         self.is_changed |= !found.is_empty();
+        if !found.is_empty() {
+            self.is_history_new = true;
+            self.history_at = 0.0;
+        }
         ids.extend(found);
     }
 
@@ -868,11 +996,26 @@ fn put_field(object: &mut Value, name: &str, value: Option<&Value>) {
     }
 }
 
+fn own_files(computer: &Computer) -> [String; 2] {
+    [computer.file_name(), history_file_name(&computer.id)]
+}
+
 fn is_run(key: &str) -> bool {
     Kind::of(key).is_some_and(|(kind, _)| kind.is_run())
 }
 
-pub(super) fn lock(path: &Path) -> Result<fs::File, String> {
+/// Keeps other programs from syncing as long as it's there.
+pub(super) struct Lock(fs::File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Closing the file isn't enough: a program that is just being started from this
+        // one has it for a moment, too.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) fn lock(path: &Path) -> Result<Lock, String> {
     let path = path.with_extension("lock");
     let open = fs::OpenOptions::new()
         .write(true)
@@ -881,7 +1024,7 @@ pub(super) fn lock(path: &Path) -> Result<fs::File, String> {
         .open(&path);
     let file = open.map_err(|e| format!("Couldn't write {}: {e}", path.display()))?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(Lock(file)),
         Err(_) => Err("Another DeepWork program is syncing already".into()),
     }
 }
@@ -898,7 +1041,8 @@ pub enum Found {
 }
 
 pub fn look_into(place: &dyn Place, code: Option<&SyncCode>) -> Result<Found, String> {
-    let entries = place.list()?;
+    let mut entries = place.list()?;
+    entries.retain(|entry| owner(&entry.name).is_some());
     if entries.is_empty() {
         return Ok(Found::Nothing);
     }

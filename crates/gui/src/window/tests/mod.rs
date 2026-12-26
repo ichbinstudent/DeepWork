@@ -643,6 +643,47 @@ fn browser_policy_banner_shows_announces_opens_settings_and_hides_when_resolved(
     });
 }
 
+/// The tests with a service of its own are for Unix only.
+#[cfg(unix)]
+#[test]
+fn sync_banner_tells_that_nothing_arrives_for_days() {
+    use crate::sync::tests::sync_reports;
+    use deepwork_core::sync::{Problem, Report};
+    use deepwork_core::testing::stop_clock;
+
+    run_on_gtk_thread(|| {
+        /// 2027-01-15T08:00:00Z
+        const NOW: f64 = 1_800_000_000.0;
+        stop_clock(NOW);
+        let ctx = test_ctx([]);
+        let banner = ctx.banner("sync-banner");
+        let place = || Some(Problem::Place("The folder isn't there".into()));
+        let report = |problem, days: f64| {
+            let worked_at = NOW - days * 86_400.0;
+            sync_reports(
+                &ctx.sync,
+                make!(Report, problem: problem, worked_at: worked_at),
+            );
+            banner.is_revealed()
+        };
+        assert!(!report(None, 9.0) && !report(place(), 2.0));
+        // It never worked: the user is still setting it up.
+        assert!(!report(place(), NOW / 86_400.0));
+        assert!(report(place(), 4.0));
+        assert_eq!(
+            banner.title(),
+            "Your computers haven't synced since Jan 11."
+        );
+
+        banner.emit_by_name::<()>("button-clicked", &[]);
+        assert_eq!(ctx.current_page(), "settings");
+        assert!(!report(place(), 4.0), "the user knows");
+        assert!(report(Some(Problem::Outdated("Laptop".into())), 0.0));
+        assert!(banner.title().contains("“Laptop” has a newer DeepWork"));
+        assert!(!report(None, 0.0));
+    });
+}
+
 fn with_sites(mut block: BlockStatus, sites: &[&str]) -> BlockStatus {
     block.config_mut().websites = sites.iter().map(|s| s.to_string()).collect();
     block

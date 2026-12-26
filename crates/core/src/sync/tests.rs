@@ -9,6 +9,7 @@ use super::merge::{Kind, join, merge, same};
 use super::*;
 use crate::testing::temp_dir;
 
+mod history;
 mod setup;
 mod webdav;
 

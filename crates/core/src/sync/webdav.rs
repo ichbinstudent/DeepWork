@@ -6,7 +6,7 @@ use std::{env, fs};
 
 use serde::{Deserialize, Serialize};
 
-use super::file::owner;
+use super::file::is_ours;
 use super::place::{Entry, FOLDER, MAX_FILE, Place, README, README_TEXT};
 use crate::lists::is_forbidden_ip;
 use crate::model::random_text;
@@ -287,7 +287,7 @@ pub(super) fn files_in(xml: &str) -> Vec<Entry> {
         let element = element.rsplit(':').next().unwrap_or_default();
         match element {
             "response" if is_end => {
-                if owner(&name).is_some() {
+                if is_ours(&name) {
                     entries.push(Entry {
                         name: name.clone(),
                         tag: tag.clone(),

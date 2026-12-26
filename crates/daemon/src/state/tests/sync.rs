@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use deepwork_core::client::{self, ClientError};
 use deepwork_core::model::PomodoroOverride;
 use deepwork_core::sync::{
-    Engine, Folder, Found, Memory, PlaceConfig, Problem, Report, Service, SharedBlock,
-    SharedSession, SyncChange, SyncCode, SyncState, look_into,
+    Engine, Folder, Found, History, Memory, PlaceConfig, Problem, Report, Service, SharedBlock,
+    SharedSession, SyncChange, SyncCode, SyncState, combine, join_sessions, look_into,
 };
 use deepwork_core::testing::{TempDir, temp_dir};
 
@@ -42,6 +42,14 @@ impl Service for Pc {
 
     fn apply(&self, change: SyncChange) -> client::Result<()> {
         self.answer(Request::SyncApply { change })
+    }
+
+    fn history(&self) -> client::Result<History> {
+        let d = self.daemon.borrow();
+        Ok(History {
+            days: d.p.stats.clone(),
+            sessions: d.sessions.clone(),
+        })
     }
 }
 
@@ -868,7 +876,7 @@ fn a_wrong_code_or_folder_is_noticed() {
     assert!(report.is_joining);
     assert_eq!(report.problem, Some(Problem::OtherCode));
     assert_eq!(room.names(0), ["Social"]);
-    assert_eq!(std::fs::read_dir(room.folder()).unwrap().count(), 2);
+    assert_eq!(std::fs::read_dir(room.folder()).unwrap().count(), 3);
 
     // The folder is gone, e.g. as a drive isn't connected. It isn't made again, and
     // what changes in the meantime comes later.
@@ -904,4 +912,44 @@ fn it_can_be_turned_off() {
     let report = room.settle().pop().unwrap();
     assert_eq!((report.others, report.problem), (vec![], None));
     assert_eq!(room.names(0), ["Social"]);
+}
+
+/// The computers count for themselves, also while the same session is on.
+#[test]
+fn the_statistics_of_a_block_are_put_together() {
+    // It has another ID on each of them.
+    let social = || with([block("Social", &["reddit.com"])]);
+    let mut room = Room::new([social(), social()]);
+    let ids = [0, 1].map(|n| room.block(n, "Social").id);
+    assert_ne!(ids[0], ids[1]);
+    room.ok(0, Request::start(&ids[0], 60));
+    room.settle();
+    assert!(room.is_on(1, "Social"));
+    // First at one computer, then at the other one, and a minute at both.
+    let start = (room.now / 60.0).ceil() * 60.0;
+    for (n, minutes) in [(0, 0..5), (1, 4..10)] {
+        let d = &mut *room.pcs[n].daemon.borrow_mut();
+        for second in minutes.start * 60..minutes.end * 60 {
+            d.tick(start + f64::from(second), 1.0, 1.0);
+        }
+    }
+    room.now = start + 1000.0;
+    room.settle();
+    let today = today_key(T);
+    for (n, id) in ids.iter().enumerate() {
+        let engine = room.pcs[n].engine.as_ref().unwrap();
+        let histories = engine.histories();
+        let here = room.pcs[n].history().unwrap();
+        let both = combine(&[&here.days, &histories[0].history.days]);
+        assert_eq!(both[&today].focus_seconds, 600.0, "PC {n}");
+        assert_eq!(both[&today].blocks[id].focus_seconds, 600.0, "PC {n}");
+        let sessions = join_sessions("This one", here.sessions, &**histories);
+        let [session] = &sessions[..] else {
+            panic!("{sessions:?}");
+        };
+        assert_eq!(session.session.block_id, *id);
+        assert_eq!(session.session.focus_seconds, 660.0);
+        assert_eq!(session.computers.len(), 2);
+        assert!(session.is_here);
+    }
 }

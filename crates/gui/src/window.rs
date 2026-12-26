@@ -87,7 +87,8 @@ pub fn build_with_controllers(
 
     let column = vbox(0).build();
     append!(
-        column; shell_banners.mismatch, shell_banners.recovery, shell_banners.browser_policy, top
+        column; shell_banners.mismatch, shell_banners.recovery, shell_banners.browser_policy,
+        shell_banners.sync, top
     );
     top.set_vexpand(true);
     toasts.set_child(Some(&column));
@@ -96,7 +97,7 @@ pub fn build_with_controllers(
     #[cfg(not(all(windows, target_arch = "aarch64")))]
     window.set_content(Some(&toasts));
 
-    let updater = ShellUpdater {
+    let updater = Rc::new(ShellUpdater {
         ctx: ctx.clone(),
         top,
         nav,
@@ -104,8 +105,10 @@ pub fn build_with_controllers(
         offline: offline_view,
         was_online: Cell::new(None),
         last_offline_error: RefCell::new(None),
-    };
+    });
     updater.update();
+    ctx.sync
+        .connect_changed(weak!([updater], || updater.update()));
     store.subscribe_ui(move || updater.update());
 
     window.connect_visible_notify(with!([store], move |w| {

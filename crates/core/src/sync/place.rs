@@ -3,7 +3,7 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use super::file::owner;
+use super::file::is_ours;
 
 /// More than a file of ours ever has.
 pub(super) const MAX_FILE: u64 = 32 << 20;
@@ -11,8 +11,8 @@ pub(super) const MAX_FILE: u64 = 32 << 20;
 pub(super) const FOLDER: &str = "DeepWork Sync";
 pub(super) const README: &str = "README.txt";
 pub(super) const README_TEXT: &str = "DeepWork keeps your blocks the same on all of your computers with the \
-files in this folder.\nEvery computer has one. They are encrypted, and only DeepWork can read \
-them.\n\nLeave them here as long as you use the sync. To stop it, turn it off in DeepWork.\n";
+files in this folder.\nEvery computer has two: one for the blocks, one for the statistics. They \
+are encrypted, and only DeepWork can read them.\n\nLeave them here as long as you use the sync. To stop it, turn it off in DeepWork.\n";
 
 /// A file in a [`Place`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,9 +41,9 @@ pub struct Folder(PathBuf);
 /// The folder for the files, given the one that the user picked: that one if it has
 /// them already or is made for them, or else one in it.
 pub fn shared_folder(picked: &Path) -> PathBuf {
-    let is_ours = |entry: fs::DirEntry| owner(&entry.file_name().to_string_lossy()).is_some();
+    let is_file = |entry: fs::DirEntry| is_ours(&entry.file_name().to_string_lossy());
     let has_files = |dir: &Path| {
-        fs::read_dir(dir).is_ok_and(|mut entries| entries.any(|e| e.is_ok_and(is_ours)))
+        fs::read_dir(dir).is_ok_and(|mut entries| entries.any(|e| e.is_ok_and(is_file)))
     };
     let is_named_so = picked.file_name().is_some_and(|name| name == FOLDER);
     let inner = picked.join(FOLDER);
@@ -85,8 +85,11 @@ impl Place for Folder {
     fn list(&self) -> Result<Vec<Entry>, String> {
         let entries = fs::read_dir(&self.0).map_err(|e| self.problem("open", &e))?;
         let entry = |entry: fs::DirEntry| {
-            let name = entry.file_name().into_string().ok()?;
-            owner(&name)?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .ok()
+                .filter(|n| is_ours(n))?;
             let info = entry.metadata().ok()?;
             let changed = info.modified().ok()?.duration_since(UNIX_EPOCH);
             let tag = format!("{}-{}", info.len(), changed.unwrap_or_default().as_nanos());

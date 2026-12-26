@@ -13,6 +13,8 @@ use crate::model::random_text;
 /// Raise it for changes that older versions would get wrong. They stop reading then.
 pub(super) const FORMAT: u32 = 1;
 const ENDING: &str = ".dwsync";
+/// Of the file with the statistics.
+const HISTORY_ENDING: &str = ".stats.dwsync";
 const ID_LENGTH: usize = 16;
 
 /// One of the computers that sync.
@@ -45,9 +47,26 @@ impl Computer {
 /// The ID of the computer whose file has this name. Copies that a cloud drive makes
 /// ("… (conflict).dwsync") are nobody's.
 pub(super) fn owner(file_name: &str) -> Option<&str> {
-    let id = file_name.strip_suffix(ENDING)?;
-    let fits = id.len() == ID_LENGTH && id.bytes().all(|b| b.is_ascii_alphanumeric());
-    fits.then_some(id)
+    file_name.strip_suffix(ENDING).filter(|id| is_id(id))
+}
+
+/// The same for a file with statistics.
+pub(super) fn history_owner(file_name: &str) -> Option<&str> {
+    file_name
+        .strip_suffix(HISTORY_ENDING)
+        .filter(|id| is_id(id))
+}
+
+pub(super) fn is_ours(file_name: &str) -> bool {
+    owner(file_name).or(history_owner(file_name)).is_some()
+}
+
+pub(super) fn history_file_name(id: &str) -> String {
+    format!("{id}{HISTORY_ENDING}")
+}
+
+fn is_id(text: &str) -> bool {
+    text.len() == ID_LENGTH && text.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 fn computer_name() -> String {

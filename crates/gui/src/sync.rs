@@ -9,7 +9,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use deepwork_core::client::Client;
-use deepwork_core::sync::{self, Computer, Engine, PlaceConfig, Report, SyncCode, Where};
+use deepwork_core::sync::{
+    self, Computer, Engine, Histories, PlaceConfig, Report, SyncCode, Where,
+};
 use gtk::gio;
 
 use crate::util::{Debounce, spawn};
@@ -38,6 +40,8 @@ pub struct Link {
     pub shares_sessions: bool,
     /// `None` until somebody looked.
     pub report: Option<Report>,
+    /// The statistics of the others.
+    pub histories: Histories,
 }
 
 impl Link {
@@ -49,8 +53,17 @@ impl Link {
             computer: memory.computer.clone(),
             shares_sessions: memory.shares_sessions,
             report,
+            histories: engine.histories().clone(),
         }
     }
+}
+
+/// Whose statistics there are.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Everyone {
+    /// The name of this computer.
+    pub this: String,
+    pub others: Histories,
 }
 
 type Reply<T> = async_channel::Sender<T>;
@@ -113,6 +126,17 @@ impl SyncControl {
 
     pub fn state(&self) -> SyncState {
         self.state.borrow().clone()
+    }
+
+    /// Who counts apart from the service of this computer. Nobody if sync is off.
+    pub fn everyone(&self) -> Everyone {
+        match &*self.state.borrow() {
+            SyncState::On(link) => Everyone {
+                this: link.computer.name.clone(),
+                others: link.histories.clone(),
+            },
+            _ => Everyone::default(),
+        }
     }
 
     fn set(&self, state: SyncState) {
