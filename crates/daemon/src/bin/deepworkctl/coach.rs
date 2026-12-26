@@ -1,7 +1,8 @@
 //! `deepworkctl coach ...` commands.
 
 use deepwork_core::coach::{
-    CoachResetScope, CoachSessionSetup, CoachStatus, DEFAULT_COACH_DURATION_MINUTES,
+    ANY_TAG, CoachInsights, CoachResetScope, CoachSessionSetup, CoachStatus, ContextWeight,
+    DEFAULT_COACH_DURATION_MINUTES, DEFAULT_INSIGHT_DAYS, MAX_INSIGHT_DAYS, MIN_INSIGHT_SESSIONS,
     PostSessionReview, format_parking_lot_markdown,
 };
 use deepwork_core::model::MAX_SESSION_MINUTES;
@@ -108,6 +109,58 @@ pub(crate) fn format_review(r: &PostSessionReview) -> String {
     lines.join("\n")
 }
 
+fn format_insights(insights: &CoachInsights) -> String {
+    let (days, sessions) = (insights.days, insights.sessions);
+    if !insights.has_enough_sessions() {
+        return format!(
+            "Not enough Focus Coach sessions yet: {sessions} of {MIN_INSIGHT_SESSIONS} \
+             in the last {days} days (at least 5 minutes each)."
+        );
+    }
+    let span = |secs: Option<u64>| match secs {
+        Some(secs) => format!("after {}", format_duration(secs as f64)),
+        None => "usually none".into(),
+    };
+    let mut lines = vec![
+        format!("Focus Coach insights: {sessions} sessions in the last {days} days"),
+        format!("  First distraction: {}", span(insights.focus_span_secs)),
+    ];
+    for tag in &insights.tags {
+        lines.push(format!(
+            "    - {}: {} ({} sessions)",
+            tag.workflow_tag,
+            span(tag.focus_span_secs),
+            tag.sessions
+        ));
+    }
+    if !insights.top_entries.is_empty() {
+        lines.push("  Distraction starts with:".into());
+        for entry in &insights.top_entries {
+            lines.push(format!("    - {} ({}×)", entry.target_key, entry.count));
+        }
+    }
+    if !insights.day_parts.is_empty() {
+        lines.push("  Focus by time of day:".into());
+        for part in &insights.day_parts {
+            lines.push(format!(
+                "    - {}: {:.0}% ({} sessions)",
+                part.part.label(),
+                part.focus_ratio * 100.0,
+                part.sessions
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_rule(rule: &ContextWeight, now: f64) -> String {
+    let tag = match rule.workflow_tag.as_str() {
+        ANY_TAG => "any tag",
+        tag => tag,
+    };
+    format!("{} [{tag}]: {}", rule.target_key, rule.describe(now))
+}
+
 impl Cli<'_> {
     pub(crate) fn coach(&mut self, rest: &[&str]) -> Done {
         match rest {
@@ -116,6 +169,8 @@ impl Cli<'_> {
             ["status", args @ ..] => self.coach_status(args),
             ["review", args @ ..] => self.coach_review(args),
             ["parking", args @ ..] => self.coach_parking(args),
+            ["insights", args @ ..] => self.coach_insights(args),
+            ["rules", args @ ..] => self.coach_rules(args),
             ["reset", args @ ..] => self.coach_reset(args),
             _ => Err(wrong_arguments("coach").into()),
         }
@@ -248,21 +303,60 @@ impl Cli<'_> {
         Ok(())
     }
 
+    fn coach_insights(&mut self, rest: &[&str]) -> Done {
+        let args = Args::new(
+            "coach",
+            rest,
+            &[("--days", "a number of days"), ("--json", "")],
+        )?;
+        args.exactly::<0>()?;
+        let days = match args.value("--days") {
+            None => DEFAULT_INSIGHT_DAYS,
+            Some(text) => text
+                .parse()
+                .ok()
+                .filter(|days| (1..=MAX_INSIGHT_DAYS).contains(days))
+                .ok_or(format!("--days must be from 1 to {MAX_INSIGHT_DAYS}"))?,
+        };
+        let insights = self.client.coach_insights(days)?;
+        if args.has("--json") {
+            return self.say(serde_json::to_string_pretty(&insights)?);
+        }
+        self.say(format_insights(&insights))
+    }
+
+    fn coach_rules(&mut self, rest: &[&str]) -> Done {
+        let args = Args::new("coach", rest, &[("--json", "")])?;
+        args.exactly::<0>()?;
+        let rules = self.client.coach_rules()?;
+        if args.has("--json") {
+            return self.say(serde_json::to_string_pretty(&rules)?);
+        }
+        if rules.is_empty() {
+            return say!(self, "Focus Coach hasn't learned any rules yet.");
+        }
+        let now = now();
+        let lines: Vec<_> = rules.iter().map(|rule| format_rule(rule, now)).collect();
+        self.say(lines.join("\n"))
+    }
+
     fn coach_reset(&mut self, rest: &[&str]) -> Done {
         let args = Args::new(
             "coach",
             rest,
-            &[("--scope", "all, events, or parking"), YES],
+            &[("--scope", "all, events, parking, or rules"), YES],
         )?;
         args.exactly::<0>()?;
         let scope = match args.value("--scope").unwrap_or("all") {
             "all" => CoachResetScope::All,
             "events" => CoachResetScope::EventsOnly,
             "parking" => CoachResetScope::ParkingLot,
+            "rules" => CoachResetScope::WeightsOnly,
             other => {
-                return Err(
-                    format!("unknown --scope “{other}” (use all, events, or parking)").into(),
-                );
+                return Err(format!(
+                    "unknown --scope “{other}” (use all, events, parking, or rules)"
+                )
+                .into());
             }
         };
         self.confirm(

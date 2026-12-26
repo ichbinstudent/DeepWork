@@ -161,7 +161,7 @@
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "close";
-    closeBtn.setAttribute("aria-label", "Schließen");
+    closeBtn.setAttribute("aria-label", "Close");
     closeBtn.textContent = "×";
     closeBtn.addEventListener("click", () => {
       sendAction(intervention.id, { action: "dismiss" }, intervention.tab_id);
@@ -169,7 +169,7 @@
     top.append(eyebrow, closeBtn);
 
     const title = document.createElement("h2");
-    title.textContent = `Passt das gerade zu „${intervention.session_intent || "deinem Ziel"}“?`;
+    title.textContent = `Does this belong to “${intervention.session_intent || "your goal"}”?`;
 
     const sub = document.createElement("p");
     sub.className = "sub";
@@ -180,7 +180,7 @@
     const noteInput = document.createElement("input");
     noteInput.type = "text";
     noteInput.maxLength = 300;
-    noteInput.placeholder = "Kurze Notiz fürs Parken (optional)…";
+    noteInput.placeholder = "Short note for the Parking Lot (optional)…";
 
     const actions = document.createElement("div");
     actions.className = "actions";
@@ -188,7 +188,7 @@
     const parkBtn = document.createElement("button");
     parkBtn.type = "button";
     parkBtn.className = "action btn-primary";
-    parkBtn.textContent = "Für später parken & schließen";
+    parkBtn.textContent = "Park for later & close";
     parkBtn.addEventListener("click", () => {
       const note = noteInput.value.trim() || null;
       sendAction(
@@ -202,7 +202,7 @@
     const snoozeBtn = document.createElement("button");
     snoozeBtn.type = "button";
     snoozeBtn.className = "action btn-secondary";
-    snoozeBtn.textContent = `${snoozeMins} Min erlauben`;
+    snoozeBtn.textContent = `Allow ${snoozeMins} min`;
     snoozeBtn.addEventListener("click", () => {
       sendAction(
         intervention.id,
@@ -214,7 +214,7 @@
     const belongsBtn = document.createElement("button");
     belongsBtn.type = "button";
     belongsBtn.className = "action btn-secondary";
-    belongsBtn.textContent = "Gehört zum Task";
+    belongsBtn.textContent = "Belongs to task";
     belongsBtn.addEventListener("click", () => {
       sendAction(intervention.id, { action: "belongs_to_task" }, intervention.tab_id);
     });

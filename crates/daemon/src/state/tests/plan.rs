@@ -746,6 +746,35 @@ fn sites_with_exceptions_are_left_to_browsers() {
 }
 
 #[test]
+fn a_running_coach_session_follows_the_strictness_in_the_settings() {
+    use deepwork_core::coach::{CoachSessionSetup, CoachStrictness, CoachTabEvent};
+
+    let mut d = Daemon::fresh();
+    let setup = CoachSessionSetup {
+        intent: "Thesis".into(),
+        duration_minutes: 30,
+        ..CoachSessionSetup::default()
+    };
+    d.ok(Request::StartCoachSession { setup }, T);
+    let on_reddit = |d: &mut Daemon, seconds: std::ops::Range<u32>| {
+        for now in seconds.map(|s| T + f64::from(s)) {
+            let event = CoachTabEvent {
+                domain: "reddit.com".into(),
+                ..CoachTabEvent::default()
+            };
+            d.handle(Request::ExtensionCoachTabEvent { event }, now);
+            d.tick_coach(now, 1.0, true, None);
+        }
+        let status = d.coach_status(T).expect("a session");
+        status.pending_intervention.is_some()
+    };
+    // It would ask after 210 seconds, and strictly after 105.
+    assert!(!on_reddit(&mut d, 0..120));
+    d.ok(d.set(|s| s.coach_strictness = CoachStrictness::Strict), T);
+    assert!(on_reddit(&mut d, 120..121));
+}
+
+#[test]
 fn coach_stage3_hard_blocks_merge_into_plan_and_clear_on_session_stop() {
     use deepwork_core::coach::{
         CoachActionKind, CoachConfig, CoachSessionSetup, CoachTabEvent, TabEventKind,

@@ -2,7 +2,9 @@ use super::filters::block_choices;
 use super::sections::blocked_websites;
 use super::*;
 use crate::util::has_focus_within;
-use crate::util::tests::{Find, assert_accessible_label, run_on_gtk_thread, wait_for};
+use crate::util::tests::{
+    Find, assert_accessible_label, assert_accessible_value_text, run_on_gtk_thread, wait_for,
+};
 use crate::window::tests::{TestCtx, block, test_ctx};
 use deepwork_core::model::DEFAULT_STREAK_GOAL_MINUTES;
 use deepwork_core::protocol::{
@@ -329,7 +331,9 @@ fn custom_range_marks_the_wrong_date() {
             choices.is_some_and(|m| m.string(5).as_deref() == Some("Custom range"))
         });
         assert_eq!(range.selected(), 1);
+        assert_accessible_label(&range, "Date range");
         range.set_selected(5);
+        assert_accessible_value_text(&range, "Custom range");
         for text in ["Start date", "End date", "Format: YYYY-MM-DD"] {
             assert!(page.get(|l: &gtk::Label| l.label() == text).get_visible());
         }
@@ -504,6 +508,7 @@ mod with_service {
     use crate::util::tests::search;
     use crate::window::tests::with_service;
     use deepwork_core::client::ClientError;
+    use deepwork_core::coach::CoachInsights;
     use deepwork_core::protocol::{Request, Response};
     use deepwork_core::testing::MockDaemon;
     use std::sync::{Arc, Mutex};
@@ -550,6 +555,12 @@ mod with_service {
         let log = Log::default();
         let record = log.clone();
         let (daemon, ctx) = with_service(&block("work", "Work"), move |_, request| {
+            if let Request::CoachInsights { .. } = request {
+                return Response::ok(CoachInsights {
+                    sessions: 2,
+                    ..CoachInsights::default()
+                });
+            }
             record
                 .lock()
                 .unwrap()
@@ -605,6 +616,18 @@ mod with_service {
             blocks.set_selected(1);
             wait_for(|| !log.lock().unwrap().is_empty());
             request(r#","block_id":"work","offset":0,"limit":25"#);
+        });
+    }
+
+    #[test]
+    fn the_page_shows_what_focus_coach_found_out() {
+        run_on_gtk_thread(|| {
+            let (_daemon, ctx, _log) = service();
+            let page = stats_page(&ctx);
+            let insights = page.group("Focus Coach insights");
+            wait_for(|| insights.is_visible());
+            let description = insights.description().unwrap();
+            assert!(description.contains("2 so far"), "{description}");
         });
     }
 

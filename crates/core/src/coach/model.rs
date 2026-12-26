@@ -106,6 +106,40 @@ impl Default for CoachConfig {
     }
 }
 
+impl CoachConfig {
+    /// Seconds on a distraction until the hint and until the question, unless
+    /// something was learned about it.
+    pub const fn reaction_secs(&self, strictness: CoachStrictness) -> [f64; 2] {
+        [
+            self.stage1_drift_seconds * strictness.patience(),
+            self.stage2_drift_seconds * strictness.patience(),
+        ]
+    }
+}
+
+/// How soon Focus Coach hints and asks. It doesn't change what is blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoachStrictness {
+    Lenient,
+    #[default]
+    Normal,
+    Strict,
+}
+
+impl CoachStrictness {
+    pub const ALL: [Self; 3] = [Self::Lenient, Self::Normal, Self::Strict];
+
+    /// The factor for the time until the hint and the question.
+    pub const fn patience(self) -> f64 {
+        match self {
+            Self::Lenient => 2.0,
+            Self::Normal => 1.0,
+            Self::Strict => 0.5,
+        }
+    }
+}
+
 /// Parameters provided by the user when starting a Focus Coach session.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -180,6 +214,28 @@ impl TargetKind {
             Self::Domain => "domain",
             Self::App => "app",
             Self::Session => "session",
+        }
+    }
+}
+
+/// What decided how a context was classified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScorerKind {
+    /// The built-in lists, the tag, and the words of the goal.
+    #[default]
+    Rules,
+    /// Earlier answers, or the user's own rule.
+    Learned,
+    /// "Belongs to task" in this session.
+    SessionOverride,
+}
+
+impl ScorerKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rules => "rules",
+            Self::Learned => "learned",
+            Self::SessionOverride => "session_override",
         }
     }
 }
@@ -327,6 +383,14 @@ pub struct CoachTabCloseCommand {
     pub domain: String,
 }
 
+/// A website or an app.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CoachTarget {
+    pub kind: TargetKind,
+    pub key: String,
+}
+
 /// Live Focus Coach status exposed inside [`crate::protocol::Status`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -348,6 +412,10 @@ pub struct CoachStatus {
     pub tab_spiral: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub active_target: Option<String>,
+    /// What was last used apart from DeepWork, if the user can still mark it as
+    /// a distraction.
+    #[serde(skip_serializing_if = "is_default")]
+    pub markable_target: Option<CoachTarget>,
     pub active_classification: ContextClassification,
     #[serde(skip_serializing_if = "is_default")]
     pub pending_intervention: Option<CoachIntervention>,
@@ -526,6 +594,8 @@ pub enum CoachResetScope {
     All,
     EventsOnly,
     ParkingLot,
+    /// What was learned from the answers, and the user's own rules.
+    WeightsOnly,
 }
 
 /// Truncate a string to at most `max_chars` Unicode scalar values, trimming

@@ -1,8 +1,14 @@
 use adw::prelude::*;
-use deepwork_core::coach::{CoachStatus, CoachVisualState, PostSessionReview};
+use deepwork_core::coach::{
+    CoachIntervention, CoachStatus, CoachTarget, CoachVisualState, PostSessionReview, TargetKind,
+};
+use deepwork_core::protocol::Capabilities;
 
-use super::{format_live_summary, show_new_review, visual_state_badge};
-use crate::util::tests::{run_on_gtk_thread, wait_for};
+use super::{
+    CoachCard, format_live_summary, show_friction_modal, show_new_review, visual_state_badge,
+};
+use crate::util::has_focus_within;
+use crate::util::tests::{Find, assert_accessible_label, run_on_gtk_thread, wait_for};
 use crate::window::tests::test_ctx;
 
 #[test]
@@ -66,5 +72,58 @@ fn the_review_of_an_ended_session_opens_once() {
         show_new_review(&ctx, &review);
         dialog.force_close();
         wait_for(|| ctx.window.visible_dialog().is_none());
+    });
+}
+
+#[test]
+fn the_question_names_the_goal_and_offers_three_answers() {
+    run_on_gtk_thread(|| {
+        let ctx = test_ctx([]);
+        let question = CoachIntervention {
+            session_intent: "Thesis".into(),
+            display_label: "reddit.com".into(),
+            snooze_minutes: 5,
+            ..CoachIntervention::default()
+        };
+        show_friction_modal(&ctx, &question);
+        let dialog = ctx.dialog();
+        assert!(dialog.says("Does this belong to “Thesis”?"));
+        for answer in ["Park for later & close", "Allow 5 min", "Belongs to task"] {
+            dialog.button(answer);
+        }
+    });
+}
+
+#[test]
+fn what_was_used_last_can_be_marked_only_while_the_rules_dont_know_it() {
+    run_on_gtk_thread(|| {
+        let ctx = test_ctx([]);
+        let card = CoachCard::new(&ctx);
+        let window = gtk::Window::builder().child(&card.root).build();
+        window.present();
+        let update = |running: bool, markable: Option<&str>| {
+            let coach = CoachStatus {
+                markable_target: markable.map(|key| CoachTarget {
+                    kind: TargetKind::Domain,
+                    key: key.into(),
+                }),
+                ..CoachStatus::default()
+            };
+            card.update(running.then_some(&coach), &Capabilities::all("Linux"), 0.0);
+        };
+        update(true, None);
+        assert!(!card.mark_row.is_visible());
+        update(true, Some("a&b.example"));
+        assert!(card.mark_row.is_visible());
+        assert_eq!(card.mark_row.title(), "a&b.example");
+        assert_accessible_label(&card.mark_btn, "a&b.example distracts me");
+
+        wait_for(|| card.mark_btn.is_mapped());
+        assert!(card.mark_btn.grab_focus());
+        update(true, None);
+        assert!(!card.mark_row.is_visible() && has_focus_within(&card.stop_btn));
+        update(false, None);
+        assert!(!card.mark_row.is_visible());
+        window.destroy();
     });
 }

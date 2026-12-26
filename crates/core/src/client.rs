@@ -7,8 +7,8 @@ use std::sync::Mutex;
 use serde::de::DeserializeOwned;
 
 use crate::coach::{
-    CoachActionKind, CoachResetScope, CoachSessionSetup, CoachStatus, ParkingItemStatus,
-    ParkingLotItem, PostSessionReview,
+    CoachActionKind, CoachInsights, CoachResetScope, CoachSessionSetup, CoachStatus, CoachTarget,
+    ContextWeight, ParkingItemStatus, ParkingLotItem, PostSessionReview, RulePin,
 };
 use crate::model::{BlockConfig, CustomList, PomodoroOverride};
 use crate::protocol::{
@@ -482,6 +482,30 @@ impl Client {
     }
     pub fn coach_reset_data(&self, scope: CoachResetScope) -> Result<bool> {
         self.call(&Request::CoachResetData { scope })
+    }
+    pub fn coach_insights(&self, days: u32) -> Result<CoachInsights> {
+        self.call(&Request::CoachInsights { days })
+    }
+    pub fn coach_rules(&self) -> Result<Vec<ContextWeight>> {
+        self.call(&Request::CoachRules)
+    }
+    pub fn coach_pin_rule(
+        &self,
+        workflow_tag: &str,
+        target: CoachTarget,
+        pin: Option<RulePin>,
+    ) -> Result<bool> {
+        self.call(&Request::CoachPinRule {
+            workflow_tag: workflow_tag.into(),
+            target,
+            pin,
+        })
+    }
+    pub fn coach_forget_rule(&self, workflow_tag: &str, target: CoachTarget) -> Result<bool> {
+        self.call(&Request::CoachForgetRule {
+            workflow_tag: workflow_tag.into(),
+            target,
+        })
     }
     pub fn schedule_session(&self, id: &str, start_ts: f64, end_ts: f64) -> Result<()> {
         self.call_unit(&Request::schedule(id, start_ts, end_ts))

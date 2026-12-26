@@ -10,15 +10,19 @@ reporting and no ads, and it never sends anything about you anywhere.
 | Blocks (names, websites, apps, schedules, locks) and settings | `config.json` in `/var/lib/deepwork` (Linux) or `C:\ProgramData\DeepWork\state` (Windows) | root / administrators only |
 | Statistics: focus time per day, how often each blocked app was closed and each website was blocked | `runtime.json` next to it | the same |
 | Session history: when each block ran, and the notes you add | `sessions.json` next to it | the same |
-| Focus Coach history: session goals, context intervals (domain + window/tab title only; full URLs only for items you explicitly park), interventions, and Parking Lot | `coach.db` (SQLite) next to it | the same (clearable at any time in Settings or `deepworkctl coach reset`) |
+| Focus Coach history: session goals, context intervals (domain + window/tab title only; full URLs only for items you explicitly park), interventions, and Parking Lot. The context intervals are deleted after 90 days | `coach.db` (SQLite) next to it | the same (clearable at any time in Settings or `deepworkctl coach reset`) |
+| What Focus Coach learned: how often you gave which answer about a website or an app, per workflow tag, and your own rules for them. Answers without a rule of yours are deleted a year after the last one | in `coach.db`, too | the same (*Settings → Learned rules* or `deepworkctl coach reset --scope rules`) |
 | Lock passwords | with the blocks, as salted hashes (never the password itself) | the same |
 | Who may control DeepWork (user ids or SIDs) | Linux: `/etc/deepwork/config.json`; Windows: `C:\ProgramData\DeepWork\config.json` | readable by all users |
 | The service's log (starts, errors, closed connections; no browsing history) | Linux: the systemd journal; Windows: `C:\ProgramData\DeepWork\deepwork.log` | administrators (Linux: per journal settings) |
 | The app's own preferences (e.g. sounds, Do Not Disturb, automation hooks) | `~/.config/deepwork/` or `%LOCALAPPDATA%\deepwork\` | you |
 
-DeepWork doesn't record which websites you visit. The HTTPS filter (Linux, off by default) looks
-at the name of each site a connection goes to, to refuse blocked ones; it doesn't keep it, and it
-never decrypts anything.
+Outside of Focus Coach sessions, DeepWork doesn't record which websites you visit. The HTTPS filter
+(Linux, off by default) looks at the name of each site a connection goes to, to refuse blocked ones;
+it doesn't keep it, and it never decrypts anything.
+
+Focus Coach works out what it learns and its insights on your computer, with simple formulas and
+without any AI model or online service.
 
 ## Browser extension
 

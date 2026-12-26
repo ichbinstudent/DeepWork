@@ -5,8 +5,9 @@ use std::sync::MutexGuard;
 
 use deepwork_core::Held;
 use deepwork_core::coach::{
-    CoachActionKind, CoachExtensionState, CoachResetScope, CoachSessionSetup, CoachStatus,
-    CoachTabEvent, ParkingItemStatus, ParkingLotItem, PostSessionReview,
+    CoachActionKind, CoachExtensionState, CoachInsights, CoachResetScope, CoachSessionSetup,
+    CoachStatus, CoachTabEvent, CoachTarget, ContextWeight, ParkingItemStatus, ParkingLotItem,
+    PostSessionReview, RulePin,
 };
 
 use crate::coach::{CoachRuntime, CoachTickOutcome, DesktopForeground};
@@ -203,6 +204,34 @@ impl Daemon {
         Ok(true)
     }
 
+    pub(super) fn coach_insights(&self, days: u32, now: f64) -> R<CoachInsights> {
+        let guard = self.coach_guard();
+        Ok(guard.as_ref().expect("initialized").insights(days, now)?)
+    }
+
+    pub(super) fn coach_rules(&self) -> R<Vec<ContextWeight>> {
+        Ok(self.coach_guard().as_ref().expect("initialized").rules()?)
+    }
+
+    pub(super) fn coach_pin_rule(
+        &self,
+        workflow_tag: &str,
+        target: CoachTarget,
+        pin: Option<RulePin>,
+        now: f64,
+    ) -> R<bool> {
+        let mut guard = self.coach_guard();
+        let runtime = guard.as_mut().expect("initialized");
+        runtime.pin_rule(workflow_tag, target, pin, now)?;
+        Ok(true)
+    }
+
+    pub(super) fn coach_forget_rule(&self, workflow_tag: &str, target: CoachTarget) -> R<bool> {
+        let mut guard = self.coach_guard();
+        let runtime = guard.as_mut().expect("initialized");
+        Ok(runtime.forget_rule(workflow_tag, target)?)
+    }
+
     pub(super) fn extension_coach_tab_event(
         &mut self,
         event: CoachTabEvent,
@@ -268,6 +297,7 @@ impl Daemon {
             let Some(rt) = guard.as_mut().filter(|rt| rt.is_active()) else {
                 return std::mem::take(&mut self.pending_minimize_pids);
             };
+            rt.set_strictness(self.p.settings.coach_strictness);
             rt.tick(now, mono_dt, user_active, desktop_fg)
         };
         let mut minimize = std::mem::take(&mut self.pending_minimize_pids);

@@ -1,6 +1,7 @@
 use deepwork_core::coach::{
-    CoachActionKind, CoachConfig, CoachResetScope, CoachSessionSetup, CoachTabEvent,
-    CoachVisualState, ContextClassification, ParkingItemStatus, TabEventKind,
+    ANY_TAG, CoachActionKind, CoachConfig, CoachResetScope, CoachSessionSetup, CoachStatus,
+    CoachTabEvent, CoachTarget, CoachVisualState, ContextClassification, ParkingItemStatus,
+    RulePin, TabEventKind, TargetKind,
 };
 
 use super::{CoachRuntime, DesktopForeground};
@@ -235,4 +236,177 @@ fn firefox_browser_sets_in_browser_overlay_and_wayland_fallback_uses_extension_o
         nudge.in_browser_overlay,
         "Firefox should use in-page Shadow-DOM overlay"
     );
+}
+
+/// Reads `domain` for `secs` seconds.
+fn read(rt: &mut CoachRuntime, now: &mut f64, domain: &str, secs: u32) -> CoachStatus {
+    let chrome = window("chrome", "Google Chrome");
+    for _ in 0..secs {
+        rt.record_tab_event(tab(domain, "Front page"), *now);
+        rt.tick(*now, 1.0, true, Some(&chrome));
+        *now += 1.0;
+    }
+    rt.status(*now, true).unwrap()
+}
+
+fn write(rt: &mut CoachRuntime, now: &mut f64, secs: u32) {
+    let editor = window("obsidian", "Chapter 2");
+    for _ in 0..secs {
+        rt.tick(*now, 1.0, true, Some(&editor));
+        *now += 1.0;
+    }
+}
+
+fn site(domain: &str) -> CoachTarget {
+    CoachTarget {
+        kind: TargetKind::Domain,
+        key: domain.into(),
+    }
+}
+
+/// How long the coach waits in a new session before it asks about `domain`.
+fn asks_after(rt: &mut CoachRuntime, now: &mut f64, tag: Option<&str>, domain: &str) -> u32 {
+    rt.start_session(setup("Rust chapter", tag), *now, true)
+        .unwrap();
+    let asked = (1..=1000).find(|_| {
+        read(rt, now, domain, 1)
+            .pending_intervention
+            .is_some_and(|question| question.target_key == domain)
+    });
+    asked.expect("a question")
+}
+
+fn answer(rt: &mut CoachRuntime, now: f64, action: CoachActionKind) {
+    let question = rt.status(now, true).unwrap().pending_intervention.unwrap();
+    rt.handle_action(&question.id, action, None, now).unwrap();
+}
+
+#[test]
+fn answers_are_remembered_for_the_next_sessions_with_the_same_tag() {
+    let (mut rt, mut now) = (CoachRuntime::in_memory(), 1000.0);
+    let writing = Some("Writing");
+    assert_eq!(asks_after(&mut rt, &mut now, writing, "reddit.com"), 210);
+    answer(&mut rt, now, CoachActionKind::BelongsToTask);
+    // 210 s * (1 + 2 / 3)
+    assert_eq!(asks_after(&mut rt, &mut now, writing, "reddit.com"), 350);
+    assert_eq!(
+        asks_after(&mut rt, &mut now, Some("coding"), "reddit.com"),
+        210
+    );
+    answer(&mut rt, now, CoachActionKind::BelongsToTask);
+    // Two tags agree: 210 s * (1 + 2 * 0.25).
+    assert_eq!(
+        asks_after(&mut rt, &mut now, Some("admin"), "reddit.com"),
+        315
+    );
+
+    let rules = rt.rules().unwrap();
+    let rules: Vec<_> = rules
+        .iter()
+        .map(|rule| (rule.workflow_tag.as_str(), rule.belongs_count))
+        .collect();
+    assert_eq!(rules, [("coding", 1), ("writing", 1)]);
+
+    rt.reset_data(CoachResetScope::EventsOnly, now).unwrap();
+    assert_eq!(rt.rules().unwrap().len(), 2);
+    // Also in the running session.
+    rt.reset_data(CoachResetScope::WeightsOnly, now).unwrap();
+    assert_eq!(rt.rules().unwrap(), []);
+    assert!(rt.review(None, None).unwrap().is_some());
+    assert!(rt.is_active());
+    assert_eq!(asks_after(&mut rt, &mut now, writing, "reddit.com"), 210);
+}
+
+#[test]
+fn a_site_the_rules_dont_know_can_be_marked_in_a_running_session() {
+    let (mut rt, mut now) = (CoachRuntime::in_memory(), 1000.0);
+    rt.start_session(setup("Rust chapter", Some("writing")), now, true)
+        .unwrap();
+    let reading = read(&mut rt, &mut now, "cooking.example", 300);
+    assert_eq!(reading.drift_secs, 0);
+    assert_eq!(reading.markable_target, Some(site("cooking.example")));
+
+    let pin = |rt: &mut CoachRuntime, tag: &str, key: &str, pin, now| {
+        rt.pin_rule(tag, site(key), pin, now)
+    };
+    let deny = Some(RulePin::Deny);
+    pin(&mut rt, "Writing", "www.Cooking.example", deny, now).unwrap();
+    let marked = read(&mut rt, &mut now, "cooking.example", 104);
+    assert_eq!(marked.active_classification, ContextClassification::Drift);
+    assert_eq!(marked.markable_target, None);
+    assert!(marked.pending_intervention.is_none());
+    let asked = read(&mut rt, &mut now, "cooking.example", 1);
+    assert!(asked.pending_intervention.is_some());
+
+    // Always allowed from now on, in sessions with any tag.
+    pin(&mut rt, "writing", "cooking.example", None, now).unwrap();
+    assert_eq!(rt.rules().unwrap(), []);
+    pin(&mut rt, ANY_TAG, "reddit.com", Some(RulePin::Allow), now).unwrap();
+    let allowed = read(&mut rt, &mut now, "reddit.com", 300);
+    assert_eq!(allowed.active_classification, ContextClassification::OnTask);
+
+    assert!(rt.forget_rule(ANY_TAG, site("reddit.com")).unwrap());
+    assert!(!rt.forget_rule(ANY_TAG, site("reddit.com")).unwrap());
+    let forgotten = read(&mut rt, &mut now, "reddit.com", 1);
+    assert_eq!(
+        forgotten.active_classification,
+        ContextClassification::Drift
+    );
+}
+
+#[test]
+fn a_pin_needs_something_the_coach_watches() {
+    let mut rt = CoachRuntime::in_memory();
+    let mut pin = |kind, key: &str| {
+        let target = CoachTarget {
+            kind,
+            key: key.into(),
+        };
+        rt.pin_rule("writing", target, Some(RulePin::Allow), 1000.0)
+    };
+    for (kind, key) in [
+        (TargetKind::Domain, " "),
+        (TargetKind::Domain, "localhost"),
+        (TargetKind::App, "DeepWork.exe"),
+        (TargetKind::App, "firefox"),
+        (TargetKind::Session, "rhythm"),
+    ] {
+        pin(kind, key).unwrap_err();
+    }
+    pin(TargetKind::App, r"C:\Games\Steam.exe").unwrap();
+    assert_eq!(rt.rules().unwrap()[0].target_key, "steam");
+}
+
+#[test]
+fn insights_come_from_the_sessions_of_the_last_days() {
+    let (mut rt, mut now) = (CoachRuntime::in_memory(), 1_000_000.0);
+    // Two of five without a distraction, and one before the 30 days.
+    for minutes in [1, 10, 20, 0, 12, 0] {
+        rt.start_session(setup("Rust chapter", Some("writing")), now, true)
+            .unwrap();
+        write(&mut rt, &mut now, minutes * 60);
+        if minutes > 0 {
+            read(&mut rt, &mut now, "reddit.com", 20);
+            read(&mut rt, &mut now, "youtube.com", 40);
+        }
+        write(&mut rt, &mut now, (24 - minutes) * 60);
+        rt.stop_session(now, "stopped").unwrap();
+        now += if minutes == 1 {
+            30.0 * 86_400.0
+        } else {
+            3600.0
+        };
+    }
+    let insights = rt.insights(30, now).unwrap();
+    assert_eq!((insights.days, insights.sessions), (30, 5));
+    assert_eq!(insights.focus_span_secs, Some(20 * 60));
+    assert_eq!(insights.tags[0].workflow_tag, "writing");
+    let entries: Vec<_> = insights
+        .top_entries
+        .iter()
+        .map(|entry| (entry.target_key.as_str(), entry.count))
+        .collect();
+    assert_eq!(entries, [("reddit.com", 3)]);
+    assert_eq!(rt.insights(90, now).unwrap().sessions, 6);
+    assert_eq!(rt.insights(9999, now).unwrap().days, 90);
 }

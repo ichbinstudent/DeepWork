@@ -4,6 +4,7 @@ mod activity;
 mod audio;
 mod block_page;
 mod browser_protection;
+mod coach;
 mod display;
 mod hardcore;
 mod hooks;
@@ -27,6 +28,7 @@ use activity::ActivitySection;
 use audio::AudioSection;
 use block_page::BlockPageSection;
 use browser_protection::BrowserProtectionSection;
+use coach::CoachSection;
 #[cfg(test)]
 pub use display::LIMITS;
 pub(crate) use display::{browser_protection_display, extension_status_display};
@@ -59,6 +61,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let audio = AudioSection::new(ctx);
     let activity = ActivitySection::new(ctx);
     let shortcuts = ShortcutsSection::new(ctx);
+    let coach = CoachSection::new(ctx);
 
     let block_page = BlockPageSection::new(ctx);
     let website_blocking = WebsiteBlockingSection::new(ctx, block_page.focus_fallback());
@@ -73,7 +76,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let general_box = vbox(24).build();
     append!(
         general_box; notifications.widget(), audio.widget(), activity.widget(), shortcuts.widget(),
-        sections::mini_timer_group(), crate::coach::settings_group(ctx)
+        sections::mini_timer_group(), coach.widget()
     );
 
     let protection_box = vbox(24).build();
@@ -147,6 +150,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         notifications.update(&status);
         shortcuts.update(Some(&status));
         activity.update(&status, &caps);
+        coach.update(&status);
         hardcore.update(&ctx, &status);
     });
     update();

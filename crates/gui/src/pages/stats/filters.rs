@@ -64,15 +64,13 @@ pub(super) struct FilterBar {
 
 impl FilterBar {
     pub(super) fn new(ctx: &Rc<Ctx>, now: f64) -> Rc<Self> {
-        let blocks = gtk::DropDown::from_strings(&["All blocks"]);
+        let blocks = a11y::drop_down(&["All blocks"], "Filter by block");
         blocks.set_hexpand(true);
-        a11y::set_label(&blocks, "Filter by block");
         let mut ranges = DAYS.map(|days| format!("Last {days} days")).to_vec();
         ranges.push("Custom range".into());
-        let range =
-            gtk::DropDown::from_strings(&ranges.iter().map(String::as_str).collect::<Vec<_>>());
+        let ranges: Vec<_> = ranges.iter().map(String::as_str).collect();
+        let range = a11y::drop_down(&ranges, "Date range");
         range.set_selected(1);
-        a11y::set_label(&range, "Date range");
         let row = hbox(12).build();
         append!(row; blocks, range);
         ctx.when_narrow(&row, "orientation", gtk::Orientation::Vertical);

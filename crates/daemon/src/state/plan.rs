@@ -354,7 +354,7 @@ impl Daemon {
                 block_name: "Focus Coach".into(),
                 unblock_at: coach_until,
                 break_available: false,
-                message: coach_intent.map(|i| format!("Fokus-Ziel: {i}")),
+                message: coach_intent.map(|i| format!("Your goal: {i}")),
                 redirect_url: None,
             };
             for domain in &coach_domains {
