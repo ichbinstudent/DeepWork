@@ -12,14 +12,18 @@ use std::thread;
 
 use deepwork_core::Held;
 use deepwork_core::coach::{
-    CoachResetScope, DriftTriggerSummary, IntervalClose, IntervalOpen, InterventionLog,
+    ANY_TAG, CoachResetScope, CoachTarget, ContextWeight, DriftEntryCount, DriftEntryLog,
+    DriftTriggerSummary, Feedback, FeedbackLog, IntervalClose, IntervalOpen, InterventionLog,
     InterventionResponseLog, ParkingInsert, ParkingItemStatus, ParkingLotItem, ParkingTargetKind,
-    PostSessionReview, TargetKind,
+    PostSessionReview, RulePin, SessionRecord, TargetKind,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 const DEFAULT_RETENTION_DAYS: i64 = 90;
+const DAY_MS: i64 = 86_400 * 1000;
+/// Answers this old hardly count anymore.
+const WEIGHT_RETENTION_DAYS: i64 = 365;
 const CHANNEL_CAPACITY: usize = 256;
 
 const SCHEMA_V1: &str = r#"
@@ -116,6 +120,35 @@ CREATE INDEX IF NOT EXISTS idx_parking_lot_status
     ON parking_lot (status, parked_at DESC);
 "#;
 
+const SCHEMA_V2: &str = r#"
+ALTER TABLE coach_sessions ADD COLUMN first_drift_offset_secs INTEGER;
+
+ALTER TABLE context_events ADD COLUMN is_drift_entry INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE context_events ADD COLUMN scorer_kind TEXT NOT NULL DEFAULT 'rules'
+    CHECK (scorer_kind IN ('rules', 'learned', 'session_override'));
+
+-- The weight itself depends on the time, see deepwork_core::coach::weights.
+CREATE TABLE context_weights (
+    workflow_tag     TEXT    NOT NULL,
+    target_kind      TEXT    NOT NULL CHECK (target_kind IN ('domain', 'app')),
+    target_key       TEXT    NOT NULL,
+    belongs_count    INTEGER NOT NULL DEFAULT 0,
+    park_count       INTEGER NOT NULL DEFAULT 0,
+    snooze_count     INTEGER NOT NULL DEFAULT 0,
+    hard_block_count INTEGER NOT NULL DEFAULT 0,
+    signal           REAL    NOT NULL DEFAULT 0.0,
+    evidence         REAL    NOT NULL DEFAULT 0.0,
+    pinned_override  TEXT    CHECK (pinned_override IN ('allow', 'deny')),
+    updated_at       INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (workflow_tag, target_kind, target_key)
+) WITHOUT ROWID;
+
+-- Sessions from before didn't record their first distraction.
+INSERT INTO coach_meta (key, value)
+    SELECT 'insights_since', MAX(started_at) + 1 FROM coach_sessions
+    HAVING MAX(started_at) IS NOT NULL;
+"#;
+
 pub(crate) fn secs_to_ms(ts: f64) -> i64 {
     if !ts.is_finite() || ts <= 0.0 {
         0
@@ -127,6 +160,9 @@ pub(crate) fn secs_to_ms(ts: f64) -> i64 {
 pub(crate) fn ms_to_secs(ms: i64) -> f64 {
     ms as f64 / 1000.0
 }
+
+/// The finished sessions, and what distraction started with.
+pub type InsightRecords = (Vec<SessionRecord>, Vec<DriftEntryCount>);
 
 /// Direct synchronous handle to `coach.db` owned by the background worker thread.
 pub struct CoachDb {
@@ -152,7 +188,7 @@ impl CoachDb {
         Self::init(conn)
     }
 
-    fn init(conn: Connection) -> Result<Self, String> {
+    fn init(mut conn: Connection) -> Result<Self, String> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -169,15 +205,16 @@ impl CoachDb {
                 "coach.db was written by a newer version of DeepWork (schema v{version}, supported up to v{SCHEMA_VERSION})"
             ));
         }
-        if version < 1 {
-            conn.execute_batch(SCHEMA_V1)
-                .map_err(|e| format!("cannot initialize coach db schema v1: {e}"))?;
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)
-                .map_err(|e| format!("cannot set coach db schema version: {e}"))?;
-            let _ = conn.execute(
-                "INSERT OR IGNORE INTO coach_meta (key, value) VALUES ('retention_days', ?1)",
-                params![DEFAULT_RETENTION_DAYS.to_string()],
-            );
+        if version < SCHEMA_VERSION {
+            // All of it or nothing, also if the computer is switched off meanwhile.
+            conn.transaction()
+                .and_then(|tx| {
+                    migrate(&tx, version)?;
+                    tx.commit()
+                })
+                .map_err(|e| {
+                    format!("cannot update coach db from v{version} to v{SCHEMA_VERSION}: {e}")
+                })?;
         }
         Ok(Self {
             conn,
@@ -185,20 +222,17 @@ impl CoachDb {
         })
     }
 
-    pub fn finalize_orphaned_sessions(&mut self, now_ms: i64) {
-        let _ = self.conn.execute(
-            "UPDATE context_events
-             SET ended_at = ?1,
-                 dwell_secs = MAX(0, (?1 - started_at) / 1000)
-             WHERE ended_at IS NULL",
-            params![now_ms],
-        );
-        let _ = self.conn.execute(
-            "UPDATE coach_sessions
-             SET ended_at = MAX(started_at, ?1),
+    /// End what a crash or a power cut left open. How long it still went on is
+    /// unknown: certainly not until the service started again.
+    pub fn finalize_orphaned_sessions(&mut self) {
+        let _ = self.conn.execute_batch(
+            "UPDATE context_events SET ended_at = started_at WHERE ended_at IS NULL;
+             UPDATE coach_sessions
+             SET ended_at = MAX(started_at, COALESCE(
+                     (SELECT MAX(ended_at) FROM context_events
+                      WHERE session_id = coach_sessions.id), 0)),
                  end_reason = 'daemon_restart'
-             WHERE ended_at IS NULL",
-            params![now_ms],
+             WHERE ended_at IS NULL;",
         );
     }
 
@@ -214,10 +248,14 @@ impl CoachDb {
             .and_then(|s| s.parse().ok())
             .unwrap_or(DEFAULT_RETENTION_DAYS)
             .clamp(1, 3650);
-        let cutoff = now_ms.saturating_sub(retention_days * 86_400 * 1000);
+        let cutoff = now_ms.saturating_sub(retention_days * DAY_MS);
         let _ = self.conn.execute(
             "DELETE FROM context_events WHERE started_at < ?1 AND ended_at IS NOT NULL",
             params![cutoff],
+        );
+        let _ = self.conn.execute(
+            "DELETE FROM context_weights WHERE updated_at < ?1 AND pinned_override IS NULL",
+            params![now_ms.saturating_sub(WEIGHT_RETENTION_DAYS * DAY_MS)],
         );
     }
 
@@ -309,8 +347,8 @@ impl CoachDb {
             .execute(
                 "INSERT INTO context_events (
                     session_id, started_at, source, app_id, domain, title,
-                    is_search_query, classification, drift_score
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    is_search_query, classification, drift_score, scorer_kind
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     open.session_id,
                     secs_to_ms(open.started_at),
@@ -321,6 +359,7 @@ impl CoachDb {
                     i32::from(open.is_search_query),
                     open.classification.as_str(),
                     open.drift_score,
+                    open.scorer_kind.as_str(),
                 ],
             )
             .map_err(|e| format!("cannot insert context event: {e}"))?;
@@ -380,6 +419,152 @@ impl CoachDb {
             )
             .map_err(|e| format!("cannot update intervention response: {e}"))?;
         Ok(())
+    }
+
+    pub fn log_drift_entry(&mut self, entry: &DriftEntryLog) -> Result<(), String> {
+        let target = match entry.target_kind {
+            TargetKind::Domain => "domain = ?3",
+            _ => "domain IS NULL AND app_id = ?3",
+        };
+        self.conn
+            .execute(
+                &format!(
+                    "UPDATE context_events SET is_drift_entry = 1
+                     WHERE id = (
+                         SELECT id FROM context_events
+                         WHERE session_id = ?1 AND started_at >= ?2 AND {target}
+                           AND classification = 'drift'
+                         ORDER BY started_at, id LIMIT 1
+                     )"
+                ),
+                params![
+                    entry.session_id,
+                    secs_to_ms(entry.started_at),
+                    entry.target_key
+                ],
+            )
+            .map_err(|e| format!("cannot mark the start of a distraction: {e}"))?;
+        self.conn
+            .execute(
+                "UPDATE coach_sessions
+                 SET first_drift_offset_secs = COALESCE(first_drift_offset_secs, ?2)
+                 WHERE id = ?1",
+                params![entry.session_id, entry.after_active_secs as i64],
+            )
+            .map_err(|e| format!("cannot save the time of the first distraction: {e}"))?;
+        Ok(())
+    }
+
+    pub fn record_feedback(&mut self, log: &FeedbackLog) -> Result<(), String> {
+        record_feedback(&self.conn, log).map_err(|e| format!("cannot learn from an answer: {e}"))
+    }
+
+    /// What was learned and pinned, the latest first.
+    pub fn weights(&self) -> Result<Vec<ContextWeight>, String> {
+        let read = || -> rusqlite::Result<Vec<_>> {
+            let sql = format!("{SELECT_WEIGHT} ORDER BY updated_at DESC, target_key, workflow_tag");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map([], parse_weight_row)?;
+            rows.collect()
+        };
+        read().map_err(|e| format!("cannot read learned rules: {e}"))
+    }
+
+    /// Set or remove the user's own rule for a target, and keep what was learned.
+    pub fn pin_weight(
+        &mut self,
+        workflow_tag: &str,
+        target: &CoachTarget,
+        pin: Option<RulePin>,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        let pinned = self.conn.execute(
+            "INSERT INTO context_weights (
+                workflow_tag, target_kind, target_key, pinned_override, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT DO UPDATE SET pinned_override = excluded.pinned_override",
+            params![
+                workflow_tag,
+                target.kind.as_str(),
+                target.key,
+                pin.map(RulePin::as_str),
+                now_ms,
+            ],
+        );
+        pinned
+            .and_then(|_| {
+                self.conn.execute(
+                    "DELETE FROM context_weights WHERE pinned_override IS NULL AND evidence = 0",
+                    [],
+                )
+            })
+            .map_err(|e| format!("cannot save the rule for {}: {e}", target.key))?;
+        Ok(())
+    }
+
+    pub fn forget_weight(
+        &mut self,
+        workflow_tag: &str,
+        target: &CoachTarget,
+    ) -> Result<bool, String> {
+        let deleted = self
+            .conn
+            .execute(
+                "DELETE FROM context_weights
+                 WHERE workflow_tag = ?1 AND target_kind = ?2 AND target_key = ?3",
+                params![workflow_tag, target.kind.as_str(), target.key],
+            )
+            .map_err(|e| format!("cannot forget the rule for {}: {e}", target.key))?;
+        Ok(deleted > 0)
+    }
+
+    /// Everything since `since_ms`.
+    pub fn insight_records(&self, since_ms: i64) -> Result<InsightRecords, String> {
+        let read = || -> rusqlite::Result<_> {
+            let recorded_since: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT CAST(value AS INTEGER) FROM coach_meta WHERE key = 'insights_since'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let since_ms = since_ms.max(recorded_since.unwrap_or(0));
+            let mut stmt = self.conn.prepare(
+                "SELECT workflow_tag, started_at, focus_secs, drift_secs, first_drift_offset_secs
+                 FROM coach_sessions
+                 WHERE started_at >= ?1 AND ended_at IS NOT NULL",
+            )?;
+            let sessions = stmt.query_map(params![since_ms], |row| {
+                Ok(SessionRecord {
+                    workflow_tag: row.get(0)?,
+                    started_at: ms_to_secs(row.get(1)?),
+                    focus_secs: row.get::<_, u32>(2)?.into(),
+                    drift_secs: row.get::<_, u32>(3)?.into(),
+                    first_drift_secs: row.get::<_, Option<u32>>(4)?.map(Into::into),
+                })
+            })?;
+            let sessions = sessions.collect::<rusqlite::Result<_>>()?;
+            let mut stmt = self.conn.prepare(
+                "SELECT domain IS NULL, COALESCE(domain, app_id), COUNT(*)
+                 FROM context_events
+                 WHERE started_at >= ?1 AND is_drift_entry = 1
+                 GROUP BY 1, 2",
+            )?;
+            let entries = stmt.query_map(params![since_ms], |row| {
+                Ok(DriftEntryCount {
+                    target_kind: if row.get(0)? {
+                        TargetKind::App
+                    } else {
+                        TargetKind::Domain
+                    },
+                    target_key: row.get(1)?,
+                    count: row.get(2)?,
+                })
+            })?;
+            Ok((sessions, entries.collect::<rusqlite::Result<_>>()?))
+        };
+        read().map_err(|e| format!("cannot read coach insights: {e}"))
     }
 
     pub fn insert_parking_item(&mut self, item: &ParkingInsert) -> Result<i64, String> {
@@ -622,6 +807,7 @@ impl CoachDb {
             CoachResetScope::All => {
                 self.open_interval_row_id = None;
                 "DELETE FROM parking_lot;
+                 DELETE FROM context_weights;
                  DELETE FROM interventions;
                  DELETE FROM context_events;
                  DELETE FROM coach_sessions;"
@@ -632,6 +818,7 @@ impl CoachDb {
                  DELETE FROM context_events;"
             }
             CoachResetScope::ParkingLot => "DELETE FROM parking_lot;",
+            CoachResetScope::WeightsOnly => "DELETE FROM context_weights;",
         };
         self.conn
             .execute_batch(sql)
@@ -640,6 +827,114 @@ impl CoachDb {
             .conn
             .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(())
+    }
+}
+
+/// Bring the tables from `version` to [`SCHEMA_VERSION`].
+fn migrate(tx: &Transaction<'_>, version: i32) -> rusqlite::Result<()> {
+    if version < 1 {
+        tx.execute_batch(SCHEMA_V1)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO coach_meta (key, value) VALUES ('retention_days', ?1)",
+            params![DEFAULT_RETENTION_DAYS.to_string()],
+        )?;
+    }
+    if version < 2 {
+        tx.execute_batch(SCHEMA_V2)?;
+        learn_from_earlier_answers(tx)?;
+    }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+}
+
+fn learn_from_earlier_answers(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let mut stmt = tx.prepare(
+        "SELECT COALESCE(s.workflow_tag, ?1), i.target_kind, i.target_key, i.stage, i.user_action,
+                COALESCE(i.responded_at, i.triggered_at) AS at
+         FROM interventions i JOIN coach_sessions s ON s.id = i.session_id
+         WHERE i.target_kind IN ('domain', 'app')
+         ORDER BY at",
+    )?;
+    let answers = stmt.query_map(params![ANY_TAG], |row| {
+        let action: Option<String> = row.get(4)?;
+        let Some(feedback) = Feedback::from_intervention(row.get(3)?, action.as_deref()) else {
+            return Ok(None);
+        };
+        Ok(Some(FeedbackLog {
+            workflow_tag: row.get(0)?,
+            target_kind: parse_target_kind(&row.get::<_, String>(1)?),
+            target_key: row.get(2)?,
+            feedback,
+            at: ms_to_secs(row.get(5)?),
+        }))
+    })?;
+    for answer in answers {
+        if let Some(log) = answer? {
+            record_feedback(tx, &log)?;
+        }
+    }
+    Ok(())
+}
+
+const SELECT_WEIGHT: &str = "SELECT workflow_tag, target_kind, target_key, belongs_count,
+        park_count, snooze_count, hard_block_count, signal, evidence, pinned_override, updated_at
+     FROM context_weights";
+
+fn record_feedback(conn: &Connection, log: &FeedbackLog) -> rusqlite::Result<()> {
+    let (tag, kind, key) = (&log.workflow_tag, log.target_kind, &log.target_key);
+    let mut row = conn
+        .query_row(
+            &format!(
+                "{SELECT_WEIGHT} WHERE workflow_tag = ?1 AND target_kind = ?2 AND target_key = ?3"
+            ),
+            params![tag, kind.as_str(), key],
+            parse_weight_row,
+        )
+        .optional()?
+        .unwrap_or_else(|| ContextWeight::new(tag, kind, key));
+    row.record(log.feedback, log.at);
+    conn.execute(
+        "INSERT OR REPLACE INTO context_weights (
+            workflow_tag, target_kind, target_key, belongs_count, park_count, snooze_count,
+            hard_block_count, signal, evidence, pinned_override, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            row.workflow_tag,
+            row.target_kind.as_str(),
+            row.target_key,
+            row.belongs_count,
+            row.park_count,
+            row.snooze_count,
+            row.hard_block_count,
+            row.signal,
+            row.evidence,
+            row.pin.map(RulePin::as_str),
+            secs_to_ms(row.updated_at),
+        ],
+    )?;
+    Ok(())
+}
+
+fn parse_weight_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ContextWeight> {
+    let pin: Option<String> = row.get(9)?;
+    Ok(ContextWeight {
+        workflow_tag: row.get(0)?,
+        target_kind: parse_target_kind(&row.get::<_, String>(1)?),
+        target_key: row.get(2)?,
+        belongs_count: row.get(3)?,
+        park_count: row.get(4)?,
+        snooze_count: row.get(5)?,
+        hard_block_count: row.get(6)?,
+        signal: row.get(7)?,
+        evidence: row.get(8)?,
+        pin: pin.as_deref().and_then(RulePin::parse),
+        updated_at: ms_to_secs(row.get(10)?),
+    })
+}
+
+fn parse_target_kind(text: &str) -> TargetKind {
+    match text {
+        "domain" => TargetKind::Domain,
+        _ => TargetKind::App,
     }
 }
 
@@ -724,6 +1019,27 @@ enum DbOp {
     LogIntervention(InterventionLog),
     LogInterventionResponse(InterventionResponseLog),
     InsertParkingItem(ParkingInsert),
+    LogDriftEntry(DriftEntryLog),
+    RecordFeedback(FeedbackLog),
+    Weights {
+        reply: mpsc::SyncSender<Result<Vec<ContextWeight>, String>>,
+    },
+    PinWeight {
+        workflow_tag: String,
+        target: CoachTarget,
+        pin: Option<RulePin>,
+        now_ms: i64,
+        reply: mpsc::SyncSender<Result<(), String>>,
+    },
+    ForgetWeight {
+        workflow_tag: String,
+        target: CoachTarget,
+        reply: mpsc::SyncSender<Result<bool, String>>,
+    },
+    InsightRecords {
+        since_ms: i64,
+        reply: mpsc::SyncSender<Result<InsightRecords, String>>,
+    },
     BuildReview {
         session_id: Option<String>,
         mark_shown_at_ms: Option<i64>,
@@ -759,7 +1075,7 @@ impl CoachStore {
     pub fn open(path: &Path, now: f64) -> Result<Self, String> {
         let mut db = CoachDb::open(path)?;
         let now_ms = secs_to_ms(now);
-        db.finalize_orphaned_sessions(now_ms);
+        db.finalize_orphaned_sessions();
         db.prune_old_events(now_ms);
         Ok(Self::from_db(db))
     }
@@ -874,6 +1190,49 @@ impl CoachStore {
 
     pub fn insert_parking_item(&self, item: ParkingInsert) {
         self.enqueue(DbOp::InsertParkingItem(item));
+    }
+
+    pub fn log_drift_entry(&self, entry: DriftEntryLog) {
+        self.enqueue(DbOp::LogDriftEntry(entry));
+    }
+
+    pub fn record_feedback(&self, log: FeedbackLog) {
+        self.enqueue(DbOp::RecordFeedback(log));
+    }
+
+    pub fn weights(&self) -> Result<Vec<ContextWeight>, String> {
+        self.call(|reply| DbOp::Weights { reply })
+    }
+
+    pub fn pin_weight(
+        &self,
+        workflow_tag: String,
+        target: CoachTarget,
+        pin: Option<RulePin>,
+        now: f64,
+    ) -> Result<(), String> {
+        self.call(|reply| DbOp::PinWeight {
+            workflow_tag,
+            target,
+            pin,
+            now_ms: secs_to_ms(now),
+            reply,
+        })
+    }
+
+    pub fn forget_weight(&self, workflow_tag: String, target: CoachTarget) -> Result<bool, String> {
+        self.call(|reply| DbOp::ForgetWeight {
+            workflow_tag,
+            target,
+            reply,
+        })
+    }
+
+    pub fn insight_records(&self, since: f64) -> Result<InsightRecords, String> {
+        self.call(|reply| DbOp::InsightRecords {
+            since_ms: secs_to_ms(since),
+            reply,
+        })
     }
 
     pub fn build_review(
@@ -1003,6 +1362,38 @@ fn dispatch_op(db: &mut CoachDb, op: DbOp) {
                 eprintln!("deepwork: {e}");
             }
         }
+        DbOp::LogDriftEntry(entry) => {
+            if let Err(e) = db.log_drift_entry(&entry) {
+                eprintln!("deepwork: {e}");
+            }
+        }
+        DbOp::RecordFeedback(log) => {
+            if let Err(e) = db.record_feedback(&log) {
+                eprintln!("deepwork: {e}");
+            }
+        }
+        DbOp::Weights { reply } => {
+            let _ = reply.send(db.weights());
+        }
+        DbOp::PinWeight {
+            workflow_tag,
+            target,
+            pin,
+            now_ms,
+            reply,
+        } => {
+            let _ = reply.send(db.pin_weight(&workflow_tag, &target, pin, now_ms));
+        }
+        DbOp::ForgetWeight {
+            workflow_tag,
+            target,
+            reply,
+        } => {
+            let _ = reply.send(db.forget_weight(&workflow_tag, &target));
+        }
+        DbOp::InsightRecords { since_ms, reply } => {
+            let _ = reply.send(db.insight_records(since_ms));
+        }
         DbOp::BuildReview {
             session_id,
             mark_shown_at_ms,
@@ -1028,3 +1419,6 @@ fn dispatch_op(db: &mut CoachDb, op: DbOp) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

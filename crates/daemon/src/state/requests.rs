@@ -66,6 +66,17 @@ impl Daemon {
                 encode(self.coach_update_parking_item(*id, *status))
             }
             Request::CoachDeleteParkingItem { id } => encode(self.coach_delete_parking_item(*id)),
+            Request::CoachInsights { days } => encode(self.coach_insights(*days, now)),
+            Request::CoachRules => encode(self.coach_rules()),
+            Request::CoachPinRule {
+                workflow_tag,
+                target,
+                pin,
+            } => encode(self.coach_pin_rule(workflow_tag, target.clone(), *pin, now)),
+            Request::CoachForgetRule {
+                workflow_tag,
+                target,
+            } => encode(self.coach_forget_rule(workflow_tag, target.clone())),
             _ => return None,
         })
     }
@@ -212,6 +223,10 @@ impl Daemon {
             | Request::CoachParkingLot { .. }
             | Request::CoachUpdateParkingItem { .. }
             | Request::CoachDeleteParkingItem { .. }
+            | Request::CoachInsights { .. }
+            | Request::CoachRules
+            | Request::CoachPinRule { .. }
+            | Request::CoachForgetRule { .. }
             | Request::Unlock { .. } => unreachable!("answered before"),
         }
     }

@@ -8,10 +8,11 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use deepwork_core::coach::{
-    CoachActionKind, CoachConfig, CoachEffect, CoachEngine, CoachExtensionState, CoachResetScope,
-    CoachSessionSetup, CoachStatus, CoachTabEvent, ContextSample, ContextSource, ParkingItemStatus,
-    ParkingLotItem, PostSessionReview, is_browser_app, normalize_app_id, normalize_domain,
-    validate_coach_setup,
+    ANY_TAG, CoachActionKind, CoachConfig, CoachEffect, CoachEngine, CoachExtensionState,
+    CoachInsights, CoachResetScope, CoachSessionSetup, CoachStatus, CoachTabEvent, CoachTarget,
+    ContextSample, ContextSource, ContextWeight, MAX_INSIGHT_DAYS, ParkingItemStatus,
+    ParkingLotItem, PostSessionReview, RulePin, TargetKind, can_have_rule, is_browser_app,
+    normalize_app_id, normalize_domain, normalize_workflow_tag, summarize, validate_coach_setup,
 };
 
 use self::db::CoachStore;
@@ -133,6 +134,11 @@ impl CoachRuntime {
         let planned_end_at = now + planned_secs as f64;
         let mut engine =
             CoachEngine::new(id.clone(), setup.clone(), now, planned_end_at, self.config);
+        // The coach works without them, too.
+        match self.store.weights() {
+            Ok(rows) => engine.set_learned(rows),
+            Err(e) => eprintln!("deepwork: {e}"),
+        }
         let keywords_json =
             serde_json::to_string(engine.intent_keywords()).unwrap_or_else(|_| "[]".into());
         let linked_blocks_json =
@@ -150,8 +156,8 @@ impl CoachRuntime {
         self.engine = Some(engine);
         outcome.events.push(CoachDaemonEvent {
             kind: "coach_session_started",
-            title: "Focus Coach gestartet".into(),
-            body: format!("Ziel: {}", setup.intent),
+            title: "Focus Coach started".into(),
+            body: format!("Your goal: {}", setup.intent),
         });
         Ok((status, outcome))
     }
@@ -188,7 +194,7 @@ impl CoachRuntime {
         if reason != "daemon_restart" {
             outcome.events.push(CoachDaemonEvent {
                 kind: "coach_session_ended",
-                title: "Focus Coach Session beendet".into(),
+                title: "Focus Coach session ended".into(),
                 body: format!("{session_id}|{intent}"),
             });
         }
@@ -305,7 +311,57 @@ impl CoachRuntime {
             outcome.merge(stop_outcome);
         }
         self.store.reset_data(scope)?;
+        self.reload_rules()?;
         Ok(outcome)
+    }
+
+    pub fn insights(&self, days: u32, now: f64) -> Result<CoachInsights, String> {
+        let days = days.clamp(1, MAX_INSIGHT_DAYS);
+        let since = now - f64::from(days) * 86_400.0;
+        let (sessions, entries) = self.store.insight_records(since)?;
+        Ok(summarize(days, sessions, entries))
+    }
+
+    pub fn rules(&self) -> Result<Vec<ContextWeight>, String> {
+        self.store.weights()
+    }
+
+    /// Set or remove the user's own rule for a website or an app.
+    pub fn pin_rule(
+        &mut self,
+        workflow_tag: &str,
+        target: CoachTarget,
+        pin: Option<RulePin>,
+        now: f64,
+    ) -> Result<(), String> {
+        let (tag, target) = normalize_rule(workflow_tag, target)?;
+        if pin.is_some() && !can_have_rule(target.kind, &target.key) {
+            return Err(format!("Focus Coach doesn't watch {}", target.key));
+        }
+        self.store.pin_weight(tag, target.clone(), pin, now)?;
+        self.reload_rules()?;
+        if pin == Some(RulePin::Deny)
+            && let Some(engine) = &mut self.engine
+        {
+            engine.disallow(&target);
+        }
+        Ok(())
+    }
+
+    /// Forget a rule and the answers it was learned from.
+    pub fn forget_rule(&mut self, workflow_tag: &str, target: CoachTarget) -> Result<bool, String> {
+        let (tag, target) = normalize_rule(workflow_tag, target)?;
+        let forgotten = self.store.forget_weight(tag, target)?;
+        self.reload_rules()?;
+        Ok(forgotten)
+    }
+
+    /// Changed rules apply to the running session, too.
+    fn reload_rules(&mut self) -> Result<(), String> {
+        if let Some(engine) = &mut self.engine {
+            engine.set_learned(self.store.weights()?);
+        }
+        Ok(())
     }
 
     pub fn shutdown(&mut self, now: f64) {
@@ -358,6 +414,8 @@ impl CoachRuntime {
                     self.store.log_intervention_response(resp)
                 }
                 CoachEffect::InsertParkingItem(item) => self.store.insert_parking_item(item),
+                CoachEffect::RecordFeedback(log) => self.store.record_feedback(log),
+                CoachEffect::LogDriftEntry(entry) => self.store.log_drift_entry(entry),
                 CoachEffect::EmitEvent { kind, title, body } => {
                     outcome.events.push(CoachDaemonEvent { kind, title, body });
                 }
@@ -382,6 +440,21 @@ impl CoachTickOutcome {
         self.minimize_pids.extend(other.minimize_pids);
         self.plan_dirty |= other.plan_dirty;
     }
+}
+
+fn normalize_rule(
+    workflow_tag: &str,
+    target: CoachTarget,
+) -> Result<(String, CoachTarget), String> {
+    let tag = normalize_workflow_tag(Some(workflow_tag)).map_err(|e| e.0)?;
+    let key = match target.kind {
+        TargetKind::Domain => normalize_domain(&target.key),
+        TargetKind::App => normalize_app_id(&target.key),
+        TargetKind::Session => None,
+    };
+    let key = key.ok_or("A rule needs a website or an app")?;
+    let target = CoachTarget { key, ..target };
+    Ok((tag.unwrap_or_else(|| ANY_TAG.into()), target))
 }
 
 fn sample_from_tab(tab: &CoachTabEvent, pid: Option<u32>) -> ContextSample {

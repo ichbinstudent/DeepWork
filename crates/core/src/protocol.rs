@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::coach::{
     CoachActionKind, CoachExtensionState, CoachResetScope, CoachSessionSetup, CoachStatus,
-    CoachTabEvent, ParkingItemStatus,
+    CoachTabEvent, CoachTarget, DEFAULT_INSIGHT_DAYS, ParkingItemStatus, RulePin,
 };
 use crate::is_default;
 use crate::model::{
@@ -103,6 +103,10 @@ pub struct ImportReport {
 
 fn default_session_limit() -> usize {
     50
+}
+
+fn default_insight_days() -> u32 {
+    DEFAULT_INSIGHT_DAYS
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,6 +212,24 @@ pub enum Request {
     CoachResetData {
         #[serde(default)]
         scope: CoachResetScope,
+    },
+    CoachInsights {
+        #[serde(default = "default_insight_days")]
+        days: u32,
+    },
+    /// What Focus Coach learned and the user's own rules.
+    CoachRules,
+    /// Set the user's own rule for sessions with a tag, or go back to what was
+    /// learned. `"*"` is for sessions without a tag, and for tags without a rule.
+    CoachPinRule {
+        workflow_tag: String,
+        target: CoachTarget,
+        #[serde(default, skip_serializing_if = "is_default")]
+        pin: Option<RulePin>,
+    },
+    CoachForgetRule {
+        workflow_tag: String,
+        target: CoachTarget,
     },
     ScheduleSession {
         id: String,

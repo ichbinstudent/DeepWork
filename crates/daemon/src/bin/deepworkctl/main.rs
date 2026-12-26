@@ -39,8 +39,11 @@ pub(crate) const USAGE: &str = "usage: deepworkctl <command>
                          show the post-session review of the latest or specified session
   coach parking [--all] [--export <file>] [--json]
                          list or export parked distractions (e.g. later.md)
-  coach reset [--scope all|events|parking] [--yes]
-                         delete local Focus Coach history/parking data
+  coach insights [--days <n>] [--json]
+                         show how long your focus lasts and what breaks it
+  coach rules [--json]   list what Focus Coach learned from your answers
+  coach reset [--scope all|events|parking|rules] [--yes]
+                         delete local Focus Coach history, parking data, or learned rules
   cancel-scheduled <block> [--at <HH:MM|YYYY-MM-DDTHH:MM>] [--yes]
                          cancel an upcoming one-off scheduled session
   stop <block>           stop a block (unlocked active blocks require a cooldown;

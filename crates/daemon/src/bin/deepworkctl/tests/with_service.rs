@@ -1000,8 +1000,9 @@ exit 1
 #[test]
 fn coach_cli_commands_work_end_to_end() {
     use deepwork_core::coach::{
-        CoachStatus, CoachVisualState, DriftTriggerSummary, ParkingItemStatus, ParkingLotItem,
-        ParkingTargetKind, PostSessionReview, TargetKind,
+        ANY_TAG, CoachInsights, CoachStatus, CoachVisualState, ContextWeight, DayPart,
+        DayPartFocus, DriftEntryCount, DriftTriggerSummary, Feedback, ParkingItemStatus,
+        ParkingLotItem, ParkingTargetKind, PostSessionReview, TagFocusSpan, TargetKind,
     };
 
     stop_clock(NOW);
@@ -1074,6 +1075,31 @@ fn coach_cli_commands_work_end_to_end() {
             Request::CoachReview { .. } => Response::ok(Some(&review_resp)),
             Request::CoachParkingLot { .. } => Response::ok(&parked_resp),
             Request::CoachResetData { .. } => Response::ok(true),
+            Request::CoachInsights { days } => Response::ok(CoachInsights {
+                days,
+                sessions: if days < 30 { 3 } else { 12 },
+                focus_span_secs: Some(2400),
+                tags: vec![TagFocusSpan {
+                    workflow_tag: "writing".into(),
+                    sessions: 7,
+                    focus_span_secs: None,
+                }],
+                top_entries: vec![DriftEntryCount {
+                    target_kind: TargetKind::Domain,
+                    target_key: "reddit.com".into(),
+                    count: 9,
+                }],
+                day_parts: vec![DayPartFocus {
+                    part: DayPart::Morning,
+                    sessions: 5,
+                    focus_ratio: 0.914,
+                }],
+            }),
+            Request::CoachRules => {
+                let mut rule = ContextWeight::new(ANY_TAG, TargetKind::Domain, "reddit.com");
+                rule.record(Feedback::Parked, NOW);
+                Response::ok([rule])
+            }
             Request::StartBlock { coach, .. } => {
                 *attached_coach_bg.lock().unwrap() = coach;
                 Response::ok(())
@@ -1120,9 +1146,35 @@ fn coach_cli_commands_work_end_to_end() {
     let md = std::fs::read_to_string(&export_path).unwrap();
     assert!(md.contains("https://youtube.com/watch?v=1"), "{md}");
 
-    let (code, out) = service.run(None, "coach reset --scope events --yes");
-    assert_eq!(code, 0, "{out}");
-    assert!(out.contains("Focus Coach data reset."), "{out}");
+    let (code, out) = service.run(None, "coach insights");
+    let insights = "\
+Focus Coach insights: 12 sessions in the last 30 days
+  First distraction: after 40 min
+    - writing: usually none (7 sessions)
+  Distraction starts with:
+    - reddit.com (9×)
+  Focus by time of day:
+    - Morning: 91% (5 sessions)
+";
+    assert_eq!((code, out.as_str()), (0, insights));
+    let (code, out) = service.run(None, "coach insights --days 7");
+    let few = "\
+Not enough Focus Coach sessions yet: 3 of 5 in the last 7 days (at least 5 minutes each).
+";
+    assert_eq!((code, out.as_str()), (0, few));
+    let (code, out) = service.run(None, "coach insights --days 0");
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("--days must be from 1 to 90"), "{out}");
+
+    let (code, out) = service.run(None, "coach rules");
+    let rules = "reddit.com [any tag]: Asks sooner (1× parked)\n";
+    assert_eq!((code, out.as_str()), (0, rules));
+
+    for scope in ["events", "rules"] {
+        let (code, out) = service.run(None, &format!("coach reset --scope {scope} --yes"));
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("Focus Coach data reset."), "{out}");
+    }
 
     let (code, out) = run_typing(
         service.daemon.client(),

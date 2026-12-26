@@ -1,11 +1,15 @@
-//! Phase 1 rule- and keyword-based drift classifier.
+//! Rule- and keyword-based drift classifier.
 //!
 //! Matches the active desktop window or browser tab against:
 //! 1. Session-level allowlist overrides (`BelongsToTask`),
-//! 2. Explicit keyword overlap with the `Session-Intent`,
-//! 3. Built-in workflow tag profiles (`coding`, `writing`, `research`, …),
-//! 4. DeepWork's built-in distraction filter lists (`crate::lists::LISTS`),
-//! 5. Distraction title/path hints (shorts, reels, feeds, shopping checkout…).
+//! 2. The user's own rules for it ([`RulePin`]),
+//! 3. Explicit keyword overlap with the `Session-Intent`,
+//! 4. Built-in workflow tag profiles (`coding`, `writing`, `research`, …),
+//! 5. DeepWork's built-in distraction filter lists (`crate::lists::LISTS`),
+//! 6. Distraction title/path hints (shorts, reels, feeds, shopping checkout…).
+//!
+//! What was learned from earlier answers ([`super::weights`]) decides how long it
+//! takes until a distraction is noticed, and about targets the rules don't know.
 
 use std::collections::HashSet;
 
@@ -13,9 +17,15 @@ use crate::lists;
 use crate::model::{domain_matches_set, is_protected_process};
 
 use super::model::{
-    ContextClassification, ContextSample, ContextSource, TargetKind, normalize_app_id,
+    ContextClassification, ContextSample, ContextSource, ScorerKind, TargetKind, normalize_app_id,
     normalize_domain,
 };
+use super::weights::{LearnedRules, RulePin, patience};
+
+/// How much sooner a target pinned to "always check" is noticed.
+const PINNED_PATIENCE: f64 = 0.5;
+/// Learned weight from which a target unknown to the rules counts as a distraction.
+const LEARNED_DRIFT_WEIGHT: f64 = -0.4;
 
 /// Result of scoring a single [`ContextSample`].
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +37,9 @@ pub struct DriftScore {
     pub target_key: String,
     pub display_label: String,
     pub is_search_query: bool,
+    /// Multiplies the time until the hint and the question.
+    pub patience: f64,
+    pub scorer_kind: ScorerKind,
 }
 
 /// English and German stopwords excluded from intent keyword extraction.
@@ -556,13 +569,14 @@ pub fn is_search_url(domain: &str, url: Option<&str>, title: &str) -> bool {
     false
 }
 
-/// Pure Phase 1 rule/keyword drift scorer constructed once per Coach session.
+/// Pure rule/keyword drift scorer constructed once per Coach session.
 #[derive(Debug, Clone)]
 pub struct RuleDriftScorer {
     intent_keywords: Vec<String>,
     workflow_tag: Option<String>,
     distraction_domains: HashSet<&'static str>,
     distraction_apps: HashSet<String>,
+    pub(super) learned: LearnedRules,
 }
 
 impl RuleDriftScorer {
@@ -604,6 +618,7 @@ impl RuleDriftScorer {
             workflow_tag: tag_norm,
             distraction_domains,
             distraction_apps,
+            learned: LearnedRules::new(workflow_tag, Vec::new()),
         }
     }
 
@@ -612,11 +627,13 @@ impl RuleDriftScorer {
     }
 
     /// Score a foreground sample against the session intent, tag profile,
-    /// built-in distraction lists, and session-level allowlist overrides.
+    /// built-in distraction lists, learned rules, and session-level allowlist
+    /// overrides.
     pub fn score(
         &self,
         sample: &ContextSample,
         session_allowed: &HashSet<(TargetKind, String)>,
+        now: f64,
     ) -> DriftScore {
         let (target_kind, target_key, display_label) = resolve_target(sample);
         let is_search = sample.source == ContextSource::Browser
@@ -624,65 +641,64 @@ impl RuleDriftScorer {
                 .domain
                 .as_deref()
                 .is_some_and(|d| is_search_url(d, sample.url.as_deref(), &sample.title));
+        let verdict = |classification, score| DriftScore {
+            classification,
+            score,
+            target_kind,
+            target_key: target_key.clone(),
+            display_label: display_label.clone(),
+            is_search_query: is_search,
+            patience: 1.0,
+            scorer_kind: ScorerKind::Rules,
+        };
+        let learned_verdict = |classification, score, patience| DriftScore {
+            patience,
+            scorer_kind: ScorerKind::Learned,
+            ..verdict(classification, score)
+        };
 
         if target_key.is_empty() {
-            return DriftScore {
-                classification: ContextClassification::Neutral,
-                score: 0.4,
-                target_kind,
-                target_key,
-                display_label,
-                is_search_query: is_search,
-            };
+            return verdict(ContextClassification::Neutral, 0.4);
         }
 
-        // 1. Session-level "Gehört zum Task" override always wins.
+        // 1. The session-level "Belongs to task" override always wins.
         if session_allowed.contains(&(target_kind, target_key.clone())) {
             return DriftScore {
-                classification: ContextClassification::OnTask,
-                score: 0.0,
-                target_kind,
-                target_key,
-                display_label,
-                is_search_query: is_search,
+                scorer_kind: ScorerKind::SessionOverride,
+                ..verdict(ContextClassification::OnTask, 0.0)
             };
         }
 
         // 2. Protected system processes, DeepWork itself, or localhost.
-        if target_kind == TargetKind::App
-            && (is_protected_process(&target_key)
-                || NEUTRAL_SYSTEM_APPS.contains(&target_key.as_str()))
-        {
-            return DriftScore {
-                classification: ContextClassification::Neutral,
-                score: 0.2,
-                target_kind,
-                target_key,
-                display_label,
-                is_search_query: false,
-            };
+        if is_system_app(target_kind, &target_key) {
+            return verdict(ContextClassification::Neutral, 0.2);
         }
-        if target_kind == TargetKind::Domain && LOCAL_WORK_DOMAINS.contains(&target_key.as_str()) {
-            return DriftScore {
-                classification: ContextClassification::OnTask,
-                score: 0.1,
-                target_kind,
-                target_key,
-                display_label,
-                is_search_query: false,
-            };
+        if is_local_site(target_kind, &target_key) {
+            return verdict(ContextClassification::OnTask, 0.1);
+        }
+
+        // 3. The user's own rule.
+        let learned = self.learned.lookup(target_kind, &target_key, now);
+        match learned.pin {
+            Some(RulePin::Allow) => {
+                return learned_verdict(ContextClassification::OnTask, 0.05, 1.0);
+            }
+            Some(RulePin::Deny) => {
+                return learned_verdict(ContextClassification::Drift, 0.9, PINNED_PATIENCE);
+            }
+            None => {}
         }
 
         let haystack = format!("{} {}", sample.title, target_key).to_lowercase();
 
-        // 3. Built-in distraction list prior.
+        // 4. Built-in distraction list prior.
         let is_known_distraction = match target_kind {
             TargetKind::Domain => domain_matches_set(&target_key, &self.distraction_domains),
             TargetKind::App => self.distraction_apps.contains(&target_key),
             TargetKind::Session => false,
         };
 
-        // 4. Explicit overlap with the user's Session-Intent tokens. A known
+        // 5. Explicit overlap with the user's Session-Intent tokens. A known
         //    distraction needs a word about the topic.
         let intent_hits = if is_known_distraction {
             let topic = |kw: &&String| {
@@ -693,7 +709,7 @@ impl RuleDriftScorer {
             count_keyword_hits(&self.intent_keywords, &haystack)
         };
 
-        // 5. Workflow-tag profile signals.
+        // 6. Workflow-tag profile signals.
         let profile = self.workflow_tag.as_deref().and_then(find_profile);
         let tag_target_match = profile.is_some_and(|p| match target_kind {
             TargetKind::Domain => domain_in_slice(&target_key, p.domains),
@@ -728,15 +744,37 @@ impl RuleDriftScorer {
             (ContextClassification::Neutral, 0.45)
         };
 
-        DriftScore {
-            classification,
-            score,
-            target_kind,
-            target_key,
-            display_label,
-            is_search_query: is_search,
+        // 7. Earlier answers. They never make a known distraction harmless: then
+        //    there would be no more questions, and no way to learn otherwise.
+        match classification {
+            ContextClassification::Drift if learned.weight != 0.0 => {
+                learned_verdict(classification, score, patience(learned.weight))
+            }
+            ContextClassification::Neutral if learned.weight <= LEARNED_DRIFT_WEIGHT => {
+                learned_verdict(ContextClassification::Drift, 0.7, patience(learned.weight))
+            }
+            _ => verdict(classification, score),
         }
     }
+}
+
+/// Apps of the system, and DeepWork itself. They are neither work nor a distraction.
+pub(super) fn is_system_app(kind: TargetKind, key: &str) -> bool {
+    kind == TargetKind::App && (is_protected_process(key) || NEUTRAL_SYSTEM_APPS.contains(&key))
+}
+
+fn is_local_site(kind: TargetKind, key: &str) -> bool {
+    kind == TargetKind::Domain && LOCAL_WORK_DOMAINS.contains(&key)
+}
+
+/// Whether the user can make a rule for a target. For a browser only the page in
+/// it counts.
+pub fn can_have_rule(kind: TargetKind, key: &str) -> bool {
+    kind != TargetKind::Session
+        && !key.is_empty()
+        && !is_system_app(kind, key)
+        && !is_local_site(kind, key)
+        && !(kind == TargetKind::App && is_browser_app(key))
 }
 
 fn find_profile(tag: &str) -> Option<&'static TagProfile> {

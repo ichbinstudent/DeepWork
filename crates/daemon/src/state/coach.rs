@@ -5,8 +5,9 @@ use std::sync::MutexGuard;
 
 use deepwork_core::Held;
 use deepwork_core::coach::{
-    CoachActionKind, CoachExtensionState, CoachResetScope, CoachSessionSetup, CoachStatus,
-    CoachTabEvent, ParkingItemStatus, ParkingLotItem, PostSessionReview,
+    CoachActionKind, CoachExtensionState, CoachInsights, CoachResetScope, CoachSessionSetup,
+    CoachStatus, CoachTabEvent, CoachTarget, ContextWeight, ParkingItemStatus, ParkingLotItem,
+    PostSessionReview, RulePin,
 };
 
 use crate::coach::{CoachRuntime, CoachTickOutcome, DesktopForeground};
@@ -201,6 +202,34 @@ impl Daemon {
         };
         self.apply_coach_outcome(now, outcome);
         Ok(true)
+    }
+
+    pub(super) fn coach_insights(&self, days: u32, now: f64) -> R<CoachInsights> {
+        let guard = self.coach_guard();
+        Ok(guard.as_ref().expect("initialized").insights(days, now)?)
+    }
+
+    pub(super) fn coach_rules(&self) -> R<Vec<ContextWeight>> {
+        Ok(self.coach_guard().as_ref().expect("initialized").rules()?)
+    }
+
+    pub(super) fn coach_pin_rule(
+        &self,
+        workflow_tag: &str,
+        target: CoachTarget,
+        pin: Option<RulePin>,
+        now: f64,
+    ) -> R<bool> {
+        let mut guard = self.coach_guard();
+        let runtime = guard.as_mut().expect("initialized");
+        runtime.pin_rule(workflow_tag, target, pin, now)?;
+        Ok(true)
+    }
+
+    pub(super) fn coach_forget_rule(&self, workflow_tag: &str, target: CoachTarget) -> R<bool> {
+        let mut guard = self.coach_guard();
+        let runtime = guard.as_mut().expect("initialized");
+        Ok(runtime.forget_rule(workflow_tag, target)?)
     }
 
     pub(super) fn extension_coach_tab_event(

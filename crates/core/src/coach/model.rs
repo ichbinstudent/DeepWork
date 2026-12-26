@@ -184,6 +184,28 @@ impl TargetKind {
     }
 }
 
+/// What decided how a context was classified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScorerKind {
+    /// The built-in lists, the tag, and the words of the goal.
+    #[default]
+    Rules,
+    /// Earlier answers, or the user's own rule.
+    Learned,
+    /// "Belongs to task" in this session.
+    SessionOverride,
+}
+
+impl ScorerKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rules => "rules",
+            Self::Learned => "learned",
+            Self::SessionOverride => "session_override",
+        }
+    }
+}
+
 /// Three-stage intervention escalation ladder.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
@@ -327,6 +349,14 @@ pub struct CoachTabCloseCommand {
     pub domain: String,
 }
 
+/// A website or an app.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CoachTarget {
+    pub kind: TargetKind,
+    pub key: String,
+}
+
 /// Live Focus Coach status exposed inside [`crate::protocol::Status`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -348,6 +378,10 @@ pub struct CoachStatus {
     pub tab_spiral: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub active_target: Option<String>,
+    /// What was last used apart from DeepWork, if the user can still mark it as
+    /// a distraction.
+    #[serde(skip_serializing_if = "is_default")]
+    pub markable_target: Option<CoachTarget>,
     pub active_classification: ContextClassification,
     #[serde(skip_serializing_if = "is_default")]
     pub pending_intervention: Option<CoachIntervention>,
@@ -526,6 +560,8 @@ pub enum CoachResetScope {
     All,
     EventsOnly,
     ParkingLot,
+    /// What was learned from the answers, and the user's own rules.
+    WeightsOnly,
 }
 
 /// Truncate a string to at most `max_chars` Unicode scalar values, trimming

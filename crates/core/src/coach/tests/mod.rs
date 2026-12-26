@@ -2,6 +2,10 @@ use std::collections::HashSet;
 
 use super::*;
 
+mod insights;
+mod learning;
+mod weights;
+
 fn browser_sample(domain: &str, title: &str, url: Option<&str>, tab_id: i64) -> ContextSample {
     ContextSample {
         source: ContextSource::Browser,
@@ -77,11 +81,11 @@ fn scorer_distinguishes_tag_context_and_intent_keywords() {
 
     let gh = browser_sample("github.com", "Pull Request #42 - deepwork", None, 1);
     assert_eq!(
-        coding.score(&gh, &allowed).classification,
+        coding.score(&gh, &allowed, 0.0).classification,
         ContextClassification::OnTask
     );
     assert_eq!(
-        writing.score(&gh, &allowed).classification,
+        writing.score(&gh, &allowed, 0.0).classification,
         ContextClassification::Neutral
     );
 
@@ -92,7 +96,7 @@ fn scorer_distinguishes_tag_context_and_intent_keywords() {
         2,
     );
     assert_eq!(
-        coding.score(&yt_distract, &allowed).classification,
+        coding.score(&yt_distract, &allowed, 0.0).classification,
         ContextClassification::Drift
     );
 
@@ -104,19 +108,19 @@ fn scorer_distinguishes_tag_context_and_intent_keywords() {
         3,
     );
     assert_eq!(
-        coding.score(&yt_relevant, &allowed).classification,
+        coding.score(&yt_relevant, &allowed, 0.0).classification,
         ContextClassification::OnTask
     );
 
     // Known distraction desktop app (Discord) is Drift under Coding, allowed under Communication.
     let discord = desktop_sample("Discord.exe", "#general - Discord", 101);
     assert_eq!(
-        coding.score(&discord, &allowed).classification,
+        coding.score(&discord, &allowed, 0.0).classification,
         ContextClassification::Drift
     );
     let comm = RuleDriftScorer::new("Team sync replies", Some("communication"));
     assert_eq!(
-        comm.score(&discord, &allowed).classification,
+        comm.score(&discord, &allowed, 0.0).classification,
         ContextClassification::Neutral
     );
 }
@@ -126,7 +130,11 @@ fn a_known_distraction_needs_a_goal_word_about_the_topic() {
     use ContextClassification::{Drift, OnTask};
     let classify = |goal: &str, domain: &str, title: &str| {
         RuleDriftScorer::new(goal, Some("research"))
-            .score(&browser_sample(domain, title, None, 1), &HashSet::new())
+            .score(
+                &browser_sample(domain, title, None, 1),
+                &HashSet::new(),
+                0.0,
+            )
             .classification
     };
     for (goal, domain, title, expected) in [
