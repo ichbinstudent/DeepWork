@@ -64,7 +64,8 @@ comes with DeepWork on Linux, and *Settings* shows how to add it.
 
 - **Browser extension**: Its popup was only a narrow strip.
 - **Screen readers**: They say what the menus in *Statistics* are for, not only what is chosen.
-- **Keyboard**: The focus stays where it was when a list in a dialog changes.
+- **Keyboard**: The focus stays where it was when a list in a dialog changes. An open menu closes when you
+  switch to another page.
 
 ## [0.6.0] - 2026-12-25
 

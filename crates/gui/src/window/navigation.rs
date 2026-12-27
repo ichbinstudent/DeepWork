@@ -87,6 +87,19 @@ fn find_row(list: &gtk::ListBox, name: &str) -> Option<gtk::ListBoxRow> {
     None
 }
 
+/// Closes the menus that are open in `page`. Otherwise they would open again together with it, and
+/// GTK would look for the keyboard focus in them.
+fn close_menus(page: &gtk::Widget) {
+    let mut next = page.first_child();
+    while let Some(widget) = next {
+        next = widget.next_sibling();
+        match widget.downcast_ref::<gtk::Popover>() {
+            Some(menu) => menu.popdown(),
+            None => close_menus(&widget),
+        }
+    }
+}
+
 pub(super) fn navigate_to(
     list: &gtk::ListBox,
     stack: &gtk::Stack,
@@ -107,6 +120,11 @@ pub(super) fn navigate_to(
     let focus_in_prev = prev_page
         .as_ref()
         .is_some_and(crate::util::has_focus_within);
+    if let Some(page) = prev_page.as_ref()
+        && stack.visible_child_name().as_deref() != Some(item.name)
+    {
+        close_menus(page);
+    }
     ctx.set_current_page(item.name);
     if let Some(row) = &target_row {
         list.select_row(Some(row));
