@@ -1,21 +1,27 @@
 #!/usr/bin/env bash
 # Uses the app at random for SECONDS with each SEED, all at the same time, each together with a
-# service of its own that leaves the system alone. Run it with with-display.sh:
+# service of its own that leaves the system alone:
 #   gui-monkey.sh SECONDS SEED...
+# On Linux, run it with with-display.sh. On Windows (in MSYS2), its windows are on the screen.
 set -euo pipefail
 seconds=$1
 shift
 cargo build --locked -p deepwork-daemon
 app=$(cargo test --locked -p deepwork --no-run --message-format=json |
     sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1)
+app=${app//\\\\//} # C:\\... in JSON
 bin=${CARGO_TARGET_DIR:-target}/debug
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'rm -rf "$work" || true' EXIT
 
 use_app() {
     local seed=$1 home=$work/$1 service status=0
     mkdir "$home"
     export DEEPWORK_SOCKET=$home/socket DEEPWORK_SYNC_HOME=$home/sync RUST_BACKTRACE=1
+    export XDG_CONFIG_HOME=$home/config XDG_DATA_HOME=$home/data
+    if [[ ${OS:-} == Windows_NT ]]; then
+        DEEPWORK_SOCKET="\\\\.\\pipe\\deepwork-monkey-$seed"
+    fi
     "$bin/deepwork-daemon" --sandbox "$home/system" --socket "$DEEPWORK_SOCKET" >"$home/service.log" 2>&1 &
     service=$!
     for _ in $(seq 50); do

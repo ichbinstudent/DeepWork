@@ -375,6 +375,13 @@ jobs:
           CARGO_TARGET_DIR: target-gnu
           CARGO_HOME: ${{ github.workspace }}/.cargo-gnu
         run: cargo test --locked -p deepwork
+      # Like on Linux (see the "check" job), but with the tray, hotkeys, and dialogs of Windows.
+      - name: Use the app at random
+        shell: msys2 {0}
+        env:
+          CARGO_TARGET_DIR: target-gnu
+          CARGO_HOME: ${{ github.workspace }}/.cargo-gnu
+        run: .github/scripts/gui-monkey.sh 60 1 2 3
 
   # The GTK app for Windows (built with MSYS2, natively for x64 and ARM64),
   # the installer, then an end-to-end test of it: install, block, check,

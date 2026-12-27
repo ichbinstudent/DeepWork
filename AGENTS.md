@@ -71,6 +71,7 @@ Run from an MSYS2 `UCRT64` shell (with `cc:p pkgconf:p rust:p gtk4:p libadwaita:
 ```sh
 cargo clippy --locked -p deepwork --all-targets -- -D warnings
 cargo test --locked -p deepwork
+.github/scripts/gui-monkey.sh 60 1 2 3    # uses the app at random, with its windows on the screen
 ```
 
 ### Dependency Policy (`deny.toml`)

@@ -448,9 +448,34 @@ fn step_around(dice: &mut Dice, app: &Rc<App>) -> Option<Step> {
     }
 }
 
+/// Cancels the dialogs for choosing a file, which are those of Windows there.
+#[cfg(windows)]
+fn cancel_native_dialogs() {
+    use ::windows::Win32::Foundation::{LPARAM, WPARAM};
+    use ::windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+    };
+    use ::windows::core::w;
+
+    let mut last = None;
+    // SAFETY: Plain calls with handles that Windows checks. `pid` outlives its call.
+    unsafe {
+        while let Ok(dialog) = FindWindowExW(None, last, w!("#32770"), None) {
+            let mut pid = 0;
+            GetWindowThreadProcessId(dialog, Some(&mut pid));
+            if pid == std::process::id() {
+                let _ = PostMessageW(Some(dialog), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            last = Some(dialog);
+        }
+    }
+}
+
 /// The windows on the screen. Those for choosing a file, and what they complain about, are
 /// GTK's, not ours: cancels them.
 fn windows() -> Vec<gtk::Window> {
+    #[cfg(windows)]
+    cancel_native_dialogs();
     let windows = gtk::Window::list_toplevels();
     let windows = windows.into_iter().filter_map(|w| w.downcast().ok());
     let is_gtks = |window: &gtk::Window| {
