@@ -146,6 +146,9 @@ impl<T: IsA<gtk::Widget>> Find for T {}
 /// Run a GTK4/libadwaita widget test on a single dedicated GTK main thread so
 /// multiple GTK tests in the same binary never panic with "Attempted to
 /// initialize GTK from two different threads".
+///
+/// Passes without running anything if there is no display, unless `DEEPWORK_TEST_DISPLAY`
+/// says that there is one (`.github/scripts/with-display.sh`).
 pub(crate) fn run_on_gtk_thread(f: impl FnOnce() + Send + 'static) {
     type Job = Box<dyn FnOnce() + Send>;
     type Message = (Job, mpsc::Sender<std::thread::Result<()>>);
@@ -158,11 +161,14 @@ pub(crate) fn run_on_gtk_thread(f: impl FnOnce() + Send + 'static) {
                 settings.set_gtk_enable_animations(false);
             }
             while let Ok((job, done)) = rx.recv() {
-                let res = if ok {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
-                } else {
-                    Ok(())
-                };
+                let must_run = std::env::var_os("DEEPWORK_TEST_DISPLAY").is_some();
+                let run = std::panic::AssertUnwindSafe(|| {
+                    assert!(ok || !must_run, "there is no display");
+                    if ok {
+                        job();
+                    }
+                });
+                let res = std::panic::catch_unwind(run);
                 deepwork_core::testing::start_clock();
                 let _ = done.send(res);
             }

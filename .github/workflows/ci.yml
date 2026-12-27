@@ -20,7 +20,10 @@ jobs:
     container: archlinux:latest@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
     steps:
       - name: Install dependencies
-        run: pacman -Syu --noconfirm --needed base-devel git gtk4 libadwaita alsa-lib rustup shellcheck actionlint python python-yaml namcap
+        # dbus, the font and the icons are for the tests of the windows.
+        run: >-
+          pacman -Syu --noconfirm --needed base-devel git gtk4 libadwaita alsa-lib rustup shellcheck actionlint
+          python python-yaml namcap dbus ttf-dejavu adwaita-icon-theme
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -47,7 +50,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test --workspace --locked
+        run: .github/scripts/with-display.sh cargo test --workspace --locked
+      # Clicks and types at random in the app, together with a real service.
+      - name: Use the app at random
+        run: .github/scripts/with-display.sh .github/scripts/gui-monkey.sh 60 1 2 3 "$GITHUB_RUN_NUMBER"
 
   # The Linux packages (tarball, .deb, .rpm), built on the oldest supported
   # system (Debian 13), checked with lintian and the desktop validators.

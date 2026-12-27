@@ -708,7 +708,7 @@ pub struct AudioController {
     prefs: RefCell<AudioPrefs>,
     ambient_playing: Cell<bool>,
     persist: bool,
-    listeners: RefCell<Vec<Box<dyn Fn()>>>,
+    listeners: RefCell<Vec<Rc<dyn Fn()>>>,
     tx: mpsc::Sender<AudioCommand>,
 }
 
@@ -754,13 +754,12 @@ impl AudioController {
     /// Register a callback invoked whenever audio preferences or playback state
     /// change, keeping Settings, Focus header, and Tray in sync.
     pub fn subscribe(&self, f: impl Fn() + 'static) {
-        self.listeners.borrow_mut().push(Box::new(f));
+        self.listeners.borrow_mut().push(Rc::new(f));
     }
 
     fn notify_listeners(&self) {
-        for f in self.listeners.borrow().iter() {
-            f();
-        }
+        let listeners = self.listeners.borrow().clone();
+        listeners.iter().for_each(|f| f());
     }
 
     fn update_prefs(&self, f: impl FnOnce(&mut AudioPrefs)) {

@@ -1,3 +1,5 @@
+mod monkey;
+
 use super::*;
 use crate::announce::capture_announcements;
 use crate::prefs::AudioPrefs;
