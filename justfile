@@ -24,6 +24,14 @@ clippy-portable:
 test:
     cargo test --workspace --locked
 
+# Run all tests, those of the windows on a display that nobody sees (ci.yml: check -> Test)
+test-gui:
+    .github/scripts/with-display.sh cargo test --workspace --locked
+
+# Use the app at random for a minute, to find what makes it crash (ci.yml: check -> Use the app at random)
+monkey *seeds="1 2 3":
+    .github/scripts/with-display.sh .github/scripts/gui-monkey.sh 60 {{seeds}}
+
 # Run portable crate tests without GTK4/libadwaita (ci.yml: portable -> Test)
 test-portable:
     cargo test -p deepwork-core -p deepwork-daemon -p deepwork-semantic --locked

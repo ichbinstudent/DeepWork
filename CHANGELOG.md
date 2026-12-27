@@ -6,6 +6,12 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-28
+
+DeepWork gets a coach that looks over your shoulder, and the same blocks on all of your computers.
+Version 0.6.0 was never published, so what is listed there is new for you, too: the browser extension
+comes with DeepWork on Linux, and *Settings* shows how to add it.
+
 ### Added
 
 - **Sync**: Have the same blocks on all of your computers, Windows and Linux mixed, without an account and
@@ -48,6 +54,8 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 ### Changed
 
 - **Settings**: *Backup & Help* is called *Sync & Backup* now. The help is under *General*.
+- **Browser extension**: After an update, browsers keep the old one until they restart. DeepWork says so,
+  because Focus Coach can't see your websites until then.
 - **Keyboard shortcuts**: `Ctrl+2` opens *Coach*. *Freeze*, *Statistics*, and *Settings* have moved to
   `Ctrl+3` to `Ctrl+5`.
 
@@ -638,7 +646,8 @@ First release, in beta.
 - An administrator can always end a block by stopping the service; see the
   [known limitations](https://github.com/ichbinstudent/DeepWork/blob/main/docs/PLATFORMS.md#known-limitations).
 
-[Unreleased]: https://github.com/ichbinstudent/DeepWork/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/ichbinstudent/DeepWork/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/ichbinstudent/DeepWork/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/ichbinstudent/DeepWork/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/ichbinstudent/DeepWork/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.3...v0.5.0

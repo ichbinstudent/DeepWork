@@ -32,7 +32,8 @@ overrides:
       - systemd
     recommends:
       - nftables
-      # Refreshes custom lists from their web address.
+      # Refreshes custom lists from their web address, downloads the language
+      # model of Focus Coach, and syncs over a server.
       - curl
   rpm:
     depends:
@@ -45,8 +46,8 @@ overrides:
       - nftables
       # Draws the app's own icons (from Fedora 43 on, gtk4 brings a loader).
       - rsvg-pixbuf-loader
-      # Refreshes custom lists from their web address, and downloads the
-      # language model of Focus Coach.
+      # Refreshes custom lists from their web address, downloads the language
+      # model of Focus Coach, and syncs over a server.
       - curl
 
 contents:

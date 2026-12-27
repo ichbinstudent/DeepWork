@@ -17,7 +17,8 @@ Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`:
    `.github/scripts/package-extension.ps1` (also built as the `browser-extension` artifact in CI).
 5. Tests and lints the exact files to be published: the `.deb` on Debian 13, the `.rpm` on
    Fedora 42 (including `rpmlint`), and each installer on a Windows runner of its architecture
-   (install, block, update with a locked block, refused uninstall, uninstall).
+   (install, block, update with a locked block, refused uninstall, uninstall, and the update from the
+   latest published release).
 6. Writes `SHA256SUMS`, signed build provenance (once the repository is public), and a **draft**
    release with this version's section of `CHANGELOG.md` (including the browser extension ZIPs).
    The debug symbols (for reading crash reports) aren't published: they stay with the workflow run
@@ -57,7 +58,8 @@ the Visual C++ runtime): also try the installer on a Windows with nothing else o
 machine will do. By hand, at least once per release:
 
 - Windows 11 x64 and ARM64 on real hardware: install, the tray icon and its menu, notifications,
-  a block in Chrome, Edge and Firefox, sleep and resume, a restart with a running block,
+  a block in Chrome, Edge and Firefox, a session with Focus Coach (drift to a distracting website and
+  back, then the review), sync between two computers, sleep and resume, a restart with a running block,
   uninstall from *Settings → Apps*. A standard user with an administrator-installed copy.
 - Linux: GNOME (with the AppIndicator extension) and KDE Plasma, Wayland and X11: the tray icon,
   notifications, Freeze, app blocking, hardcore mode ending (also with the service stopped).
