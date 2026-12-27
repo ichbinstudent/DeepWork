@@ -894,11 +894,21 @@ pub struct ExtensionStatus {
     /// Connected browsers (e.g. `"Chrome"`, `"Firefox"`).
     #[serde(skip_serializing_if = "is_default")]
     pub browsers: Vec<String>,
-    /// Extension version reported on the most recent heartbeat, if any.
+    /// Extension version, the oldest one if the connected browsers have different ones.
     #[serde(skip_serializing_if = "is_default")]
     pub version: Option<String>,
     /// Unix timestamp (whole seconds) of the most recent heartbeat (`0` if never seen).
     pub last_seen_secs: u64,
+}
+
+impl ExtensionStatus {
+    /// Whether a browser has an extension from before Focus Coach, which doesn't say what is in
+    /// front. After an update of DeepWork, browsers keep the old one until they restart.
+    pub fn is_too_old_for_coach(&self) -> bool {
+        let version = self.version.as_deref();
+        let age = version.and_then(|version| crate::compare_versions(version, "0.7.0"));
+        self.connected && age.is_some_and(std::cmp::Ordering::is_lt)
+    }
 }
 
 /// Active block metadata exposed read-only to the companion browser extension.

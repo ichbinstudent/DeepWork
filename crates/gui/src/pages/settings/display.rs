@@ -551,11 +551,21 @@ pub(crate) fn extension_status_display(ext: &ExtensionStatus) -> ExtensionStatus
             .filter(|v| !v.is_empty())
             .map(|v| format!(" (v{v})"))
             .unwrap_or_default();
+        let (icon, note) = if ext.is_too_old_for_coach() {
+            (
+                "security-low-symbolic",
+                "This version is too old for Focus Coach. Restart the browser, or reload the \
+                 extension there",
+            )
+        } else {
+            (
+                "security-high-symbolic",
+                "Blocked websites show your block page",
+            )
+        };
         ExtensionStatusDisplay {
-            icon: "security-high-symbolic",
-            subtitle: format!(
-                "Connected ({browsers}){version_suffix} · Blocked websites show your block page"
-            ),
+            icon,
+            subtitle: format!("Connected ({browsers}){version_suffix} · {note}"),
         }
     } else {
         ExtensionStatusDisplay {
