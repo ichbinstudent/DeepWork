@@ -491,6 +491,29 @@ fn next_step(dice: &mut Dice, app: &Rc<App>) -> Option<Step> {
     })
 }
 
+/// Critical messages that aren't about the app: menus that begin beyond the edge of the
+/// display that nobody sees (Broadway) are on no monitor.
+const EXPECTED: [&str; 1] =
+    ["gdk_monitor_get_geometry: assertion 'GDK_IS_MONITOR (monitor)' failed"];
+
+/// Ends the test at the first critical message of GTK, and tells what led to it.
+fn stop_at_critical_messages() {
+    glib::log_set_writer_func(|level, fields| {
+        let output = glib::log_writer_default(level, fields);
+        let expected = |field: &glib::LogField| {
+            let text = field.value_str();
+            text.is_some_and(|text| EXPECTED.iter().any(|expected| text.contains(expected)))
+        };
+        if matches!(level, glib::LogLevel::Critical | glib::LogLevel::Error)
+            && !fields.iter().any(expected)
+        {
+            eprintln!("{}", std::backtrace::Backtrace::force_capture());
+            std::process::abort();
+        }
+        output
+    });
+}
+
 /// Lets the app work for a moment.
 fn work(time: Duration) {
     let start = Instant::now();
@@ -510,8 +533,14 @@ fn survives_random_use() {
     let seconds = seconds.map_or(60, |s| s.parse().expect("DEEPWORK_MONKEY_SECONDS"));
     assert!(std::env::var_os("DEEPWORK_SOCKET").is_some());
     run_on_gtk_thread(move || {
+        gio::resources_register_include!("deepwork.gresource").expect("embedded resources");
+        stop_at_critical_messages();
         load_style();
-        let gapp = crate::window::tests::test_app();
+        let gapp = adw::Application::builder()
+            .application_id(APP_ID)
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        gapp.register(gio::Cancellable::NONE).unwrap();
         let audio = AudioController::new_for_test(AudioPrefs::default());
         let app = App::new(gapp.clone(), Rc::new(Store::new()), audio, true);
         register_app_actions(&gapp, &app);

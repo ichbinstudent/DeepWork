@@ -32,7 +32,8 @@ elif command -v apt-get >/dev/null; then
     remove() { apt-get remove -y -q deepwork; }
     purge() { apt-get purge -y -q deepwork; }
     package_files() { dpkg -L deepwork; }
-    delete_data() { purge; }
+    # "purge" did it.
+    delete_data() { :; }
     install_release() {
         command -v curl >/dev/null || apt-get install -y -q curl ca-certificates
         download "$releases/download/v$1/deepwork_$1-1_amd64.deb" /tmp/release.deb

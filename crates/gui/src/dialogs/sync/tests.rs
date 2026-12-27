@@ -95,7 +95,8 @@ fn a_place_must_be_complete() {
         let places = Places::new(vec![]);
         assert_eq!(missing(&places), Some("Choose the folder"));
         places.pick(Path::new("/a & b"));
-        assert_eq!(places.other.1.subtitle().unwrap(), "/a & b");
+        let shown = |label: &gtk::Label| label.text() == "/a & b";
+        assert!(places.other.1.has(shown));
         assert!(matches!(places.chosen(), Ok(Where::Folder(path)) if path == Path::new("/a & b")));
 
         assert!(!places.login.is_visible());

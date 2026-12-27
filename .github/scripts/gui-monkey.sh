@@ -25,14 +25,14 @@ use_app() {
     # Something to begin with: idle, on, and locked blocks.
     {
         "$bin/deepworkctl" add Social --lock none list:social news.test
-        "$bin/deepworkctl" add Games --lock cooldown --cooldown 1 app:game
+        "$bin/deepworkctl" add Games --lock cooldown --cooldown 5 app:game
         "$bin/deepworkctl" add Video --lock none video.test
         "$bin/deepworkctl" add Locked --lock random forum.test
         "$bin/deepworkctl" start Video 90
         "$bin/deepworkctl" start Locked 90
     } >"$home/setup.log"
     # The proxy that isn't there keeps it from downloading anything.
-    https_proxy=http://127.0.0.1:9 http_proxy=http://127.0.0.1:9 G_DEBUG=fatal-criticals \
+    https_proxy=http://127.0.0.1:9 http_proxy=http://127.0.0.1:9 \
         DEEPWORK_MONKEY=$seed DEEPWORK_MONKEY_SECONDS=$seconds timeout $((seconds + 60)) \
         "$app" survives_random_use --nocapture >"$home/app.log" 2>&1 || status=$?
     "$bin/deepworkctl" status >/dev/null || status=1
@@ -53,7 +53,7 @@ for seed in "$@"; do
     else
         failed=1
         echo "FAILED: random use $seed. The last lines of the app:"
-        tail -n 90 "$work/$seed/app.log" || true
+        tail -n 220 "$work/$seed/app.log" || true
         echo "The last lines of the service:"
         tail -n 40 "$work/$seed/service.log" || true
     fi
