@@ -14,8 +14,8 @@ use super::{
 };
 use crate::a11y;
 use crate::util::{
-    AsyncFocusGuard, FormError, log_and_format_client_error, present_dialog_with_focus,
-    set_sensitive, spawn, start_label, wrap_label,
+    AsyncFocusGuard, FormError, close_if_open, log_and_format_client_error,
+    present_dialog_with_focus, set_sensitive, spawn, start_label, wrap_label,
 };
 use crate::window::Ctx;
 
@@ -188,7 +188,7 @@ async fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope) -
         Ok(challenge) => challenge,
         Err(e) => {
             ctx.toast_failure("", &e);
-            dialog.close();
+            close_if_open(&dialog);
             return false;
         }
     };
@@ -258,7 +258,7 @@ async fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope) -
             .store
             .run(with!([id], move |c| c.unlock(&id, &text, scope)));
         let Err(e) = result.await else {
-            dialog.close();
+            close_if_open(&dialog);
             return true;
         };
         // The next try needs another text.
@@ -302,7 +302,7 @@ async fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope)
             .store
             .run(with!([id = block.id], move |c| c.unlock(&id, &text, scope)));
         let Err(e) = result.await else {
-            dialog.close();
+            close_if_open(&dialog);
             return true;
         };
         error.set(&log_and_format_client_error(&e));

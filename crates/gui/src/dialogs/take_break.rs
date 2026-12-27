@@ -9,7 +9,7 @@ use deepwork_core::protocol::{BlockStatus, ExitCooldownAction};
 use super::timed::{Question, run_with_cooldown};
 use super::{big_button, bind_spin_activate, dialog_box, dialog_shell, explain, presses};
 use crate::util::{
-    AsyncFocusGuard, FormError, has_focus_within, log_and_format_client_error,
+    AsyncFocusGuard, FormError, close_if_open, has_focus_within, log_and_format_client_error,
     present_dialog_with_focus, set_sensitive, spawn, wrap_label,
 };
 use crate::window::Ctx;
@@ -71,7 +71,7 @@ pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
                 ask_now: false,
             };
             let op = with!([id], move |c: &Client| c.take_break(&id, minutes));
-            match run_with_cooldown(&ctx, id, question, op, || dialog.close()).await {
+            match run_with_cooldown(&ctx, id, question, op, || close_if_open(&dialog)).await {
                 Ok(true) => ctx.toast(&format!("Break started for “{name}”")),
                 Ok(false) => {}
                 Err(e) => {

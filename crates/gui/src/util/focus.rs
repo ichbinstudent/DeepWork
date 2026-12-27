@@ -230,5 +230,12 @@ pub fn present_dialog_with_focus(
     }
 }
 
+/// Closes `dialog` after waiting for something. Whoever opened it may have been faster. Returns
+/// whether it was still open.
+pub fn close_if_open(dialog: &impl IsA<adw::Dialog>) -> bool {
+    let dialog = dialog.upcast_ref::<adw::Dialog>();
+    dialog.parent().is_some() && dialog.close()
+}
+
 #[cfg(test)]
 mod tests;

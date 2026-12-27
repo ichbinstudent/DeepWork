@@ -1,5 +1,5 @@
 use super::*;
-use crate::util::tests::{Find, pump_events, run_on_gtk_thread};
+use crate::util::tests::{Find, pump_events, run_on_gtk_thread, wait_for};
 use crate::util::{hbox, set_row_key, spawn, vbox};
 use crate::window::tests::test_app;
 use deepwork_core::testing::rows;
@@ -231,6 +231,26 @@ fn questions_give_their_answer_and_the_focus_back() {
             }
             scene.assert_focus(after);
             assert_eq!(*answers.borrow(), [answered]);
+        }
+    });
+}
+
+#[test]
+fn a_dialog_that_somebody_closed_is_not_closed_again() {
+    run_on_gtk_thread(|| {
+        let scene = Scene::new();
+        let dialog = adw::Dialog::builder().child(&gtk::Entry::new()).build();
+        assert!(!close_if_open(&dialog));
+        for closes_itself in [true, false] {
+            dialog.present(Some(&scene.window));
+            pump_events();
+            if closes_itself {
+                assert!(close_if_open(&dialog));
+            } else {
+                dialog.force_close();
+            }
+            wait_for(|| dialog.parent().is_none());
+            assert!(!close_if_open(&dialog));
         }
     });
 }

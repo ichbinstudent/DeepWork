@@ -21,8 +21,8 @@ use gtk::{Align, gio};
 use crate::a11y;
 use crate::dialogs::{dialog_box, dialog_shell_with_footer};
 use crate::util::{
-    WrappingActionRow, answer, boxed_list, file_dialog, file_name, glib_escape, hbox,
-    log_and_format_export_dialog_error, log_and_format_file_save_error, plural,
+    WrappingActionRow, answer, boxed_list, close_if_open, file_dialog, file_name, glib_escape,
+    hbox, log_and_format_export_dialog_error, log_and_format_file_save_error, plural,
     present_dialog_with_focus, set_control_name, spawn, text_button, vbox, wrap_box, wrap_label,
     write_file,
 };
@@ -289,7 +289,7 @@ pub fn show_friction_modal(ctx: &Rc<Ctx>, intervention: &CoachIntervention) {
                         )
                     })
                     .await;
-                dialog.close();
+                close_if_open(&dialog);
             }));
         }
     });
@@ -319,7 +319,7 @@ pub fn show_friction_modal(ctx: &Rc<Ctx>, intervention: &CoachIntervention) {
                 let _ = ctx
                     .act(move |c| c.coach_action(&id, CoachActionKind::ParkAndClose { note }))
                     .await;
-                dialog.close();
+                close_if_open(&dialog);
             }));
         }
     });
@@ -339,7 +339,7 @@ pub fn show_friction_modal(ctx: &Rc<Ctx>, intervention: &CoachIntervention) {
                 let _ = ctx
                     .act(move |c| c.coach_action(&id, CoachActionKind::BelongsToTask))
                     .await;
-                dialog.close();
+                close_if_open(&dialog);
             }));
         }
     });
