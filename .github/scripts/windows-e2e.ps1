@@ -752,4 +752,38 @@ if (-not $hostsClean) {
 Check (-not ((Get-Content $hosts -Raw) -match 'example\.(com|org)')) 'hosts file clean'
 Check (-not (HiddenNames)) 'name lookup rules removed'
 Check (-not ([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' -contains $dir)) 'PATH cleaned'
+
+# Update from the latest release, which is what people have.
+$releases = 'https://github.com/ichbinstudent/DeepWork/releases'
+$arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'arm64' } else { 'x64' }
+$latest = (Invoke-WebRequest "$releases/latest" -Method Head -MaximumRetryCount 3 -RetryIntervalSec 2).BaseResponse.RequestMessage.RequestUri
+$release = ($latest.AbsolutePath -split '/v')[-1]
+Write-Host "The latest release is $release"
+$published = Join-Path $env:RUNNER_TEMP 'release-setup.exe'
+Invoke-WebRequest "$releases/download/v$release/deepwork-$release-windows-$arch-setup.exe" -OutFile $published -MaximumRetryCount 3 -RetryIntervalSec 2
+Check ((Install $published 'install-release') -eq 0) "the installer of $release succeeds"
+Check (ServiceUp) "the service of $release runs"
+Check ((& $ctl --version) -match [regex]::Escape($release)) "deepworkctl --version says $release"
+Ctl add Test --lock none list:social example.com app:blockme | Out-Null
+Ctl add Locked --lock random example.org | Out-Null
+Ctl start Locked 30 | Out-Null
+$p = Start-Process (Join-Path $dir 'deepwork.exe') -ArgumentList '--background' -PassThru
+Wait-Until { (Get-Process -Id $p.Id -ErrorAction SilentlyContinue).Threads.Count -gt 5 } 10 | Out-Null
+Check ((Install $Setup 'update-release') -eq 0) "updating from $release succeeds"
+Check $p.HasExited "the installer closes the app of $release"
+Check (ServiceUp) "the service runs after the update from $release"
+Check ((& $ctl --version) -match [regex]::Escape($version)) "deepworkctl --version says $version"
+Check ((Get-ItemProperty $uninstallKey).DisplayVersion -eq $version) "Settings > Apps lists DeepWork $version"
+$ErrorActionPreference = 'Continue'; & $ctl locked; $locked = $LASTEXITCODE -eq 0; $ErrorActionPreference = 'Stop'
+Check $locked "the lock is kept through the update from $release"
+$out = Ctl status --json
+foreach ($part in 'example.com', 'social', 'example.org', 'blockme') {
+    Check ($out -match [regex]::Escape($part)) "$part is kept through the update from $release"
+}
+Ctl start Test 5 | Out-Null
+Wait-Until { (Get-Content $hosts -Raw) -match '0\.0\.0\.0\s+example\.com' } 10 | Out-Null
+Check ((Get-Content $hosts -Raw) -match '0\.0\.0\.0\s+example\.com') "a block from $release starts"
+Save-MiniTimer 'mini-timer-after-update'
+$log = Get-Content "$data\deepwork.log" -Raw
+Check (-not ($log -match 'panicked at')) 'the service had no crash'
 Write-Host 'All Windows end-to-end checks passed.' -ForegroundColor Green
