@@ -20,7 +20,8 @@ comes with DeepWork on Linux, and *Settings* shows how to add it.
   Set it up under *Settings → Sync & Backup*, and enter the code on the other computers. Blocks, your own
   lists, and settings are the same everywhere then, and a session that you start on one computer runs on
   the others as well, if you like. What is locked on one computer can't be weakened from another one.
-  In the terminal: `deepworkctl sync`. See [docs/SYNC.md](docs/SYNC.md).
+  In the terminal: `deepworkctl sync`. See
+  [docs/SYNC.md](https://github.com/ichbinstudent/DeepWork/blob/main/docs/SYNC.md).
 - **Statistics of all computers**: With the sync, *Statistics* has the focus time, the streak, and the
   sessions of all of your computers, or of a single one. Time at two of them at once counts once.
 - **Focus Coach**: An owl on a page of its own, *Coach*, that looks over your shoulder while you work on
