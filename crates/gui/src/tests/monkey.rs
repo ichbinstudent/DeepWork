@@ -84,13 +84,16 @@ fn name(w: &gtk::Widget) -> String {
         let row = w.downcast_ref::<adw::PreferencesRow>();
         row.map(|row| row.title())
     });
-    for text in [label, w.tooltip_text(), Some(w.widget_name())] {
+    let icon = w.downcast_ref::<gtk::Button>().and_then(|b| b.icon_name());
+    for text in [label, w.tooltip_text(), icon, Some(w.widget_name())] {
         if let Some(text) = text.filter(|text| !text.is_empty() && *text != name) {
             let _ = write!(name, " {text:?}");
-            break;
+            return name;
         }
     }
-    name
+    let around = std::iter::successors(w.parent(), |w| w.parent());
+    let around: Vec<_> = around.take(4).map(|w| w.type_().name()).collect();
+    format!("{name} in {}", around.join(" in "))
 }
 
 /// Something that the person at the computer could do with `w`.
@@ -174,7 +177,7 @@ fn step_with(dice: &mut Dice, w: &gtk::Widget) -> Option<Step> {
             format!("choose the day in {days} days"),
             with!([calendar], move || {
                 if let Ok(day) = calendar.date().add_days(days) {
-                    calendar.set_date(Some(&day));
+                    calendar.select_day(&day);
                     calendar.emit_by_name::<()>("day-selected", &[]);
                 }
             }),
@@ -445,14 +448,26 @@ fn step_around(dice: &mut Dice, app: &Rc<App>) -> Option<Step> {
     }
 }
 
-/// The windows on the screen. Those for choosing a file are GTK's, not ours: cancels them.
+/// The windows on the screen. Those for choosing a file, and what they complain about, are
+/// GTK's, not ours: cancels them.
 fn windows() -> Vec<gtk::Window> {
     let windows = gtk::Window::list_toplevels();
     let windows = windows.into_iter().filter_map(|w| w.downcast().ok());
-    let (files, ours): (Vec<gtk::Window>, Vec<_>) = windows
+    let is_gtks = |window: &gtk::Window| {
+        let name = window.type_().name();
+        name.starts_with("GtkFileChooser") || name == "GtkMessageDialog"
+    };
+    let (gtks, ours): (Vec<gtk::Window>, Vec<_>) = windows
         .filter(|window: &gtk::Window| window.is_mapped())
-        .partition(|window| window.type_().name().starts_with("GtkFileChooser"));
-    files.iter().for_each(|window| window.close());
+        .partition(is_gtks);
+    // The one on top belongs to the other one, which would take it along.
+    let on_top = gtks
+        .iter()
+        .find(|window| window.type_().name() == "GtkMessageDialog");
+    if let Some(window) = on_top.or(gtks.first()) {
+        let cancel = gtk::ResponseType::Cancel.into_glib();
+        window.emit_by_name::<()>("response", &[&cancel]);
+    }
     ours
 }
 
@@ -491,24 +506,52 @@ fn next_step(dice: &mut Dice, app: &Rc<App>) -> Option<Step> {
     })
 }
 
-/// Critical messages that aren't about the app: menus that begin beyond the edge of the
-/// display that nobody sees (Broadway) are on no monitor.
-const EXPECTED: [&str; 1] =
-    ["gdk_monitor_get_geometry: assertion 'GDK_IS_MONITOR (monitor)' failed"];
+/// What called what, without the runtime and the places in the source.
+fn functions_on_the_stack() -> Vec<String> {
+    let trace = std::backtrace::Backtrace::force_capture().to_string();
+    let others = [
+        "at ",
+        "<unknown>",
+        "std::",
+        "<std::",
+        "core::",
+        "<core::",
+        "<alloc::",
+        "__rust",
+    ];
+    let functions = trace.lines().map(|line| {
+        let line = line.trim();
+        line.split_once(": ").map_or(line, |(_, function)| function)
+    });
+    functions
+        .filter(|function| !others.iter().any(|other| function.starts_with(other)))
+        .map(String::from)
+        .collect()
+}
 
-/// Ends the test at the first critical message of GTK, and tells what led to it.
+/// Ends the test at the first critical message that the app is involved in, and tells what led to
+/// it. GTK and libadwaita have some of their own, such as when a file dialog is closed.
 fn stop_at_critical_messages() {
-    glib::log_set_writer_func(|level, fields| {
+    let is_ours = |function: &String| {
+        let is_test = function.contains("::tests::") || function.contains("deepwork_core::testing");
+        function.contains("deepwork") && !is_test
+    };
+    // Menus beyond the edge of the display that nobody sees (Broadway) are on no monitor.
+    let is_expected = |field: &glib::LogField| {
+        let text = field.value_str().unwrap_or_default();
+        text.starts_with("gdk_monitor_get_geometry: assertion")
+    };
+    glib::log_set_writer_func(move |level, fields| {
         let output = glib::log_writer_default(level, fields);
-        let expected = |field: &glib::LogField| {
-            let text = field.value_str();
-            text.is_some_and(|text| EXPECTED.iter().any(|expected| text.contains(expected)))
-        };
-        if matches!(level, glib::LogLevel::Critical | glib::LogLevel::Error)
-            && !fields.iter().any(expected)
-        {
-            eprintln!("{}", std::backtrace::Backtrace::force_capture());
-            std::process::abort();
+        let is_critical = matches!(level, glib::LogLevel::Critical | glib::LogLevel::Error);
+        if is_critical && !fields.iter().any(is_expected) {
+            let functions = functions_on_the_stack();
+            if functions.iter().any(is_ours) {
+                eprintln!("{}", functions.join("\n"));
+                // Again, below the long list.
+                glib::log_writer_default(level, fields);
+                std::process::abort();
+            }
         }
         output
     });
