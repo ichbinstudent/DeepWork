@@ -471,35 +471,46 @@ fn cancel_native_dialogs() {
     }
 }
 
-/// The windows on the screen. Those for choosing a file, and what they complain about, are
-/// GTK's, not ours: cancels them.
+/// The windows on the screen.
 fn windows() -> Vec<gtk::Window> {
-    #[cfg(windows)]
-    cancel_native_dialogs();
     let windows = gtk::Window::list_toplevels();
     let windows = windows.into_iter().filter_map(|w| w.downcast().ok());
-    let is_gtks = |window: &gtk::Window| {
-        let name = window.type_().name();
-        name.starts_with("GtkFileChooser") || name == "GtkMessageDialog"
-    };
-    let (gtks, ours): (Vec<gtk::Window>, Vec<_>) = windows
+    windows
         .filter(|window: &gtk::Window| window.is_mapped())
-        .partition(is_gtks);
-    // The one on top belongs to the other one, which would take it along.
-    let on_top = gtks
-        .iter()
-        .find(|window| window.type_().name() == "GtkMessageDialog");
-    if let Some(window) = on_top.or(gtks.first()) {
-        let cancel = gtk::ResponseType::Cancel.into_glib();
-        window.emit_by_name::<()>("response", &[&cancel]);
+        .collect()
+}
+
+/// A dialog of GTK for choosing a file, or what it complains about. That one is on top and
+/// belongs to the other, which would take it along.
+fn gtks_dialog() -> Option<gtk::Window> {
+    let find = |prefix| {
+        let is_it = |window: &gtk::Window| window.type_().name().starts_with(prefix);
+        windows().into_iter().find(is_it)
+    };
+    find("GtkMessageDialog").or_else(|| find("GtkFileChooser"))
+}
+
+/// Cancels the dialogs that aren't ours.
+fn cancel_other_dialogs() {
+    #[cfg(windows)]
+    cancel_native_dialogs();
+    while gtks_dialog().is_some() {
+        // GTK goes on reading the folder after its dialog is gone, and may crash then.
+        work(Duration::from_millis(500));
+        if let Some(dialog) = gtks_dialog() {
+            let cancel = gtk::ResponseType::Cancel.into_glib();
+            dialog.emit_by_name::<()>("response", &[&cancel]);
+        }
+        // Until it is gone, because GTK can't bear a second answer.
+        work(Duration::from_millis(100));
     }
-    ours
 }
 
 fn next_step(dice: &mut Dice, app: &Rc<App>) -> Option<Step> {
     if dice.roll(12) == 0 {
         return step_around(dice, app);
     }
+    cancel_other_dialogs();
     let windows = windows();
     if windows.is_empty() {
         let app = app.clone();
@@ -571,7 +582,11 @@ fn stop_at_critical_messages() {
         let is_critical = matches!(level, glib::LogLevel::Critical | glib::LogLevel::Error);
         if is_critical && !fields.iter().any(is_expected) {
             let functions = functions_on_the_stack();
-            if functions.iter().any(is_ours) {
+            // On Windows, this handles the events that are waiting, as the main loop does.
+            let is_loop =
+                |function: &String| cfg!(windows) && function.contains("GtkWindowExt>::present");
+            let mut involved = functions.iter().take_while(|function| !is_loop(function));
+            if involved.any(is_ours) {
                 eprintln!("{}", functions.join("\n"));
                 // Again, below the long list.
                 glib::log_writer_default(level, fields);
