@@ -104,6 +104,12 @@ pub(super) fn focus_chart(fallback: &gtk::Button) -> (gtk::Box, impl Fn(&View) +
         .label_widget(&label)
         .child(&list)
         .build();
+    // While the table is closed, the list isn't part of the window, but GTK would still try to give
+    // it the focus.
+    table
+        .bind_property("expanded", &list, "visible")
+        .sync_create()
+        .build();
     a11y::set_details(&chart.area, &[table.upcast_ref()]);
     append!(card; heading, chart.area, table);
 
