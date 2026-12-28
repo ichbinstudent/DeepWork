@@ -45,6 +45,7 @@ impl HooksSection {
             let mut guard = state.borrow_mut();
             guard.global.set_for(kind, command);
             prefs::save_global_hooks(guard.global.clone(), guard.timeout_secs);
+            drop(guard);
             ctx.toast("Saved hook");
         }));
 
