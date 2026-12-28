@@ -62,13 +62,18 @@ pub(super) fn choose(ed: &Rc<Editor>) {
     {
         ed.installed.replace(apps::resolve_installed(cached));
     }
-    let draft = ed.draft.borrow();
+    // The dialog takes the focus from a number that is still being typed, which changes the draft.
+    let (mode, chosen, fixed) = {
+        let draft = ed.draft.borrow();
+        let fixed = draft.fixed(Rules::Apps).to_vec();
+        (draft.config.app_mode, draft.config.apps.clone(), fixed)
+    };
     dialogs::choose_app(
         &ed.ctx,
         &ed.installed.borrow(),
         None,
-        draft.config.app_mode,
-        [&draft.config.apps, draft.fixed(Rules::Apps)],
+        mode,
+        [&chosen, &fixed],
         with!([ed], move |rules, add| toggle(&ed, rules, add)),
     );
 }

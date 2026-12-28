@@ -62,6 +62,8 @@ comes with DeepWork on Linux, and *Settings* shows how to add it.
 
 ### Fixed
 
+- **Block editor**: DeepWork no longer crashes when you type a number and go on to choose apps or lists
+  without confirming it. `Ctrl+S` saves such a number, too.
 - **Browser extension**: Its popup was only a narrow strip.
 - **Screen readers**: They say what the menus in *Statistics* are for, not only what is chosen.
 - **Keyboard**: The focus stays where it was when a list in a dialog changes. An open menu closes when you

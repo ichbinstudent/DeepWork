@@ -17,6 +17,7 @@ use crate::dnd::DndController;
 use crate::hotkeys::HotkeyController;
 use crate::store::Store;
 use crate::sync::SyncControl;
+use crate::util::finish_typing;
 
 pub(super) type GoTo = Box<dyn Fn(&str)>;
 /// Asks whether changes may be lost.
@@ -469,18 +470,21 @@ impl Ctx {
 
     /// Returns true if any open editor page currently has unsaved changes.
     pub fn has_unsaved_editor_changes(&self) -> bool {
-        self.editor.guards.borrow().iter().any(|g| (g.is_dirty)())
+        self.unsaved_editor().is_some()
+    }
+
+    /// Asks whether the changes in an editor may be lost, if there are any.
+    fn unsaved_editor(&self) -> Option<MayDiscard> {
+        finish_typing(&self.window);
+        let guards = self.editor.guards.borrow();
+        let unsaved = guards.iter().rev().find(|g| (g.is_dirty)());
+        unsaved.map(|g| g.may_discard.clone())
     }
 
     /// Asks before changes in an open editor are lost. Returns whether they may
     /// be, or there are none.
     pub async fn may_discard_edits(&self) -> bool {
-        let unsaved = || {
-            let guards = self.editor.guards.borrow();
-            let unsaved = guards.iter().rev().find(|g| (g.is_dirty)());
-            unsaved.map(|g| g.may_discard.clone())
-        };
-        match unsaved() {
+        match self.unsaved_editor() {
             Some(may_discard) => may_discard().await,
             None => true,
         }

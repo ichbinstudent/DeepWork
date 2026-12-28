@@ -20,7 +20,7 @@ use super::lock::{confirm_hardcore, needs_hardcore_confirm};
 use super::{Editor, group, open_duplicate_with_return};
 use crate::dialogs::{Question, run_with_cooldown};
 use crate::prefs;
-use crate::util::{AsyncFocusGuard, FormError, ask, can_focus, icon_button, spawn};
+use crate::util::{AsyncFocusGuard, FormError, ask, can_focus, finish_typing, icon_button, spawn};
 
 pub(super) fn build_actions_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
     let [duplicate, delete] = [
@@ -145,6 +145,7 @@ pub(super) fn build_editor_page(
     wire_discard_guard(ed, &page, &back_btn, prefs, name);
     wire_save_shortcut(&page, &save_btn);
     save_btn.connect_clicked(with!([ed], move |button| {
+        finish_typing(button);
         if commit_pending_entries(&ed) && checked.is_valid(&ed) {
             spawn(save(ed.clone(), button.clone()));
         }
@@ -243,7 +244,7 @@ fn commit_pending_entries(ed: &Rc<Editor>) -> bool {
 
 impl Checked {
     fn is_valid(&self, ed: &Editor) -> bool {
-        let cfg = &ed.draft.borrow().config;
+        let cfg = ed.draft.borrow().config.clone();
         let page = &self.block_page;
         let has_password = self.has_password || !ed.password.text().is_empty();
         let password = if cfg.lock == LockKind::Password && !has_password {

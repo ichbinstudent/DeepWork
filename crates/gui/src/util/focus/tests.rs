@@ -236,6 +236,51 @@ fn questions_give_their_answer_and_the_focus_back() {
 }
 
 #[test]
+fn nothing_in_a_closed_dialog_gets_the_focus() {
+    run_on_gtk_thread(|| {
+        let scene = Scene::new();
+        let (button, field) = (gtk::Button::with_label("Start"), gtk::Entry::new());
+        let content = vbox(12).build();
+        append!(content; button, field);
+        let dialog = adw::Dialog::builder().child(&content).build();
+        dialog.present(Some(&scene.window));
+        wait_for(|| button.is_mapped());
+        assert!(button.grab_focus());
+        let focus = AsyncFocusGuard::capture(&button);
+        dialog.force_close();
+        wait_for(|| button.root().is_none());
+        assert!(!focus.restore_or_fallback(&widgets![button, field, content]));
+        assert!(!focus_fallback(content.upcast_ref()));
+    });
+}
+
+#[test]
+fn a_number_is_taken_over_while_it_is_typed() {
+    run_on_gtk_thread(|| {
+        let scene = Scene::new();
+        let number = crate::util::number_row(5.0, 60.0, 5.0);
+        scene.content.append(&number);
+        let field = number.only::<gtk::Text>();
+        wait_for(|| field.is_mapped());
+        field.grab_focus();
+        field.set_text("25");
+        assert_eq!(number.value(), 5.0);
+        finish_typing(&scene.window);
+        assert_eq!(number.value(), 25.0);
+        // Nothing, or too much, is put right as always.
+        for (text, value) in [("", 5.0), ("900", 60.0)] {
+            field.set_text(text);
+            finish_typing(&scene.window);
+            assert_eq!(number.value(), value, "{text:?}");
+        }
+        // Nothing to do elsewhere.
+        scene.get("a").grab_focus();
+        finish_typing(&scene.window);
+        finish_typing(&gtk::Button::new());
+    });
+}
+
+#[test]
 fn a_dialog_that_somebody_closed_is_not_closed_again() {
     run_on_gtk_thread(|| {
         let scene = Scene::new();

@@ -14,7 +14,7 @@ mod widgets;
 pub(crate) use file_io::tests::block_on;
 pub use file_io::{ReadError, file_dialog, file_name, read_file, write_file};
 pub use focus::{
-    AsyncFocusGuard, answer, ask, can_focus, close_if_open, has_focus_within,
+    AsyncFocusGuard, answer, ask, can_focus, close_if_open, finish_typing, has_focus_within,
     present_dialog_with_focus, set_banner_revealed_with_fallback, set_sensitive_with_fallback,
     set_visible_with_fallback,
 };

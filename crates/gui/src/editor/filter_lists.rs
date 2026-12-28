@@ -41,8 +41,11 @@ fn list_row(ed: &Rc<Editor>, id: &str, name: &str, kind: &str, icon: &str) -> ad
         &format!("Remove {kind} list {name}"),
     );
     set_control_name(&remove, "remove");
-    let draft = ed.draft.borrow();
-    remove.set_sensitive(!draft.locked || !draft.original.lists.iter().any(|list| list == id));
+    let is_fixed = {
+        let draft = ed.draft.borrow();
+        draft.locked && draft.original.lists.iter().any(|list| list == id)
+    };
+    remove.set_sensitive(!is_fixed);
     remove.connect_clicked(with!([ed, id = id.to_string()], move |_| {
         ed.draft
             .borrow_mut()
@@ -112,14 +115,16 @@ pub(super) fn build_lists_group(ed: &Rc<Editor>) {
     let add_lists = ed.add_lists.clone();
     add_lists.add_css_class("flat");
     add_lists.connect_clicked(with!([ed], move |_| {
-        let fixed = if ed.draft.borrow().locked {
-            ed.draft.borrow().original.lists.clone()
-        } else {
-            vec![]
+        // The dialog takes the focus from a number that is still being typed, which changes the
+        // draft.
+        let (chosen, fixed) = {
+            let draft = ed.draft.borrow();
+            let fixed = draft.locked.then(|| draft.original.lists.clone());
+            (draft.config.lists.clone(), fixed.unwrap_or_default())
         };
         dialogs::choose_lists(
             &ed.ctx,
-            ed.draft.borrow().config.lists.clone(),
+            chosen,
             fixed,
             with!([ed], move |chosen| {
                 ed.draft.borrow_mut().config.lists = chosen;
