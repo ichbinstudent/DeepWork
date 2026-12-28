@@ -48,7 +48,7 @@ macro_rules! file {
 
 file!(
     ConfigFile, Vec<Block>, |b| Block { rt: BlockRuntime::default(), ..b.clone() },
-    custom_lists: Vec<CustomList>, settings: Settings, lock_order: Arc<BTreeMap<String, u64>>,
+    store_id: String, custom_lists: Vec<CustomList>, settings: Settings, lock_order: Arc<BTreeMap<String, u64>>,
     next_lock_order: u64
 );
 file!(

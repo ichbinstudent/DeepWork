@@ -28,15 +28,8 @@ fn installed_folder(exe: &Path, name: &str) -> Option<PathBuf> {
         .find(|dir| dir.join("manifest.json").is_file())
 }
 
-/// A step that needs `text` in the browser, with a button that copies it.
-fn copy_row(ctx: &Rc<Ctx>, title: &str, text: &str, what: &str) -> (adw::ActionRow, gtk::Button) {
-    let (row, button) = action_button_row(
-        title,
-        &glib_escape(text),
-        "Copy",
-        &[],
-        &format!("Copy {what}"),
-    );
+/// `button`, called "Copy", copies `text`, and says so for a moment.
+pub(super) fn copy_on_click(ctx: &Rc<Ctx>, button: &gtk::Button, text: &str) {
     button.connect_clicked(with!([ctx, text = text.to_string()], move |button| {
         gtk::prelude::WidgetExt::display(button)
             .clipboard()
@@ -50,6 +43,18 @@ fn copy_row(ctx: &Rc<Ctx>, title: &str, text: &str, what: &str) -> (adw::ActionR
             }
         });
     }));
+}
+
+/// A step that needs `text` in the browser, with a button that copies it.
+fn copy_row(ctx: &Rc<Ctx>, title: &str, text: &str, what: &str) -> (adw::ActionRow, gtk::Button) {
+    let (row, button) = action_button_row(
+        title,
+        &glib_escape(text),
+        "Copy",
+        &[],
+        &format!("Copy {what}"),
+    );
+    copy_on_click(ctx, &button, text);
     (row, button)
 }
 

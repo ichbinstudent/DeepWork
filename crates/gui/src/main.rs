@@ -28,6 +28,7 @@ mod prefs;
 mod queued_sessions;
 mod starters;
 mod store;
+mod sync;
 mod theme;
 mod util;
 mod widgets;
@@ -48,8 +49,6 @@ use gtk::{gdk, gio, glib};
 
 use crate::audio::AudioController;
 use crate::coach::News;
-use crate::dnd::DndController;
-use crate::hotkeys::HotkeyController;
 use crate::mini_timer::{MiniTimer, MiniTimerCallbacks};
 use crate::platform::hotkey_model::{HotkeyTarget, resolve_hotkey_target};
 use crate::platform::tray::Tray;
@@ -57,7 +56,7 @@ use crate::platform::tray_menu::{needs_confirmation, schedule_skip_needs_dialog}
 use crate::platform::{Action, NotificationUrgency};
 use crate::store::Store;
 use crate::util::spawn;
-use crate::window::Ctx;
+use crate::window::{Controllers, Ctx};
 
 pub const APP_ID: &str = "io.github.ichbinstudent.DeepWork";
 pub const REPO_URL: &str = "https://github.com/ichbinstudent/DeepWork";
@@ -232,10 +231,7 @@ const APP_ACCELERATORS: [(&str, &str); 10] = [
 struct App {
     app: adw::Application,
     store: Rc<Store>,
-    hotkeys: Rc<HotkeyController>,
-    dnd: Rc<DndController>,
-    audio: Rc<AudioController>,
-    semantic: Rc<coach::SemanticCoach>,
+    controllers: Controllers,
     ui: RefCell<Option<Rc<Ctx>>>,
     mini_timer: RefCell<Option<Rc<MiniTimer>>>,
     /// Hide instead of quitting when the window closes (tray or background mode).
@@ -258,11 +254,8 @@ impl App {
     ) -> Rc<Self> {
         Rc::new(Self {
             app,
-            semantic: coach::SemanticCoach::new(&store),
+            controllers: Controllers::new(&store, audio),
             store,
-            hotkeys: HotkeyController::new(),
-            dnd: DndController::new(),
-            audio,
             ui: RefCell::new(None),
             mini_timer: RefCell::new(None),
             keep_running: Rc::new(Cell::new(keep_running)),
@@ -283,10 +276,7 @@ impl App {
                 let ctx = window::build_with_controllers(
                     &self.app,
                     self.store.clone(),
-                    self.hotkeys.clone(),
-                    self.dnd.clone(),
-                    self.audio.clone(),
-                    self.semantic.clone(),
+                    self.controllers.clone(),
                     self.keep_running.clone(),
                 );
                 // Tests and development aids shouldn't change how the user's window opens.
@@ -391,13 +381,15 @@ impl App {
     fn notify(self: &Rc<Self>, events: Vec<Event>) {
         self.hook_runner.dispatch_events(&events);
         let status = self.store.status();
-        self.audio.handle_events(&events, |ended_block_id| {
-            status.as_deref().is_some_and(|s| {
-                s.blocks
-                    .iter()
-                    .any(|b| b.enforcing && Some(b.id.as_str()) != ended_block_id)
-            })
-        });
+        self.controllers
+            .audio
+            .handle_events(&events, |ended_block_id| {
+                status.as_deref().is_some_and(|s| {
+                    s.blocks
+                        .iter()
+                        .any(|b| b.enforcing && Some(b.id.as_str()) != ended_block_id)
+                })
+            });
         for ev in events {
             let news = News::of(&ev).filter(|_| prefs::load_coach_pops_up());
             let ui = self.ui.borrow().clone();
@@ -557,7 +549,7 @@ impl App {
             Action::ResumeSchedule(id) => spawn(self.request(move |c| c.resume_schedule(&id))),
             Action::ToggleTimer => spawn(self.store.refresh()),
             Action::ToggleMiniTimer => self.toggle_mini_timer(),
-            Action::ToggleAudioMute => drop(self.audio.toggle_muted()),
+            Action::ToggleAudioMute => drop(self.controllers.audio.toggle_muted()),
             Action::StartCoach => {
                 self.show(Some("coach")).plan_session.call(&());
             }
@@ -668,7 +660,11 @@ fn register_app_actions(gapp: &adw::Application, app: &Rc<App>) {
         }),
         ("shortcuts", |app| {
             let (window, shortcut) = (app.app.active_window(), prefs::load_global_shortcut());
-            dialogs::present_shortcuts_window(window.as_ref(), &shortcut, &app.hotkeys.status());
+            dialogs::present_shortcuts_window(
+                window.as_ref(),
+                &shortcut,
+                &app.controllers.hotkeys.status(),
+            );
         }),
         ("about", |app| present_about_dialog(&app.app)),
         ("quit", |app| app.request_quit()),
@@ -706,11 +702,12 @@ fn start_background_services(gapp: &adw::Application, app: &Rc<App>) {
     }
 
     // Started after the tray, whose window gets them on Windows.
-    app.hotkeys
+    app.controllers
+        .hotkeys
         .start(gapp, weak!([app], || app.handle_global_hotkey()));
 
     // Native OS Do Not Disturb controller synced to active focus blocks.
-    app.dnd.start(gapp, &store);
+    app.controllers.dnd.start(gapp, &store);
 
     // Signing out or Ctrl+C: quit properly, which turns notifications back on.
     #[cfg(unix)]
@@ -741,7 +738,10 @@ fn start_background_services(gapp: &adw::Application, app: &Rc<App>) {
     }));
 
     // Rates window titles while a session runs, also without a window.
-    store.subscribe(weak!([semantic = app.semantic], || semantic.follow_session()));
+    store.subscribe(weak!([semantic = app.controllers.semantic], || semantic
+        .follow_session()));
+
+    app.controllers.sync.start();
 
     let mini = app.ensure_mini_timer();
     if prefs::load_mini_timer_enabled() {

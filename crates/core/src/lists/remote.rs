@@ -291,7 +291,8 @@ pub fn fetch_remote_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String
         // and parse HTTP status/headers via `-sS -i` (only for the small header
         // block, then stream body bounded).
         let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
-        let mut child = Command::new(curl_bin)
+        let mut command = Command::new(curl_bin);
+        command
             .args([
                 "--proto",
                 "=https",
@@ -313,14 +314,13 @@ pub fn fetch_remote_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                format!(
-                    "Could not run `{curl_bin}` to fetch remote list: {e}. \
+            .stderr(Stdio::piped());
+        let mut child = crate::without_console(&mut command).spawn().map_err(|e| {
+            format!(
+                "Could not run `{curl_bin}` to fetch remote list: {e}. \
                      Install curl to enable URL refresh."
-                )
-            })?;
+            )
+        })?;
 
         let stdout = child
             .stdout

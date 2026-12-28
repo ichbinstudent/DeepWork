@@ -27,7 +27,7 @@ impl Daemon {
         Ok(())
     }
 
-    fn schedule_override_changed(&mut self, id: &str) {
+    pub(super) fn schedule_override_changed(&mut self, id: &str) {
         self.forget_warnings(id, WarningKind::Schedule);
         self.runtime_changed();
     }

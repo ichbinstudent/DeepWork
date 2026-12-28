@@ -760,6 +760,7 @@ fn following_events_survives_a_restart_of_the_service() {
             input: &mut &b""[..],
             out: &mut out,
             err: &mut vec![],
+            sync_memory: None,
         }
         .run(args);
         // Nobody reads any more, which is no error.

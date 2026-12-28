@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use deepwork_core::client::Client;
 use deepwork_core::coach::{CoachStatus, RatedTitle};
+use deepwork_core::without_console;
 use gtk::glib;
 
 use crate::prefs;
@@ -323,17 +324,6 @@ fn find_program() -> PathBuf {
         return next_to_app;
     }
     folder.join("../lib/deepwork").join(PROGRAM)
-}
-
-/// Keeps Windows from opening a console window for a program without one of its own.
-fn without_console(command: &mut Command) -> &mut Command {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    command
 }
 
 #[cfg(test)]

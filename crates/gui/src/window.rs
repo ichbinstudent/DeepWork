@@ -20,14 +20,12 @@ use deepwork_core::protocol::{StateRecoveryOutcome, StateRecoveryStatus};
 #[cfg(test)]
 use gtk::gio;
 
+#[cfg(test)]
 use crate::audio::AudioController;
-use crate::coach::SemanticCoach;
-use crate::dnd::DndController;
-use crate::hotkeys::HotkeyController;
 use crate::pages;
 use crate::store::Store;
 
-pub use ctx::{Ctx, EditorReturnTarget, EditorTarget};
+pub use ctx::{Controllers, Ctx, EditorReturnTarget, EditorTarget};
 pub use debug::{debug_run, save_shot};
 
 #[cfg(test)]
@@ -42,30 +40,20 @@ use navigation::{page_visible, resolve_page};
 #[cfg(test)]
 use offline::{PERMISSION_CMD, START_SERVICE, offline_presentation};
 
-/// Build the main window. When `keep_running` is true, closing the window only
-/// hides it (the app lives on in the tray).
-#[cfg_attr(not(test), allow(dead_code))]
+/// The main window with controllers of its own.
+#[cfg(test)]
 pub fn build(app: &adw::Application, store: Rc<Store>, keep_running: Rc<Cell<bool>>) -> Rc<Ctx> {
-    let semantic = SemanticCoach::new(&store);
-    build_with_controllers(
-        app,
-        store,
-        HotkeyController::new(),
-        DndController::new(),
-        AudioController::new(),
-        semantic,
-        keep_running,
-    )
+    let controllers = Controllers::new(&store, AudioController::new());
+    build_with_controllers(app, store, controllers, keep_running)
 }
 
 /// Build the main window wired to the controllers that also work without it.
+/// When `keep_running` is true, closing the window only hides it (the app lives on
+/// in the tray).
 pub fn build_with_controllers(
     app: &adw::Application,
     store: Rc<Store>,
-    hotkeys: Rc<HotkeyController>,
-    dnd: Rc<DndController>,
-    audio: Rc<AudioController>,
-    semantic: Rc<SemanticCoach>,
+    controllers: Controllers,
     keep_running: Rc<Cell<bool>>,
 ) -> Rc<Ctx> {
     let (width, height) = size::first();
@@ -82,10 +70,7 @@ pub fn build_with_controllers(
     let breakpoints = build_breakpoints(&window);
     let ctx = Ctx::new(
         store.clone(),
-        hotkeys,
-        dnd,
-        audio,
-        semantic,
+        controllers,
         window.clone(),
         toasts.clone(),
         breakpoints,
@@ -102,7 +87,8 @@ pub fn build_with_controllers(
 
     let column = vbox(0).build();
     append!(
-        column; shell_banners.mismatch, shell_banners.recovery, shell_banners.browser_policy, top
+        column; shell_banners.mismatch, shell_banners.recovery, shell_banners.browser_policy,
+        shell_banners.sync, top
     );
     top.set_vexpand(true);
     toasts.set_child(Some(&column));
@@ -111,7 +97,7 @@ pub fn build_with_controllers(
     #[cfg(not(all(windows, target_arch = "aarch64")))]
     window.set_content(Some(&toasts));
 
-    let updater = ShellUpdater {
+    let updater = Rc::new(ShellUpdater {
         ctx: ctx.clone(),
         top,
         nav,
@@ -119,8 +105,10 @@ pub fn build_with_controllers(
         offline: offline_view,
         was_online: Cell::new(None),
         last_offline_error: RefCell::new(None),
-    };
+    });
     updater.update();
+    ctx.sync
+        .connect_changed(weak!([updater], || updater.update()));
     store.subscribe_ui(move || updater.update());
 
     window.connect_visible_notify(with!([store], move |w| {

@@ -11,6 +11,7 @@ mod notifications;
 mod save;
 mod sections;
 mod shortcuts;
+mod sync;
 mod website_blocking;
 
 #[cfg(test)]
@@ -36,6 +37,7 @@ use notifications::NotificationsSection;
 pub(super) use save::save_settings;
 pub use sections::limits_group;
 use shortcuts::ShortcutsSection;
+use sync::SyncSection;
 use website_blocking::WebsiteBlockingSection;
 
 fn settings_tab_page(content: &gtk::Box) -> gtk::ScrolledWindow {
@@ -74,7 +76,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let general_box = vbox(24).build();
     append!(
         general_box; notifications.widget(), audio.widget(), activity.widget(), shortcuts.widget(),
-        sections::mini_timer_group()
+        sections::mini_timer_group(), sections::help_group(ctx)
     );
 
     let protection_box = vbox(24).build();
@@ -83,8 +85,9 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             block_page.widget()
     );
 
-    let backup_help_box = vbox(24).build();
-    append!(backup_help_box; sections::backup_group(ctx), sections::help_group(ctx));
+    let sync = SyncSection::new(ctx, &ctx.sync);
+    let sync_box = vbox(24).build();
+    append!(sync_box; sync.widget(), sections::backup_group(ctx));
 
     let advanced_box = vbox(24).build();
     advanced_box.append(hooks.widget());
@@ -106,10 +109,10 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         "security-high-symbolic",
     );
     stack.add_titled_with_icon(
-        &settings_tab_page(&backup_help_box),
-        Some("backup_help"),
-        "Backup & Help",
-        "document-save-symbolic",
+        &settings_tab_page(&sync_box),
+        Some("sync"),
+        "Sync & Backup",
+        "dw-sync-symbolic",
     );
     stack.add_titled_with_icon(
         &settings_tab_page(&advanced_box),

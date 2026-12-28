@@ -5,10 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use deepwork_core::protocol::{FREEZE_SESSION_BLOCK_ID, SessionRecord, Stats, Status};
+use deepwork_core::protocol::{FREEZE_SESSION_BLOCK_ID, Stats, Status};
+use deepwork_core::sync::JointSession;
 
-use super::{DateRange, Filter};
+use super::{DateRange, Filter, Whose};
 use crate::a11y;
+use crate::sync::Everyone;
 use crate::util::{
     FormError, hbox, set_visible_with_fallback, start_label, text_button, vbox, wrap_label,
 };
@@ -46,8 +48,23 @@ pub(super) fn block_choices(
     choices
 }
 
+/// The choices of computers. None if there's only this one.
+fn computer_choices(everyone: &Everyone) -> Vec<(Whose, String)> {
+    if everyone.others.is_empty() {
+        return vec![];
+    }
+    let mut choices = vec![
+        (Whose::All, "All computers".into()),
+        (Whose::This, "This computer".into()),
+    ];
+    let others = everyone.others.iter().map(|other| &other.computer);
+    choices.extend(others.map(|c| (Whose::Other(c.id.clone()), c.name.clone())));
+    choices
+}
+
 pub(super) struct FilterBar {
     pub widget: gtk::Box,
+    computers: gtk::DropDown,
     blocks: gtk::DropDown,
     range: gtk::DropDown,
     start: gtk::Entry,
@@ -58,12 +75,15 @@ pub(super) struct FilterBar {
     custom: RefCell<DateRange>,
     /// The names of blocks in sessions.
     names: RefCell<BTreeMap<String, String>>,
+    whose: RefCell<Vec<(Whose, String)>>,
     on_change: RefCell<Option<Rc<dyn Fn()>>>,
     updating: Cell<bool>,
 }
 
 impl FilterBar {
     pub(super) fn new(ctx: &Rc<Ctx>, now: f64) -> Rc<Self> {
+        let computers = a11y::drop_down(&["All computers"], "Computers");
+        computers.set_visible(false);
         let blocks = a11y::drop_down(&["All blocks"], "Filter by block");
         blocks.set_hexpand(true);
         let mut ranges = DAYS.map(|days| format!("Last {days} days")).to_vec();
@@ -72,7 +92,7 @@ impl FilterBar {
         let range = a11y::drop_down(&ranges, "Date range");
         range.set_selected(1);
         let row = hbox(12).build();
-        append!(row; blocks, range);
+        append!(row; computers, blocks, range);
         ctx.when_narrow(&row, "orientation", gtk::Orientation::Vertical);
 
         let recent = DateRange::last(14, now).dates;
@@ -114,6 +134,7 @@ impl FilterBar {
         let custom = DateRange::custom(&recent[0], &recent[13]).expect("two weeks are a range");
         let bar = Rc::new(Self {
             widget,
+            computers,
             blocks,
             range,
             start,
@@ -122,11 +143,13 @@ impl FilterBar {
             choices: RefCell::default(),
             custom: RefCell::new(custom),
             names: RefCell::default(),
+            whose: RefCell::default(),
             on_change: RefCell::default(),
             updating: Cell::new(false),
         });
-        bar.blocks
-            .connect_selected_notify(with!([bar], move |_| bar.changed()));
+        for choice in [&bar.computers, &bar.blocks] {
+            choice.connect_selected_notify(with!([bar], move |_| bar.changed()));
+        }
         bar.range
             .connect_selected_notify(with!([bar], move |range| {
                 let custom = range.selected() as usize == DAYS.len();
@@ -182,12 +205,44 @@ impl FilterBar {
             None => self.custom.borrow().clone(),
         };
         let filter = Filter {
+            whose: self.whose(),
             block_id: self.block_id(),
             start_date: range.dates.first().cloned(),
             end_date: range.dates.last().cloned(),
             query: None,
         };
         (filter, range)
+    }
+
+    pub(super) fn whose(&self) -> Whose {
+        let choices = self.whose.borrow();
+        let selected = choices.get(self.computers.selected() as usize);
+        selected.map(|(whose, _)| whose.clone()).unwrap_or_default()
+    }
+
+    /// Offer the computers there are now: all of them, unless the user picked one.
+    pub(super) fn set_computers(&self, everyone: &Everyone) {
+        let choices = computer_choices(everyone);
+        if *self.whose.borrow() == choices {
+            return;
+        }
+        let selected = self.whose();
+        let had_any = !self.whose.borrow().is_empty();
+        let index = choices.iter().position(|(whose, _)| *whose == selected);
+        let index = index.filter(|_| had_any).unwrap_or(0);
+        let is_there = !choices.is_empty();
+        self.offer(&self.computers, &choices, index);
+        self.whose.replace(choices);
+        set_visible_with_fallback(&self.computers, is_there, &widgets![self.blocks]);
+    }
+
+    /// Replaces the choices without telling anyone.
+    fn offer<T>(&self, list: &gtk::DropDown, choices: &[(T, String)], selected: usize) {
+        let labels: Vec<_> = choices.iter().map(|(_, label)| label.as_str()).collect();
+        self.updating.set(true);
+        list.set_model(Some(&gtk::StringList::new(&labels)));
+        list.set_selected(selected as u32);
+        self.updating.set(false);
     }
 
     /// Offer the blocks there are now.
@@ -198,19 +253,16 @@ impl FilterBar {
         }
         let selected = self.block_id();
         let index = choices.iter().position(|(id, _)| *id == selected);
-        let labels: Vec<_> = choices.iter().map(|(_, label)| label.as_str()).collect();
-        self.updating.set(true);
-        self.blocks.set_model(Some(&gtk::StringList::new(&labels)));
-        self.blocks.set_selected(index.unwrap_or(0) as u32);
+        self.offer(&self.blocks, &choices, index.unwrap_or(0));
         self.choices.replace(choices);
-        self.updating.set(false);
     }
 
     /// Learn what deleted blocks were called.
-    pub(super) fn learn_names(&self, sessions: &[SessionRecord]) {
+    pub(super) fn learn_names(&self, sessions: &[JointSession]) {
         let mut names = self.names.borrow_mut();
         let known = names.len();
-        for s in sessions.iter().filter(|s| !s.block_name.trim().is_empty()) {
+        let sessions = sessions.iter().map(|joint| &joint.session);
+        for s in sessions.filter(|s| !s.block_name.trim().is_empty()) {
             names
                 .entry(s.block_id.clone())
                 .or_insert_with(|| s.block_name.clone());

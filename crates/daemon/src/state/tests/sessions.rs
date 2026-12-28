@@ -1,6 +1,7 @@
 use super::*;
 use crate::platform::BlockedWebsiteCounts;
 use crate::state::sessions::{merge_day_stats, prune_sessions};
+use deepwork_core::model::minute_of_week;
 use deepwork_core::protocol::{
     FREEZE_SESSION_BLOCK_ID as FREEZE, MAX_SESSION_NOTE_CHARS, SessionHistoryPage, SessionRecord,
     SessionTrigger,
@@ -69,7 +70,11 @@ fn focus_counts_once_for_each_block_and_once_in_all() {
     }
     run(&mut d, T, 60);
     assert_eq!(d.focus([ID, &other]), (60.0, [60.0, 60.0]));
-    assert_eq!(d.stats_of(ID)[&today_key(T)].focus_seconds, 60.0);
+    let day = &d.stats_of(ID)[&today_key(T)];
+    assert_eq!(day.focus_seconds, 60.0);
+    let start = minute_of_week(T) as u32 % 1440;
+    assert_eq!(day.times, [[start, start + 2]]);
+    assert_eq!(day.blocks[ID].times, day.times);
 
     let mut d = one(sites());
     d.ok(Request::Freeze { minutes: 5 }, T);
@@ -309,7 +314,7 @@ fn freezes_from_older_versions_are_added_to_the_statistics() {
 fn merged_days_have_the_higher_counts() {
     let mut had = day(json!({
         "focus_seconds": 1200.0, "blocked_apps": 5, "apps": {"steam": 4, "discord": 1},
-        "blocked_websites": 6, "websites": {"a.com": 2, "b.com": 4},
+        "blocked_websites": 6, "websites": {"a.com": 2, "b.com": 4}, "times": [[540, 560]],
         "blocks": {"b1": {
             "focus_seconds": 900.0, "blocked_apps": 3, "apps": {"steam": 3},
             "blocked_websites": 4, "websites": {"a.com": 1, "b.com": 3},
@@ -318,6 +323,7 @@ fn merged_days_have_the_higher_counts() {
     let new = day(json!({
         "focus_seconds": 1500.0, "blocked_apps": 3, "apps": {"steam": 2, "discord": 3, "slack": 2},
         "blocked_websites": 8, "websites": {"a.com": 5, "b.com": 1, "c.com": 9},
+        "times": [[550, 570], [600, 610]],
         "blocks": {
             "b1": {
                 "focus_seconds": 600.0, "blocked_apps": 4, "apps": {"steam": 1, "slack": 2},
@@ -334,6 +340,7 @@ fn merged_days_have_the_higher_counts() {
     let expected = day(json!({
         "focus_seconds": 1500.0, "blocked_apps": 5, "apps": {"discord": 3, "slack": 2, "steam": 4},
         "blocked_websites": 8, "websites": {"a.com": 5, "b.com": 4},
+        "times": [[540, 570], [600, 610]],
         "blocks": {
             "b1": {
                 "focus_seconds": 900.0, "blocked_apps": 4, "apps": {"slack": 2, "steam": 3},

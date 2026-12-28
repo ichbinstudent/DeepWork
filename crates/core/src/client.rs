@@ -385,6 +385,29 @@ impl Client {
             limit,
         })
     }
+    /// All that [`Self::session_history`] has, the newest first.
+    pub fn sessions(
+        &self,
+        start_date: Option<String>,
+        end_date: Option<String>,
+        block_id: Option<String>,
+        query: Option<String>,
+    ) -> Result<Vec<SessionRecord>> {
+        let mut sessions: Vec<SessionRecord> = Vec::new();
+        loop {
+            let (start, end) = (start_date.clone(), end_date.clone());
+            let (block, query) = (block_id.clone(), query.clone());
+            let page = self.session_history(start, end, block, query, sessions.len(), 200)?;
+            let mut more = page.sessions;
+            // One that started in the meantime moves the others.
+            more.retain(|new| sessions.iter().all(|known| known.id != new.id));
+            let is_last = !page.has_more || more.is_empty();
+            sessions.extend(more);
+            if is_last {
+                return Ok(sessions);
+            }
+        }
+    }
     pub fn update_session_note(&self, id: &str, note: &str) -> Result<SessionRecord> {
         self.call(&Request::note(id, note))
     }

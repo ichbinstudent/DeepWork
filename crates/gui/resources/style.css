@@ -169,6 +169,14 @@ searchbar > revealer > box {
   background: color-mix(in srgb, currentColor 6%, transparent);
 }
 
+/* ---------- code for the sync ---------- */
+.sync-code {
+  font-family: monospace;
+  font-size: 1.6em;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
 /* ---------- sidebar footer ---------- */
 .service-status {
   padding: 10px 14px;

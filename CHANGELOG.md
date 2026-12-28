@@ -8,6 +8,15 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ### Added
 
+- **Sync**: Have the same blocks on all of your computers, Windows and Linux mixed, without an account and
+  without a server of ours. They meet in a folder that Syncthing, OneDrive, Dropbox, or Google Drive has
+  on each of them, or on your own Nextcloud, NAS, or other WebDAV server. The files there are encrypted.
+  Set it up under *Settings → Sync & Backup*, and enter the code on the other computers. Blocks, your own
+  lists, and settings are the same everywhere then, and a session that you start on one computer runs on
+  the others as well, if you like. What is locked on one computer can't be weakened from another one.
+  In the terminal: `deepworkctl sync`. See [docs/SYNC.md](docs/SYNC.md).
+- **Statistics of all computers**: With the sync, *Statistics* has the focus time, the streak, and the
+  sessions of all of your computers, or of a single one. Time at two of them at once counts once.
 - **Focus Coach**: An owl on a page of its own, *Coach*, that looks over your shoulder while you work on
   a goal. It introduces itself in three short steps. When you drift away from your goal or switch around
   a lot, it gives you a tip first, then asks, and only blocks if you carry on. It reminds you of breaks,
@@ -38,6 +47,7 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ### Changed
 
+- **Settings**: *Backup & Help* is called *Sync & Backup* now. The help is under *General*.
 - **Keyboard shortcuts**: `Ctrl+2` opens *Coach*. *Freeze*, *Statistics*, and *Settings* have moved to
   `Ctrl+3` to `Ctrl+5`.
 

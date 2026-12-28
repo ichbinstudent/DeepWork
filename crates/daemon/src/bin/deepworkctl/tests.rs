@@ -37,6 +37,7 @@ fn run_typing(client: Client, typed: Option<&str>, args: &[&str]) -> (i32, Strin
         input: &mut typed.unwrap_or_default().as_bytes(),
         out: &mut out,
         err: &mut err,
+        sync_memory: None,
     }
     .run(args);
     let exit = result.err().unwrap_or(CliExit::silent(0));
@@ -666,6 +667,7 @@ fn diagnostics_without_the_service() {
             input: &mut &b""[..],
             out: &mut out,
             err: &mut vec![],
+            sync_memory: None,
         };
         cli.diagnostics(logs).unwrap();
         String::from_utf8(out).unwrap()
@@ -684,5 +686,7 @@ fn diagnostics_without_the_service() {
     assert!(diagnostics("").contains(deepwork_core::diagnostics::platform_log_hint()));
 }
 
+#[cfg(unix)]
+mod sync;
 #[cfg(unix)]
 mod with_service;

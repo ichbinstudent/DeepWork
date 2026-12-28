@@ -616,6 +616,35 @@ if ($online) {
 }
 if (-not $chromeBefore) { Check (-not (Test-Path $chrome)) "Chrome's policy key is gone" }
 
+# Sync over a folder. A second place for what sync remembers stands for a second
+# computer (with the same service).
+$shared = Join-Path $env:TEMP 'deepwork-e2e-sync'
+$otherHome = Join-Path $env:TEMP 'deepwork-e2e-other'
+Remove-Item -Recurse -Force $shared, $otherHome -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force $shared | Out-Null
+Ctl sync setup $shared | Out-Null
+$code = (Ctl sync code).Trim()
+Check ($code -match '^([0-9A-Z]{5}-){5}[0-9A-Z]{5}$') 'sync has a code for the next computer'
+$env:DEEPWORK_SYNC_HOME = $otherHome
+$ErrorActionPreference = 'Continue'
+$out = $code | & $ctl sync setup --join $shared 2>&1 | Out-String
+$joined = $LASTEXITCODE -eq 0
+$ErrorActionPreference = 'Stop'
+Write-Host "> deepworkctl sync setup --join`n$out"
+Check ($joined -and $out -match 'Synced with') 'the next computer joins with the code'
+$files = @(Get-ChildItem (Join-Path $shared 'DeepWork Sync') -Filter '*.dwsync')
+Check ($files.Count -eq 4) 'each computer has two files in the folder'
+$readable = @($files | Where-Object { [IO.File]::ReadAllText($_.FullName) -match 'example\.com|computer' })
+Check ($readable.Count -eq 0) 'the files are encrypted'
+Ctl sync off --yes | Out-Null
+Remove-Item Env:DEEPWORK_SYNC_HOME
+Check ((Ctl sync now) -match 'No other computer') 'a computer that turned sync off is gone'
+Ctl sync off --yes | Out-Null
+$files = @(Get-ChildItem (Join-Path $shared 'DeepWork Sync') -Filter '*.dwsync')
+Check ($files.Count -eq 0) 'turning sync off leaves no files behind'
+Check ((Ctl status) -match 'Test') 'the blocks stay without sync'
+Remove-Item -Recurse -Force $shared, $otherHome -ErrorAction SilentlyContinue
+
 # Updating keeps blocks and a running lock. Use a random lock so it locks
 # immediately (strict blocks require --yes and have a 60s undo grace window).
 Ctl add Locked --lock random example.org | Out-Null

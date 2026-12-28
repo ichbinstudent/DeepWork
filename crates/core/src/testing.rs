@@ -93,7 +93,10 @@ impl Drop for TempDir {
 }
 
 #[cfg(unix)]
-pub use mock::MockDaemon;
+mod synced;
+
+#[cfg(unix)]
+pub use {mock::MockDaemon, synced::Machine};
 
 #[cfg(unix)]
 mod mock {

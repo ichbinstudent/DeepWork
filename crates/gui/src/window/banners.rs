@@ -1,15 +1,19 @@
-//! Version mismatch, state recovery, and browser policy banners displayed above the main window content.
+//! Version mismatch, state recovery, browser policy, and sync banners displayed above the main window content.
 
 use crate::util::spawn;
 use gtk::AccessibleAnnouncementPriority;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use adw::prelude::*;
+use deepwork_core::model::{DAY, format_local_timestamp};
 use deepwork_core::protocol::{
     BrowserPolicyStatus, StateRecoveryOutcome, StateRecoveryStatus, Status,
 };
+use deepwork_core::sync::Problem;
 
 use super::ctx::Ctx;
+use crate::sync::SyncState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct VersionMismatchBanner {
@@ -161,11 +165,36 @@ pub(super) fn browser_policy_banner(bp: &BrowserPolicyStatus) -> Option<BrowserP
     }
 }
 
+/// How long, in seconds, until it's worth a word that the computers don't sync. A server
+/// at home can't be reached on a trip.
+const SYNC_PATIENCE: f64 = 3.0 * DAY;
+
+/// What the user should know about the sync, wherever they are in the app.
+pub(super) fn sync_banner(state: &SyncState, now: f64) -> Option<String> {
+    let SyncState::On(link) = state else {
+        return None;
+    };
+    let report = link.report.as_ref()?;
+    match report.problem.as_ref()? {
+        Problem::Outdated(name) => Some(format!(
+            "Sync stopped because “{name}” has a newer DeepWork. Update it on this computer, too."
+        )),
+        Problem::Place(_) if (1.0..now - SYNC_PATIENCE).contains(&report.worked_at) => {
+            let day = format_local_timestamp(report.worked_at, "%b %-d");
+            Some(format!("Your computers haven't synced since {day}."))
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ShellBanners {
     pub(super) mismatch: adw::Banner,
     pub(super) recovery: adw::Banner,
     pub(super) browser_policy: adw::Banner,
+    pub(super) sync: adw::Banner,
+    /// The title of the one about the sync that the user has followed.
+    known: Rc<RefCell<String>>,
 }
 
 impl ShellBanners {
@@ -197,10 +226,23 @@ impl ShellBanners {
             ctx.go_settings_tab("protection");
         }));
 
+        let sync = adw::Banner::builder()
+            .name("sync-banner")
+            .button_label("Show Details")
+            .use_markup(false)
+            .build();
+        let known = Rc::<RefCell<String>>::default();
+        sync.connect_button_clicked(with!([ctx, known], move |sync| {
+            known.replace(sync.title().into());
+            ctx.go_settings_tab("sync");
+        }));
+
         Self {
             mismatch,
             recovery,
             browser_policy,
+            sync,
+            known,
         }
     }
 
@@ -208,11 +250,26 @@ impl ShellBanners {
         self.update_version_mismatch(ctx, &status.version, fallbacks);
         self.update_state_recovery(ctx, status.state_recovery.as_ref(), fallbacks);
         self.update_browser_policy(ctx, &status.browser_policies, fallbacks);
+        self.update_sync(ctx, fallbacks);
     }
 
     pub(super) fn hide_online_banners(&self, fallbacks: &[&gtk::Widget]) {
         crate::util::set_banner_revealed_with_fallback(&self.recovery, false, fallbacks);
         crate::util::set_banner_revealed_with_fallback(&self.browser_policy, false, fallbacks);
+        crate::util::set_banner_revealed_with_fallback(&self.sync, false, fallbacks);
+    }
+
+    fn update_sync(&self, ctx: &Ctx, fallbacks: &[&gtk::Widget]) {
+        let title = sync_banner(&ctx.sync.state(), deepwork_core::now());
+        let title = title.filter(|title| *title != *self.known.borrow());
+        if let Some(title) = &title {
+            self.sync.set_title(title);
+            let priority = AccessibleAnnouncementPriority::Medium;
+            ctx.announce_alert("sync", title, Some(title), priority);
+        } else {
+            ctx.record_announcement_state("sync", "ok");
+        }
+        crate::util::set_banner_revealed_with_fallback(&self.sync, title.is_some(), fallbacks);
     }
 
     fn update_version_mismatch(

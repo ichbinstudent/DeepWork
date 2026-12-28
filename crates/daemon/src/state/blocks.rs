@@ -177,6 +177,19 @@ impl Daemon {
         password_hash: Option<String>,
         now: f64,
     ) -> R<String> {
+        let id = Block::new(BlockConfig::default()).id;
+        self.create_as(id.clone(), config, password_hash, now)?;
+        Ok(id)
+    }
+
+    /// With an ID that no block has yet.
+    pub(super) fn create_as(
+        &mut self,
+        id: String,
+        config: BlockConfig,
+        password_hash: Option<String>,
+        now: f64,
+    ) -> R<()> {
         if self.p.blocks.len() >= MAX_BLOCKS {
             return Err(format!("There can be at most {MAX_BLOCKS} blocks").into());
         }
@@ -187,6 +200,7 @@ impl Daemon {
         let others = self.p.blocks.iter().map(|b| &*b.config);
         check_hardcore_schedules(others.chain([&config]))?;
         let mut b = Block::new(config);
+        b.id.clone_from(&id);
         self.check_hardcore_end(&b, None, now)?;
         if b.config.protect_until > now {
             b.rt.protect_boot_id.clone_from(&self.boot_id);
@@ -196,11 +210,10 @@ impl Daemon {
         if b.config.lock == LockKind::Password && b.password_hash.is_empty() {
             return Err("A password lock needs a password".into());
         }
-        let id = b.id.clone();
         self.p.blocks.push(b);
         self.recount(|b| b.id == id);
         self.config_changed();
-        Ok(id)
+        Ok(())
     }
 
     /// Whether new settings make a block weaker that is on, which takes a wait

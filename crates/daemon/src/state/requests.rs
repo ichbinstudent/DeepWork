@@ -1,3 +1,4 @@
+use deepwork_core::model::random_text;
 #[cfg(test)]
 use deepwork_core::model::{hash_password, verify_password};
 use deepwork_core::protocol::{Request, Response};
@@ -77,6 +78,9 @@ impl Daemon {
                 workflow_tag,
                 target,
             } => encode(self.coach_forget_rule(workflow_tag, target.clone())),
+            Request::SyncState { known_config_tag } if !self.p.store_id.is_empty() => {
+                encode_ok_wire(self.sync_state(known_config_tag.as_deref(), now))
+            }
             Request::CoachRateTitle { session_id, rated } => {
                 encode(self.coach_rate_title(session_id, rated.clone()))
             }
@@ -210,6 +214,12 @@ impl Daemon {
                 mode,
                 import_stats,
             } => encode(self.import_config(bundle, mode, import_stats, now)),
+            Request::SyncState { known_config_tag } => {
+                self.p.store_id = random_text(16);
+                self.config_dirty = true;
+                encode_ok_wire(self.sync_state(known_config_tag.as_deref(), now))
+            }
+            Request::SyncApply { change } => encode(self.sync_apply(change, now)),
             Request::DismissStateRecovery => {
                 self.state_recovery = None;
                 encode_ok_wire(())

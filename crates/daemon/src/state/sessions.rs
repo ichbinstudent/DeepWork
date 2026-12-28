@@ -3,12 +3,12 @@ use std::sync::Arc;
 
 use deepwork_core::model::{
     Block, DAY, EXIT_COOLDOWN_SECONDS, ExitCooldown, ExitCooldownAction, HARDCORE_BREAK, LockKind,
-    MAX_HARDCORE_SECONDS, MAX_ONE_OFF_SESSIONS, PomodoroOverride, STRICT_UNDO_GRACE,
+    MAX_HARDCORE_SECONDS, MAX_ONE_OFF_SESSIONS, PomodoroOverride, STRICT_UNDO_GRACE, add_times,
     normalize_one_off_sessions, pomodoro_weakened, today_key,
 };
 use deepwork_core::protocol::{
     BlockDayStats, DayStats, ErrorCode, FREEZE_SESSION_BLOCK_ID, MAX_SESSION_NOTE_CHARS,
-    SessionHistoryPage, SessionRecord, SessionTrigger, Stats,
+    SessionHistoryPage, SessionRecord, SessionTrigger, Stats, is_in_range,
 };
 
 use super::warnings::WarningKind;
@@ -39,6 +39,26 @@ fn exit_cooldown_active(name: &str, until: f64, now: f64) -> R<()> {
     let wait = seconds_text(until - now);
     let message = format!("Cooldown active for “{name}”. Try again in {wait}.");
     refuse(ErrorCode::Cooldown, message)
+}
+
+/// A session that somebody starts by hand, on this computer or on another one.
+pub(super) struct Start {
+    pub since: f64,
+    pub until: f64,
+    pub pomodoro: Option<PomodoroOverride>,
+    /// Whether a strict one can be undone for a moment.
+    pub can_undo: bool,
+}
+
+impl Start {
+    fn now(minutes: u32, pomodoro: Option<PomodoroOverride>, now: f64) -> Self {
+        Self {
+            since: now,
+            until: now + minutes as f64 * 60.0,
+            pomodoro,
+            can_undo: true,
+        }
+    }
 }
 
 impl Daemon {
@@ -200,7 +220,7 @@ impl Daemon {
         for (date, day) in &self.p.stats {
             let too_old = days > 0 && *date <= cutoff;
             let before = start.is_some_and(|start| !start.is_empty()) && *date < earliest;
-            if too_old || before || !in_range(date, range) {
+            if too_old || before || !is_in_range(date, range) {
                 continue;
             }
             let day = match block {
@@ -230,7 +250,7 @@ impl Daemon {
         let has = |text: &str| text.to_lowercase().contains(&needle);
         let matches = |rec: &&SessionRecord| {
             block.is_none_or(|id| rec.block_id == id)
-                && in_range(&today_key(rec.start_ts), range)
+                && is_in_range(&today_key(rec.start_ts), range)
                 && (has(&rec.block_name) || has(&rec.note))
         };
         let mut matched: Vec<_> = self.sessions.iter().filter(matches).collect();
@@ -364,27 +384,22 @@ impl Daemon {
         Err(format!("“{name}” has nothing to block yet. Add a website or an app first.").into())
     }
 
-    /// Whether a block may start for so many minutes, and if so, whether that
-    /// takes a wait: its breaks could become more or longer.
-    fn check_start(
-        &self,
-        id: &str,
-        minutes: u32,
-        pomodoro: Option<PomodoroOverride>,
-        now: f64,
-    ) -> R<bool> {
-        if minutes == 0 || minutes > MAX_SESSION_MINUTES {
+    /// Whether a block may start, and if so, whether that takes a wait: its breaks
+    /// could become more or longer.
+    fn check_start(&self, id: &str, start: &Start, now: f64) -> R<bool> {
+        let seconds = (start.until - now).round();
+        if !(seconds > 0.0 && seconds <= MAX_SESSION_MINUTES as f64 * 60.0) {
             return Err(BAD_DURATION.into());
         }
         let b = self.find_block(id)?;
         let name = &b.config.name;
         let window = b.window(now);
         if b.config.lock == LockKind::Hardcore {
-            let end = now + minutes as f64 * 60.0;
-            self.check_hardcore_length(name, window.map_or(now, |w| w.0), end, now)?;
+            let since = window.map_or(now, |w| w.0);
+            self.check_hardcore_length(name, since, start.until, now)?;
         }
         self.check_not_empty(b)?;
-        let weakens = pomodoro.is_some_and(|new| {
+        let weakens = start.pomodoro.is_some_and(|new| {
             pomodoro_weakened(b.effective_pomodoro(now), new)
                 || pomodoro_weakened(b.config.pomodoro_config(), new)
         });
@@ -400,26 +415,26 @@ impl Daemon {
         Ok(weakens && unlocked_active(b, now))
     }
 
-    fn apply_start(
-        &mut self,
-        id: &str,
-        minutes: u32,
-        pomodoro: Option<PomodoroOverride>,
-        now: f64,
-    ) -> R<()> {
+    fn apply_start(&mut self, id: &str, start: Start, now: f64) -> R<()> {
+        let Start {
+            since,
+            until,
+            pomodoro,
+            can_undo,
+        } = start;
         let boot = self.boot_id.clone();
         let b = self.block_mut(id)?;
         let was_on = b.in_window(now);
         let was_in_session = b.session_active(now);
         let rhythm = b.effective_pomodoro(now);
         if !was_on {
-            b.rt.cycle_start = now;
+            b.rt.cycle_start = since;
         }
         if !was_in_session {
-            b.rt.session_start = now;
+            b.rt.session_start = since;
             b.rt.pomodoro_override = None;
         }
-        b.rt.session_until = b.rt.session_until.max(now + minutes as f64 * 60.0);
+        b.rt.session_until = b.rt.session_until.max(until);
         // Before the rest looks at it, so that a scheduled window or a used up
         // limit that is on again can't get a manual start's grace or breaks.
         b.rt.skip_until = 0.0;
@@ -431,7 +446,7 @@ impl Daemon {
         }
         if b.non_manual_window_active(now) {
             b.rt.undo_grace_until = 0.0;
-        } else if !was_on && b.config.lock.is_strict() {
+        } else if can_undo && !was_on && b.config.lock.is_strict() {
             let next = b.next_sched_start(now).unwrap_or(f64::INFINITY);
             let until = (now + STRICT_UNDO_GRACE).min(b.rt.session_until);
             b.rt.undo_grace_until = super::upcoming(until.min(next), now);
@@ -454,14 +469,18 @@ impl Daemon {
         now: f64,
     ) -> R<()> {
         let pomodoro = pomodoro.map(PomodoroOverride::sanitized);
-        if self.check_start(id, minutes, pomodoro, now)? {
-            self.require_exit_cooldown(id, ExitCooldownAction::Update, "Weakening", now)?;
-        }
-        self.apply_start(id, minutes, pomodoro, now)?;
+        self.start_session(id, Start::now(minutes, pomodoro, now), now)?;
         if let Some(setup) = coach {
             self.attach_coach_session(setup, vec![id.to_string()], minutes, now)?;
         }
         Ok(())
+    }
+
+    pub(super) fn start_session(&mut self, id: &str, start: Start, now: f64) -> R<()> {
+        if self.check_start(id, &start, now)? {
+            self.require_exit_cooldown(id, ExitCooldownAction::Update, "Weakening", now)?;
+        }
+        self.apply_start(id, start, now)
     }
 
     /// Starts all of these blocks, or none of them.
@@ -476,10 +495,10 @@ impl Daemon {
             return Err("Pick at least one block to start".into());
         }
         for id in ids {
-            self.check_start(id, minutes, None, now)?;
+            self.check_start(id, &Start::now(minutes, None, now), now)?;
         }
         ids.iter()
-            .try_for_each(|id| self.apply_start(id, minutes, None, now))?;
+            .try_for_each(|id| self.apply_start(id, Start::now(minutes, None, now), now))?;
         if let Some(setup) = coach {
             self.attach_coach_session(setup, ids.to_vec(), minutes, now)?;
         }
@@ -596,20 +615,30 @@ impl Daemon {
                 .one_off_sessions
                 .retain(|s| !is_on(s, now));
         }
-        (b.rt.session_start, b.rt.session_until) = (0.0, 0.0);
-        b.rt.pomodoro_override = None;
-        b.rt.undo_grace_until = 0.0;
-        b.rt.clear_cooldown_unlock();
-        b.rt.session_unlocked_until = 0.0;
-        b.rt.exit_cooldowns.clear();
-        b.rt.end_pause();
-        b.rt.break_cooldown_until = 0.0;
-        self.sent_warnings.retain(|k| k.block_id != id);
-        self.announced_cooldowns.remove(id);
-        self.runtime_changed();
+        self.end_session(id, now)?;
         if stops_one_off {
             self.config_changed();
         }
+        Ok(())
+    }
+
+    /// Ends a session that was started by hand. The block stays on if its schedule has
+    /// it on.
+    pub(super) fn end_session(&mut self, id: &str, now: f64) -> R<()> {
+        let b = self.block_mut(id)?;
+        (b.rt.session_start, b.rt.session_until) = (0.0, 0.0);
+        b.rt.pomodoro_override = None;
+        b.rt.undo_grace_until = 0.0;
+        if !b.in_window(now) {
+            b.rt.clear_cooldown_unlock();
+            b.rt.session_unlocked_until = 0.0;
+            b.rt.exit_cooldowns.clear();
+            b.rt.end_pause();
+            b.rt.break_cooldown_until = 0.0;
+            self.sent_warnings.retain(|k| k.block_id != id);
+            self.announced_cooldowns.remove(id);
+        }
+        self.runtime_changed();
         Ok(())
     }
 }
@@ -623,12 +652,6 @@ pub(super) fn locked_first<T>(b: &Block) -> R<T> {
 
 fn is_on(session: &[f64; 2], now: f64) -> bool {
     session[0] <= now && session[1] > now
-}
-
-/// Whether a date is in a range, whose ends can be empty as well as missing.
-fn in_range(date: &str, [start, end]: [Option<&str>; 2]) -> bool {
-    let end = end.filter(|end| !end.is_empty());
-    start.is_none_or(|start| date >= start) && end.is_none_or(|end| date <= end)
 }
 
 fn by_start(a: &SessionRecord, b: &SessionRecord) -> std::cmp::Ordering {
@@ -654,6 +677,7 @@ macro_rules! merge_counts {
     ($cur:expr, $new:expr, $max:expr) => {{
         let (cur, new, max) = ($cur, $new, $max);
         cur.focus_seconds = cur.focus_seconds.max(new.focus_seconds);
+        add_times(&mut cur.times, &new.times);
         cur.blocked_apps = cur.blocked_apps.max(new.blocked_apps);
         cur.blocked_websites = cur.blocked_websites.max(new.blocked_websites);
         merge_names(&mut cur.apps, &new.apps, usize::MAX);

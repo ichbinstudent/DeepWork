@@ -9,6 +9,7 @@ mod coach;
 mod commands;
 mod custom_lists;
 mod format;
+mod sync;
 mod tty;
 
 use std::fmt::Display;
@@ -93,6 +94,17 @@ pub(crate) const USAGE: &str = "usage: deepworkctl <command>
                          export blocks, settings (and optionally stats) as JSON
   import [--mode merge|replace] [--include-stats] <FILE|->
                          import a JSON backup, Cold Turkey .ctb, or LeechBlock export (defaults to --mode merge)
+  sync                   show how this computer syncs with your other ones
+  sync setup [--join] <folder>
+  sync setup [--join] --server <https-url> --user <name>
+                         have the same blocks on all of your computers: they meet in a folder
+                         that Syncthing or a cloud drive syncs, or on your own WebDAV server;
+                         prints a code for the next computer, where --join asks for it
+  sync code              print the code for other computers
+  sync now               exchange changes once
+  sync run               keep syncing until you stop it; the app does this while it runs
+  sync sessions on|off   whether sessions run on all of your computers
+  sync off [--yes]       turn sync off
   --help, -h, help       show this help
   --version              show the version
 
@@ -135,6 +147,7 @@ fn main() {
         input: &mut io::stdin().lock(),
         out: &mut io::stdout().lock(),
         err: &mut io::stderr(),
+        sync_memory: deepwork_core::sync::memory_path(),
     };
     if let Err(exit) = cli.run(&args) {
         if let Some(message) = exit.message {

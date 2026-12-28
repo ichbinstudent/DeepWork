@@ -6,6 +6,7 @@
 
 mod block;
 mod custom_list;
+mod day_times;
 mod lock;
 mod schedule;
 mod settings;
@@ -13,6 +14,7 @@ mod validation;
 
 pub use block::*;
 pub use custom_list::*;
+pub use day_times::*;
 pub use lock::*;
 pub use schedule::*;
 pub use settings::*;

@@ -9,6 +9,7 @@ mod preferred_width;
 mod schedule_pause;
 mod shortcuts;
 mod start;
+mod sync;
 mod take_break;
 mod timed;
 mod unlock;
@@ -30,6 +31,7 @@ pub use schedule_pause::{
 };
 pub use shortcuts::present_shortcuts_window;
 pub use start::{effective_minutes, start, start_session};
+pub use sync::{add_computer, set_up_sync};
 pub use take_break::take_break;
 pub use timed::{Question, run_with_cooldown};
 pub use unlock::{unlock, unlock_block};

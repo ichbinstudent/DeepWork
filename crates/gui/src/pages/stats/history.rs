@@ -6,11 +6,14 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use adw::prelude::*;
+use deepwork_core::english_list;
 use deepwork_core::model::format_local_timestamp;
 use deepwork_core::protocol::{MAX_SESSION_NOTE_CHARS, SessionRecord, SessionTrigger};
+use deepwork_core::sync::JointSession;
 
-use super::Filter;
+use super::{Filter, Whose};
 use crate::a11y;
+use crate::sync::Everyone;
 use crate::util::{
     AsyncFocusGuard, Debounce, Margins, boxed_list, focus_total, icon_button_labeled, list_rows,
     plural, rebuild_listbox, row_key, set_control_name, set_row_key, set_visible_with_fallback,
@@ -58,6 +61,16 @@ pub(super) fn describe(rec: &SessionRecord) -> String {
     text
 }
 
+/// On which other computers a session was, to go after [`describe`].
+pub(super) fn elsewhere(joint: &JointSession) -> String {
+    let others = &joint.computers[usize::from(joint.is_here).min(joint.computers.len())..];
+    match (others, joint.is_here) {
+        ([], _) => String::new(),
+        (others, true) => format!(" · also on {}", english_list(others)),
+        (others, false) => format!(" · on {}", english_list(others)),
+    }
+}
+
 pub(super) fn shown_text(shown: usize, total: usize) -> String {
     if shown == 0 {
         return "No sessions match the current filter.".into();
@@ -71,7 +84,8 @@ pub(super) fn shown_text(shown: usize, total: usize) -> String {
 #[derive(Default)]
 struct State {
     filter: Filter,
-    sessions: Vec<SessionRecord>,
+    everyone: Everyone,
+    sessions: Vec<JointSession>,
     /// Counts requests: an answer only matters if there's no newer one.
     request: u64,
     loading: bool,
@@ -79,7 +93,7 @@ struct State {
     drafts: HashMap<String, String>,
 }
 
-type OnLoaded = Box<dyn Fn(&[SessionRecord])>;
+type OnLoaded = Box<dyn Fn(&[JointSession])>;
 
 pub(crate) struct History {
     ctx: Rc<Ctx>,
@@ -94,7 +108,7 @@ pub(crate) struct History {
 }
 
 impl History {
-    pub(crate) fn new(ctx: &Rc<Ctx>, on_loaded: impl Fn(&[SessionRecord]) + 'static) -> Rc<Self> {
+    pub(crate) fn new(ctx: &Rc<Ctx>, on_loaded: impl Fn(&[JointSession]) + 'static) -> Rc<Self> {
         let widget = adw::PreferencesGroup::builder()
             .title("Session history")
             .description(DESCRIPTION)
@@ -163,14 +177,19 @@ impl History {
         (!text.is_empty()).then_some(text)
     }
 
-    /// Show the sessions of another block or range.
-    pub(super) fn show(self: &Rc<Self>, mut filter: Filter) {
+    /// Show the sessions of another block or range, or of other computers.
+    pub(super) fn show(self: &Rc<Self>, mut filter: Filter, everyone: Everyone) {
         let mut state = self.state.borrow_mut();
         filter.query.clone_from(&state.filter.query);
-        if state.request == 0 || state.filter != filter {
-            state.filter = filter;
-            drop(state);
+        let is_same = state.request > 0 && state.filter == filter;
+        let has_news = filter.whose != Whose::This && state.everyone != everyone;
+        state.everyone = everyone;
+        state.filter = filter;
+        drop(state);
+        if !is_same {
             self.load(vec![], PAGE_SIZE, false);
+        } else if has_news {
+            self.refresh();
         }
     }
 
@@ -181,22 +200,24 @@ impl History {
     }
 
     /// Load the sessions after the `known` ones until there are `count`.
-    fn load(self: &Rc<Self>, known: Vec<SessionRecord>, count: usize, announce: bool) {
+    fn load(self: &Rc<Self>, known: Vec<JointSession>, count: usize, announce: bool) {
         let focus = AsyncFocusGuard::capture(&self.more);
         self.more.set_sensitive(false);
         let mut state = self.state.borrow_mut();
         state.request += 1;
         state.loading = true;
         let (request, filter) = (state.request, state.filter.clone());
+        let everyone = state.everyone.clone();
         glib::spawn_future_local(with!([this = self], async move {
             let mut sessions = known;
             let result = loop {
                 let (offset, filter) = (sessions.len(), filter.clone());
+                let everyone = everyone.clone();
                 let limit = (count - offset).min(MAX_SESSIONS);
                 let page = this
                     .ctx
                     .store
-                    .call(move |c| filter.sessions(c, offset, limit))
+                    .call(move |c| filter.sessions(c, &everyone, offset, limit))
                     .await;
                 if this.state.borrow().request != request {
                     return;
@@ -234,7 +255,7 @@ impl History {
 
     pub(crate) fn set_sessions(
         self: &Rc<Self>,
-        sessions: Vec<SessionRecord>,
+        sessions: Vec<JointSession>,
         total: usize,
         has_more: bool,
     ) {
@@ -255,7 +276,8 @@ impl History {
     }
 
     /// The row of a session, and its button to edit the note.
-    fn row(self: &Rc<Self>, rec: &SessionRecord) -> (gtk::ListBoxRow, gtk::Button) {
+    fn row(self: &Rc<Self>, joint: &JointSession) -> (gtk::ListBoxRow, gtk::Button) {
+        let rec = &joint.session;
         let name = if rec.block_name.trim().is_empty() {
             &rec.block_id
         } else {
@@ -263,7 +285,7 @@ impl History {
         };
         let wrap = || crate::util::wrap_box(8, 6);
         let info = vbox(2).hexpand(true).build();
-        let details = wrap_label(describe(rec))
+        let details = wrap_label(describe(rec) + &elsewhere(joint))
             .css_classes(["caption", "muted-text"])
             .build();
         append!(info; wrap_label(name).build(), details);
@@ -281,6 +303,8 @@ impl History {
             &format!("{action} for {name}"),
         );
         set_control_name(&edit, "edit-note");
+        // Only the service that counted it can change it.
+        edit.set_visible(joint.is_here);
         let actions = wrap()
             .align(1.0)
             .hexpand(true)
@@ -367,7 +391,8 @@ impl History {
                 Ok(saved) => {
                     let mut state = this.state.borrow_mut();
                     state.drafts.remove(&id);
-                    if let Some(rec) = state.sessions.iter_mut().find(|rec| rec.id == id) {
+                    let mut sessions = state.sessions.iter_mut().map(|joint| &mut joint.session);
+                    if let Some(rec) = sessions.find(|rec| rec.id == id) {
                         rec.note.clone_from(&saved.note);
                     }
                     drop(state);
