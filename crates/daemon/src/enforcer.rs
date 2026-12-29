@@ -17,7 +17,7 @@ use crate::browser::{Policies, Rules};
 use crate::platform::{
     BlockedWebsiteCounts, NetWant, Options, Platform, UserActivity, WindowClose,
 };
-use crate::procs::Killer;
+use crate::procs::{AppRules, Killer};
 use crate::state::Plan;
 use crate::webfilter::{AllowlistRule, SiteBlockEvent, WebRules};
 use crate::{FileStamp, file_stamp, hosts};
@@ -143,6 +143,8 @@ pub struct Enforcer {
     platform: Platform,
     capabilities: Capabilities,
     killer: Option<Killer>,
+    /// See [`Options::keep_apps`].
+    keep_apps: bool,
     /// What was applied last.
     plan: Option<Arc<Plan>>,
     hosts: HostsFile,
@@ -193,6 +195,7 @@ impl Enforcer {
             platform,
             capabilities,
             killer,
+            keep_apps: opts.keep_apps,
             plan: None,
             hosts,
             policies,
@@ -249,9 +252,9 @@ impl Enforcer {
 
     /// Best-effort minimize visible windows owned by `pid` (Focus Coach Stage 2).
     pub fn minimize_window(&mut self, pid: u32) -> bool {
-        self.platform
-            .windows
-            .as_mut()
+        let windows = self.platform.windows.as_mut();
+        windows
+            .filter(|_| !self.keep_apps)
             .is_some_and(|w| w.minimize_pid(pid))
     }
 
@@ -430,12 +433,16 @@ impl Enforcer {
             let foreground = !plan.meter_apps.is_empty() && plan.foreground_app_metering;
             let windows = self.platform.windows.as_mut().filter(|_| foreground);
             let foreground = windows.and_then(|w| w.foreground_pids());
+            let nothing = AppRules::default();
+            let close = if self.keep_apps { &nothing } else { &plan.apps };
             let (kills, active) =
-                killer.enforce_and_meter(&plan.apps, &plan.meter_apps, foreground.as_ref());
+                killer.enforce_and_meter(close, &plan.meter_apps, foreground.as_ref());
             outcome.kills = kills;
             outcome.active_metered_blocks.extend(active);
         }
-        outcome.window_closes = self.close_windows(&plan.window_titles);
+        if !self.keep_apps {
+            outcome.window_closes = self.close_windows(&plan.window_titles);
+        }
         outcome
     }
 

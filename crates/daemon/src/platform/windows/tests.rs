@@ -17,6 +17,7 @@ fn sandbox_opts() -> Options {
         root: r"C:\nonexistent".into(),
         state_dir: r"C:\nonexistent\state".into(),
         sandbox: true,
+        keep_apps: false,
         force_net: false,
         filter_uid_min: DEFAULT_UID_MIN,
         filter_ports: (41443, 41080),

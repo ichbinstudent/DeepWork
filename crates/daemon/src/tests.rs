@@ -679,6 +679,15 @@ fn parse_cli_args_rejects_invalid_flags_and_values() {
         CliError::Usage
     );
 
+    // Only a test may leave the blocked apps open.
+    assert!(matches!(
+        parse_cli_args(["--keep-apps"], test_defaults()),
+        Err(CliError::Message(_))
+    ));
+    let sandbox = ["--sandbox", "/tmp/dw-sb", "--keep-apps"];
+    let action = parse_cli_args(sandbox, test_defaults()).unwrap();
+    assert!(matches!(action, CliAction::Serve { opts, .. } if opts.keep_apps && opts.sandbox));
+
     // Missing required values.
     for flag in [
         "--allow-user",

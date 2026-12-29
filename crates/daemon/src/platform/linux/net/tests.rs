@@ -70,6 +70,7 @@ fn test_opts() -> Options {
         root: "/".into(),
         state_dir: "/tmp".into(),
         sandbox: true,
+        keep_apps: false,
         force_net: false,
         filter_uid_min: 1000,
         filter_ports: (0, 0),
