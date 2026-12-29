@@ -246,13 +246,13 @@
       host.addEventListener(type, (e) => e.stopPropagation());
     }
 
-    // A video that fills the screen would hide the question.
-    if (document.fullscreenElement) {
-      document.exitFullscreen().catch(() => {});
-    }
     (document.documentElement || document.body).appendChild(host);
     // Not a button: somebody who is typing in the page would press it by accident.
     card.focus();
+    // A video that fills the screen would hide the question, and keeps the focus until then.
+    if (document.fullscreenElement) {
+      document.exitFullscreen().then(() => card.focus(), () => {});
+    }
   }
 
   if (!globalThis.__deepworkCoachOverlayRegistered) {

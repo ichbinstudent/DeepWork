@@ -94,13 +94,17 @@ test("the page does not take the letters of a note for shortcuts", () => {
   }
 });
 
-test("a video that fills the screen does not hide the question", () => {
+test("a video that fills the screen does not hide the question", async () => {
   ask();
   assert.equal(page.leftFullscreen, 0);
   document.fullscreenElement = new FakeElement("video");
-  ask();
+  const { find } = ask();
   document.fullscreenElement = null;
   assert.equal(page.leftFullscreen, 1);
+  // Firefox gives the focus to nothing else before the video has left the screen.
+  page.focused = null;
+  await new Promise((done) => setTimeout(done));
+  assert.equal(page.focused, find((element) => element.className === "card"));
 });
 
 test("parking sends the note, and Escape closes the question", () => {
