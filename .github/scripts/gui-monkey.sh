@@ -22,7 +22,9 @@ use_app() {
     if [[ ${OS:-} == Windows_NT ]]; then
         DEEPWORK_SOCKET="\\\\.\\pipe\\deepwork-monkey-$seed"
     fi
-    "$bin/deepwork-daemon" --sandbox "$home/system" --socket "$DEEPWORK_SOCKET" >"$home/service.log" 2>&1 &
+    # It blocks what is installed, which may be the terminal that this runs in.
+    "$bin/deepwork-daemon" --sandbox "$home/system" --keep-apps --socket "$DEEPWORK_SOCKET" \
+        >"$home/service.log" 2>&1 &
     service=$!
     for _ in $(seq 50); do
         "$bin/deepworkctl" status >/dev/null 2>&1 && break

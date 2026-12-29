@@ -41,6 +41,8 @@ pub struct Options {
     pub state_dir: PathBuf,
     /// Keep all files under `root` and don't run system commands (testing).
     pub sandbox: bool,
+    /// Leave the apps and windows alone that a block would close (testing).
+    pub keep_apps: bool,
     /// Use the network protections even in the sandbox (test namespaces).
     pub force_net: bool,
     /// Lowest uid of a person's account (not on Windows). Only their processes are

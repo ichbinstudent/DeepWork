@@ -319,9 +319,10 @@ fn raise_open_files_limit() {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: deepwork-daemon [--sandbox DIR] [--socket PATH] [--net] [--filter-uid-min N]\n                       \
+        "usage: deepwork-daemon [--sandbox DIR [--keep-apps]] [--socket PATH] [--net] [--filter-uid-min N]\n                       \
          [--proxy-ports TLS,HTTP] [--cleanup [--force-recovery]] [--allow-user ID]\n\n  \
          --sandbox DIR         keep all files under DIR and don't touch the system (for testing)\n  \
+         --keep-apps           with --sandbox, don't close the apps and windows that a block is for\n  \
          --socket PATH         listen on PATH instead of the default socket\n  \
          --net                 manage the firewall and HTTPS filter even in the sandbox\n  \
          --filter-uid-min N    lowest uid of a person's account: only their processes are\n                        \
@@ -595,6 +596,7 @@ where
         root: PathBuf::from("/"),
         state_dir: defaults.state_dir,
         sandbox: false,
+        keep_apps: false,
         force_net: false,
         filter_uid_min: platform::DEFAULT_UID_MIN,
         filter_ports: (0, 0),
@@ -620,6 +622,7 @@ where
                 opts.root = dir;
                 opts.sandbox = true;
             }
+            "--keep-apps" => opts.keep_apps = true,
             "--socket" => socket = Some(args.next().ok_or(CliError::Usage)?.into()),
             "--cleanup" => cleanup = true,
             "--force-recovery" => force_recovery = true,
@@ -648,6 +651,11 @@ where
     if force_recovery && !cleanup {
         return Err(CliError::Message(
             "--force-recovery may only be used with --cleanup",
+        ));
+    }
+    if opts.keep_apps && !opts.sandbox {
+        return Err(CliError::Message(
+            "--keep-apps may only be used with --sandbox",
         ));
     }
     if let Some(id) = allow {

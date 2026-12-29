@@ -393,7 +393,8 @@ with it, set `DEEPWORK_SYNC_HOME` to a folder, too.
 
 In `--sandbox` mode the daemon keeps its hosts file, policies and state under the given directory
 and doesn't run system commands. It can still close your own processes that match a running block,
-so don't put your editor in a test block. The network features only run as root (or with `--net`).
+so don't put your editor in a test block, or add `--keep-apps`. The network features only run as
+root (or with `--net`).
 
 For screenshots, the app can open a page and render itself to a PNG, which also works headless with
 GTK's Broadway backend:

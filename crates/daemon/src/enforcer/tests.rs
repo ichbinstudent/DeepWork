@@ -601,6 +601,29 @@ fn closed_windows_are_reported_once_in_a_while() {
 }
 
 #[test]
+fn blocked_apps_and_windows_can_be_left_open() {
+    let running = Procs::default();
+    let app = make!(Proc, pid: 7, comm: "steam", exe: "/usr/bin/steam", start_time: 1);
+    running.running.lock().unwrap().push(app);
+    let mut test = Test::quick(|p| {
+        p.windows = Some(Box::new(FakeWindows(Arc::new(AtomicBool::new(true)))));
+        p.processes = Some(Box::new(running));
+    });
+    let rule = |what: &str| vec![(what.to_string(), "Focus".to_string())];
+    let plan = Plan {
+        apps: make!(AppRules, block: rule("steam")),
+        window_titles: rule("*sports*"),
+        ..Plan::default()
+    };
+    for keeps in [true, false] {
+        test.enforcer.keep_apps = keeps;
+        let outcome = test.enforcer.apply(&plan);
+        assert_eq!(outcome.kills.is_empty(), keeps);
+        assert_eq!(outcome.window_closes.is_empty(), keeps);
+    }
+}
+
+#[test]
 fn errors_from_locking_the_screen_are_reported_when_they_change() {
     let mut test = Test::quick(|_| {});
     let frozen = Plan {
