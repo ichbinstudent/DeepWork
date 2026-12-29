@@ -2,7 +2,7 @@ use adw::prelude::*;
 
 use super::{dialog_box, dialog_shell};
 use crate::a11y;
-use crate::util::present_dialog_with_focus;
+use crate::util::{present_dialog, present_dialog_with_focus};
 
 fn build_blocking_limits_dialog() -> (adw::Dialog, gtk::ScrolledWindow) {
     let content = dialog_box(12);
@@ -27,7 +27,7 @@ pub fn blocking_limits(parent: Option<&impl IsA<gtk::Widget>>) {
         present_dialog_with_focus(&dialog, parent, Some(&scroller));
     } else {
         dialog.set_focus(Some(&scroller));
-        dialog.present(None::<&gtk::Widget>);
+        present_dialog(&dialog, None);
     }
 }
 

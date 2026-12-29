@@ -55,7 +55,7 @@
     <control>keyboard</control>
   </supports>
   <releases>
-    <release version="0.7.0" date="2026-12-28">
+    <release version="0.7.0" date="2026-12-29">
       <description>
         <p>Focus Coach, an owl on a page of its own, looks over your shoulder while you work on a goal: it gives you tips when you drift away, asks, reminds you of breaks, and learns from your answers.</p>
         <p>Sync brings your blocks, running sessions, and statistics to all of your computers, encrypted, over a folder or a server of your own, without an account.</p>

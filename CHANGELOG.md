@@ -6,7 +6,7 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ## [Unreleased]
 
-## [0.7.0] - 2026-12-28
+## [0.7.0] - 2026-12-29
 
 DeepWork gets a coach that looks over your shoulder, and the same blocks on all of your computers.
 Version 0.6.0 was never published, so what is listed there is new for you, too: the browser extension
@@ -64,6 +64,8 @@ comes with DeepWork on Linux, and *Settings* shows how to add it.
 
 - **Block editor**: DeepWork no longer crashes when you type a number and go on to choose apps or lists
   without confirming it. `Ctrl+S` saves such a number, too.
+- **Dialogs**: Closing one could crash DeepWork, above all when animations are turned off in the settings
+  of the computer.
 - **Browser extension**: Its popup was only a narrow strip.
 - **Screen readers**: They say what the menus in *Statistics* are for, not only what is chosen.
 - **Keyboard**: The focus stays where it was when a list in a dialog changes. An open menu closes when you
