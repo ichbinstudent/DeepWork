@@ -8,28 +8,29 @@
 //! `CreateProcessAsUserW` on `winsta0\default`.
 
 use std::ffi::c_void;
-use std::mem::{MaybeUninit, size_of, zeroed};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::mem::{MaybeUninit, size_of};
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::ptr::{NonNull, null, null_mut};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, KEY_WRITE, REG_DWORD,
-    REG_OPTION_NON_VOLATILE, REG_OPTION_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    REG_OPTION_NON_VOLATILE, REG_OPTION_VOLATILE, REG_SZ, RegCreateKeyExW, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTS_CONNECTSTATE_CLASS, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
     WTS_SESSION_INFOW, WTS_SESSIONSTATE_LOCK, WTSActive, WTSDisconnectSession,
     WTSEnumerateSessionsW, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
-    WTSQueryUserToken, WTSSessionInfoEx,
+    WTSSessionInfoEx,
 };
 use windows_sys::Win32::System::Shutdown::LockWorkStation;
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcessId, GetExitCodeProcess,
-    PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject,
+    GetCurrentProcessId, GetExitCodeProcess, WaitForSingleObject,
 };
+
+use super::win32::{RegKey, SpawnSessionHelperError, spawn_session_helper, wide};
 
 /// `deepwork-daemon --lock-screen`: lock the caller's interactive Windows session.
 pub const LOCK_SCREEN: &str = "--lock-screen";
@@ -428,62 +429,11 @@ fn current_session_id() -> Option<u32> {
 }
 
 fn spawn_lock_helper(session_id: u32) -> Result<OwnedHandle, String> {
-    let me = std::env::current_exe().map_err(|e| format!("cannot locate current_exe: {e}"))?;
-    let exe = wide(&me.to_string_lossy());
-    let mut line = wide(&format!("\"{}\" {LOCK_SCREEN}", me.display()));
-    let mut desktop = wide(r"winsta0\default");
-
-    // SAFETY: valid NUL-terminated UTF-16 buffers and out pointers; every handle
-    // is wrapped in `OwnedHandle` and closed on drop.
-    unsafe {
-        let mut raw_token: HANDLE = null_mut();
-        if WTSQueryUserToken(session_id, &mut raw_token) == 0 {
-            return Err(format!(
-                "WTSQueryUserToken failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let token = OwnedHandle::from_raw_handle(raw_token as RawHandle);
-
-        let mut startup: STARTUPINFOW = zeroed();
-        startup.cb = size_of::<STARTUPINFOW>() as u32;
-        startup.lpDesktop = desktop.as_mut_ptr();
-        let mut info: PROCESS_INFORMATION = zeroed();
-        if CreateProcessAsUserW(
-            token.as_raw_handle() as HANDLE,
-            exe.as_ptr(),
-            line.as_mut_ptr(),
-            null(),
-            null(),
-            0,
-            CREATE_NO_WINDOW,
-            null(),
-            null(),
-            &startup,
-            &mut info,
-        ) == 0
-        {
-            return Err(format!(
-                "CreateProcessAsUserW failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        drop(OwnedHandle::from_raw_handle(info.hThread as RawHandle));
-        Ok(OwnedHandle::from_raw_handle(info.hProcess as RawHandle))
-    }
-}
-
-pub(crate) fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
-
-struct RegKey(HKEY);
-
-impl Drop for RegKey {
-    fn drop(&mut self) {
-        // SAFETY: we own this open registry key handle.
-        unsafe { RegCloseKey(self.0) };
-    }
+    spawn_session_helper(session_id, &[LOCK_SCREEN], None).map_err(|err| match err {
+        SpawnSessionHelperError::CurrentExe(e) => format!("cannot locate current_exe: {e}"),
+        SpawnSessionHelperError::UserToken(e) => format!("WTSQueryUserToken failed: {e}"),
+        SpawnSessionHelperError::Spawn(e) => format!("CreateProcessAsUserW failed: {e}"),
+    })
 }
 
 struct WtsBuf(*mut c_void);

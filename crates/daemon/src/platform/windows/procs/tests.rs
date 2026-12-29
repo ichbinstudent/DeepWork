@@ -35,13 +35,13 @@ fn first_arguments() {
 
 #[test]
 fn encodes_wide_strings() {
-    assert_eq!(encode_wide(""), [0]);
-    assert_eq!(encode_wide("ab"), vec![b'a' as u16, b'b' as u16, 0]);
-    let desktop = encode_wide(r"winsta0\default");
+    assert_eq!(wide(""), [0]);
+    assert_eq!(wide("ab"), vec![b'a' as u16, b'b' as u16, 0]);
+    let desktop = wide(r"winsta0\default");
     assert_eq!(desktop.last(), Some(&0));
     assert_eq!(text(&desktop), r"winsta0\default");
     // Surrogate pair (U+1F680) round-trips with trailing NUL.
-    let emoji = encode_wide("🚀");
+    let emoji = wide("🚀");
     assert_eq!(emoji, vec![0xD83D, 0xDE80, 0]);
     assert_eq!(text(&emoji), "🚀");
 }

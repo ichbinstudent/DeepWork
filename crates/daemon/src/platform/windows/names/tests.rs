@@ -31,7 +31,7 @@ impl Table {
         // SAFETY: `data` has room for `len` bytes.
         check(unsafe {
             RegQueryValueExW(
-                key.0,
+                key.handle(),
                 wide("Name").as_ptr(),
                 std::ptr::null(),
                 std::ptr::null_mut(),
@@ -66,7 +66,7 @@ fn exactly_the_given_names_are_hidden() {
     assert_eq!(table.names(0).unwrap(), ["example.com", "www.example.com"]);
     assert_eq!(table.names(1), None);
     let foreign = r"{00000000-1111-2222-3333-444444444444}";
-    Key::create(table.key("").unwrap().0, foreign).unwrap();
+    Key::create(table.key("").unwrap().handle(), foreign).unwrap();
     table.hide(["example.org"]);
     assert_eq!(table.names(0).unwrap(), ["example.org"]);
     table.hide([]);
