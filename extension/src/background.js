@@ -24,6 +24,10 @@ const TAB_UPDATE_DEBOUNCE_MS = 400;
 // The service is back within seconds when it restarts. After this long without
 // it, forget the blocks: nothing would tell when they end.
 const STATE_TTL_MS = 60_000;
+// How long a page counts as just opened. A bit more than the time between two polls.
+const JUST_OPENED_MS = 15_000;
+// The service takes up to a second to work out what a new block means.
+const ASK_AGAIN_MS = 1_500;
 
 let nativePort = null;
 let connected = false;
@@ -35,8 +39,11 @@ let activePollIntervalMs = POLL_INTERVAL_MS;
 let tabUpdateDebounce = null;
 let lastOverlayKey = null;
 const inFlightCloseCommands = new Set();
-// Pages opened before the app has said what is blocked, by tab.
-const early = new Map();
+// Pages just opened that weren't blocked as far as we knew, by tab. A block may have started since the
+// app last said what is blocked, and then the browser's own message is there instead of ours.
+const opened = new Map();
+let awaitingState = false;
+let askAgainTimer = null;
 // Latest blocked navigation (`{ host, url, timestamp }`), keyed by `tabId`.
 const blockedTabs = new Map();
 let appliedGeneration = null;
@@ -208,7 +215,7 @@ function sendNative(msg) {
 }
 
 function requestState() {
-  sendNative({
+  awaitingState = sendNative({
     cmd: "get_state",
     browser: BROWSER,
     version: EXTENSION_VERSION,
@@ -424,7 +431,8 @@ function forgetState() {
   inFlightCloseCommands.clear();
   updateCoachBadge(null);
   syncPollInterval();
-  early.clear();
+  awaitingState = false;
+  opened.clear();
   clearDynamicRules().catch(() => {});
 }
 
@@ -446,6 +454,7 @@ function connectNative() {
       if (!msg || typeof msg !== "object") {
         return;
       }
+      awaitingState = false;
       if (msg.ok === false) {
         // The native host runs, but the service doesn't answer it.
         lastError = msg.error || "The DeepWork service returned an error";
@@ -473,8 +482,7 @@ function connectNative() {
         if (!wasCoachActive && currentCoachState?.active) {
           queryAndReportActiveTab("activated");
         }
-        early.forEach(replacePage);
-        early.clear();
+        replaceOpenedPages(prevActive === null);
         syncDynamicRules(currentState).catch((err) => {
           lastError = String(err?.message || err);
           needsWebNavigationFallback = Boolean(currentState?.active);
@@ -539,10 +547,18 @@ api.webNavigation?.onBeforeNavigate.addListener((details) => {
   if (details.documentLifecycle === "prerender") {
     return;
   }
-  if (currentState) {
-    replacePage(details);
+  if (replacePage(details)) {
+    opened.delete(details.tabId);
   } else if (nativePort) {
-    early.set(details.tabId, details);
+    opened.set(details.tabId, { details, at: Date.now() });
+    // Without waiting for the next poll.
+    if (currentState && /^https?:/.test(details.url)) {
+      if (!awaitingState) {
+        requestState();
+      }
+      clearTimeout(askAgainTimer);
+      askAgainTimer = setTimeout(requestState, ASK_AGAIN_MS);
+    }
   }
 });
 
@@ -557,7 +573,7 @@ api.webNavigation?.onCompleted?.addListener((details) => {
 
 api.tabs?.onRemoved?.addListener((tabId) => {
   blockedTabs.delete(tabId);
-  early.delete(tabId);
+  opened.delete(tabId);
   if (lastOverlayKey?.tabId === tabId) {
     lastOverlayKey = null;
   }
@@ -605,13 +621,26 @@ api.windows?.onFocusChanged?.addListener((windowId) => {
   queryAndReportActiveTab("window_focus");
 });
 
+// `isFirst`: the app has said for the first time what is blocked. How long ago a page was opened doesn't
+// matter then.
+function replaceOpenedPages(isFirst) {
+  for (const [tabId, { details, at }] of opened) {
+    const isOld = Date.now() - at > JUST_OPENED_MS;
+    const isReplaced = (isFirst || !isOld) && replacePage(details);
+    if (isReplaced || isOld) {
+      opened.delete(tabId);
+    }
+  }
+}
+
+// Shows DeepWork's page in place of this one if it's blocked. Returns whether it is.
 function replacePage(details) {
-  if (!currentState.active) {
-    return;
+  if (!currentState?.active) {
+    return false;
   }
   const decision = evaluateNavigation(details.url, currentState);
   if (!decision.blocked) {
-    return;
+    return false;
   }
 
   if (typeof details.tabId === "number" && details.tabId >= 0) {
@@ -630,6 +659,7 @@ function replacePage(details) {
       decision.redirectUrl || buildBlockPageUrl(blockPageBaseUrl(), decision.host, decision.meta);
     api.tabs?.update(details.tabId, { url: targetUrl }).catch?.(() => {});
   }
+  return true;
 }
 
 api.runtime.onMessage.addListener((msg, sender, sendResponse) => {

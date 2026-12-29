@@ -72,7 +72,8 @@ any setup.
   without confirming it. `Ctrl+S` saves such a number, too.
 - **Dialogs**: Closing one could crash DeepWork, above all when animations are turned off in the settings
   of the computer.
-- **Browser extension**: Its popup was only a narrow strip.
+- **Browser extension**: Its popup was only a narrow strip. And a website that you open right after a block
+  started shows DeepWork's page now, instead of the browser's own message.
 - **Screen readers**: They say what the menus in *Statistics* are for, not only what is chosen.
 - **Keyboard**: The focus stays where it was when a list in a dialog changes. An open menu closes when you
   switch to another page.

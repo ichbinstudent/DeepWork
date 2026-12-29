@@ -467,7 +467,82 @@ test("the background script replaces blocked pages, but not preloaded ones", asy
   assert.deepEqual(updates, []);
   visit({ url: "https://www.example.com/", documentLifecycle: "active" });
   assert.deepEqual(updates, [[7, "chrome-extension://id/block.html?host=www.example.com"]]);
-  assert.deepEqual(sent, [["get_state", "chrome"], ["block_rendered", "chrome"], ["block_rendered", "chrome"]]);
+  // It asks again with each page, because a block may have started.
+  assert.deepEqual(
+    sent.map(([cmd]) => cmd),
+    ["get_state", "block_rendered", "get_state", "block_rendered"],
+  );
+  assert.ok(sent.every(([, browser]) => browser === "chrome"));
+});
+
+test("a page opened just after a block started is replaced once the app has said so", async () => {
+  const listeners = {};
+  const event = (name) => ({ addListener: (f) => (listeners[name] = f) });
+  const updates = [];
+  let requests = 0;
+  const { chrome: prevChrome, setInterval, setTimeout, clearTimeout } = globalThis;
+  const { now: realNow } = Date;
+  let time = realNow();
+  let later = null;
+  globalThis.setInterval = () => 0;
+  globalThis.setTimeout = (f) => (later = f);
+  globalThis.clearTimeout = () => (later = null);
+  globalThis.chrome = {
+    runtime: {
+      getURL: (path) => `chrome-extension://id/${path}`,
+      getManifest: () => ({ version: "1" }),
+      connectNative: () => ({
+        onMessage: event("native"),
+        onDisconnect: event("disconnect"),
+        postMessage: ({ cmd }) => (requests += cmd === "get_state" ? 1 : 0),
+      }),
+      onMessage: event("message"),
+    },
+    webNavigation: { onBeforeNavigate: event("navigate") },
+    tabs: { update: async (id) => updates.push(id), onRemoved: event("removed") },
+  };
+  const visit = (tabId, url) => listeners.navigate({ frameId: 0, tabId, url });
+  const say = (active, generation) =>
+    listeners.native({
+      ok: true,
+      data: { active, plan_generation: generation, blocked_rules: ["example.com"] },
+    });
+  try {
+    Date.now = () => time;
+    await import("../src/background.js?just-opened");
+    say(false, 1);
+    requests = 0;
+
+    // Open for a while already, so it stays: there may be something in it.
+    visit(1, "https://example.com/old");
+    say(false, 1);
+    time += 20_000;
+    // One question at a time is enough.
+    visit(2, "https://example.com/");
+    visit(3, "https://example.com/moved-on");
+    visit(3, "chrome://newtab/");
+    visit(4, "https://example.com/closed");
+    listeners.removed(4);
+    visit(5, "https://other.org/");
+    assert.equal(requests, 2);
+    // The service may still have to work it out, so it asks once more.
+    say(false, 1);
+    later();
+    assert.equal(requests, 3);
+    assert.deepEqual(updates, []);
+    say(true, 2);
+    assert.deepEqual(updates, [2]);
+    // Only once, and nobody asks for a page of the browser.
+    say(true, 2);
+    requests = 0;
+    visit(6, "chrome://settings/");
+    assert.equal(requests, 0);
+    assert.deepEqual(updates, [2]);
+  } finally {
+    Date.now = realNow;
+    Object.assign(globalThis, { setInterval, setTimeout, clearTimeout });
+    globalThis.chrome = prevChrome;
+  }
 });
 
 // More would mean a longer store review and a frightening message for users.
