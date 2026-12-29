@@ -59,23 +59,7 @@
         padding: 20px 22px;
         box-sizing: border-box;
       }
-      @media (prefers-color-scheme: light) {
-        .card {
-          background: #ffffff;
-          color: #1a1d24;
-          border-color: rgba(0, 0, 0, 0.12);
-        }
-        .sub { color: #535b6b; }
-        input {
-          background: #f4f6fa;
-          color: #1a1d24;
-          border-color: rgba(0, 0, 0, 0.14);
-        }
-        .btn-secondary {
-          background: #eef1f6;
-          color: #1a1d24;
-        }
-      }
+      .card:focus { outline: none; }
       .top {
         display: flex;
         justify-content: space-between;
@@ -146,12 +130,33 @@
         color: #f3f4f6;
       }
       .btn-secondary:hover { filter: brightness(1.1); }
+      /* Last, so that it wins over the dark colors above. */
+      @media (prefers-color-scheme: light) {
+        .card {
+          background: #ffffff;
+          color: #1a1d24;
+          border-color: rgba(0, 0, 0, 0.12);
+        }
+        .eyebrow { color: #8f5400; }
+        .sub { color: #535b6b; }
+        input {
+          background: #f4f6fa;
+          color: #1a1d24;
+          border-color: rgba(0, 0, 0, 0.14);
+        }
+        .btn-secondary {
+          background: #e6eaf1;
+          color: #1a1d24;
+        }
+        .btn-secondary:hover { filter: brightness(0.96); }
+      }
     `;
 
     const card = document.createElement("div");
     card.className = "card";
     card.setAttribute("role", "dialog");
     card.setAttribute("aria-modal", "true");
+    card.tabIndex = -1;
 
     const top = document.createElement("div");
     top.className = "top";
@@ -235,9 +240,19 @@
       }
     };
     document.addEventListener("keydown", activeKeyDown, true);
+    // The page does not see that a note is being written: YouTube, for one, would take its letters
+    // for shortcuts.
+    for (const type of ["keydown", "keypress", "keyup"]) {
+      host.addEventListener(type, (e) => e.stopPropagation());
+    }
 
+    // A video that fills the screen would hide the question.
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    }
     (document.documentElement || document.body).appendChild(host);
-    parkBtn.focus();
+    // Not a button: somebody who is typing in the page would press it by accident.
+    card.focus();
   }
 
   if (!globalThis.__deepworkCoachOverlayRegistered) {
