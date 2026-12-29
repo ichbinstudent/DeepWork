@@ -14,8 +14,8 @@ use super::unlock::unlock_block;
 use super::{big_button, dialog_box, dialog_shell, presses};
 use crate::a11y;
 use crate::util::{
-    AsyncFocusGuard, FormError, ask, log_and_format_client_error, present_dialog_with_focus, spawn,
-    start_label, text_button, wrap_label,
+    AsyncFocusGuard, FormError, ask, close_if_open, log_and_format_client_error,
+    present_dialog_with_focus, spawn, start_label, text_button, wrap_label,
 };
 use crate::window::Ctx;
 
@@ -224,7 +224,7 @@ async fn pause(ctx: &Rc<Ctx>, block: &BlockStatus) {
         };
         let op = with!([id = block.id], move |c: &Client| c
             .pause_schedule(&id, until));
-        match run_with_cooldown(ctx, &block.id, question, op, || dialog.close()).await {
+        match run_with_cooldown(ctx, &block.id, question, op, || close_if_open(&dialog)).await {
             Ok(true) => ctx.toast(&format!(
                 "Paused “{name}” schedule until {}",
                 format_time(until)

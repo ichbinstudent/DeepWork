@@ -151,10 +151,16 @@ impl Live {
 
         // It isn't connected while the browser is closed.
         let sees_websites = status.extension.last_seen_secs > 0;
+        let is_old = status.extension.is_too_old_for_coach();
         let blind_spot = if !sees_websites {
             Some((
                 "I can't see your websites",
                 "With the browser extension I know which one is in front.",
+            ))
+        } else if is_old {
+            Some((
+                "Your browser still has my old extension",
+                "Restart the browser, or reload the extension there. Then I can see your websites.",
             ))
         } else if !coach.desktop_tracking_available {
             Some((
@@ -169,7 +175,7 @@ impl Live {
             self.blind_spot.subtitle.set_label(detail);
             self.blind_spot.subtitle.set_visible(true);
         }
-        self.set_up.set_visible(!sees_websites);
+        self.set_up.set_visible(!sees_websites || is_old);
         set_visible_with_fallback(&self.blind_spot.row, blind_spot.is_some(), &fallback);
         self.rows
             .set_visible(markable.is_some() || blind_spot.is_some());

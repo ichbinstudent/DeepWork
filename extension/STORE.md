@@ -30,15 +30,21 @@ tests check that the IDs match.
   > page when you open a blocked site, with the time left, your own message, or a redirect to a page
   > of your choice.
   >
+  > If you work with DeepWork's Focus Coach, the companion also tells it which website you are on, so
+  > that the coach notices when you drift away from your goal. It does that only while a session with
+  > the coach runs.
+  >
   > The extension needs the free DeepWork app for Windows or Linux and does nothing without it. You
   > create, start and stop blocks in the app.
   >
   > To do this, it compares the addresses of the pages you open with your blocks and tells the DeepWork
-  > app on your computer which blocked site it replaced. It keeps no history and sends nothing over the
-  > network. DeepWork is open source: https://github.com/ichbinstudent/DeepWork
+  > app on your computer which blocked site it replaced, and during a session with the coach, the name
+  > and the title of the website in front. It keeps no history and sends nothing over the network.
+  > DeepWork is open source: https://github.com/ichbinstudent/DeepWork
 
-- **Single purpose**: Show DeepWork's block page in place of websites that the user blocks in the
-  DeepWork app.
+- **Single purpose**: Keep the user from distracting websites together with the DeepWork app: show its
+  block page in place of websites that the user blocks there, and tell its Focus Coach during a session
+  which website is in front.
 
 ## Permissions
 
@@ -67,8 +73,8 @@ Firefox only keeps an extension that Mozilla has signed. Sending it to
 [addons.mozilla.org](https://addons.mozilla.org/developers/addon/submit/distribution) gets it signed, and
 listing it there also lets Firefox update it by itself.
 
-**Before the first submission**, release DeepWork 0.6.0, the first version whose Linux packages connect
-the extension. Mozilla's reviewers may try it on Linux. A version number can only be used
+**Before the first submission**, publish DeepWork 0.7.0. It's the first published version whose Linux
+packages connect the extension, and Mozilla's reviewers may try it on Linux. A version number can only be used
 once, so raise `version` in both manifests on release day, as [RELEASING.md](../docs/RELEASING.md) says.
 
 1. Sign in with a Mozilla account and choose **On this site**.

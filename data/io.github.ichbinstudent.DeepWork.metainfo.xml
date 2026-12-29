@@ -20,6 +20,7 @@
       <li>Weekly schedules and usage limits that turn blocks on by themselves</li>
       <li>Locks: random text, password, cooldown, strict, until restart, and hardcore mode</li>
       <li>Breaks and Pomodoro cycles</li>
+      <li>Focus Coach: an owl that notices when you drift away from your goal, and brings you back</li>
       <li>Statistics, a top-bar indicator, sounds and notifications</li>
       <li>The same blocks on several computers, without an account</li>
     </ul>
@@ -33,8 +34,16 @@
       <image>https://raw.githubusercontent.com/ichbinstudent/DeepWork/main/docs/screenshots/focus.png</image>
     </screenshot>
     <screenshot>
+      <caption>Focus Coach looks over your shoulder</caption>
+      <image>https://raw.githubusercontent.com/ichbinstudent/DeepWork/main/docs/screenshots/coach.png</image>
+    </screenshot>
+    <screenshot>
       <caption>Editing a block</caption>
       <image>https://raw.githubusercontent.com/ichbinstudent/DeepWork/main/docs/screenshots/edit.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Focus time, streak, and what was blocked</caption>
+      <image>https://raw.githubusercontent.com/ichbinstudent/DeepWork/main/docs/screenshots/stats.png</image>
     </screenshot>
   </screenshots>
   <content_rating type="oars-1.1"/>
@@ -46,6 +55,12 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="0.7.0" date="2026-12-28">
+      <description>
+        <p>Focus Coach, an owl on a page of its own, looks over your shoulder while you work on a goal: it gives you tips when you drift away, asks, reminds you of breaks, and learns from your answers.</p>
+        <p>Sync brings your blocks, running sessions, and statistics to all of your computers, encrypted, over a folder or a server of your own, without an account.</p>
+      </description>
+    </release>
     <release version="0.6.0" date="2026-12-25">
       <description>
         <p>The Linux packages include the browser extension and connect browsers to DeepWork, and Settings shows how to add it. In Firefox on Windows, the installed extension can be added now.</p>

@@ -6,6 +6,12 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-28
+
+DeepWork gets a coach that looks over your shoulder, and the same blocks on all of your computers.
+Version 0.6.0 was never published, so what is listed there is new for you, too: the browser extension
+comes with DeepWork on Linux, and *Settings* shows how to add it.
+
 ### Added
 
 - **Sync**: Have the same blocks on all of your computers, Windows and Linux mixed, without an account and
@@ -14,7 +20,8 @@ and versions follow [Semantic Versioning](https://semver.org) (see
   Set it up under *Settings → Sync & Backup*, and enter the code on the other computers. Blocks, your own
   lists, and settings are the same everywhere then, and a session that you start on one computer runs on
   the others as well, if you like. What is locked on one computer can't be weakened from another one.
-  In the terminal: `deepworkctl sync`. See [docs/SYNC.md](docs/SYNC.md).
+  In the terminal: `deepworkctl sync`. See
+  [docs/SYNC.md](https://github.com/ichbinstudent/DeepWork/blob/main/docs/SYNC.md).
 - **Statistics of all computers**: With the sync, *Statistics* has the focus time, the streak, and the
   sessions of all of your computers, or of a single one. Time at two of them at once counts once.
 - **Focus Coach**: An owl on a page of its own, *Coach*, that looks over your shoulder while you work on
@@ -48,14 +55,19 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 ### Changed
 
 - **Settings**: *Backup & Help* is called *Sync & Backup* now. The help is under *General*.
+- **Browser extension**: After an update, browsers keep the old one until they restart. DeepWork says so,
+  because Focus Coach can't see your websites until then.
 - **Keyboard shortcuts**: `Ctrl+2` opens *Coach*. *Freeze*, *Statistics*, and *Settings* have moved to
   `Ctrl+3` to `Ctrl+5`.
 
 ### Fixed
 
+- **Block editor**: DeepWork no longer crashes when you type a number and go on to choose apps or lists
+  without confirming it. `Ctrl+S` saves such a number, too.
 - **Browser extension**: Its popup was only a narrow strip.
 - **Screen readers**: They say what the menus in *Statistics* are for, not only what is chosen.
-- **Keyboard**: The focus stays where it was when a list in a dialog changes.
+- **Keyboard**: The focus stays where it was when a list in a dialog changes. An open menu closes when you
+  switch to another page.
 
 ## [0.6.0] - 2026-12-25
 
@@ -638,7 +650,8 @@ First release, in beta.
 - An administrator can always end a block by stopping the service; see the
   [known limitations](https://github.com/ichbinstudent/DeepWork/blob/main/docs/PLATFORMS.md#known-limitations).
 
-[Unreleased]: https://github.com/ichbinstudent/DeepWork/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/ichbinstudent/DeepWork/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/ichbinstudent/DeepWork/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/ichbinstudent/DeepWork/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/ichbinstudent/DeepWork/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.3...v0.5.0

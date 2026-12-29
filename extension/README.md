@@ -22,6 +22,9 @@ steps, with buttons that copy the addresses and paths:
   select `manifest.json` in the folder `browser-extension-firefox`. Firefox removes the extension when it's
   closed; a permanent installation needs a package signed by Mozilla.
 
+After an update of DeepWork, restart the browser, or reload the extension on the browser's page for
+extensions. Until then the browser keeps the old one.
+
 The folders are in `C:\Program Files\DeepWork` on Windows, in `/usr/share/deepwork` with the Linux packages
 and in `/usr/local/share/deepwork` after `install.sh`. Chrome and Brave only add extensions from the Chrome
 Web Store by themselves, so these steps are needed until this one is published ([listing](STORE.md)).

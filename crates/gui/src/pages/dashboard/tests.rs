@@ -607,7 +607,7 @@ fn readiness_card_tells_about_the_browser_extension() {
     assert!(card.extension_summary.contains("block page"));
 
     let extension = make!(
-        ExtensionStatus, connected: true, browsers: ["Firefox", "Chrome"], version: Some("0.3.0".into()),
+        ExtensionStatus, connected: true, browsers: ["Firefox", "Chrome"], version: Some("0.7.0".into()),
     );
     let status = make!(Status, extension: extension);
     let card = derive_readiness_card_state(false, &status, &caps);
@@ -615,7 +615,7 @@ fn readiness_card_tells_about_the_browser_extension() {
     assert_eq!(card.extension_icon, "security-high-symbolic");
     assert!(
         card.extension_summary
-            .contains("Connected (Firefox, Chrome) (v0.3.0)")
+            .contains("Connected (Firefox, Chrome) (v0.7.0)")
     );
     assert!(card.extension_summary.contains("your block page"));
 }

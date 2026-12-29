@@ -71,12 +71,17 @@ fn focus_first(widgets: &[&gtk::Widget]) -> bool {
     widgets.iter().any(|w| focus_fallback(w))
 }
 
+/// Whether `w` could have the focus, which nothing in a closed dialog can.
+fn is_usable(w: &gtk::Widget) -> bool {
+    w.root().is_some() && w.is_visible() && w.is_sensitive()
+}
+
 pub(super) fn focus_widget(w: &gtk::Widget) -> bool {
-    w.is_visible() && w.is_sensitive() && w.grab_focus()
+    is_usable(w) && w.grab_focus()
 }
 
 pub(super) fn focus_fallback(w: &gtk::Widget) -> bool {
-    if !w.is_visible() || !w.is_sensitive() {
+    if !is_usable(w) {
         return false;
     }
     if let Some(list) = w.downcast_ref::<gtk::ListBox>() {
@@ -86,6 +91,16 @@ pub(super) fn focus_fallback(w: &gtk::Widget) -> bool {
         return true;
     }
     w.child_focus(gtk::DirectionType::TabForward)
+}
+
+/// Takes over a number that is still being typed in the window of `widget`. GTK does that when
+/// the focus moves on, which a keyboard shortcut doesn't cause.
+pub fn finish_typing(widget: &impl IsA<gtk::Widget>) {
+    let focus = widget.root().and_then(|root| root.focus());
+    let number = focus.and_then(|focus| focus.ancestor(gtk::SpinButton::static_type()));
+    if let Some(number) = number.and_downcast::<gtk::SpinButton>() {
+        number.update();
+    }
 }
 
 fn apply_state_with_fallback(
@@ -228,6 +243,13 @@ pub fn present_dialog_with_focus(
             }
         });
     }
+}
+
+/// Closes `dialog` after waiting for something. Whoever opened it may have been faster. Returns
+/// whether it was still open.
+pub fn close_if_open(dialog: &impl IsA<adw::Dialog>) -> bool {
+    let dialog = dialog.upcast_ref::<adw::Dialog>();
+    dialog.parent().is_some() && dialog.close()
 }
 
 #[cfg(test)]

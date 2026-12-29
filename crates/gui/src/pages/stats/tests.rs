@@ -325,6 +325,28 @@ fn page_shows_changes_and_nothing_else() {
 }
 
 #[test]
+fn tab_leads_past_the_closed_table() {
+    run_on_gtk_thread(|| {
+        stop_clock(NOW);
+        let ctx = test_ctx([]);
+        let page = stats_page(&ctx);
+        ctx.open();
+        ctx.store.set_stats(stats([(0, focus(1800.0))]));
+        let table = page.only::<gtk::Expander>();
+        let list = table.child().unwrap();
+        for open in [false, true, false] {
+            table.set_expanded(open);
+            // GTK complains about a list that isn't in the window if it could take the focus.
+            assert_eq!(list.get_visible(), open);
+            table.grab_focus();
+            assert!(ctx.window.child_focus(gtk::DirectionType::TabForward));
+            assert!(!table.is_focus());
+            assert_eq!(has_focus_within(&table), open);
+        }
+    });
+}
+
+#[test]
 fn custom_range_marks_the_wrong_date() {
     run_on_gtk_thread(|| {
         let ctx = test_ctx([]);

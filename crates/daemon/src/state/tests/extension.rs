@@ -73,6 +73,26 @@ fn every_connected_browser_is_named() {
     assert_eq!(one.last_seen_secs, later as u64);
 }
 
+#[test]
+fn the_oldest_connected_extension_tells_the_version() {
+    let d = Daemon::fresh();
+    let status = |browser, version, now| {
+        d.extension()
+            .record_heartbeat(Some(browser), Some(version), now);
+        d.status(now).extension
+    };
+    assert!(status("chrome", "0.6.0", T).is_too_old_for_coach());
+    let both = status("firefox", "0.10.0", T + 1.0);
+    assert_eq!(both.version.as_deref(), Some("0.6.0"));
+    assert!(both.is_too_old_for_coach());
+    // The one in Chrome after the restart.
+    let both = status("chrome", "0.7.0", T + 2.0);
+    assert_eq!(both.version.as_deref(), Some("0.7.0"));
+    assert!(!both.is_too_old_for_coach());
+    let one = status("firefox", "0.10.0", T + 3.0 + EXTENSION_HEARTBEAT_TTL);
+    assert_eq!(one.version.as_deref(), Some("0.10.0"));
+}
+
 /// A block page in the browser replaces the notification for a while.
 #[test]
 fn block_pages_replace_notifications() {

@@ -855,3 +855,24 @@ pub(crate) fn assert_fits(row: &adw::WrapBox) {
     let (min, ..) = row.measure(gtk::Orientation::Horizontal, -1);
     assert!(min <= 320, "{min}");
 }
+
+#[test]
+fn a_menu_left_open_is_closed_with_its_page() {
+    run_on_gtk_thread(|| {
+        let ctx = test_ctx([block("social", "Social")]);
+        ctx.open();
+        ctx.go("stats");
+        let period: gtk::DropDown = ctx
+            .window
+            .get(|menu: &gtk::DropDown| menu.is_mapped() && menu.selected() == 1);
+        period.only::<gtk::ToggleButton>().emit_clicked();
+        let menu = period.only::<gtk::Popover>();
+        wait_for(|| menu.is_mapped() && has_focus_within(&period));
+        ctx.go("focus");
+        assert!(!menu.get_visible());
+        assert!(!has_focus_within(&period));
+        ctx.go("stats");
+        pump_events();
+        assert!(!menu.get_visible());
+    });
+}

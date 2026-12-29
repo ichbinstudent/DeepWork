@@ -15,7 +15,7 @@ use crate::a11y;
 use crate::dialogs::{DEBOUNCE, bind_spin_activate, presses};
 use crate::util::{
     AsyncFocusGuard, Debounce, FormError, MODE_DURATION, ModeSwitch, UntilPicker, WrapToggleGroup,
-    vbox,
+    close_if_open, vbox,
 };
 use crate::window::Ctx;
 
@@ -277,7 +277,7 @@ impl Timer {
             let done = submit().await;
             self.busy.set(false);
             if let Some(done) = done {
-                dialog.close();
+                close_if_open(dialog);
                 self.ctx.toast(&done);
             } else {
                 refresh();

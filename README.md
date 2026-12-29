@@ -4,7 +4,8 @@
 
 <p align="center">
   A website and app blocker for Linux and Windows with a GTK4 / libadwaita interface.<br>
-  Block distractions on demand or on a schedule, and lock yourself in so you can't give up halfway through.
+  Block distractions on demand or on a schedule, lock yourself in so you can't give up halfway through,
+  and let a coach look over your shoulder while you work.
 </p>
 
 <p align="center">
@@ -14,9 +15,9 @@
 
 <p align="center">
   <img src="docs/screenshots/focus.png" width="49%" alt="Focus page with a running, locked block">
+  <img src="docs/screenshots/coach.png" width="49%" alt="Focus Coach during a session: an owl says how it goes and what it noticed">
   <img src="docs/screenshots/edit.png" width="49%" alt="Block editor with filter lists and websites">
   <img src="docs/screenshots/stats.png" width="49%" alt="Statistics page">
-  <img src="docs/screenshots/settings.png" width="49%" alt="Settings page with notifications and sounds">
 </p>
 
 Inspired by [Cold Turkey Blocker](https://getcoldturkey.com) (not affiliated). DeepWork enforces its
@@ -29,6 +30,11 @@ DeepWork 0.x is in **beta**. [Install](#install) ·
 
 ## Features
 
+- **Focus Coach**: tell the owl on the *Coach* page your goal, and it looks over your shoulder while you
+  work on it. It gives you tips when you drift away, asks whether something belongs to your goal, reminds
+  you of breaks, and tells you afterwards how it went. It learns from your answers. With an optional
+  language model on your computer it also understands the titles of videos and pages. Nothing it sees
+  leaves your computer.
 - **Blocks**: named sets of websites and applications, each with its own color, schedule and lock.
 - **Website blocking** in every browser through `/etc/hosts`. In Chrome, Chromium, Brave, Edge and
   Vivaldi it also uses an enterprise URL blocklist, so all subdomains are covered right away and the
@@ -71,11 +77,6 @@ DeepWork 0.x is in **beta**. [Install](#install) ·
 
   A block includes a list by reference, so lists get new entries when DeepWork is updated.
   While a block is locked, lists can be added but not removed.
-- **Focus Coach**: tell the owl on the *Coach* page your goal, and it looks over your shoulder while you
-  work on it. It gives you tips when you drift away, asks whether something belongs to your goal, reminds
-  you of breaks, and tells you afterwards how it went. It learns from your answers. With an optional
-  language model on your computer it also understands the titles of videos and pages. Nothing it sees
-  leaves your computer.
 - **Custom lists**: your own website lists, shared between blocks and refreshed from a web address
   whenever you ask.
 - **Import** your own website lists from a file: plain domains, hosts files (`0.0.0.0 example.com`),
@@ -182,8 +183,8 @@ cd deepwork-*-linux-x86_64
 
 The binaries need systemd, GTK ≥ 4.14 and libadwaita ≥ 1.7 (Debian 13, Ubuntu 25.04, Fedora 42,
 Arch or newer); `nftables` for the encrypted-DNS blocking, the HTTPS filter and keeping browsers
-from looking up blocked sites around the hosts file; and `curl` to refresh custom lists and to
-download the language model of Focus Coach.
+from looking up blocked sites around the hosts file; and `curl` to refresh custom lists, to
+download the language model of Focus Coach, and to sync over a server of your own.
 
 ### Linux, from source
 
@@ -405,8 +406,9 @@ DEEPWORK_DEBUG_PAGE=stats DEEPWORK_DEBUG_SIZE=1000x720 DEEPWORK_DEBUG_SHOT=/tmp/
 `DEEPWORK_DEBUG_OPEN=edit|start|unlock|apps|new` also opens a dialog first.
 
 The CI workflow (`.github/workflows/ci.yml`) runs the format check, Clippy and the tests in an Arch
-Linux container and on Windows, builds the Windows installers for x64 and ARM64, and tests them
-end to end (install, block, update, uninstall) on Windows runners of both kinds.
+Linux container and on Windows, uses the app at random for a minute to find crashes, builds the Linux
+packages and the Windows installers for x64 and ARM64, and tests them end to end (install, block,
+update from the latest release, uninstall) on Debian, Fedora, Arch, and Windows runners of both kinds.
 
 Unit tests go in a `tests.rs` next to the code they test (`#[cfg(test)] mod tests;`), not inline.
 CodeQL (`.github/workflows/codeql.yml`) skips those files, so test passwords and the like don't

@@ -44,6 +44,18 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
+The tests of the windows need a display. Without one they pass without testing anything, so CI runs them on GTK's Broadway display, which nobody sees (needs `gtk4-broadwayd`, `dbus-run-session`, a font, and `adwaita-icon-theme`). There, they fail if the display is missing:
+
+```sh
+.github/scripts/with-display.sh cargo test --workspace --locked
+```
+
+CI then uses the whole app at random, together with a sandboxed service, to find what makes it crash (`crates/gui/src/tests/monkey.rs`). It prints each step before it does it. The same seed does about the same things again (the clock and the service have a say, too):
+
+```sh
+.github/scripts/with-display.sh .github/scripts/gui-monkey.sh 60 1 2 3    # seconds, then a seed for each run
+```
+
 ### Portable Crates (Windows or Linux without GTK4/libadwaita dev libraries)
 
 ```sh
@@ -59,6 +71,7 @@ Run from an MSYS2 `UCRT64` shell (with `cc:p pkgconf:p rust:p gtk4:p libadwaita:
 ```sh
 cargo clippy --locked -p deepwork --all-targets -- -D warnings
 cargo test --locked -p deepwork
+.github/scripts/gui-monkey.sh 60 1 2 3    # uses the app at random, with its windows on the screen
 ```
 
 ### Dependency Policy (`deny.toml`)
@@ -142,6 +155,7 @@ If [`just`](https://github.com/casey/just) is installed, the root `justfile` pro
 - `just fmt` — format check
 - `just clippy` / `just clippy-portable` — strict Clippy (full workspace / portable crates)
 - `just test` / `just test-portable` — tests (full workspace / portable crates)
+- `just test-gui` / `just monkey` — all tests on a display that nobody sees / use the app at random for a minute (Linux)
 - `just deny` — `cargo-deny` check
 - `just check-ps1` — `.github/scripts/*.ps1` ASCII and AST check
 - `just test-ps1` — Windows E2E Defender fallback unit test and stop-block helper test (`.github/scripts/test-windows-e2e-defender.ps1` and `.github/scripts/test-windows-e2e-stop-block.ps1`, cross-platform with `pwsh`)
@@ -208,7 +222,7 @@ Build and validate the Arch Linux package (requires an unprivileged user on Arch
 
 ## Windows End-to-End Tests
 
-`.github/scripts/windows-e2e.ps1` exercises the Windows installer, service, CLI, app blocking, Defender scan, GUI screenshots, update flow, and uninstall flow. It must be run from an **elevated (Administrator) PowerShell** session on Windows against a built installer (`*-setup.exe` produced by `.github/scripts/package-windows.ps1`).
+`.github/scripts/windows-e2e.ps1` exercises the Windows installer, service, CLI, app blocking, Defender scan, GUI screenshots, update flow, uninstall flow, and the update from the latest published release (downloaded from GitHub). It must be run from an **elevated (Administrator) PowerShell** session on Windows against a built installer (`*-setup.exe` produced by `.github/scripts/package-windows.ps1`).
 
 ### Fast mode (matches normal pull request CI)
 

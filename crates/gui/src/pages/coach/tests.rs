@@ -67,6 +67,11 @@ fn the_coach_introduces_itself_in_a_few_steps() {
         next("Let's go");
         assert!(page.root.says("Step 1 of 3"));
         says("May I see which website is in front?");
+        let mut old = seeing(None);
+        old.extension.version = Some("0.6.0".into());
+        shows(&page, old);
+        says("Your browser still has my old extension.");
+        assert!(page.root.says("An old version is connected"));
         shows(&page, seeing(None));
         says("I can see your browser. Perfect!");
         assert!(page.root.says("Connected: Firefox"));
@@ -203,6 +208,11 @@ fn a_running_session_shows_how_it_goes_and_what_the_coach_noticed() {
         coach.desktop_tracking_available = false;
         shows(&page, seeing(Some(coach.clone())));
         assert!(live.root.says("I only see your browser here"));
+        let mut old = seeing(Some(coach.clone()));
+        old.extension.version = Some("0.6.0".into());
+        shows(&page, old);
+        assert!(live.root.says("Your browser still has my old extension"));
+        assert!(live.root.button("Set Up").get_visible());
         let blind = make!(Status, ..status(1, []), coach: Some(coach));
         shows(&page, blind);
         assert!(live.root.says("I can't see your websites"));

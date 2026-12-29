@@ -20,7 +20,10 @@ jobs:
     container: archlinux:latest@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
     steps:
       - name: Install dependencies
-        run: pacman -Syu --noconfirm --needed base-devel git gtk4 libadwaita alsa-lib rustup shellcheck actionlint python python-yaml namcap
+        # dbus, the font and the icons are for the tests of the windows.
+        run: >-
+          pacman -Syu --noconfirm --needed base-devel git gtk4 libadwaita alsa-lib rustup shellcheck actionlint
+          python python-yaml namcap dbus ttf-dejavu adwaita-icon-theme
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -47,7 +50,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test --workspace --locked
+        run: .github/scripts/with-display.sh cargo test --workspace --locked
+      # Clicks and types at random in the app, together with a real service.
+      - name: Use the app at random
+        run: .github/scripts/with-display.sh .github/scripts/gui-monkey.sh 60 1 2 3 "$GITHUB_RUN_NUMBER"
 
   # The Linux packages (tarball, .deb, .rpm), built on the oldest supported
   # system (Debian 13), checked with lintian and the desktop validators.
@@ -288,8 +294,6 @@ jobs:
             ${{ runner.temp }}/msys64
             ${{ runner.temp }}/setup-msys2
           key: msys2-env-v4-x64-UCRT64-${{ steps.msys-week.outputs.setup_sha }}-${{ hashFiles('.github/msys2-packages.txt') }}-${{ steps.msys-week.outputs.week }}
-          restore-keys: |
-            msys2-env-v4-x64-UCRT64-${{ steps.msys-week.outputs.setup_sha }}-${{ hashFiles('.github/msys2-packages.txt') }}-
       - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         if: steps.msys-cache.outputs.cache-hit != 'true'
         with:
@@ -369,6 +373,13 @@ jobs:
           CARGO_TARGET_DIR: target-gnu
           CARGO_HOME: ${{ github.workspace }}/.cargo-gnu
         run: cargo test --locked -p deepwork
+      # Like on Linux (see the "check" job), but with the tray, hotkeys, and dialogs of Windows.
+      - name: Use the app at random
+        shell: msys2 {0}
+        env:
+          CARGO_TARGET_DIR: target-gnu
+          CARGO_HOME: ${{ github.workspace }}/.cargo-gnu
+        run: .github/scripts/gui-monkey.sh 60 1 2 3
 
   # The GTK app for Windows (built with MSYS2, natively for x64 and ARM64),
   # the installer, then an end-to-end test of it: install, block, check,
@@ -418,6 +429,8 @@ jobs:
       # reinstalling ~150 GTK/Rust packages (takes 2-3 min on ARM64).
       # The setup-msys2 short SHA (derived automatically by msys-week) and package
       # manifest hash invalidate the snapshot when setup inputs change.
+      # Without restore-keys: setup-msys2 refuses to install over an older snapshot, so
+      # nothing would work from Monday on until somebody deletes that one.
       - name: Cache MSYS2 environment
         id: msys-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -426,8 +439,6 @@ jobs:
             ${{ runner.temp }}/msys64
             ${{ runner.temp }}/setup-msys2
           key: msys2-env-v4-${{ matrix.arch }}-${{ matrix.msystem }}-${{ steps.msys-week.outputs.setup_sha }}-${{ hashFiles('.github/msys2-packages.txt') }}-${{ steps.msys-week.outputs.week }}
-          restore-keys: |
-            msys2-env-v4-${{ matrix.arch }}-${{ matrix.msystem }}-${{ steps.msys-week.outputs.setup_sha }}-${{ hashFiles('.github/msys2-packages.txt') }}-
       - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         if: steps.msys-cache.outputs.cache-hit != 'true'
         with:

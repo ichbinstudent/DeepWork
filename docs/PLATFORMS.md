@@ -34,6 +34,8 @@ and the service refuses it.
 | Hardcore lock | ✅ | — |
 | Tray icon | ✅ | ✅ |
 | Floating mini-timer | ✅ (best-effort on-top) | ✅ (always-on-top) |
+| Focus Coach | ✅ (websites with the browser extension; apps on X11 only) | ✅ |
+| [Sync](SYNC.md) between computers | ✅ | ✅ |
 | Do Not Disturb during blocks | ✅ (GNOME, KDE Plasma, Xfce) | ✅ |
 | Sounds | ✅ | ✅ |
 | Running-app picker | ✅ | ✅ |
@@ -84,6 +86,8 @@ and the service refuses it.
   aren't covered.
 - The DeepWork extension may not be able to connect in browsers installed as a Flatpak or Snap (Ubuntu's
   Firefox is a Snap), because they are kept apart from the rest of the system.
+- On Wayland, no program may see which window is in front. Focus Coach then only notices websites, and
+  only with the browser extension; usage limits count apps whenever they run.
 - The floating mini-timer runs as a compact utility window. Always-on-top pinning is best-effort on
   Linux because Wayland compositors restrict client-initiated always-on-top positioning; under X11
   or Wayland you can use your window manager's "Always on Top" window action if needed.

@@ -33,9 +33,9 @@ pub struct Store {
     stats_version: Cell<u64>,
     error: RefCell<Option<ClientError>>,
     /// Always-active callbacks (e.g. system tray icon).
-    listeners: RefCell<Vec<Box<dyn Fn()>>>,
+    listeners: RefCell<Vec<Rc<dyn Fn()>>>,
     /// Window and page callbacks, skipped while the main window is hidden.
-    ui_listeners: RefCell<Vec<Box<dyn Fn()>>>,
+    ui_listeners: RefCell<Vec<Rc<dyn Fn()>>>,
     ui_visible: Cell<bool>,
     mini_timer_visible: Cell<bool>,
     audio_muted: Cell<bool>,
@@ -148,13 +148,13 @@ impl Store {
 
     /// Register a callback run after every refresh (even when the window is hidden).
     pub fn subscribe(&self, f: impl Fn() + 'static) {
-        self.listeners.borrow_mut().push(Box::new(f));
+        self.listeners.borrow_mut().push(Rc::new(f));
     }
 
     /// Register a window/page callback skipped while the main window is hidden
     /// to the tray, and run immediately when the window becomes visible again.
     pub fn subscribe_ui(&self, f: impl Fn() + 'static) {
-        self.ui_listeners.borrow_mut().push(Box::new(f));
+        self.ui_listeners.borrow_mut().push(Rc::new(f));
     }
 
     /// Runs `f` now and after refreshes like [`Self::subscribe_ui`], as long as
@@ -401,20 +401,17 @@ impl Store {
     }
 
     fn notify_listeners(&self) {
-        // Clone the list of listeners isn't possible (Box<dyn Fn>), so hold a
-        // shared borrow; listeners must not subscribe while being notified.
-        for l in self.listeners.borrow().iter() {
-            l();
-        }
+        // A copy, because a listener may open a window or dialog with others.
+        let listeners = self.listeners.borrow().clone();
+        listeners.iter().for_each(|f| f());
         if self.ui_visible.get() {
             self.notify_ui();
         }
     }
 
     fn notify_ui(&self) {
-        for l in self.ui_listeners.borrow().iter() {
-            l();
-        }
+        let listeners = self.ui_listeners.borrow().clone();
+        listeners.iter().for_each(|f| f());
     }
 
     /// Runs `op` on the background worker.

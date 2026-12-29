@@ -16,9 +16,9 @@ use super::timed::{Question, cooldown};
 use super::{dialog_shell, explain, presses};
 use crate::a11y;
 use crate::util::{
-    AsyncFocusGuard, FormError, FormStatus, answer, ask, boxed_list, decorative_icon, glib_escape,
-    hbox, icon_button_labeled, plural, present_dialog_with_focus, rebuild_listbox,
-    set_control_name, set_row_key, spawn, text_button, text_px, vbox, wrap_label,
+    AsyncFocusGuard, FormError, FormStatus, answer, ask, boxed_list, close_if_open,
+    decorative_icon, glib_escape, hbox, icon_button_labeled, plural, present_dialog_with_focus,
+    rebuild_listbox, set_control_name, set_row_key, spawn, text_button, text_px, vbox, wrap_label,
 };
 use crate::window::Ctx;
 
@@ -443,7 +443,7 @@ pub async fn edit_custom_list(ctx: &Rc<Ctx>, existing: Option<CustomList>) -> Op
         enable(true);
         match result {
             Ok(Some(id)) => {
-                dialog.close();
+                close_if_open(&dialog);
                 return Some(id);
             }
             Ok(None) => {}

@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::MutexGuard;
 
-use deepwork_core::Held;
 use deepwork_core::model::is_bare_domain_rule;
 use deepwork_core::protocol::{ExtensionState, ExtensionStatus};
+use deepwork_core::{Held, parse_semver};
 
 use super::Daemon;
 
@@ -22,10 +22,15 @@ const FIREFOX: &str = "Firefox";
 const MAX_RECENT_RENDERS: usize = 128;
 
 #[derive(Debug, Default)]
+struct Heartbeat {
+    at: f64,
+    version: Option<String>,
+}
+
+#[derive(Debug, Default)]
 pub(super) struct ExtensionTracker {
     /// Latest heartbeat by browser name (empty for an unknown browser).
-    last_seen: BTreeMap<&'static str, f64>,
-    version: Option<String>,
+    last_seen: BTreeMap<&'static str, Heartbeat>,
     recent_renders: HashMap<String, f64>,
 }
 
@@ -61,9 +66,10 @@ impl ExtensionTracker {
         version: Option<&str>,
         now: f64,
     ) {
-        self.last_seen.insert(browser_name(browser), now);
+        let last = self.last_seen.entry(browser_name(browser)).or_default();
+        last.at = now;
         if let Some(version) = version.map(str::trim).filter(|v| !v.is_empty()) {
-            self.version = Some(version.chars().take(32).collect());
+            last.version = Some(version.chars().take(32).collect());
         }
     }
 
@@ -93,21 +99,22 @@ impl ExtensionTracker {
     /// private windows and browsers without the extension.
     pub(super) fn defers_firefox_url_filter(&self, now: f64) -> bool {
         let seen = self.last_seen.get(FIREFOX);
-        seen.is_some_and(|ts| is_fresh(*ts, now, EXTENSION_HEARTBEAT_TTL))
+        seen.is_some_and(|last| is_fresh(last.at, now, EXTENSION_HEARTBEAT_TTL))
     }
 
     pub(super) fn status(&self, now: f64) -> ExtensionStatus {
         let seen = self.last_seen.iter();
         let fresh: Vec<_> = seen
-            .filter(|(_, ts)| is_fresh(**ts, now, EXTENSION_HEARTBEAT_TTL))
-            .map(|(name, _)| name.to_string())
+            .filter(|(_, last)| is_fresh(last.at, now, EXTENSION_HEARTBEAT_TTL))
             .collect();
-        let connected = !fresh.is_empty();
+        let names = fresh.iter().map(|(name, _)| name.to_string());
+        let versions = fresh.iter().filter_map(|(_, last)| last.version.clone());
+        let last_seen = self.last_seen.values().map(|last| last.at);
         ExtensionStatus {
-            connected,
-            browsers: fresh.into_iter().filter(|name| !name.is_empty()).collect(),
-            version: self.version.clone().filter(|_| connected),
-            last_seen_secs: self.last_seen.values().copied().fold(0.0, f64::max) as u64,
+            connected: !fresh.is_empty(),
+            browsers: names.filter(|name| !name.is_empty()).collect(),
+            version: versions.min_by_key(|version| parse_semver(version)),
+            last_seen_secs: last_seen.fold(0.0, f64::max) as u64,
         }
     }
 

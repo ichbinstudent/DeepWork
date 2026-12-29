@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Install, use, update and remove a DeepWork package in a container, as
-# root. Containers have no systemd, so the test runs the service itself.
+# root, and update to it from the latest release, which is what people have.
+# Containers have no systemd, so the test runs the service itself.
 #   linux-package-test.sh PACKAGE
 set -euo pipefail
 pkg=$(realpath "$1")
@@ -15,6 +16,13 @@ if [[ $pkg == *.pkg.tar.zst ]]; then
     reinstall() { install; }
     remove() { pacman -R --noconfirm deepwork-bin; }
     package_files() { pacman -Qlq deepwork-bin; }
+    # Keeps the data, like "remove".
+    delete_data() { rm -rf /var/lib/deepwork /etc/deepwork; }
+    install_release() {
+        local pages=https://ichbinstudent.github.io/DeepWork/pacman/x86_64
+        download "$pages/deepwork-bin-$1-1-x86_64.pkg.tar.zst" /tmp/release.pkg.tar.zst
+        pacman -U --noconfirm /tmp/release.pkg.tar.zst
+    }
     purges=0
 elif command -v apt-get >/dev/null; then
     export DEBIAN_FRONTEND=noninteractive
@@ -24,6 +32,13 @@ elif command -v apt-get >/dev/null; then
     remove() { apt-get remove -y -q deepwork; }
     purge() { apt-get purge -y -q deepwork; }
     package_files() { dpkg -L deepwork; }
+    # "purge" did it.
+    delete_data() { :; }
+    install_release() {
+        command -v curl >/dev/null || apt-get install -y -q curl ca-certificates
+        download "$releases/download/v$1/deepwork_$1-1_amd64.deb" /tmp/release.deb
+        apt-get install -y -q /tmp/release.deb
+    }
     purges=1
 else
     install() { dnf install -y -q "$pkg"; }
@@ -31,8 +46,15 @@ else
     remove() { dnf remove -y -q deepwork; }
     purge() { :; }
     package_files() { rpm -ql deepwork; }
+    delete_data() { rm -rf /var/lib/deepwork /etc/deepwork; }
+    install_release() {
+        download "$releases/download/v$1/deepwork-$1-1.x86_64.rpm" /tmp/release.rpm
+        dnf install -y -q /tmp/release.rpm
+    }
     purges=0
 fi
+releases=https://github.com/ichbinstudent/DeepWork/releases
+download() { curl -sSfL --retry 3 --retry-all-errors --max-time 120 -o "$2" "$1"; }
 
 # Installing pulls in the dependencies and records who installed it.
 SUDO_UID=4242 install || fail "install"
@@ -157,4 +179,40 @@ elif [[ $purges == 1 ]]; then
     test ! -e /var/lib/deepwork -a ! -e /etc/deepwork || fail "purge deletes the data"
     ok "purge deletes the data"
 fi
+
+# Update from the latest release.
+delete_data
+command -v curl >/dev/null || { apt-get install -y -q curl ca-certificates || fail "curl"; }
+release=$(curl -sSfLI --retry 3 --retry-all-errors -o /dev/null -w '%{url_effective}' "$releases/latest")
+release=${release##*/v}
+echo "The latest release is $release"
+SUDO_UID=4242 install_release "$release" || fail "install the release $release"
+version_out=$(deepworkctl --version)
+grep -qF "deepworkctl $release" <<<"$version_out" || fail "the release $release runs"
+start_service
+deepworkctl add Test --lock none list:social example.com app:example >/dev/null
+deepworkctl add Locked --lock random example.org >/dev/null
+deepworkctl start Locked 30 >/dev/null
+stop_service
+install || fail "update from $release"
+version_out=$(deepworkctl --version)
+if [[ $version_out == "deepworkctl $release" ]]; then echo "note: $release is this version"; fi
+start_service
+deepworkctl locked || fail "the lock is kept through the update from $release"
+status_out=$(deepworkctl status) || fail "status after the update from $release"
+for block in Test Locked; do
+    grep -q "$block" <<<"$status_out" || fail "$block is kept through the update from $release"
+done
+json=$(deepworkctl status --json)
+for part in example.com list:social example.org; do
+    grep -qF "${part#list:}" <<<"$json" || fail "$part is kept through the update from $release"
+done
+deepworkctl start Test 5 >/dev/null || fail "a block from $release starts"
+deepworkctl coach start "Write the report" 5 >/dev/null || fail "Focus Coach starts after the update"
+review=$(deepworkctl coach stop) || fail "Focus Coach stops after the update"
+grep -q "Write the report" <<<"$review" || fail "Focus Coach's review after the update"
+if remove; then fail "removal goes ahead while a block from $release is locked"; fi
+! grep -q "panicked at" /tmp/deepwork.log || fail "$(cat /tmp/deepwork.log)"
+stop_service
+ok "updating from $release keeps blocks and the lock"
 echo "All package checks passed."

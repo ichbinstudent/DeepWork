@@ -2,6 +2,7 @@ use super::row_key;
 use adw::prelude::*;
 use gtk::glib::translate::{FromGlibPtrFull, IntoGlib, ToGlibPtr};
 use gtk::{AccessibleRole, gdk};
+use std::cell::RefCell;
 use std::sync::{LazyLock, mpsc};
 
 /// Finds widgets below a widget, or the widget itself. What has to be there is
@@ -146,11 +147,23 @@ impl<T: IsA<gtk::Widget>> Find for T {}
 /// Run a GTK4/libadwaita widget test on a single dedicated GTK main thread so
 /// multiple GTK tests in the same binary never panic with "Attempted to
 /// initialize GTK from two different threads".
+///
+/// Passes without running anything if there is no display, unless `DEEPWORK_TEST_DISPLAY`
+/// says that there is one (`.github/scripts/with-display.sh`).
 pub(crate) fn run_on_gtk_thread(f: impl FnOnce() + Send + 'static) {
     type Job = Box<dyn FnOnce() + Send>;
-    type Message = (Job, mpsc::Sender<std::thread::Result<()>>);
+    type Message = (Job, mpsc::Sender<Result<(), String>>);
+    thread_local! {
+        static PANIC: RefCell<String> = RefCell::default();
+    }
     static TX: LazyLock<mpsc::Sender<Message>> = LazyLock::new(|| {
         let (tx, rx) = mpsc::channel::<Message>();
+        // Rust would count what this thread prints as output of the test that started it.
+        let print = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic| {
+            PANIC.set(panic.to_string());
+            print(panic);
+        }));
         std::thread::spawn(move || {
             let ok =
                 gtk::init().is_ok() && gdk::Display::default().is_some() && adw::init().is_ok();
@@ -158,13 +171,16 @@ pub(crate) fn run_on_gtk_thread(f: impl FnOnce() + Send + 'static) {
                 settings.set_gtk_enable_animations(false);
             }
             while let Ok((job, done)) = rx.recv() {
-                let res = if ok {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
-                } else {
-                    Ok(())
-                };
+                let must_run = std::env::var_os("DEEPWORK_TEST_DISPLAY").is_some();
+                let run = std::panic::AssertUnwindSafe(|| {
+                    assert!(ok || !must_run, "there is no display");
+                    if ok {
+                        job();
+                    }
+                });
+                let res = std::panic::catch_unwind(run);
                 deepwork_core::testing::start_clock();
-                let _ = done.send(res);
+                let _ = done.send(res.map_err(|_| PANIC.take()));
             }
         });
         tx
@@ -172,8 +188,8 @@ pub(crate) fn run_on_gtk_thread(f: impl FnOnce() + Send + 'static) {
 
     let (done_tx, done_rx) = mpsc::channel();
     TX.send((Box::new(f), done_tx)).unwrap();
-    if let Err(payload) = done_rx.recv().unwrap() {
-        std::panic::resume_unwind(payload);
+    if let Err(panic) = done_rx.recv().unwrap() {
+        panic!("{panic}");
     }
 }
 

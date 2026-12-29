@@ -1,4 +1,4 @@
-use crate::util::tests::{Find, pump_events, run_on_gtk_thread};
+use crate::util::tests::{Find, pump_events, run_on_gtk_thread, wait_for};
 use crate::util::{hbox, vbox};
 use deepwork_core::model::{BlockConfig, LockKind};
 use deepwork_core::protocol::BlockStatus;
@@ -82,5 +82,56 @@ fn editor_save_alert_dialogs_restore_focus_on_cancel() {
 
         ctx.window.close();
         pump_events();
+    });
+}
+
+/// Types `text` into the field for a number called `title` without confirming it.
+fn start_typing(page: &adw::NavigationPage, title: &str, text: &str) -> adw::SpinRow {
+    let row = page.titled::<adw::SpinRow>(title);
+    let field = row.only::<gtk::Text>();
+    assert!(field.grab_focus());
+    field.set_text(text);
+    row
+}
+
+#[test]
+fn a_number_can_be_typed_until_a_dialog_opens() {
+    run_on_gtk_thread(|| {
+        let ctx = crate::window::tests::test_ctx([]);
+        ctx.open();
+        let page = ctx.edit(None);
+        wait_for(|| page.is_mapped());
+        let buttons = ["Choose apps", "Add lists"];
+        for (button, minutes) in buttons.into_iter().zip([15.0, 20.0]) {
+            let row = start_typing(&page, "Daily break allowance", &minutes.to_string());
+            let button = page.get(|content: &adw::ButtonContent| content.label() == button);
+            let button = button.ancestor(gtk::Button::static_type());
+            button.and_downcast::<gtk::Button>().unwrap().emit_clicked();
+            assert_eq!(row.value(), minutes);
+            ctx.dialog().force_close();
+            pump_events();
+        }
+    });
+}
+
+#[test]
+fn a_number_that_is_still_typed_counts_when_saving_or_leaving() {
+    run_on_gtk_thread(|| {
+        let ctx = crate::window::tests::test_ctx([]);
+        ctx.open();
+        let page = ctx.edit(None);
+        wait_for(|| page.is_mapped());
+        assert!(!ctx.has_unsaved_editor_changes());
+        let row = start_typing(&page, "Daily break allowance", "15");
+        assert!(ctx.has_unsaved_editor_changes());
+        assert_eq!(row.value(), 15.0);
+
+        // The focus goes from there to what's wrong.
+        let redirect = page.titled::<adw::EntryRow>("Redirect to URL");
+        redirect.set_text("not a link");
+        let row = start_typing(&page, "Daily break allowance", "20");
+        page.button("Create").emit_clicked();
+        assert_eq!(row.value(), 20.0);
+        assert!(crate::util::has_focus_within(&redirect));
     });
 }

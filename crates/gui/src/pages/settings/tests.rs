@@ -330,16 +330,28 @@ fn extension_status_display_shows_install_guidance_and_connected_browsers() {
     assert!(disconnected.subtitle.contains("block page"));
     assert!(!disconnected.subtitle.contains("Manifest V3"));
 
-    let connected = extension_status_display(&ExtensionStatus {
-        connected: true,
-        browsers: vec!["Chromium".into(), "Firefox".into()],
-        version: Some("0.1.0".into()),
-        last_seen_secs: 1_700_000_000,
-    });
+    let with_version = |version: &str| {
+        extension_status_display(&ExtensionStatus {
+            connected: true,
+            browsers: vec!["Chromium".into(), "Firefox".into()],
+            version: Some(version.into()),
+            last_seen_secs: 1_700_000_000,
+        })
+    };
+    let connected = with_version("0.7.0");
     assert_eq!(connected.icon, "security-high-symbolic");
     assert!(connected.subtitle.contains("Connected"));
     assert!(connected.subtitle.contains("Chromium, Firefox"));
-    assert!(connected.subtitle.contains("v0.1.0"));
+    assert!(connected.subtitle.contains("v0.7.0"));
+
+    // Browsers keep the old one after an update of DeepWork, until they restart.
+    let old = with_version("0.6.0");
+    assert_eq!(old.icon, "security-low-symbolic");
+    assert!(
+        old.subtitle
+            .contains("Connected (Chromium, Firefox) (v0.6.0)")
+    );
+    assert!(old.subtitle.contains("Restart the browser"));
 }
 
 #[test]

@@ -48,6 +48,7 @@ pub(super) struct Setup {
     pub root: gtk::Box,
     step: Cell<Step>,
     sees_websites: Cell<bool>,
+    is_old_extension: Cell<bool>,
     progress: gtk::Label,
     steps: gtk::Stack,
     back: gtk::Button,
@@ -204,6 +205,7 @@ impl Setup {
             root,
             step: Cell::new(Step::Hello),
             sees_websites: Cell::default(),
+            is_old_extension: Cell::default(),
             progress,
             steps,
             back,
@@ -307,6 +309,12 @@ impl Setup {
                 "I can see your browser. Perfect!",
                 "Now I notice when a website leads you away from your goal.",
             ),
+            Step::Websites if self.is_old_extension.get() => say(
+                CoachMood::Watching,
+                "Your browser still has my old extension.",
+                "Restart the browser, or reload the extension there. Then I can see which website \
+                 is in front.",
+            ),
             Step::Websites => say(
                 CoachMood::Watching,
                 "May I see which website is in front?",
@@ -334,7 +342,9 @@ impl Setup {
 
     pub fn update(&self, status: &Status) {
         let extension = &status.extension;
-        let icon = if extension.connected {
+        let is_old = extension.is_too_old_for_coach();
+        let sees_websites = extension.connected && !is_old;
+        let icon = if sees_websites {
             "security-high-symbolic"
         } else {
             "security-low-symbolic"
@@ -342,12 +352,18 @@ impl Setup {
         self.website_icon.set_icon_name(Some(icon));
         self.website_row.set_subtitle(&if !extension.connected {
             "Not connected yet. You can also do this later".to_string()
+        } else if is_old {
+            "An old version is connected".to_string()
         } else if extension.browsers.is_empty() {
             "Connected".to_string()
         } else {
             format!("Connected: {}", extension.browsers.join(", "))
         });
-        if self.sees_websites.replace(extension.connected) != extension.connected {
+        let before = (
+            self.sees_websites.replace(sees_websites),
+            self.is_old_extension.replace(is_old),
+        );
+        if before != (sees_websites, is_old) {
             (self.on_change)();
         }
         if !self.saving.get() {
