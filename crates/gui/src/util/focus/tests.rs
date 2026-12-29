@@ -255,6 +255,30 @@ fn nothing_in_a_closed_dialog_gets_the_focus() {
 }
 
 #[test]
+fn a_dialog_is_still_there_when_its_close_button_returns() {
+    use adw::DialogPresentationMode::{BottomSheet, Floating};
+    run_on_gtk_thread(|| {
+        let scene = Scene::new();
+        for mode in [Floating, BottomSheet] {
+            let content = adw::ToolbarView::new();
+            content.add_top_bar(&adw::HeaderBar::new());
+            let dialog = adw::Dialog::builder()
+                .child(&content)
+                .presentation_mode(mode)
+                .build();
+            present_dialog(&dialog, Some(scene.window.upcast_ref()));
+            let close = content.get::<gtk::Button>(|button| button.has_css_class("close"));
+            wait_for(|| close.is_mapped());
+            let weak = dialog.downgrade();
+            drop((content, dialog));
+            close.emit_clicked();
+            assert!(weak.upgrade().is_some(), "{mode:?}");
+            wait_for(|| weak.upgrade().is_none());
+        }
+    });
+}
+
+#[test]
 fn a_number_is_taken_over_while_it_is_typed() {
     run_on_gtk_thread(|| {
         let scene = Scene::new();

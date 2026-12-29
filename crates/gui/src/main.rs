@@ -644,7 +644,8 @@ fn present_about_dialog(gapp: &adw::Application) {
         .license_type(gtk::License::Gpl30)
         .comments("Block distracting websites and apps, on a schedule or on demand, with locks you can't easily talk your way out of.")
         .build();
-    dialog.present(gapp.active_window().as_ref());
+    let window = gapp.active_window();
+    util::present_dialog(&dialog, window.as_ref().map(|window| window.upcast_ref()));
 }
 
 fn register_app_actions(gapp: &adw::Application, app: &Rc<App>) {

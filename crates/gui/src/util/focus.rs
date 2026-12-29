@@ -148,6 +148,23 @@ pub fn set_banner_revealed_with_fallback(
     })
 }
 
+/// Shows `dialog` on top of `parent`, or in a window of its own.
+///
+/// libadwaita lets go of a dialog that was closed, and goes on using it: when animations are off
+/// (GTK follows the setting of Windows), or when the dialog is at the bottom of a narrow window. If
+/// nobody else keeps it, that may crash, so this does until libadwaita is done.
+pub fn present_dialog(dialog: &impl IsA<adw::Dialog>, parent: Option<&gtk::Widget>) {
+    let dialog = dialog.upcast_ref::<adw::Dialog>();
+    let kept = RefCell::new(Some(dialog.clone()));
+    dialog.connect_parent_notify(move |dialog| {
+        if dialog.parent().is_none() {
+            let kept = kept.take();
+            glib::idle_add_local_once(move || drop(kept));
+        }
+    });
+    dialog.present(parent);
+}
+
 /// Shows `dialog` and waits for its answer. When the caller has reacted to it,
 /// the focus goes back to the widget in `parent` that had it before, or to one
 /// of `fallbacks`, unless it is somewhere already.
@@ -186,7 +203,7 @@ pub fn answer(
             });
         }));
     }));
-    dialog.present(Some(parent));
+    present_dialog(dialog, Some(parent.upcast_ref()));
     async move { rx.recv().await.unwrap_or_default() }
 }
 
@@ -231,7 +248,7 @@ pub fn present_dialog_with_focus(
         });
     }
     dialog.set_focus(initial);
-    dialog.present(Some(parent));
+    present_dialog(dialog, Some(parent));
     if let Some(initial) = initial.map(|w| w.upcast_ref::<gtk::Widget>()) {
         initial.grab_focus();
         let initial = initial.downgrade();
