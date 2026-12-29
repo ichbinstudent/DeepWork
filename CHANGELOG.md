@@ -9,8 +9,9 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 ## [0.7.0] - 2026-12-29
 
 DeepWork gets a coach that looks over your shoulder, and the same blocks on all of your computers.
-Version 0.6.0 was never published, so what is listed there is new for you, too: the browser extension
-comes with DeepWork on Linux, and *Settings* shows how to add it.
+The browser extension is in the Chrome Web Store and in Firefox Add-ons now. Version 0.6.0 was never
+published, so what is listed there is new for you, too: browsers on Linux connect to DeepWork without
+any setup.
 
 ### Added
 
@@ -48,6 +49,11 @@ comes with DeepWork on Linux, and *Settings* shows how to add it.
   what distraction starts with, and at which time of day you are most focused. If your focus usually
   ends earlier, a new session offers a shorter duration. In the terminal: `deepworkctl coach insights`
   and `deepworkctl coach rules`.
+- **Browser extension in the stores**: Add it from the
+  [Chrome Web Store](https://chromewebstore.google.com/detail/affbhkbblidmmbokjacjjbeglikdnmmf) or from
+  [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/deepwork-companion/), where it now stays when
+  you close Firefox. On Windows, Chrome and Brave add it by themselves; you can turn that off when you
+  install DeepWork. *Settings → Block page → Set Up* has both addresses.
 - **News list**: Google News is on it now.
 - **Mini-timer**: It shows Focus Coach sessions too, with your goal, the time left, and what the coach
   says. *Settings → General → Show when a session starts* opens it by itself.
@@ -55,8 +61,8 @@ comes with DeepWork on Linux, and *Settings* shows how to add it.
 ### Changed
 
 - **Settings**: *Backup & Help* is called *Sync & Backup* now. The help is under *General*.
-- **Browser extension**: After an update, browsers keep the old one until they restart. DeepWork says so,
-  because Focus Coach can't see your websites until then.
+- **Browser extension**: DeepWork says when a browser has one that is too old for Focus Coach, which can't
+  see your websites until the browser has updated it.
 - **Keyboard shortcuts**: `Ctrl+2` opens *Coach*. *Freeze*, *Statistics*, and *Settings* have moved to
   `Ctrl+3` to `Ctrl+5`.
 

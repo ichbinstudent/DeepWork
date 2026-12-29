@@ -55,11 +55,12 @@ keeps no list of the pages. When it replaces a blocked page, it tells the DeepWo
 computer the name of that site, so that you don't get a notification about it as well. The service
 remembers the name for a few seconds.
 
-Only while you explicitly start a **Focus Coach** session, the extension reports the active
-tab's domain and title to the local DeepWork service on the same computer to detect context drift and
-tab spirals, and can close a tab you explicitly choose to park. Outside an active Focus Coach session,
-no tab telemetry is sent. Full URLs are never written to the context log and are saved locally only
-for items you explicitly park for later.
+Only while a **Focus Coach** session runs that you started, the extension tells the DeepWork service on
+the same computer the address and the title of the page in front, so that the coach notices when you
+drift away, and it can close a tab that you choose to park. Without a session, the service only gets the
+names of the blocked sites, as described above. DeepWork keeps the name of the website and the title in its
+history (see [What it stores](#what-it-stores)), and only saves the full address of what you park for
+later.
 
 Firefox asks about this as "browsing activity" when you add the extension, because it counts what goes to
 an app on the same computer.

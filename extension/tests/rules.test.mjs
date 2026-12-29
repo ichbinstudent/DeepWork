@@ -417,9 +417,8 @@ test("the native host and the installer know the extension's ID", () => {
     .replace(/./g, (c) => String.fromCharCode(97 + parseInt(c, 16)));
   const host = read("../native-messaging/io.github.ichbinstudent.deepwork.chromium.json");
   assert.deepEqual(host.allowed_origins, [`chrome-extension://${id}/`]);
-  // Empty until the extension is in the Chrome Web Store.
   const [, storeId] = /#define StoreExtension "(\w*)"/.exec(text("../../windows/deepwork.iss"));
-  assert.ok(["", id].includes(storeId));
+  assert.equal(storeId, id);
   // Chrome doesn't show SVG icons.
   assert.match(icons["128"], /\.png$/);
 });

@@ -312,7 +312,7 @@ impl Setup {
             Step::Websites if self.is_old_extension.get() => say(
                 CoachMood::Watching,
                 "Your browser still has my old extension.",
-                "Restart the browser, or reload the extension there. Then I can see which website \
+                "Restart the browser, or update the extension there. Then I can see which website \
                  is in front.",
             ),
             Step::Websites => say(

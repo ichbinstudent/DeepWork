@@ -95,8 +95,8 @@ Locks are meant to hold, but never forever:
 - It only watches during a session that you started on the *Coach* page, and a short look at something
   else is fine with it. *Strictness* there sets how long it waits.
 - It sees websites only with the [browser extension](../extension/README.md). The *Coach* page says so if
-  it's missing, or if a browser still has the one from before an update of DeepWork: restart the browser,
-  or reload the extension there. In Firefox, add it again.
+  it's missing, or if a browser still has one from before version 0.7.0: restart the browser, or update the
+  extension on the browser's page for extensions.
 - On Linux with Wayland, it can't see which app is in front, only websites.
 - It leaves websites and apps alone that it doesn't know. *Distracts me*, below the session, teaches it
   one, and *Understand titles (local AI)* lets it judge by the title.

@@ -1,6 +1,5 @@
 //! How to add the browser extension.
 
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -13,20 +12,9 @@ use crate::pages::settings::extension_status_display;
 use crate::util::{action_button_row, decorative_image, glib_escape, present_dialog_with_focus};
 use crate::window::Ctx;
 
-const CHROMIUM_FOLDER: &str = "browser-extension";
-const FIREFOX_FOLDER: &str = "browser-extension-firefox";
-
-/// Where the installed program `exe` has the extension: next to it on Windows,
-/// in `share/deepwork` on Linux.
-fn installed_folder(exe: &Path, name: &str) -> Option<PathBuf> {
-    let bin = exe.parent()?;
-    let shared = bin.parent().map(|prefix| prefix.join("share/deepwork"));
-    [Some(bin.to_path_buf()), shared]
-        .into_iter()
-        .flatten()
-        .map(|dir| dir.join(name))
-        .find(|dir| dir.join("manifest.json").is_file())
-}
+const CHROME_WEB_STORE: &str =
+    "https://chromewebstore.google.com/detail/affbhkbblidmmbokjacjjbeglikdnmmf";
+const FIREFOX_ADD_ONS: &str = "https://addons.mozilla.org/firefox/addon/deepwork-companion/";
 
 /// `button`, called "Copy", copies `text`, and says so for a moment.
 pub(super) fn copy_on_click(ctx: &Rc<Ctx>, button: &gtk::Button, text: &str) {
@@ -45,20 +33,31 @@ pub(super) fn copy_on_click(ctx: &Rc<Ctx>, button: &gtk::Button, text: &str) {
     }));
 }
 
-/// A step that needs `text` in the browser, with a button that copies it.
-fn copy_row(ctx: &Rc<Ctx>, title: &str, text: &str, what: &str) -> (adw::ActionRow, gtk::Button) {
+/// Where `browser` gets the extension from: the page of a store, with a button that copies its
+/// address. The browser that opens addresses may be another one.
+fn store(
+    ctx: &Rc<Ctx>,
+    browser: &str,
+    note: &str,
+    page: &str,
+) -> (adw::PreferencesGroup, gtk::Button) {
+    let group = adw::PreferencesGroup::builder()
+        .title(browser)
+        .description(note)
+        .build();
     let (row, button) = action_button_row(
-        title,
-        &glib_escape(text),
+        "Open this address in the browser and add the extension",
+        &glib_escape(page),
         "Copy",
         &[],
-        &format!("Copy {what}"),
+        &format!("Copy the address for {browser}"),
     );
-    copy_on_click(ctx, &button, text);
-    (row, button)
+    copy_on_click(ctx, &button, page);
+    group.add(&row);
+    (group, button)
 }
 
-fn build(ctx: &Rc<Ctx>, folder: impl Fn(&str) -> Option<PathBuf>) -> (adw::Dialog, gtk::Button) {
+fn build(ctx: &Rc<Ctx>) -> (adw::Dialog, gtk::Button) {
     let content = dialog_box(18);
 
     let status = adw::PreferencesGroup::new();
@@ -78,63 +77,27 @@ fn build(ctx: &Rc<Ctx>, folder: impl Fn(&str) -> Option<PathBuf>) -> (adw::Dialo
         }),
     );
 
-    let step = |title: &str| adw::ActionRow::builder().title(title).build();
-    let missing = || {
-        step("DeepWork's folder with the extension is missing. Install DeepWork again to get it.")
+    // The installer for Windows makes Chrome and Brave add it (`windows/deepwork.iss`).
+    let note = if cfg!(windows) {
+        "Chrome and Brave add it by themselves, unless you turned that off when you installed \
+         DeepWork. If it's missing there, restart the browser. Edge asks you first to allow \
+         extensions from other stores."
+    } else {
+        "Edge asks you first to allow extensions from other stores."
     };
+    let browsers = "Chrome, Chromium, Edge, Brave, or Vivaldi";
+    let (chromium, first) = store(ctx, browsers, note, CHROME_WEB_STORE);
+    let note = "It needs Firefox 142 or newer.";
+    let (firefox, _) = store(ctx, "Firefox", note, FIREFOX_ADD_ONS);
+    append!(content; chromium, firefox);
 
-    let chromium = adw::PreferencesGroup::builder()
-        .title("Chrome, Chromium, Edge, Brave, or Vivaldi")
-        .build();
-    let (page, first) = copy_row(
-        ctx,
-        "1. Open this address in the browser",
-        "chrome://extensions",
-        "the address for Chrome and similar browsers",
-    );
-    chromium.add(&page);
-    chromium.add(&step("2. Turn on “Developer mode”"));
-    match folder(CHROMIUM_FOLDER) {
-        Some(dir) => {
-            let title = "3. Choose “Load unpacked” and select this folder";
-            let what = "the folder for Chrome and similar browsers";
-            chromium.add(&copy_row(ctx, title, &dir.to_string_lossy(), what).0);
-        }
-        None => chromium.add(&missing()),
-    }
-    content.append(&chromium);
-
-    let firefox = adw::PreferencesGroup::builder()
-        .title("Firefox")
-        .description("Firefox removes the extension when you close it. Add it again after that.")
-        .build();
-    let (page, _) = copy_row(
-        ctx,
-        "1. Open this address in Firefox",
-        "about:debugging#/runtime/this-firefox",
-        "the address for Firefox",
-    );
-    firefox.add(&page);
-    match folder(FIREFOX_FOLDER) {
-        Some(dir) => {
-            let title = "2. Choose “Load Temporary Add-on” and select this file";
-            let file = dir.join("manifest.json");
-            firefox.add(&copy_row(ctx, title, &file.to_string_lossy(), "the file for Firefox").0);
-        }
-        None => firefox.add(&missing()),
-    }
-    content.append(&firefox);
-
-    (
-        dialog_shell("Set Up Browser Extension", 520, &content),
-        first,
-    )
+    let dialog = dialog_shell("Set Up Browser Extension", 520, &content);
+    (dialog, first)
 }
 
 /// Shows how to add the extension to a browser, and whether it's connected.
 pub fn extension_setup(ctx: &Rc<Ctx>) {
-    let exe = std::env::current_exe().unwrap_or_default();
-    let (dialog, first) = build(ctx, |name| installed_folder(&exe, name));
+    let (dialog, first) = build(ctx);
     present_dialog_with_focus(&dialog, &ctx.window, Some(&first));
 }
 

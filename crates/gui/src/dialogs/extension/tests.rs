@@ -1,5 +1,3 @@
-use std::fs;
-
 use deepwork_core::protocol::{ExtensionStatus, Status};
 
 use super::*;
@@ -7,65 +5,41 @@ use crate::util::tests::{Find, assert_controls_exposed, pump_events, run_on_gtk_
 use crate::window::tests::test_ctx;
 
 #[test]
-fn finds_the_folder_of_the_installed_program() {
-    let root = std::env::temp_dir().join(format!("deepwork-extension-{}", std::process::id()));
-    for (exe, folder) in [
-        (
-            "linux/bin/deepwork",
-            "linux/share/deepwork/browser-extension",
-        ),
-        ("windows/deepwork.exe", "windows/browser-extension"),
-    ] {
-        let (exe, folder) = (root.join(exe), root.join(folder));
-        fs::create_dir_all(&folder).unwrap();
-        assert_eq!(installed_folder(&exe, CHROMIUM_FOLDER), None);
-        fs::write(folder.join("manifest.json"), "{}").unwrap();
-        assert_eq!(installed_folder(&exe, CHROMIUM_FOLDER), Some(folder));
-        assert_eq!(installed_folder(&exe, FIREFOX_FOLDER), None);
-    }
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn each_browser_gets_its_own_folder() {
+fn each_browser_gets_it_from_its_store() {
     run_on_gtk_thread(|| {
         let ctx = test_ctx([]);
-        let (dialog, first) = build(&ctx, |name| Some(Path::new("/x & y").join(name)));
-        present_dialog_with_focus(&dialog, &ctx.window, Some(&first));
+        ctx.open();
+        extension_setup(&ctx);
         pump_events();
+        let dialog = ctx.dialog();
         assert_controls_exposed(dialog.upcast_ref());
-        let folder = Path::new("/x & y");
-        for (title, path) in [
-            (
-                "3. Choose “Load unpacked” and select this folder",
-                folder.join("browser-extension"),
-            ),
-            (
-                "2. Choose “Load Temporary Add-on” and select this file",
-                folder
-                    .join("browser-extension-firefox")
-                    .join("manifest.json"),
-            ),
-        ] {
-            // The row's own subtitle has markup or not, depending on libadwaita.
-            let row: adw::ActionRow = dialog.titled(title);
-            let path = path.to_string_lossy();
-            assert!(row.has(|l: &gtk::Label| l.text() == *path), "{path}");
+        for page in [CHROME_WEB_STORE, FIREFOX_ADD_ONS] {
+            assert!(dialog.has(|l: &gtk::Label| l.text() == page), "{page}");
         }
+        let first = dialog.button("Copy");
+        assert!(first.has_focus());
         first.emit_clicked();
         assert_eq!(first.label().unwrap(), "Copied");
     });
 }
 
+/// The browsers' connection to DeepWork only accepts the extension with this ID.
 #[test]
-fn says_when_the_extension_connects_or_is_missing() {
+fn the_page_in_the_store_is_the_one_of_our_extension() {
+    let host = include_str!(
+        "../../../../../extension/native-messaging/io.github.ichbinstudent.deepwork.chromium.json"
+    );
+    let (_, id) = CHROME_WEB_STORE.rsplit_once('/').unwrap();
+    assert!(host.contains(&format!("chrome-extension://{id}/")), "{id}");
+}
+
+#[test]
+fn says_when_the_extension_connects() {
     run_on_gtk_thread(|| {
         let ctx = test_ctx([]);
-        let (dialog, _) = build(&ctx, |_| None);
+        let (dialog, _) = build(&ctx);
         dialog.present(Some(&ctx.window));
         pump_events();
-        let missing = |row: &adw::ActionRow| row.title().contains("is missing");
-        assert_eq!(dialog.all().iter().filter(|row| missing(row)).count(), 2);
 
         let subtitle = || {
             let row: adw::ActionRow = dialog.titled("Browser extension");

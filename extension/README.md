@@ -11,23 +11,32 @@ The DeepWork Companion extension renders DeepWork's in-tab block page (with the 
 
 ## Installing the Extension
 
-The extension comes with DeepWork, and browsers can connect to the service without any setup. In the app,
-open **Settings**, find **Browser extension** under *Block page* and choose **Set Up**. It shows these
-steps, with buttons that copy the addresses and paths:
+- **Chrome, Chromium, Edge, Brave, Vivaldi**: add it from the
+  [Chrome Web Store](https://chromewebstore.google.com/detail/affbhkbblidmmbokjacjjbeglikdnmmf). Edge asks
+  you first to allow extensions from other stores. On Windows, Chrome and Brave add it by themselves,
+  unless you turn that off when you install DeepWork.
+- **Firefox (142+)**: add it from
+  [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/deepwork-companion/).
+
+It connects to DeepWork without any setup, and the browser keeps it up to date. In the app, *Settings →
+Block page → Set Up* has both addresses and shows whether the extension is connected.
+
+### From DeepWork's Folder
+
+DeepWork also comes with the extension, for development and for computers that can't open the stores:
 
 - **Chrome, Chromium, Edge, Brave, Vivaldi**: open `chrome://extensions`, turn on **Developer mode**, choose
   **Load unpacked** and select the folder `browser-extension`. The extension's ID is always
-  `affbhkbblidmmbokjacjjbeglikdnmmf`.
+  `affbhkbblidmmbokjacjjbeglikdnmmf`, as in the store.
 - **Firefox (142+)**: open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on** and
   select `manifest.json` in the folder `browser-extension-firefox`. Firefox removes the extension when it's
-  closed; a permanent installation needs a package signed by Mozilla.
+  closed; only the one from Firefox Add-ons stays.
 
 After an update of DeepWork, restart the browser, or reload the extension on the browser's page for
 extensions. Until then the browser keeps the old one.
 
 The folders are in `C:\Program Files\DeepWork` on Windows, in `/usr/share/deepwork` with the Linux packages
-and in `/usr/local/share/deepwork` after `install.sh`. Chrome and Brave only add extensions from the Chrome
-Web Store by themselves, so these steps are needed until this one is published ([listing](STORE.md)).
+and in `/usr/local/share/deepwork` after `install.sh`. [STORE.md](STORE.md) has what the stores need.
 
 Firefox takes any file you select as a sign to load `manifest.json` from the same folder. That's why it
 has a folder of its own: `manifest.firefox.json` is the `manifest.json` there.
