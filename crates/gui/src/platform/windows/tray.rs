@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::ptr::null_mut;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use gtk::glib;
 use gtk::prelude::*;
@@ -51,6 +52,9 @@ pub const SHOW: u32 = WM_APP + 2;
 const QUIT: u32 = WM_APP + 3;
 /// The icon's clicks.
 const CALLBACK: u32 = WM_APP + 1;
+/// How often the taskbar is told the same again. It can miss a message while it is busy, and
+/// the icon would show something outdated until the next change.
+const TELL_AGAIN: Duration = Duration::from_secs(5);
 /// Explorer (re)started: the icon has to be added again.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
@@ -105,9 +109,16 @@ fn resolve_balloon_event(
     }
 }
 
+/// Whether the taskbar has to be told how the icon looks.
+fn must_tell(changed: bool, told: Option<Instant>, now: Instant) -> bool {
+    changed || told.is_none_or(|told| now.duration_since(told) >= TELL_AGAIN)
+}
+
 pub struct Tray {
     hwnd: HWND,
     look: RefCell<Look>,
+    /// When the taskbar was last told about the icon.
+    told: Cell<Option<Instant>>,
     items: RefCell<Vec<Item>>,
     /// Icons for the current taskbar theme.
     icons: RefCell<HashMap<&'static str, HICON>>,
@@ -172,10 +183,11 @@ impl Tray {
         let tray = Rc::new(Tray {
             hwnd,
             look: RefCell::new(Look {
-                icon: "offline",
+                icon: "idle",
                 title: "DeepWork".into(),
                 ..Default::default()
             }),
+            told: Cell::new(None),
             items: RefCell::new(vec![]),
             icons: RefCell::new(HashMap::new()),
             light: Cell::new(light_taskbar()),
@@ -206,9 +218,15 @@ impl Tray {
             store.audio_muted(),
         );
         *self.items.borrow_mut() = items;
-        if *self.look.borrow() != look {
-            *self.look.borrow_mut() = look;
-            self.notify(NIM_MODIFY);
+        let changed = *self.look.borrow() != look;
+        self.look.replace(look);
+        if must_tell(changed, self.told.get(), Instant::now()) {
+            if self.added.get() {
+                self.notify(NIM_MODIFY);
+            } else {
+                self.add();
+            }
+            self.told.set(Some(Instant::now()));
         }
     }
 
@@ -276,13 +294,16 @@ impl Tray {
     }
 
     fn add(&self) {
-        if !self.notify(NIM_ADD) {
-            // Usually the taskbar isn't there yet (early at sign-in); it
-            // announces itself with TaskbarCreated, and then this runs again.
-            eprintln!(
-                "deepwork: cannot add the tray icon yet: {}",
-                std::io::Error::last_os_error()
-            );
+        // A taskbar that announces itself may know the icon already.
+        if !self.notify(NIM_ADD) && !self.notify(NIM_MODIFY) {
+            // Usually the taskbar isn't there yet (early at sign-in); it announces itself with
+            // TaskbarCreated, and then this runs again. So does the next update.
+            if self.told.get().is_none() {
+                eprintln!(
+                    "deepwork: cannot add the tray icon yet: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
             return;
         }
         let mut data = self.data();

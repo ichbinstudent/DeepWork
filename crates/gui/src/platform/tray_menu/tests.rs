@@ -3,7 +3,8 @@ use super::*;
 
 #[test]
 fn idle_and_offline() {
-    let (look, items) = compute(None, None, 0.0, Some(true), false);
+    let stopped = ClientError::ServiceNotRunning;
+    let (look, items) = compute(None, Some(&stopped), 0.0, Some(true), false);
     assert_eq!(look.icon, "offline");
     assert!(items.iter().any(|i| i.action == Some(Action::Quit)));
     let (look, items) = compute(
@@ -24,6 +25,19 @@ fn idle_and_offline() {
             .iter()
             .any(|i| i.label == "Create a block…" && i.action == Some(Action::Open(Some("focus"))))
     );
+}
+
+/// The app has just started: nothing says that the service isn't running.
+#[test]
+fn no_answer_yet_is_not_offline() {
+    let (look, items) = compute(None, None, 0.0, Some(true), false);
+    assert_eq!(look.icon, "idle");
+    assert_eq!(look.tooltip, "Connecting…");
+    assert_eq!(look.accessible_desc, "DeepWork — Connecting");
+    assert_eq!(items[0].label, "Connecting…");
+    for action in [Action::Open(None), Action::Quit] {
+        assert!(items.iter().any(|i| i.action == Some(action.clone())));
+    }
 }
 
 #[test]
@@ -186,7 +200,8 @@ fn tray_menu_labels_include_lock_text_and_stay_ascii_safe() {
 
 #[test]
 fn accessible_desc_covers_all_six_icon_states() {
-    let (offline, _) = compute(None, None, 0.0, Some(true), false);
+    let stopped = ClientError::ServiceNotRunning;
+    let (offline, _) = compute(None, Some(&stopped), 0.0, Some(true), false);
     assert_eq!(offline.icon, "offline");
     assert!(offline.accessible_desc.starts_with("DeepWork"));
     assert!(offline.accessible_desc.contains("Offline"));

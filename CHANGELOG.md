@@ -74,6 +74,10 @@ any setup.
   of the computer.
 - **Browser extension**: Its popup was only a narrow strip. And a website that you open right after a block
   started shows DeepWork's page now, instead of the browser's own message.
+- **Updates on Windows**: Installing a new version failed with "Access is denied" while a browser with the
+  extension was open, and it took longer than necessary.
+- **Tray icon on Windows**: It could go on saying that the service isn't running after DeepWork had started,
+  although it was. Until the service has answered, it says *Connecting…* now, also on Linux.
 - **Screen readers**: They say what the menus in *Statistics* are for, not only what is chosen.
 - **Keyboard**: The focus stays where it was when a list in a dialog changes. An open menu closes when you
   switch to another page.

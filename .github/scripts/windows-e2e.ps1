@@ -193,6 +193,31 @@ function Save-MiniTimer([string]$name) {
     Check ($ended -and (Test-Path $shot)) "screenshot of $name"
     Check ((Ctl coach stop) -match 'Write the report') 'the Focus Coach session ends with its review'
 }
+# What a browser with the extension does: it keeps deepwork-daemon.exe running to
+# talk to the service, and starts it again as soon as it ends.
+$browserLoop = Join-Path $env:RUNNER_TEMP 'browser.ps1'
+Set-Content -Encoding ascii $browserLoop @'
+$start = [Diagnostics.ProcessStartInfo]::new($args[0], '--native-host chrome-extension://affbhkbblidmmbokjacjjbeglikdnmmf/')
+$start.UseShellExecute = $false
+$start.RedirectStandardInput = $true
+$start.RedirectStandardOutput = $true
+while ($true) {
+    try { [Diagnostics.Process]::Start($start).WaitForExit() } catch { }
+    Start-Sleep -Milliseconds 100
+}
+'@
+function Get-BrowserHosts {
+    @(Get-CimInstance Win32_Process -Filter "Name = 'deepwork-daemon.exe'" | Where-Object { $_.CommandLine -match '--native-host' })
+}
+function Start-Browser {
+    $browser = Start-Process pwsh -ArgumentList '-NoProfile', '-File', $browserLoop, "`"$(Join-Path $dir 'deepwork-daemon.exe')`"" -PassThru -WindowStyle Hidden
+    Check (Wait-Until { (Get-BrowserHosts).Count -gt 0 } 20) 'a browser with the extension runs'
+    $browser
+}
+function Stop-Browser($browser) {
+    $browser | Stop-Process -Force
+    Get-BrowserHosts | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
 function ServiceUp {
     for ($i = 0; $i -lt 40; $i++) {
         $s = Get-Service DeepWork -ErrorAction SilentlyContinue
@@ -659,8 +684,12 @@ $toastKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Setti
 function Toasts { (Get-ItemProperty $toastKey -ErrorAction SilentlyContinue).NOC_GLOBAL_SETTING_TOASTS_ENABLED }
 $p = Start-Process (Join-Path $dir 'deepwork.exe') -ArgumentList '--background' -PassThru
 Check (Wait-Until { (Toasts) -eq 0 } 30) 'the app turns notifications off during a block'
-Check ((Install $Setup 'update') -eq 0) 'installing again (update) succeeds'
+$browser = Start-Browser
+Check ((Install $Setup 'update') -eq 0) 'installing again (update) succeeds while a browser runs'
 Check $p.HasExited 'the installer closes the app'
+Check (Wait-Until { (Get-BrowserHosts).Count -gt 0 } 20) 'the browser finds DeepWork again after the update'
+Check (-not (Test-Path (Join-Path $dir 'deepwork-daemon-old.exe'))) 'the update leaves nothing behind'
+Stop-Browser $browser
 Check ((Toasts) -eq 1) 'notifications are back on after the update'
 Check (ServiceUp) 'the service runs after the update'
 $ErrorActionPreference = 'Continue'; & $ctl locked; $locked = $LASTEXITCODE -eq 0; $ErrorActionPreference = 'Stop'
@@ -701,8 +730,11 @@ Start-Service DeepWork
 Check (ServiceUp) 'the service runs without the lock'
 # The uninstaller starts a stopped service to ask it about locks.
 Check (Stop-DeepWork) 'the service stops again'
+$browser = Start-Browser
 Uninstall @('/PURGE=1') | Out-Null
+Stop-Browser $browser
 Check (-not (Test-Path $ctl)) 'programs removed'
+Check (-not (Test-Path (Join-Path $dir 'deepwork-daemon*.exe'))) 'programs removed while a browser runs'
 Check (-not (Test-Path $data)) 'data removed (/PURGE=1)'
 Check (-not (Get-Service DeepWork -ErrorAction SilentlyContinue)) 'service removed'
 $noLingeringDaemons = Wait-Until { (Get-DaemonProcesses).Count -eq 0 } 5
@@ -769,8 +801,10 @@ Ctl add Locked --lock random example.org | Out-Null
 Ctl start Locked 30 | Out-Null
 $p = Start-Process (Join-Path $dir 'deepwork.exe') -ArgumentList '--background' -PassThru
 Wait-Until { (Get-Process -Id $p.Id -ErrorAction SilentlyContinue).Threads.Count -gt 5 } 10 | Out-Null
-Check ((Install $Setup 'update-release') -eq 0) "updating from $release succeeds"
+$browser = Start-Browser
+Check ((Install $Setup 'update-release') -eq 0) "updating from $release succeeds while a browser runs"
 Check $p.HasExited "the installer closes the app of $release"
+Stop-Browser $browser
 Check (ServiceUp) "the service runs after the update from $release"
 Check ((& $ctl --version) -match [regex]::Escape($version)) "deepworkctl --version says $version"
 Check ((Get-ItemProperty $uninstallKey).DisplayVersion -eq $version) "Settings > Apps lists DeepWork $version"

@@ -262,35 +262,38 @@ fn offline_tray(
     mini_timer_open: bool,
     audio_muted: bool,
 ) -> (Look, Vec<Item>) {
-    let (tooltip, menu_info, accessible_headline) = match classify_offline_error(error) {
-        OfflineCategory::ServiceNotRunning => (
+    // Without an error, the service hasn't answered yet: the app has just started.
+    let category = error.map(|error| classify_offline_error(Some(error)));
+    let (tooltip, menu_info, accessible_headline) = match category {
+        None => ("Connecting…", "Connecting…", "Connecting"),
+        Some(OfflineCategory::ServiceNotRunning) => (
             "The DeepWork service isn't running",
             "Service isn't running",
             "Offline, the DeepWork service isn't running",
         ),
-        OfflineCategory::PermissionDenied => (
+        Some(OfflineCategory::PermissionDenied) => (
             "Access to the DeepWork service was denied",
             "Access denied",
             "Offline, access to the DeepWork service was denied",
         ),
-        OfflineCategory::PipeSpoofed => (
+        Some(OfflineCategory::PipeSpoofed) => (
             "Security warning: unexpected DeepWork service",
             "Security warning: unexpected service",
             "Offline, another program is posing as the DeepWork service",
         ),
-        OfflineCategory::Protocol(_) => (
+        Some(OfflineCategory::Protocol(_)) => (
             "Invalid response from the DeepWork service",
             "Service protocol error",
             "Offline, invalid response from the DeepWork service",
         ),
-        OfflineCategory::Unavailable(_) => (
+        Some(OfflineCategory::Unavailable(_)) => (
             "Can't reach the DeepWork service",
             "Service unavailable",
             "Offline, can't reach the DeepWork service",
         ),
     };
     let look = Look {
-        icon: "offline",
+        icon: if error.is_some() { "offline" } else { "idle" },
         title: "DeepWork".into(),
         label: String::new(),
         tooltip: tooltip.into(),
