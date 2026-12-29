@@ -160,7 +160,7 @@ impl Live {
         } else if is_old {
             Some((
                 "Your browser still has my old extension",
-                "Restart the browser, or reload the extension there. Then I can see your websites.",
+                "Restart the browser, or update the extension there. Then I can see your websites.",
             ))
         } else if !coach.desktop_tracking_available {
             Some((

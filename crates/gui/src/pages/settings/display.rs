@@ -554,7 +554,7 @@ pub(crate) fn extension_status_display(ext: &ExtensionStatus) -> ExtensionStatus
         let (icon, note) = if ext.is_too_old_for_coach() {
             (
                 "security-low-symbolic",
-                "This version is too old for Focus Coach. Restart the browser, or reload the \
+                "This version is too old for Focus Coach. Restart the browser, or update the \
                  extension there",
             )
         } else {

@@ -79,13 +79,13 @@ RestartApplications=no
 Source: "{#Source}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 ; The extension's ID in the Chrome Web Store: the only place that Chrome and Brave add
-; extensions from by themselves. Leave it empty while the extension isn't published.
+; extensions from by themselves. Without one, the installer leaves them alone.
 #ifndef StoreExtension
-  #define StoreExtension ""
+  #define StoreExtension "affbhkbblidmmbokjacjjbeglikdnmmf"
 #endif
 #if StoreExtension != ""
 [Tasks]
-Name: browserextension; Description: "Show DeepWork's own page on blocked sites (adds DeepWork's extension to Chrome and Brave)"
+Name: browserextension; Description: "Add DeepWork's extension to Chrome and Brave (for DeepWork's own page on blocked sites, and Focus Coach)"
 #endif
 
 [Registry]

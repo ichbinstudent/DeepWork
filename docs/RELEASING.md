@@ -39,13 +39,15 @@ Repository settings the pipeline uses:
 2. Update `CHANGELOG.md` (move *Unreleased* into a new version section), the version in
    `Cargo.toml` (`cargo update -w` refreshes `Cargo.lock`) and the `<releases>` in
    `data/io.github.ichbinstudent.DeepWork.metainfo.xml`. If the browser extension changed, raise the
-   version in `extension/manifest.json` and `extension/manifest.firefox.json` too. Commit.
+   version in `extension/manifest.json` and `extension/manifest.firefox.json` too, and send it to the
+   stores ([STORE.md](../extension/STORE.md#a-new-version)): browsers get it from there. Commit.
 3. Run the release workflow by hand and install the release candidates from its artifacts on real
    machines (see the manual checks below).
 4. Tag the commit (`git tag vX.Y.Z && git push origin vX.Y.Z`) and wait for the draft release.
 5. Download every file of the draft, check them against `SHA256SUMS`, and install each one once
    on a clean machine.
-6. Finish the release notes (supported systems, known limitations) and publish the draft.
+6. Finish the release notes (supported systems, known limitations). Publish the draft once the stores
+   have the extension that it needs.
 7. Update package manifests and repositories (winget, AUR, APT/RPM
    repositories) once they exist. The pacman repository updates itself (see [ARCH.md](ARCH.md)).
 8. Watch new issues for a few days; be ready to ship a fix release.

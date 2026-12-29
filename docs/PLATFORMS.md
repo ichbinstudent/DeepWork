@@ -53,8 +53,6 @@ and the service refuses it.
   covered by the URL blocklist.
 - A Firefox that was already open when a block starts can still open a site it visited just before for
   up to five minutes, unless the DeepWork extension is connected.
-- Firefox removes the DeepWork extension when it's closed, until Mozilla has signed it. Until then it has
-  to be added again after each start.
 - A page that is already open loses its connection when a block starts, but its tab stays open
   (it shows the site's own "offline" state until it is reloaded).
 - Schedules follow the computer's time zone (on Windows any user may change it). Changing it
