@@ -20,6 +20,17 @@ fn only_news_can_wait_for_quiet_time() {
     );
 }
 
+/// A taskbar that missed a message would show it as outdated for hours otherwise.
+#[test]
+fn the_taskbar_hears_of_changes_at_once_and_of_the_rest_now_and_then() {
+    let start = Instant::now();
+    let after = |secs| start + Duration::from_secs(secs);
+    assert!(must_tell(false, None, start));
+    assert!(must_tell(true, Some(start), start));
+    assert!(!must_tell(false, Some(start), after(1)));
+    assert!(must_tell(false, Some(start), after(5)));
+}
+
 #[test]
 fn a_click_on_a_notification_opens_its_page_once() {
     let target = Cell::new(Some("freeze"));

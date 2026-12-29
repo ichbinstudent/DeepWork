@@ -109,6 +109,10 @@ Name: "{autoprograms}\DeepWork"; Filename: "{app}\deepwork.exe"; IconFilename: "
 ; The tray icon at every sign-in.
 Name: "{commonstartup}\DeepWork"; Filename: "{app}\deepwork.exe"; Parameters: "--background"; IconFilename: "{app}\deepwork.ico"; AppUserModelID: "io.github.ichbinstudent.DeepWork"
 
+[UninstallDelete]
+; What an update set aside and could not delete yet (see SetDaemonAside).
+Type: files; Name: "{app}\deepwork-daemon-old.exe"
+
 [Run]
 Filename: "{app}\deepwork.exe"; Description: "Open DeepWork"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
@@ -116,6 +120,8 @@ Filename: "{app}\deepwork.exe"; Description: "Open DeepWork"; Flags: nowait post
 var
   { Set once the new version is installed and its service started. }
   Finished: Boolean;
+  { Where the installed deepwork-daemon.exe is for now (see SetDaemonAside), or ''. }
+  DaemonAside: String;
 
 const
   ServiceName = 'DeepWork';
@@ -144,9 +150,9 @@ begin
   Result := Sys('sc.exe', 'query ' + ServiceName) = 0;
 end;
 
-function DaemonRunning: Boolean;
+function ServiceStopped: Boolean;
 begin
-  Result := Sys('cmd.exe', '/c tasklist /FI "IMAGENAME eq deepwork-daemon.exe" /NH | find /I "deepwork-daemon.exe"') = 0;
+  Result := Sys('cmd.exe', '/c sc query ' + ServiceName + ' | find "STOPPED"') = 0;
 end;
 
 function AppRunning: Boolean;
@@ -173,8 +179,39 @@ begin
   end;
 end;
 
-{ Stop the service (without it being restarted), the app and versions that
-  ran the service from a scheduled task. }
+{ Browsers run deepwork-daemon.exe as well, for their extension, and start it
+  again as soon as it ends. Windows neither replaces nor deletes a program that
+  runs, but it renames one, and then nobody finds it to start it. }
+procedure SetDaemonAside;
+var
+  Daemon: String;
+begin
+  Daemon := ExpandConstant('{app}\deepwork-daemon.exe');
+  DaemonAside := ExpandConstant('{app}\deepwork-daemon-old.exe');
+  DeleteFile(DaemonAside);
+  if not RenameFile(Daemon, DaemonAside) then begin
+    Log('there is no ' + Daemon + ' to set aside, or it cannot be renamed');
+    DaemonAside := '';
+  end;
+end;
+
+{ Undo SetDaemonAside, unless a new version has taken its place. }
+procedure PutDaemonBack;
+var
+  Daemon: String;
+begin
+  if DaemonAside = '' then
+    Exit;
+  Daemon := ExpandConstant('{app}\deepwork-daemon.exe');
+  if FileExists(Daemon) then
+    DeleteFile(DaemonAside)
+  else
+    RenameFile(DaemonAside, Daemon);
+  DaemonAside := '';
+end;
+
+{ Stop the service (without it being restarted), the app, what browsers
+  started, and versions that ran the service from a scheduled task. }
 procedure StopDeepWork;
 var
   I: Integer;
@@ -183,14 +220,15 @@ begin
   if ServiceExists then begin
     Sys('sc.exe', 'failure ' + ServiceName + ' reset= 0 actions= ""');
     Sys('sc.exe', 'stop ' + ServiceName);
+    for I := 1 to 60 do begin
+      if ServiceStopped then
+        Break;
+      Sleep(250);
+    end;
   end;
   Sys('schtasks.exe', '/End /TN DeepWork');
   Sys('schtasks.exe', '/Delete /TN DeepWork /F');
-  for I := 1 to 20 do begin
-    if not DaemonRunning then
-      Break;
-    Sleep(500);
-  end;
+  SetDaemonAside;
   Sys('taskkill.exe', '/F /IM deepwork-daemon.exe');
   Sys('taskkill.exe', '/F /IM deepwork.exe');
   Sys('taskkill.exe', '/F /IM deepwork-semantic.exe');
@@ -341,6 +379,7 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then begin
+    PutDaemonBack;
     StartService;
     Finished := True;
   end;
@@ -350,6 +389,7 @@ end;
   Setup has put the old files back; start the old service again. }
 procedure DeinitializeSetup;
 begin
+  PutDaemonBack;
   if not Finished and ServiceExists then begin
     Log('setup did not finish; starting the previous service again');
     Sys('sc.exe', 'failure ' + ServiceName + ' reset= 86400 actions= restart/1000/restart/5000/restart/10000');
@@ -382,14 +422,18 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  App: String;
+  App, Daemon: String;
 begin
   App := ExpandConstant('{app}');
   if CurUninstallStep = usUninstall then begin
     StopDeepWork;
+    Daemon := DaemonAside;
+    if Daemon = '' then
+      Daemon := App + '\deepwork-daemon.exe';
     { Take the blocks out of the hosts file and the browsers. }
-    if Run(App + '\deepwork-daemon.exe', '--cleanup') <> 0 then begin
+    if Run(Daemon, '--cleanup') <> 0 then begin
       Log('cleanup failed or was refused; restarting service and aborting uninstall');
+      PutDaemonBack;
       if ServiceExists then begin
         Sys('sc.exe', 'failure ' + ServiceName + ' reset= 86400 actions= restart/1000/restart/5000/restart/10000');
         Sys('sc.exe', 'start ' + ServiceName);
@@ -398,6 +442,7 @@ begin
         mbError, MB_OK, IDOK);
       Abort;
     end;
+    DeleteFile(Daemon);
     Sys('sc.exe', 'delete ' + ServiceName);
     { How the service recognises a restart (volatile_boot_id_in in
       crates/daemon/src/platform/windows/session.rs). }
